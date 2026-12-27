@@ -2139,11 +2139,16 @@ impl MzdCoreEngine {
     /// `<= 20 ms` while a cooperative `EvtYieldDrmMaster` / post-ACC TAU wake / deadline is armed
     /// (clamped to the shorter of ramp cadence and earliest deadline), `100 ms` when idle.
     pub fn next_poll_timeout_ms(&self, now_ms: u64) -> i32 {
-        let base: i32 = if self.backlight.has_active_ramp() {
+        let mut base: i32 = if self.power.awaiting_quiesce_flush() {
+            5
+        } else if self.backlight.has_active_ramp() {
             10
         } else {
             100
         };
+        if let Some(deadline) = self.power.quiesce_deadline_ms() {
+            base = base.min(deadline.saturating_sub(now_ms).clamp(1, 100) as i32);
+        }
         let audio_allowed = self.is_tau_audio_allowed();
         let mut earliest: Option<u64> = None;
         for cand in [
@@ -2573,6 +2578,14 @@ impl MzdCoreEngine {
                     reason,
                     deadline_ms,
                 } => {
+                    self.flight.record(now_ms, "power", &format!(
+                        "quiesce reason={reason:?} guest_budget_ms={deadline_ms} acc={} prewake_ms={:?} safe_shutdown={} battery_mv={:?} fresh={}",
+                        self.power.acc_on,
+                        self.power.prewake_elapsed_ms(now_ms),
+                        self.power.safe_shutdown_seen,
+                        self.power.battery_mv,
+                        self.power.is_battery_fresh(now_ms),
+                    ));
                     out.sync_guest_storage = true;
                     out.desired_pwm = Some(self.effective_lvds_pwm());
                     self.audio.tau_gate.on_acc_off();
@@ -2596,6 +2609,14 @@ impl MzdCoreEngine {
                     self.recompute_all_warning_gates(now_ms, out);
                 }
                 PowerAction::SignalPowerdownReady => {
+                    self.flight.record(
+                        now_ms,
+                        "power",
+                        &format!(
+                            "powerdown_storage_begin guest_ack={}",
+                            self.power.guest_powerdown_acked()
+                        ),
+                    );
                     out.sync_guest_storage = true;
                     out.bus_tx.push(HwBusCommand::PowerdownReady);
                 }
@@ -2812,7 +2833,7 @@ impl MzdCoreEngine {
                     out.lvds_wake_requested = true;
                 }
             }
-            if !p_acts.is_empty() {
+            if !p_acts.is_empty() || was_quiescing != self.power.quiescing {
                 self.apply_power_actions(p_acts, now_ms, out);
                 out.hal_events.push(self.power.to_hal_event(now_ms));
             }
@@ -3508,6 +3529,10 @@ impl MzdCoreEngine {
                 }
                 HwBusEvent::DoorUnlockWake => {
                     let acts = self.power.on_door_unlock(now_ms);
+                    if !acts.is_empty() {
+                        self.flight
+                            .record(now_ms, "power", "prewake source=vip_unlock");
+                    }
                     self.apply_power_actions(acts, now_ms, &mut out);
                     out.hal_events.push(HalEvent::DoorUnlockWake);
                     out.hal_events.push(self.power.to_hal_event(now_ms));
@@ -4279,10 +4304,18 @@ impl MzdCoreEngine {
         now_ms: u64,
         out: &mut EngineStepOutput,
     ) {
-        if self.power.acc_on && (!was_acc || was_stealth_dark || was_quiescing) {
-            if was_quiescing {
-                self.audio.set_stealth_muted(false);
+        if self.is_tau_audio_allowed() && (!was_acc || was_stealth_dark || was_quiescing) {
+            // Reverse can defer quiesce before the rising ACC edge. Clear the
+            // shutdown mute on a genuine wake even in that order. The driver's
+            // own entertainment mute remains independent.
+            let prev_hw = self.audio.hw_target();
+            self.audio.set_stealth_muted(false);
+            if was_quiescing || self.audio.hw_target() != prev_hw {
                 out.audio_hw = Some(self.audio.hw_target());
+            }
+            if was_quiescing {
+                self.flight
+                    .record(now_ms, "power", "acc_on cancelled_shutdown rearm_tau=true");
                 out.desired_pwm = Some(self.effective_lvds_pwm());
                 if self.is_display_modeset_ready() {
                     out.lvds_wake_requested = true;
@@ -4295,10 +4328,8 @@ impl MzdCoreEngine {
             self.hud_tx.on_power_sleep();
             self.amp_trim_logged = false;
             self.deferred_amp_status1 = None;
-            if self.is_tau_audio_allowed() {
-                out.bus_tx.push(HwBusCommand::TauQueryStatus);
-                out.bus_tx.push(HwBusCommand::TauGetPromptVolumes);
-            }
+            out.bus_tx.push(HwBusCommand::TauQueryStatus);
+            out.bus_tx.push(HwBusCommand::TauGetPromptVolumes);
             if !was_acc && self.backlight.on_acc_on(now_ms) {
                 out.desired_pwm = Some(self.effective_lvds_pwm());
                 out.hal_events
@@ -4433,13 +4464,24 @@ impl MzdCoreEngine {
         }
 
         let rev = self.dual_rev.is_effective_reverse();
+        let was_quiescing = self.power.quiescing;
         let p_acts = self.power.tick(now_ms, rev);
-        if !p_acts.is_empty() {
+        if !p_acts.is_empty() || was_quiescing != self.power.quiescing {
             self.apply_power_actions(p_acts, now_ms, &mut out);
             out.hal_events.push(self.power.to_hal_event(now_ms));
         }
 
         let audio_allowed = self.is_tau_audio_allowed();
+        if audio_allowed {
+            if let Some(probe) = self.audio.tau_gate.wake_status_probe(now_ms) {
+                out.bus_tx.push(probe);
+                self.flight.record(
+                    now_ms,
+                    "audio",
+                    "tau_wake waiting_for_connected status_probe=true",
+                );
+            }
+        }
         if self
             .audio
             .tau_gate
@@ -4533,6 +4575,23 @@ impl MzdCoreEngine {
             }
             out.bus_tx.extend(em.cmds);
             if em.seq_completed {
+                if matches!(em.reason, TauRouteReason::ClosedLoopRetry { .. })
+                    && usize::from(em.attempt) == 1 + crate::audio::TAU_ROUTE_RETRY_OFFSETS_MS.len()
+                    && !self.audio.tau_gate.is_route_confirmed()
+                {
+                    self.flight.record(
+                        now_ms,
+                        "audio",
+                        &format!(
+                            "tau_final_tx confirmed=false connected={} last_source={:?}",
+                            self.audio.tau_gate.is_tau_connected(),
+                            self.audio
+                                .tau_gate
+                                .last_sound_select()
+                                .map(|s| s.active_src),
+                        ),
+                    );
+                }
                 let force_resync = matches!(
                     em.reason,
                     TauRouteReason::LateBoseReroute | TauRouteReason::ClosedLoopRetry { .. }

@@ -39,6 +39,15 @@ Under Two-Stage `mzd-boot`, tiny bare-metal Stage 1 (`~77 KiB`, `MZB1 v2`) lives
   - Never demand-page executables or shared libraries from USB/SD after ACC-OFF—when the rail drops, demand-paging triggers `SIGBUS`. Keep anything that must run during post-ACC power-hold staged in RAM (`tmpfs`/`initramfs`).
 - **Avoid unnecessary metadata writes:** Mount bulk removable storage with `noatime` where applicable, cap log rotation size, and avoid fsync-per-line logging.
 
+### Reading a cancelled ACC shutdown
+
+A 2018 Mazda6 recording showed ACC off for 1.82 s, at least 32 dropped VIP receive messages and an incomplete USB flush. The original daemon could block for 800 ms waiting for that marker. The recording lacks timestamps for individual drops, so their cause is uncertain.
+
+- The daemon polls the optional diagnostic marker inside the original 250 ms guest budget. A slow stick can lose the tail of a recording. The daemon still flushes persistent settings and completes the storage barrier before releasing power. Check `powerdown_storage_begin guest_ack`, `acc_off_diag_flush done` and `powerdown_storage_barrier_ms` separately. The last two can appear only in a later dump if power returns.
+- A new `vip_rx_total_drops` value indicates a queue overflow since the last report. The daemon logs sampled evicted message IDs without their payloads. GPIO edges remain in a separate priority lane.
+- After ACC returns, a fresh TAU Standby or Disconnected report postpones media selection. Check for `tau_wake waiting_for_connected`, then a Connected report, a source selection and a source or amplifier acknowledgment. `tau_final_tx confirmed=false` describes the instant of the last transmission. A later reply can still confirm it.
+- Compare `prewake source=boot_acc_off`, `prewake source=vip_unlock` and `quiesce` across numbered boots. Three separate recordings began about 49 seconds apart with ACC off. The physical restart trigger remains unknown. Duplicate unlock events within one boot cannot extend its wake timer.
+
 ---
 
 ## 2. Wall-Clock Time & TLS (`1970-01-01` Cold-Boot Trap)

@@ -37,6 +37,7 @@ use mzd_hal_mazda_gen1::vip_capture::{
 use mzd_protocol::{
     runtime_dir, GuestStorageBacking, VehicleRegion, CAM_SHM_FILE, ENV_GUEST_DIR, MAX_POWER_HOLD_MS,
 };
+use mzdd_core::bus::HwBusCommand;
 use mzdd_core::engine::{BootPromptOutcome, DrmFailoverMode, EngineConfig, MzdCoreEngine};
 use mzdd_core::power::{
     verify_stock_backup, PowerConfig, DEFAULT_STOCK_BACKUP_PATH, PREWAKE_DEFAULT_HOLD_MS,
@@ -52,8 +53,7 @@ use path_a::{
     resume_p3_persist_rw_after_cancelled_powerdown, signal_drive_diag_for_quiesce,
     spawn_wifi_ap_recovery_after_cancelled_acc_off, stop_hostapd_for_acc_off,
     wait_drive_diag_flushed, wait_pid_gone, BOOT_MENU_RAN_MARKER, DRIVE_DIAG_FLUSHED_PATH,
-    DRIVE_DIAG_FLUSH_WAIT_MS, DRIVE_DIAG_PID_PATH, FLIGHT_RECORDER_TMP_PATH,
-    PATH_A_P4_RW_READY_MARKER, PATH_A_PERSIST_MNT,
+    DRIVE_DIAG_PID_PATH, FLIGHT_RECORDER_TMP_PATH, PATH_A_P4_RW_READY_MARKER, PATH_A_PERSIST_MNT,
 };
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -65,6 +65,13 @@ use workers::{spawn_linux_workers, LinuxWorkerArgs};
 const RUNTIME_STOCK_BACKUP_FALLBACK: &str = "/run/mzd-boot/ffx00-stock.bin";
 const P3_GUEST_QUOTA_CAP_BYTES: u64 = 256 * 1024 * 1024;
 const P3_GUEST_QUOTA_FALLBACK_BYTES: u64 = 64 * 1024 * 1024;
+
+fn is_power_release(cmd: &HwBusCommand) -> bool {
+    matches!(
+        cmd,
+        HwBusCommand::PowerdownReady | HwBusCommand::PowerHold(false)
+    )
+}
 
 /// System side-effect seam for [`PowerTeardownController`] so ACC-OFF teardown, final powerdown,
 /// and cancelled-ACC-OFF / starter-crank-sag recovery symmetry are exhaustively unit-tested.
@@ -80,7 +87,7 @@ trait PowerTeardownOps {
     fn has_drive_diag_pid(&mut self) -> bool;
     fn dump_flight_recorder(&mut self, flight: &mzdd_core::flight::FlightRecorder) -> bool;
     fn signal_drive_diag_quiesce(&mut self) -> Option<libc::pid_t>;
-    fn wait_drive_diag_flushed(&mut self, pid: Option<libc::pid_t>) -> bool;
+    fn drive_diag_flushed(&mut self, pid: libc::pid_t) -> bool;
     fn quiesce_p3_persist_ro(&mut self) -> bool;
     fn resume_p3_persist_rw(&mut self) -> bool;
 }
@@ -120,12 +127,9 @@ impl PowerTeardownOps for RealPowerTeardownOps {
         )
     }
 
-    fn wait_drive_diag_flushed(&mut self, pid: Option<libc::pid_t>) -> bool {
-        wait_drive_diag_flushed(
-            pid,
-            Path::new(DRIVE_DIAG_FLUSHED_PATH),
-            DRIVE_DIAG_FLUSH_WAIT_MS,
-        )
+    fn drive_diag_flushed(&mut self, pid: libc::pid_t) -> bool {
+        // One nonblocking check. Only explicit reboots can wait synchronously.
+        wait_drive_diag_flushed(Some(pid), Path::new(DRIVE_DIAG_FLUSHED_PATH), 0)
     }
 
     fn quiesce_p3_persist_ro(&mut self) -> bool {
@@ -147,6 +151,7 @@ struct PowerTeardownController<O: PowerTeardownOps = RealPowerTeardownOps> {
     ap_torn_down: bool,
     stopped_hostapd_pid: Option<libc::pid_t>,
     pending_diag_pid: Option<libc::pid_t>,
+    next_diag_probe_ms: Option<u64>,
     p3_quiesced_ro: bool,
     ap_recover_gen: Arc<AtomicU64>,
 }
@@ -165,6 +170,7 @@ impl<O: PowerTeardownOps> PowerTeardownController<O> {
             ap_torn_down: false,
             stopped_hostapd_pid: None,
             pending_diag_pid: None,
+            next_diag_probe_ms: None,
             p3_quiesced_ro: false,
             ap_recover_gen: Arc::new(AtomicU64::new(0)),
         }
@@ -182,6 +188,7 @@ impl<O: PowerTeardownOps> PowerTeardownController<O> {
             return false;
         }
         self.quiesced = true;
+        self.next_diag_probe_ms = None;
         // Invalidate any in-flight `mzd-ap-recover` thread from a prior OFF->ON bounce!
         self.ap_recover_gen.fetch_add(1, Ordering::AcqRel);
 
@@ -255,19 +262,16 @@ impl<O: PowerTeardownOps> PowerTeardownController<O> {
         }
     }
 
-    /// Step 1 of final pre-powerdown durability barrier: ensures AP teardown ran, dumps the real
-    /// flight recorder & flushes final Guest/cprxd logs to USB (`<= 800 ms` via non-exiting
-    /// `SIGUSR1` so even late ACC-ON after `PowerHold(false)` keeps logging alive!).
+    /// Ask for one final non-exiting USB flush after the guest ack, then probe
+    /// its marker on subsequent reactor ticks. Never sleep through ACC/Reverse.
     fn prepare_powerdown_diag(
         &mut self,
         quiesced_this_tick: bool,
         flight: &mut mzdd_core::flight::FlightRecorder,
         now_ms: u64,
-    ) {
+    ) -> bool {
         let just_quiesced = self.enter_quiesce(flight, now_ms) || quiesced_this_tick;
-        let wait_pid = if just_quiesced {
-            self.pending_diag_pid.take()
-        } else if self.ops.has_drive_diag_pid() {
+        if self.next_diag_probe_ms.is_none() && !just_quiesced && self.ops.has_drive_diag_pid() {
             // Re-dump flight recorder & send fresh SIGUSR1 to capture final Guest/cprxd shutdown
             // logs emitted between `T=500 ms` quiesce and `PowerdownReady`!
             if !self.ops.dump_flight_recorder(flight) {
@@ -275,20 +279,20 @@ impl<O: PowerTeardownOps> PowerTeardownController<O> {
                     "mzdd: WARNING: failed to dump flight recorder to {FLIGHT_RECORDER_TMP_PATH} before powerdown"
                 );
             }
-            self.pending_diag_pid = None;
-            self.ops.signal_drive_diag_quiesce()
-        } else {
-            self.pending_diag_pid.take()
-        };
-
-        if let Some(dpid) = wait_pid {
-            let flushed = self.ops.wait_drive_diag_flushed(Some(dpid));
-            flight.record(
-                now_ms,
-                "power",
-                &format!("acc_off_diag_flush done={flushed} pid={dpid}"),
-            );
+            self.pending_diag_pid = self.ops.signal_drive_diag_quiesce();
         }
+        let Some(pid) = self.pending_diag_pid else {
+            return true;
+        };
+        if self.next_diag_probe_ms.is_some_and(|due| now_ms < due) {
+            return false;
+        }
+        self.next_diag_probe_ms = Some(now_ms.saturating_add(5));
+        if !self.ops.drive_diag_flushed(pid) {
+            return false;
+        }
+        self.pending_diag_pid = None;
+        true
     }
 
     /// Step 2 of final pre-powerdown durability barrier (strictly after `flush_persistence()` and
@@ -859,7 +863,6 @@ fn main() {
     }
 
     // Step 2 (< 5 ms): map state.shm (0640) + bind input.sock + hal.sock BEFORE VIP/LVDS settle!
-    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut engine = MzdCoreEngine::new(cfg, Arc::clone(&dual_rev));
     #[cfg(target_os = "linux")]
     if let Some(rtc_obs) = mzd_hal_mazda_gen1::linux_hw::read_rtc0_observation(0) {
@@ -875,6 +878,14 @@ fn main() {
     }
     // Keep LVDS dark (0) at boot until DRM modeset completes (`CmdGuestReady` or `DRM_FAILOVER`).
     if engine.power.prewake_active {
+        engine.flight.record(
+            0,
+            "power",
+            &format!(
+                "prewake source=boot_acc_off timeout_ms={}",
+                cli.prewake_timeout_ms
+            ),
+        );
         eprintln!(
             "mzdd: Door-Open Stealth Pre-Wake active (GPIO106 ACC=OFF, timeout={}ms, LVDS sleep mode 6)",
             cli.prewake_timeout_ms
@@ -896,6 +907,8 @@ fn main() {
     let vip_tx_queue: Arc<Mutex<VecDeque<VipMessage>>> =
         Arc::new(Mutex::new(VecDeque::with_capacity(VIP_TX_QUEUE_CAP)));
     let mut vip_tx_drops: u64 = 0;
+    let mut last_vip_rx_drops = 0;
+    let mut next_rx_log_ms = 0;
     let mut power_teardown = PowerTeardownController::new();
     let mut p3_rw_ready = !p3_persist_active || is_p3_persist_rw_ready();
     server.set_defer_hw_prefs(!p3_rw_ready);
@@ -1015,7 +1028,20 @@ fn main() {
         }
 
         let mut batch = Vec::new();
-        hw_inbox.drain_prioritized(&mut batch);
+        let vip_rx_drops = hw_inbox.drain_prioritized(&mut batch);
+        if vip_rx_drops != last_vip_rx_drops && now_ms >= next_rx_log_ms {
+            server.engine.flight.record(
+                now_ms,
+                "vip",
+                &format!(
+                    "vip_rx_total_drops={vip_rx_drops} batch={} power_before={:?}",
+                    batch.len(),
+                    server.engine.power.power_phase()
+                ),
+            );
+            last_vip_rx_drops = vip_rx_drops;
+            next_rx_log_ms = now_ms.saturating_add(1000);
+        }
         let mut vip_direct_tx = Vec::new();
         for ev in batch {
             match ev {
@@ -1080,6 +1106,13 @@ fn main() {
             }
         }
 
+        // Socket commands are received before Lane 0. Only acknowledge the
+        // release after this batch's ACC and Reverse edges have been applied.
+        if server.engine.power.awaiting_quiesce_flush() {
+            let done =
+                power_teardown.prepare_powerdown_diag(false, &mut server.engine.flight, now_ms);
+            server.engine.power.poll_quiesce_flush(done);
+        }
         let tick_out = server.engine.tick(now_ms);
         merge_step(&mut agg, tick_out);
 
@@ -1136,21 +1169,30 @@ fn main() {
         // USB flush, cancelled-ACC-OFF / starter crank-sag recovery, and pre-powerdown `p3` ext4 RO
         // quiesce symmetrically through `PowerTeardownController` strictly BEFORE enqueuing VIP
         // `PowerdownReady` / `PowerHold(false)` frames!
+        // A later edge within this batch can cancel an earlier shutdown.
+        // Keep the new power observation and discard obsolete instructions.
+        if !server.engine.power.quiescing {
+            agg.hal_events.retain(|e| {
+                !matches!(
+                    e,
+                    mzd_protocol::HalEvent::ShutdownRequested { .. }
+                        | mzd_protocol::HalEvent::Power {
+                            quiescing: true,
+                            ..
+                        }
+                )
+            });
+            agg.bus_tx.retain(|c| !is_power_release(c));
+        }
         let shutdown_requested = agg
             .hal_events
             .iter()
             .any(|e| matches!(e, mzd_protocol::HalEvent::ShutdownRequested { .. }));
-        let powerdown_pending = agg.bus_tx.iter().any(|c| {
-            matches!(
-                c,
-                mzdd_core::bus::HwBusCommand::PowerdownReady
-                    | mzdd_core::bus::HwBusCommand::PowerHold(false)
-            )
-        });
+        let powerdown_pending = agg.bus_tx.iter().any(is_power_release);
         let power_hold_resumed = agg
             .bus_tx
             .iter()
-            .any(|c| matches!(c, mzdd_core::bus::HwBusCommand::PowerHold(true)));
+            .any(|c| matches!(c, HwBusCommand::PowerHold(true)));
         let acc_active = !server.engine.power.quiescing && server.engine.power.acc_on;
         if !powerdown_pending {
             power_teardown.recover_on_acc_on(
@@ -1161,6 +1203,8 @@ fn main() {
             );
         }
         let quiesced_this_tick = if shutdown_requested {
+            server.engine.power.begin_quiesce_flush();
+            power_teardown.next_diag_probe_ms = None;
             power_teardown.enter_quiesce(&mut server.engine.flight, now_ms)
         } else {
             false
@@ -1191,17 +1235,54 @@ fn main() {
             }
         }
         if powerdown_pending {
-            power_teardown.prepare_powerdown_diag(
+            let flushed = power_teardown.prepare_powerdown_diag(
                 quiesced_this_tick,
                 &mut server.engine.flight,
                 now_ms,
             );
+            server.engine.flight.record(
+                now_ms,
+                "power",
+                &format!("acc_off_diag_flush done={flushed}"),
+            );
+            if !flushed {
+                eprintln!("mzdd: USB diagnostic flush still pending at powerdown, continuing storage barrier");
+            }
+            let started = server.monotonic_ms();
             server.flush_persistence(&mut agg);
             power_teardown.quiesce_p3_for_powerdown(live_usb);
+            let finished = server.monotonic_ms();
+            server.engine.flight.record(
+                finished,
+                "power",
+                &format!(
+                    "powerdown_storage_barrier_ms={}",
+                    finished.saturating_sub(started)
+                ),
+            );
         } else if agg.sync_guest_storage {
             server.flush_persistence(&mut agg);
         } else if agg.persist_hw_prefs {
             server.submit_hw_prefs_async(&mut agg);
+        }
+        // syncfs/remount must remain synchronous. A GPIO edge may have
+        // arrived while they ran. Never enqueue stale release frames ahead
+        // of a pending ACC wake or hardware Reverse takeover.
+        if powerdown_pending
+            && (server.engine.dual_rev.is_effective_reverse() || hw_inbox.acc_on_pending())
+        {
+            let held = agg.bus_tx.contains(&HwBusCommand::PowerHold(false));
+            server.engine.power.retract_unqueued_powerdown(held);
+            agg.bus_tx.retain(|c| !is_power_release(c));
+            agg.hal_events
+                .retain(|e| !matches!(e, mzd_protocol::HalEvent::Power { .. }));
+            let now = server.monotonic_ms();
+            agg.hal_events.push(server.engine.power.to_hal_event(now));
+            server.engine.flight.record(
+                now,
+                "power",
+                "release_deferred gpio_edge_during_storage=true",
+            );
         }
         if !agg.bus_tx.is_empty() || !vip_direct_tx.is_empty() {
             if let Ok(mut txq) = vip_tx_queue.lock() {
@@ -1933,8 +2014,8 @@ mod tests {
             self.diag_pid
         }
 
-        fn wait_drive_diag_flushed(&mut self, pid: Option<libc::pid_t>) -> bool {
-            self.events.push(format!("diag_wait:{pid:?}"));
+        fn drive_diag_flushed(&mut self, pid: libc::pid_t) -> bool {
+            self.events.push(format!("diag_probe:{pid}"));
             true
         }
 
@@ -1994,17 +2075,17 @@ mod tests {
         );
 
         // 4. Guest emits shutdown log between T=1400 and T=2400 -> powerdown_pending re-dumps real
-        //    flight recorder, triggers fresh SIGUSR1, waits, & quiesces p3 RO!
+        //    flight recorder, triggers fresh SIGUSR1, probes once, & quiesces p3 RO!
         flight.record(2_000, "guest", "guest_shutdown_ack");
         ctrl.ops.events.clear();
-        ctrl.prepare_powerdown_diag(false, &mut flight, 2_400);
+        assert!(ctrl.prepare_powerdown_diag(false, &mut flight, 2_400));
         ctrl.quiesce_p3_for_powerdown(false);
         assert_eq!(
             ctrl.ops.events,
             vec![
                 "dump_flight:true",
                 "diag_sigusr1:Some(508)",
-                "diag_wait:Some(508)",
+                "diag_probe:508",
                 "p3_ro",
             ]
         );

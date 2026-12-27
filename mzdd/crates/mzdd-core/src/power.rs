@@ -147,6 +147,7 @@ pub struct PowerSupervisor {
     post_drive_hold_battery_anchor_ms: Option<u64>,
     quiesce_started_ms: Option<u64>,
     guest_powerdown_acked: bool,
+    flush_pending: bool,
     powerdown_sent: bool,
     hw_power_hold: bool,
 }
@@ -180,6 +181,7 @@ impl PowerSupervisor {
             post_drive_hold_battery_anchor_ms: None,
             quiesce_started_ms: None,
             guest_powerdown_acked: false,
+            flush_pending: false,
             powerdown_sent: false,
             hw_power_hold: prewake_boot || cfg.init_acc_on,
         }
@@ -226,6 +228,10 @@ impl PowerSupervisor {
 
     pub fn has_deferred_shutdown(&self) -> bool {
         self.deferred_shutdown_reason.is_some()
+    }
+
+    pub(crate) fn prewake_elapsed_ms(&self, now_ms: u64) -> Option<u64> {
+        self.prewake_since_ms.map(|t| now_ms.saturating_sub(t))
     }
 
     pub fn hw_power_hold(&self) -> bool {
@@ -409,7 +415,17 @@ impl PowerSupervisor {
     }
 
     pub fn on_door_unlock(&mut self, now_ms: u64) -> Vec<PowerAction> {
-        if self.acc_on || !self.cfg.prewake_enabled {
+        // A repeated unlock report must not extend the original pre-wake hold,
+        // restart it after timeout, or cancel a VIP/battery shutdown. Only a
+        // genuine ACC edge can resume an interrupted powerdown.
+        if self.acc_on
+            || !self.cfg.prewake_enabled
+            || self.prewake_active
+            || self.quiescing
+            || self.powerdown_sent
+            || self.safe_shutdown_seen
+            || self.has_deferred_shutdown()
+        {
             return Vec::new();
         }
         if let Some(mv) = self.battery_mv {
@@ -420,9 +436,6 @@ impl PowerSupervisor {
         self.prewake_active = true;
         self.stealth_dark = true;
         self.prewake_since_ms = Some(now_ms);
-        self.quiescing = false;
-        self.quiesce_started_ms = None;
-        self.powerdown_sent = false;
         let mut actions = vec![PowerAction::SyncStealth {
             stealth_dark: true,
             stealth_muted: true,
@@ -516,6 +529,46 @@ impl PowerSupervisor {
             .unwrap_or_default()
     }
 
+    /// In the daemon, process a guest acknowledgment after the next hardware
+    /// drain. A simultaneous ACC or Reverse edge can still cancel the release.
+    pub fn begin_quiesce_flush(&mut self) {
+        self.flush_pending = self.quiescing && !self.powerdown_sent;
+    }
+
+    /// Optional board-side flushes share the original guest deadline. A low
+    /// voltage shutdown proceeds on the acknowledgment tick even without a flush.
+    pub fn poll_quiesce_flush(&mut self, done: bool) {
+        if done || self.quiesce_reason != Some(ShutdownReason::AccOff) {
+            self.flush_pending = false;
+        }
+    }
+
+    pub fn awaiting_quiesce_flush(&self) -> bool {
+        self.quiescing && self.flush_pending && self.guest_powerdown_acked && !self.powerdown_sent
+    }
+
+    pub(crate) fn guest_powerdown_acked(&self) -> bool {
+        self.guest_powerdown_acked
+    }
+
+    /// The board detected a wake or Reverse edge during the storage barrier.
+    /// Neither release frame reached the VIP FIFO. Keep the original deadline
+    /// and reason so the next hardware drain can cancel or resume shutdown.
+    pub fn retract_unqueued_powerdown(&mut self, held: bool) {
+        if self.powerdown_sent {
+            self.powerdown_sent = false;
+            self.hw_power_hold = held;
+        }
+    }
+
+    pub(crate) fn quiesce_deadline_ms(&self) -> Option<u64> {
+        if !self.quiescing || self.powerdown_sent {
+            return None;
+        }
+        self.quiesce_started_ms
+            .map(|t| t.saturating_add(u64::from(GUEST_QUIESCE_BUDGET_MS)))
+    }
+
     /// Guest confirmed `$MZD_GUEST_DIR` flush complete (`CmdPowerdownReady`).
     /// Fails closed with `InhibitedByReverse` if Reverse is active.
     pub fn on_guest_powerdown_ready_checked(
@@ -526,7 +579,7 @@ impl PowerSupervisor {
             return Err(mzd_protocol::AckStatus::InhibitedByReverse);
         }
         self.guest_powerdown_acked = true;
-        if self.quiescing && !self.powerdown_sent {
+        if self.quiescing && !self.powerdown_sent && !self.flush_pending {
             Ok(self.finish_powerdown())
         } else {
             Ok(Vec::new())
@@ -583,6 +636,7 @@ impl PowerSupervisor {
         self.prewake_active = false;
         self.quiesce_started_ms = Some(now_ms);
         self.guest_powerdown_acked = false;
+        self.flush_pending = false;
         vec![PowerAction::EmitShutdown {
             reason,
             deadline_ms: GUEST_QUIESCE_BUDGET_MS,
@@ -591,7 +645,6 @@ impl PowerSupervisor {
 
     fn finish_powerdown(&mut self) -> Vec<PowerAction> {
         self.powerdown_sent = true;
-        self.quiesce_reason = None;
         self.release_client_hold_state();
         let mut actions = vec![PowerAction::SignalPowerdownReady];
         if self.hw_power_hold {
@@ -686,11 +739,8 @@ impl PowerSupervisor {
             }
         }
 
-        if self.quiescing && !self.powerdown_sent {
-            let timed_out = self
-                .quiesce_started_ms
-                .is_some_and(|t0| now_ms.saturating_sub(t0) >= u64::from(GUEST_QUIESCE_BUDGET_MS));
-            if self.guest_powerdown_acked || timed_out {
+        if let Some(deadline) = self.quiesce_deadline_ms() {
+            if (self.guest_powerdown_acked && !self.flush_pending) || now_ms >= deadline {
                 actions.extend(self.finish_powerdown());
             }
         }

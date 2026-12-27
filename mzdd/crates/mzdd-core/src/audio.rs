@@ -153,40 +153,55 @@ struct AccWakeWindow {
     bose_ready_at_ms: Option<u64>,
     saw_tau_not_ready: bool,
     tau_ready_at_ms: Option<u64>,
+    status_rechecked: bool,
 }
 
 impl AccWakeWindow {
-    const fn route_ready_at_ms(self) -> u64 {
-        if self.bose_expected {
-            let fallback = self.started_ms.saturating_add(TAU_PREWAKE_BOSE_FALLBACK_MS);
-            if let Some(bose_ms) = self.bose_ready_at_ms {
-                if self.saw_tau_not_ready && self.tau_ready_at_ms.is_none() {
-                    fallback
-                } else {
-                    let ready_ms = match self.tau_ready_at_ms {
-                        Some(t) if t > bose_ms => t,
-                        _ => bose_ms,
-                    };
-                    ready_ms.saturating_add(TAU_POST_BOSE_WAKE_SETTLE_MS)
-                }
-            } else {
-                fallback
-            }
+    fn fallback_ms(self) -> u64 {
+        self.started_ms.saturating_add(if self.bose_expected {
+            TAU_PREWAKE_BOSE_FALLBACK_MS
         } else {
-            let fallback = self
-                .started_ms
-                .saturating_add(TAU_PREWAKE_NONBOSE_SETTLE_MS);
-            if let Some(tau_ms) = self.tau_ready_at_ms {
-                let candidate = tau_ms.saturating_add(TAU_POST_BOSE_WAKE_SETTLE_MS);
-                if candidate < fallback {
-                    candidate
-                } else {
-                    fallback
-                }
-            } else {
-                fallback
-            }
+            TAU_PREWAKE_NONBOSE_SETTLE_MS
+        })
+    }
+
+    fn awaiting_tau(self) -> bool {
+        self.saw_tau_not_ready && self.tau_ready_at_ms.is_none()
+    }
+
+    fn route_ready_at_ms(self) -> u64 {
+        let fallback = self.fallback_ms();
+        let settle = |t: u64| t.saturating_add(TAU_POST_BOSE_WAKE_SETTLE_MS);
+        let ready = if self.bose_expected {
+            self.bose_ready_at_ms
+                .map(|bose| settle(bose.max(self.tau_ready_at_ms.unwrap_or(0))))
+                .unwrap_or(fallback)
+        } else {
+            self.tau_ready_at_ms
+                .map(settle)
+                .unwrap_or(fallback)
+                .min(fallback)
+        };
+        if self.saw_tau_not_ready {
+            // Explicit Standby / Disconnected is stronger evidence than a
+            // missing report. Reserve the first retry slot for a status probe,
+            // with a hard fallback at the second slot even if no reply comes.
+            let deadline = fallback.saturating_add(TAU_ROUTE_RETRY_OFFSETS_MS[1]);
+            return self
+                .tau_ready_at_ms
+                .map(settle)
+                .unwrap_or(deadline)
+                .max(ready)
+                .min(deadline);
         }
+        ready
+    }
+
+    fn probe_at_ms(self) -> Option<u64> {
+        (self.awaiting_tau() && !self.status_rechecked).then(|| {
+            self.fallback_ms()
+                .saturating_add(TAU_ROUTE_RETRY_OFFSETS_MS[0])
+        })
     }
 }
 
@@ -194,7 +209,8 @@ impl AccWakeWindow {
 /// - Normal `acc=true` cold boot: waits for `0x0242` (or `600 ms` fallback) and any explicit
 ///   `0x0195` `Standby`/`Disconnected` readiness transition.
 /// - Door-Open Stealth Pre-Wake / Quiesce recovery: waits for Bose amp wake (`0x019C bose=true`)
-///   + `0x0195` readiness (`+100 ms` settle) or bounded fallback (`1,200 ms` Bose / `900 ms` non-Bose).
+///   and `0x0195` readiness (`+100 ms` settle) or bounded fallback (`1,200 ms` Bose / `900 ms` non-Bose,
+///   plus up to `1,400 ms` after an explicit Standby / Disconnected report).
 /// - Emits `EventMute ON (0x0187)` -> `60 ms` -> `SourceSelect CMUMEDIA (0x01B4)` -> `60 ms` ->
 ///   `EventMute OFF (0x0187)` [-> `60 ms` -> `SoftMute OFF (0x0187)`] via a non-blocking
 ///   tick-scheduled TX queue so VIP's 10 ms CAN0 TX loop drains every frame cleanly.
@@ -274,6 +290,7 @@ impl TauRouteGate {
             match snap.connect_standby {
                 Some(TAU_CONNECT_STANDBY | TAU_CONNECT_DISCONNECTED) => {
                     w.saw_tau_not_ready = true;
+                    w.tau_ready_at_ms = None;
                 }
                 Some(TAU_CONNECT_CONNECTED) => {
                     let qualifies = w.saw_tau_not_ready
@@ -289,6 +306,20 @@ impl TauRouteGate {
             }
         }
         changed
+    }
+
+    /// Reuse the read-only TAU status query from the first retry while an
+    /// explicitly sleeping radio is waking. Never open a mute bracket here.
+    pub(crate) fn wake_status_probe(&mut self, now_ms: u64) -> Option<HwBusCommand> {
+        if self.first_attempt_started_ms.is_some() || self.wait_started_ms.is_none() {
+            return None;
+        }
+        let wake = self.acc_wake.as_mut()?;
+        if now_ms < wake.probe_at_ms()? || now_ms >= wake.route_ready_at_ms() {
+            return None;
+        }
+        wake.status_rechecked = true;
+        Some(HwBusCommand::TauQueryStatus)
     }
 
     /// Ingest a decoded `0x019D` (`SoundSelect_Status`, CAN0 `0x419`) frame.
@@ -342,6 +373,10 @@ impl TauRouteGate {
     pub fn on_acc_wake(&mut self, now_ms: u64, bose_expected: bool) {
         self.routed = false;
         self.routed_at_ms = None;
+        // A pre-shutdown source or connection snapshot does not describe the
+        // newly powered radio. Keep LastMode and VBS readiness across ACC.
+        self.last_tau_status = None;
+        self.last_sound_select = None;
         self.reroute_at_ms = None;
         self.late_bose_reroute_used = false;
         self.route_confirmed = false;
@@ -360,6 +395,7 @@ impl TauRouteGate {
             bose_ready_at_ms: None,
             saw_tau_not_ready: false,
             tau_ready_at_ms: None,
+            status_rechecked: false,
         });
     }
 
@@ -483,6 +519,9 @@ impl TauRouteGate {
                     0
                 };
                 if let Some(w) = self.acc_wake {
+                    if let Some(probe) = w.probe_at_ms() {
+                        consider(probe);
+                    }
                     consider(w.route_ready_at_ms().max(lm_ready_at));
                 } else if need_lm_or_tau_wait {
                     consider(lm_ready_at);
@@ -756,7 +795,9 @@ impl TauRouteGate {
                             TauRouteReason::ClosedLoopRetry { attempt },
                             attempt,
                             false,
-                            !self.is_tau_connected(),
+                            !self.is_tau_connected()
+                                && !(attempt == 2
+                                    && self.acc_wake.is_some_and(|w| w.status_rechecked)),
                         ));
                     }
                 }

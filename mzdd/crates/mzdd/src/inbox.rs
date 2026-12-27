@@ -17,7 +17,10 @@ use std::sync::Arc;
 
 pub(crate) const BT_UPDATE_QUEUE_CAP: usize = 64;
 pub(crate) const HW_FAULT_QUEUE_CAP: usize = 32;
-pub(crate) const VIP_RX_QUEUE_CAP: usize = 256;
+// A Mazda6 reported at least 32 drops near quiesce with the 256-frame FIFO.
+// Allow another burst (~5 KiB) across slow storage operations, keeping
+// GPIO/Reverse on the independent first lane.
+pub(crate) const VIP_RX_QUEUE_CAP: usize = 512;
 pub(crate) const LVDS_TOUCH_QUEUE_CAP: usize = 128;
 pub(crate) const RDS_GROUP_QUEUE_CAP: usize = 64;
 pub(crate) const GNSS_EPOCH_QUEUE_CAP: usize = 8;
@@ -85,6 +88,16 @@ impl PriorityHwInbox {
         Self::default()
     }
 
+    /// Check for ACC rising during a synchronous storage barrier. Keep the
+    /// edge queued so the next prioritized drain still applies it normally.
+    pub(crate) fn acc_on_pending(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .gpio106_acc
+            == Some(true)
+    }
+
     pub(crate) fn push(&self, ev: HwEvent) {
         let mut g = match self.inner.lock() {
             Ok(g) => g,
@@ -130,12 +143,12 @@ impl PriorityHwInbox {
             }
             HwEvent::VipRx(msg) => {
                 if g.vip_rx.len() >= VIP_RX_QUEUE_CAP {
-                    g.vip_rx.pop_front();
+                    let dropped = g.vip_rx.pop_front().expect("full VIP queue");
                     g.vip_rx_drops = g.vip_rx_drops.saturating_add(1);
                     if should_log_drop(g.vip_rx_drops) {
                         eprintln!(
-                            "mzdd: Lane-1 VipRx queue overflow (cap={VIP_RX_QUEUE_CAP}, drops={})",
-                            g.vip_rx_drops
+                            "mzdd: Lane-1 VipRx queue overflow (cap={VIP_RX_QUEUE_CAP}, drops={}, evicted=0x{:04x})",
+                            g.vip_rx_drops, dropped.msg_id
                         );
                     }
                 }
@@ -203,7 +216,8 @@ impl PriorityHwInbox {
         }
     }
 
-    pub(crate) fn drain_prioritized(&self, out: &mut Vec<HwEvent>) {
+    /// Returns the cumulative VIP drop count at the same boundary as the drained batch.
+    pub(crate) fn drain_prioritized(&self, out: &mut Vec<HwEvent>) -> u64 {
         let mut g = match self.inner.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
@@ -250,6 +264,7 @@ impl PriorityHwInbox {
         while let Some(ep) = g.gnss_epochs.pop_front() {
             out.push(HwEvent::GnssEpoch(ep));
         }
+        g.vip_rx_drops
     }
 }
 
@@ -292,7 +307,7 @@ mod tests {
                 i,
             )));
         }
-        for i in 0..300u16 {
+        for i in 0..(VIP_RX_QUEUE_CAP as u16 + 44) {
             inbox.push(HwEvent::VipRx(VipMessage::empty(0x0100 + (i % 16))));
         }
         // Push critical finger-lift Up event into the already-saturated Lane 2!
@@ -336,7 +351,7 @@ mod tests {
         ));
         assert!(matches!(drained[5], HwEvent::HwFault("vip", _)));
 
-        // Lane 1 bounded at VIP_RX_QUEUE_CAP (256), strictly before Lane 2!
+        // Lane 1 bounded at VIP_RX_QUEUE_CAP, strictly before Lane 2!
         let vip_count = drained
             .iter()
             .filter(|e| matches!(e, HwEvent::VipRx(_)))
