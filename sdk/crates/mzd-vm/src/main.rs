@@ -5,7 +5,7 @@
 use mzd_vm::docker::DockerRunSpec;
 use mzd_vm::inject::{SCRIPT_COMMANDS, parse_command, parse_script, run_actions, send_action};
 use mzd_vm::render::capture_screenshot;
-use mzd_vm::{VmConfig, read_state_summary, run_vm};
+use mzd_vm::{VmAmpProfile, VmConfig, VmMode, read_state_summary, run_vm};
 use std::env;
 use std::fs;
 use std::path::PathBuf;
@@ -24,7 +24,6 @@ fn usage() {
          \x20 --data-dir <DIR>            Persistent guest dir (default: <run-dir>/guest-data)\n\
          \x20 --guest-id <ID>             Guest ID (default: demo-guest)\n\
          \x20 --bose <on|off>             Initial amplifier profile (default: on = Bose; off = Standard)\n\
-         \x20 --mzdd-sim <BIN>            Use external mzdd-sim binary instead of built-in simulator\n\
          \x20 --script <FILE>             Scenario file with inject commands (wait-ready, reverse, dial, ...)\n\
          \x20 --exit-after-script         Stop Guest & exit cleanly once --script completes (captures --screenshot-on-end before teardown)\n\
          \x20 --interactive               Read live inject commands from stdin\n\
@@ -51,44 +50,72 @@ fn default_run_dir() -> PathBuf {
     env::temp_dir().join(format!("mzd-vm-{}", std::process::id()))
 }
 
-fn cmd_run(args: &[String]) -> Result<i32, String> {
-    let mut run_dir: Option<PathBuf> = None;
-    let mut data_dir: Option<PathBuf> = None;
-    let mut guest_id = "demo-guest".to_string();
-    let mut bose_amp = true;
-    let mut mzdd_sim_bin: Option<PathBuf> = None;
-    let mut script_path: Option<PathBuf> = None;
-    let mut exit_after_script = false;
+struct RunArgs {
+    run_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    guest_id: String,
+    amp_profile: VmAmpProfile,
+    script_path: Option<PathBuf>,
+    mode: VmMode,
+    screenshot_on_end: Option<PathBuf>,
+    use_docker: bool,
+    image: Option<String>,
+    platform: Option<String>,
+    work_dir: Option<PathBuf>,
+    dry_run: bool,
+    guest_cmd: Vec<String>,
+    show_help: bool,
+}
+
+fn parse_bose_profile(raw: &str) -> Result<VmAmpProfile, String> {
+    match raw {
+        "on" | "1" | "true" => Ok(VmAmpProfile::Bose),
+        "off" | "0" | "false" => Ok(VmAmpProfile::Standard),
+        other => Err(format!("invalid --bose '{other}' (expected on|off)")),
+    }
+}
+
+fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
+    let mut parsed = RunArgs {
+        run_dir: None,
+        data_dir: None,
+        guest_id: "demo-guest".to_string(),
+        amp_profile: VmAmpProfile::Bose,
+        script_path: None,
+        mode: VmMode::default(),
+        screenshot_on_end: None,
+        use_docker: false,
+        image: None,
+        platform: None,
+        work_dir: None,
+        dry_run: false,
+        guest_cmd: Vec::new(),
+        show_help: false,
+    };
     let mut interactive = false;
+    let mut exit_after_script = false;
     let mut gui = false;
-    let mut screenshot_on_end: Option<PathBuf> = None;
-    let mut use_docker = false;
-    let mut image: Option<String> = None;
-    let mut platform: Option<String> = None;
-    let mut work_dir: Option<PathBuf> = None;
-    let mut dry_run = false;
-    let mut guest_cmd: Vec<String> = Vec::new();
 
     let mut i = 0;
     while i < args.len() {
         if args[i] == "--" {
-            guest_cmd = args[i + 1..].to_vec();
+            parsed.guest_cmd = args[i + 1..].to_vec();
             break;
         }
         match args[i].as_str() {
             "--run-dir" => {
                 i += 1;
-                run_dir = Some(PathBuf::from(args.get(i).ok_or("--run-dir requires path")?));
+                parsed.run_dir = Some(PathBuf::from(args.get(i).ok_or("--run-dir requires path")?));
             }
             "--data-dir" => {
                 i += 1;
-                data_dir = Some(PathBuf::from(
+                parsed.data_dir = Some(PathBuf::from(
                     args.get(i).ok_or("--data-dir requires path")?,
                 ));
             }
             "--guest-id" => {
                 i += 1;
-                guest_id = args.get(i).ok_or("--guest-id requires value")?.clone();
+                parsed.guest_id = args.get(i).ok_or("--guest-id requires value")?.clone();
             }
             "--bose" => {
                 i += 1;
@@ -96,63 +123,76 @@ fn cmd_run(args: &[String]) -> Result<i32, String> {
                     .get(i)
                     .map(String::as_str)
                     .ok_or("--bose requires on|off")?;
-                bose_amp = match v {
-                    "on" | "1" | "true" => true,
-                    "off" | "0" | "false" => false,
-                    other => return Err(format!("invalid --bose '{other}' (expected on|off)")),
-                };
-            }
-            "--mzdd-sim" => {
-                i += 1;
-                mzdd_sim_bin = Some(PathBuf::from(
-                    args.get(i).ok_or("--mzdd-sim requires binary path")?,
-                ));
+                parsed.amp_profile = parse_bose_profile(v)?;
             }
             "--script" => {
                 i += 1;
-                script_path = Some(PathBuf::from(args.get(i).ok_or("--script requires path")?));
+                parsed.script_path =
+                    Some(PathBuf::from(args.get(i).ok_or("--script requires path")?));
             }
             "--exit-after-script" => exit_after_script = true,
             "--interactive" | "-i" => interactive = true,
             "--gui" => gui = true,
             "--screenshot-on-end" => {
                 i += 1;
-                screenshot_on_end = Some(PathBuf::from(
+                parsed.screenshot_on_end = Some(PathBuf::from(
                     args.get(i).ok_or("--screenshot-on-end requires PNG path")?,
                 ));
             }
-            "--docker" => use_docker = true,
+            "--docker" => parsed.use_docker = true,
             "--image" => {
                 i += 1;
-                image = Some(args.get(i).ok_or("--image requires name")?.clone());
+                parsed.image = Some(args.get(i).ok_or("--image requires name")?.clone());
             }
             "--platform" => {
                 i += 1;
-                platform = Some(args.get(i).ok_or("--platform requires value")?.clone());
+                parsed.platform = Some(args.get(i).ok_or("--platform requires value")?.clone());
             }
             "--work-dir" => {
                 i += 1;
-                work_dir = Some(PathBuf::from(
+                parsed.work_dir = Some(PathBuf::from(
                     args.get(i).ok_or("--work-dir requires path")?,
                 ));
             }
-            "--dry-run" => dry_run = true,
+            "--dry-run" => parsed.dry_run = true,
             "-h" | "--help" => {
-                usage();
-                return Ok(0);
+                parsed.show_help = true;
+                return Ok(parsed);
             }
             other => return Err(format!("unknown run option: {other}")),
         }
         i += 1;
     }
 
-    if exit_after_script && script_path.is_none() {
+    if exit_after_script && parsed.script_path.is_none() {
         return Err("--exit-after-script requires --script <FILE>".to_string());
     }
+    if parsed.guest_cmd.is_empty() && parsed.script_path.is_none() && !parsed.use_docker && !gui {
+        interactive = true;
+    }
+    parsed.mode = if gui {
+        VmMode::Gui
+    } else {
+        VmMode::Headless {
+            interactive,
+            exit_after_script,
+        }
+    };
+    Ok(parsed)
+}
 
-    let run_dir = run_dir.unwrap_or_else(default_run_dir);
-    let data_dir = data_dir.unwrap_or_else(|| run_dir.join("guest-data"));
-    let script = match script_path {
+fn cmd_run(args: &[String]) -> Result<i32, String> {
+    let parsed = parse_run_args(args)?;
+    if parsed.show_help {
+        usage();
+        return Ok(0);
+    }
+
+    let run_dir = parsed.run_dir.unwrap_or_else(default_run_dir);
+    let data_dir = parsed
+        .data_dir
+        .unwrap_or_else(|| run_dir.join("guest-data"));
+    let script = match parsed.script_path {
         Some(p) => Some(
             fs::read_to_string(&p)
                 .map_err(|e| format!("failed to read script {}: {e}", p.display()))?,
@@ -160,35 +200,33 @@ fn cmd_run(args: &[String]) -> Result<i32, String> {
         None => None,
     };
 
-    let docker = if use_docker {
-        let img = image.ok_or("--docker requires --image <IMAGE>")?;
-        let mut spec = DockerRunSpec::new(img, run_dir.clone(), data_dir.clone(), guest_id.clone());
-        spec.platform = platform;
-        spec.work_dir = work_dir;
-        spec.guest_cmd = guest_cmd.clone();
+    let docker = if parsed.use_docker {
+        let img = parsed.image.ok_or("--docker requires --image <IMAGE>")?;
+        let mut spec = DockerRunSpec::new(
+            img,
+            run_dir.clone(),
+            data_dir.clone(),
+            parsed.guest_id.clone(),
+        );
+        spec.platform = parsed.platform;
+        spec.work_dir = parsed.work_dir;
+        spec.guest_cmd = parsed.guest_cmd.clone();
         Some(spec)
     } else {
         None
     };
 
-    if guest_cmd.is_empty() && script.is_none() && !use_docker && !gui {
-        interactive = true;
-    }
-
     let cfg = VmConfig {
         run_dir,
         data_dir,
-        guest_id,
-        mzdd_sim_bin,
+        guest_id: parsed.guest_id,
         script,
-        exit_after_script,
-        interactive,
-        gui,
-        screenshot_on_end,
-        guest_cmd,
+        mode: parsed.mode,
+        screenshot_on_end: parsed.screenshot_on_end,
+        guest_cmd: parsed.guest_cmd,
         docker,
-        dry_run,
-        bose_amp,
+        dry_run: parsed.dry_run,
+        amp_profile: parsed.amp_profile,
     };
     run_vm(&cfg)
 }

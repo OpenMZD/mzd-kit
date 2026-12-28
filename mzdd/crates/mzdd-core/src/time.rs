@@ -434,9 +434,15 @@ mod tests {
         assert_eq!(zobs.len(), 1);
         assert_eq!(zobs[0].utc_ms, civil_to_utc_ms(2026, 4, 10, 12, 0, 0, 0));
         assert_eq!(zobs[0].utc_offset_min, Some(-360));
+    }
 
-        // 5. $GNZDA negative-zero offset (-00:30 -> -30 min) and malformed optional TZ must not
-        //    drop a valid UTC timestamp.
+    #[test]
+    fn nmea_parser_handles_zda_tz_edges_and_rejects_oversized_or_non_ascii_fail_closed() {
+        let mut parser = NmeaTimeParser::default();
+        let zda = nmea_with_checksum("GNZDA,120000.00,10,04,2026,-06,00");
+
+        // $GNZDA negative-zero offset (-00:30 -> -30 min) and malformed optional TZ must not
+        // drop a valid UTC timestamp.
         let zda_neg_zero = nmea_with_checksum("GNZDA,120000.00,10,04,2026,-00,30");
         let zobs_nz = parser.push_bytes(zda_neg_zero.as_bytes(), 7_100);
         assert_eq!(zobs_nz.len(), 1);
@@ -451,16 +457,16 @@ mod tests {
         );
         assert_eq!(zobs_bad[0].utc_offset_min, None);
 
-        // 6. Oversized >128 B garbage line discards ALL remaining bytes until CR/LF (never
-        //    re-buffering a trailing suffix as a new sentence), while the next line parses cleanly.
+        // Oversized >128 B garbage line discards ALL remaining bytes until CR/LF (never
+        // re-buffering a trailing suffix as a new sentence), while the next line parses cleanly.
         let mut oversized = vec![b'X'; 130];
         oversized.extend_from_slice(zda.as_bytes());
         assert!(parser.push_bytes(&oversized, 8_000).is_empty());
         let after = parser.push_bytes(zda.as_bytes(), 8_100);
         assert_eq!(after.len(), 1);
 
-        // 7. Non-ASCII UTF-8 bytes with valid NMEA checksums (in tag, time, or date fields) and
-        //    embedded '$'/'*' in body must return None fail-closed with zero char-boundary panic.
+        // Non-ASCII UTF-8 bytes with valid NMEA checksums (in tag, time, or date fields) and
+        // embedded '$'/'*' in body must return None fail-closed with zero char-boundary panic.
         assert!(parser.push_bytes(b"$a\xc3\xa9MC*05\r\n", 8_200).is_empty());
         assert!(parser.parse_sentence("$a\u{00e9}MC*05", 8_200).is_none());
         let bad_utf8_time = nmea_with_checksum("GPRMC,1\u{00e9}345,A,0,N,0,E,0,0,100426,,,A");

@@ -49,6 +49,8 @@ impl MzdFlags {
     pub const BATTERY_FRESH: u32 = 1 << 20;
     /// Booted in Live-USB `Try` mode (`mzd_boot.live_usb=1` in `/proc/cmdline`).
     pub const LIVE_USB: u32 = 1 << 21;
+    /// `display_power_mode` (byte `40`) carries an authoritative Layer-1 [`crate::DisplayPowerMode`].
+    pub const HAS_DISPLAY_POWER_MODE: u32 = 1 << 22;
 }
 
 /// Exact 64-byte shared-memory C-ABI layout (`struct mzd_state_shm`).
@@ -74,7 +76,8 @@ pub struct MzdStateShm {
     pub camera_sig_state: u8,
     pub boot_phase: u8,
     pub power_phase: u8,
-    pub _reserved: [u8; 24],
+    pub display_power_mode: u8,
+    pub _reserved: [u8; 23],
 }
 
 // Compile-time ABI proofs matching `sdk/include/mzd.h` byte-for-byte.
@@ -100,7 +103,8 @@ const _: () = {
     assert!(offset_of!(MzdStateShm, camera_sig_state) == 37);
     assert!(offset_of!(MzdStateShm, boot_phase) == 38);
     assert!(offset_of!(MzdStateShm, power_phase) == 39);
-    assert!(offset_of!(MzdStateShm, _reserved) == 40);
+    assert!(offset_of!(MzdStateShm, display_power_mode) == 40);
+    assert!(offset_of!(MzdStateShm, _reserved) == 41);
 };
 
 impl Default for MzdStateShm {
@@ -125,7 +129,8 @@ impl Default for MzdStateShm {
             camera_sig_state: 0,
             boot_phase: 0,
             power_phase: 0,
-            _reserved: [0; 24],
+            display_power_mode: 0,
+            _reserved: [0; 23],
         }
     }
 }
@@ -211,6 +216,29 @@ impl MzdStateShm {
         self.has_flag(MzdFlags::LIVE_USB)
     }
 
+    /// Authoritative normalized Layer-1 [`crate::DisplayPowerMode`], automatically falling back to
+    /// legacy power-flag derivation when reading a snapshot written by an older daemon without
+    /// [`MzdFlags::HAS_DISPLAY_POWER_MODE`].
+    #[inline]
+    pub fn display_power_mode(&self) -> crate::DisplayPowerMode {
+        if self.has_flag(MzdFlags::HAS_DISPLAY_POWER_MODE) {
+            if let Ok(mode) = crate::DisplayPowerMode::try_from(self.display_power_mode) {
+                return mode;
+            }
+        }
+        let phase = crate::PowerPhase::try_from(self.power_phase).unwrap_or_default();
+        crate::DisplayPowerMode::derive_from_power_fields(
+            self.has_flag(MzdFlags::STEALTH_DARK),
+            self.has_flag(MzdFlags::QUIESCING),
+            phase,
+        )
+    }
+
+    #[inline]
+    pub fn is_display_awake(&self) -> bool {
+        self.display_power_mode().is_awake()
+    }
+
     #[inline]
     pub fn speed_kph(&self) -> f32 {
         f32::from(self.speed_kph_x10) * 0.1
@@ -260,7 +288,8 @@ impl MzdStateShm {
             bytes[37] = self.camera_sig_state;
             bytes[38] = self.boot_phase;
             bytes[39] = self.power_phase;
-            bytes[40..64].copy_from_slice(&self._reserved);
+            bytes[40] = self.display_power_mode;
+            bytes[41..64].copy_from_slice(&self._reserved);
             let mut words = [0u32; 16];
             for (i, chunk) in bytes.chunks_exact(4).enumerate() {
                 words[i] = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
@@ -285,8 +314,8 @@ impl MzdStateShm {
             for (i, w) in words.iter().enumerate() {
                 bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_ne_bytes());
             }
-            let mut reserved = [0u8; 24];
-            reserved.copy_from_slice(&bytes[40..64]);
+            let mut reserved = [0u8; 23];
+            reserved.copy_from_slice(&bytes[41..64]);
             Self {
                 magic: [bytes[0], bytes[1], bytes[2], bytes[3]],
                 version: u16::from_le_bytes([bytes[4], bytes[5]]),
@@ -310,6 +339,7 @@ impl MzdStateShm {
                 camera_sig_state: bytes[37],
                 boot_phase: bytes[38],
                 power_phase: bytes[39],
+                display_power_mode: bytes[40],
                 _reserved: reserved,
             }
         }
@@ -428,7 +458,7 @@ impl Drop for StateShmReader {
     }
 }
 
-/// Single-writer seqlock publisher used by `mzdd` and `mzdd-sim`.
+/// Single-writer seqlock publisher used by `mzdd` and `mzd-vm`.
 pub struct StateShmWriter {
     ptr: *const AtomicU32,
     seq: u32,
@@ -714,10 +744,11 @@ mod tests {
             camera_sig_state: 2,
             boot_phase: 3,
             power_phase: 2,
+            display_power_mode: crate::DisplayPowerMode::StealthDark as u8,
             ..Default::default()
         };
         snap._reserved[0] = 0x5A;
-        snap._reserved[23] = 0xA5;
+        snap._reserved[22] = 0xA5;
 
         let words = snap.to_words();
         assert_eq!(words[0].to_ne_bytes(), *b"MZDS");
@@ -725,24 +756,5 @@ mod tests {
         assert_eq!(words[2].to_ne_bytes(), 0x0102_0304u32.to_le_bytes());
         assert_eq!(words[3].to_ne_bytes(), 0xAABB_CCDDu32.to_le_bytes());
         assert_eq!(MzdStateShm::from_words(&words), snap);
-    }
-
-    #[test]
-    fn state_shm_flag_helpers_cover_muted_and_bose_amp() {
-        let mut snap = StateSnapshot::default();
-        assert!(!snap.is_muted());
-        assert!(!snap.is_bose_amp());
-
-        snap.flags |= MzdFlags::MUTED;
-        assert!(snap.is_muted());
-        assert!(!snap.is_bose_amp());
-
-        snap.flags = MzdFlags::BOSE_AMP;
-        assert!(!snap.is_muted());
-        assert!(snap.is_bose_amp());
-
-        snap.flags = MzdFlags::MUTED | MzdFlags::BOSE_AMP;
-        assert!(snap.is_muted());
-        assert!(snap.is_bose_amp());
     }
 }

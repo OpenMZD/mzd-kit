@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Board-agnostic deterministic engine, normalized subsystems, and binary `/run/mzd/*`
-//! server reactor shared 1:1 by `mzdd` (hardware), `mzdd-sim` (simulator), and direct-hardware
-//! `libmzd` consumers that compose `mzdd-core` with `mzd-hal-mazda-gen1` while `mzdd` is disabled.
+//! server reactor shared 1:1 by `mzdd` (hardware), `mzd-vm` (virtual CMU simulator), and
+//! direct-hardware `libmzd` consumers that compose `mzdd-core` with `mzd-hal-mazda-gen1` while
+//! `mzdd` is disabled.
 //!
 //! Contains ZERO board-specific device paths (`/dev/spidev*`, `/dev/ttymxc*`, `/sys/class/gpio`)
-//! so `mzdd-core`, `mzdd-sim`, `mzd-vm`, and `sdk/*` stay cleanly decoupled from board HAL crates
-//! under Safety Gate `[12/20]`.
+//! so `mzdd-core`, `mzd-vm`, and `sdk/*` stay cleanly decoupled from board HAL crates under
+//! Safety Gate `[12/20]`.
 
 pub mod audio;
 pub mod backlight;
@@ -23,6 +24,7 @@ pub mod server;
 pub mod settings;
 pub mod time;
 pub mod tuner;
+pub mod warning_gate;
 
 use std::fmt;
 use std::io;

@@ -238,26 +238,6 @@ pub fn build_flash_helper_initrd(
         env_lines.push(format!("GL_FH_EXPECTED_STOCK_SHA256={stock_sha}"));
     }
 
-    let sanitize_os_name = |raw: &Option<String>| -> Option<String> {
-        raw.as_deref().and_then(|s| {
-            let cleaned: String = s
-                .trim()
-                .chars()
-                .filter(|c| {
-                    c.is_ascii()
-                        && (0x20..=0x7e).contains(&(*c as u32))
-                        && !matches!(c, '\'' | '"' | '`' | '$' | '\\' | ';' | '|' | '&')
-                })
-                .take(40)
-                .collect();
-            if cleaned.is_empty() {
-                None
-            } else {
-                Some(cleaned)
-            }
-        })
-    };
-
     match &inputs.action {
         FlashHelperAction::Uninstall {
             restore_erased_fill,
@@ -270,7 +250,7 @@ pub fn build_flash_helper_initrd(
                 usize::from(*restore_erased_fill)
             ));
             env_lines.push(format!("GL_FH_SCRUB_BOOT1={}", usize::from(*scrub_boot1)));
-            if let Some(name) = sanitize_os_name(os_name) {
+            if let Some(name) = sanitize_stage2_os_name(os_name.as_deref()) {
                 env_lines.push(format!("GL_FH_OS_NAME={name}"));
             }
         }
@@ -282,7 +262,7 @@ pub fn build_flash_helper_initrd(
                 validate_scratch_dev_hint(dev)?;
             }
             env_lines.push("GL_FH_ACTION=path-a-uninstall".to_string());
-            if let Some(name) = sanitize_os_name(os_name) {
+            if let Some(name) = sanitize_stage2_os_name(os_name.as_deref()) {
                 env_lines.push(format!("GL_FH_OS_NAME={name}"));
             }
             if let Some(dev) = scratch_dev {
@@ -426,45 +406,9 @@ pub fn patch_cmdline_for_stage2_menu(stock_cmdline: &str, bench_stdin: bool) -> 
     tokens.join(" ")
 }
 
-/// Build the direct Bone-Stock `74.00.324A` -> Pure-Stock-`3.0.35` Stage 2 initrd combining:
-/// 1. Tiny uncompressed `newc` action overlay (`/gl-fh/factory-sector0.bin` + `/gl-fh/action.env`)
-/// 2. Verified Stock `3.0.35` `stock_initrd` (carrying the vehicle's own FlashFX modules)
-/// 3. Verified `stage2-overlay.cpio[.gz]` (carrying `/mzd-boot`, `/bin/mzd-carrier`, and
-///    `/lib/mzd-boot/oc_kexec_jump.ko`)
-///
-/// Ordering honors Linux `3.0.35` `init/initramfs.c::unpack_to_rootfs`: uncompressed `newc`
-/// segments precede gzip streams whenever possible, and gzipped `stage2-overlay.cpio.gz` follows
-/// `stock_initrd` with 4-byte zero padding (matching `#38` Stage 1's exact concatenation order).
-pub fn build_stage2_overlay_initrd(
+fn build_stage2_action_env(
     inputs: &Stage2OverlayBuildInputs<'_>,
-) -> Result<Stage2OverlayBuildResult, KexecStockError> {
-    if inputs.stock_initrd.len() < 16 {
-        return Err(KexecStockError::InvalidInput(
-            "stock_initrd is empty or too small for Stage 2 overlay".to_string(),
-        ));
-    }
-    validate_factory_sector0_for_helper(inputs.factory_sector0)?;
-
-    if inputs.stage2_overlay.len() < 16
-        || inputs.stage2_overlay.len() as u64 > MAX_STAGE2_OVERLAY_BYTES
-    {
-        return Err(KexecStockError::InvalidInput(format!(
-            "stage2_overlay size {} outside [16, {MAX_STAGE2_OVERLAY_BYTES}]",
-            inputs.stage2_overlay.len()
-        )));
-    }
-    let overlay_is_newc = inputs.stage2_overlay.starts_with(b"070701")
-        || inputs.stage2_overlay.starts_with(b"070702");
-    let overlay_is_gzip = inputs.stage2_overlay.starts_with(&[0x1f, 0x8b]);
-    if !overlay_is_newc && !overlay_is_gzip {
-        return Err(KexecStockError::InvalidInput(
-            "stage2_overlay must be a gzipped or uncompressed SVR4 newc CPIO archive".to_string(),
-        ));
-    }
-
-    let factory_sector0_sha256 = Sha256::hash_bytes(inputs.factory_sector0);
-    let stage2_overlay_sha256 = Sha256::hash_bytes(inputs.stage2_overlay);
-
+) -> Result<String, KexecStockError> {
     let mut env_lines = vec![format!(
         "GL_FH_FACTORY_SECTOR0={FLASH_HELPER_DATA_DIR}/factory-sector0.bin"
     )];
@@ -509,12 +453,14 @@ pub fn build_stage2_overlay_initrd(
             }
         }
     }
-    let action_env = format!("{}\n", env_lines.join("\n"));
+    Ok(format!("{}\n", env_lines.join("\n")))
+}
 
-    let mut action_overlay = Vec::with_capacity(2048);
+fn build_stage2_action_overlay(factory_sector0: &[u8; 512], action_env: &str) -> Vec<u8> {
+    let mut overlay = Vec::with_capacity(2048);
     let mut ino = 1u32;
     let mut add = |mode: u32, nlink: u32, name: &str, data: &[u8]| {
-        append_newc_entry(&mut action_overlay, ino, mode, nlink, name, data);
+        append_newc_entry(&mut overlay, ino, mode, nlink, name, data);
         ino = ino.wrapping_add(1);
     };
     add(CPIO_MODE_DIR, 2, "gl-fh", &[]);
@@ -522,7 +468,7 @@ pub fn build_stage2_overlay_initrd(
         CPIO_MODE_REG_RO,
         1,
         "gl-fh/factory-sector0.bin",
-        inputs.factory_sector0,
+        factory_sector0,
     );
     add(
         CPIO_MODE_REG_RO,
@@ -530,7 +476,50 @@ pub fn build_stage2_overlay_initrd(
         "gl-fh/action.env",
         action_env.as_bytes(),
     );
-    append_newc_entry(&mut action_overlay, 0, 0, 1, "TRAILER!!!", &[]);
+    append_newc_entry(&mut overlay, 0, 0, 1, "TRAILER!!!", &[]);
+    overlay
+}
+
+/// Build the direct Bone-Stock `74.00.324A` -> Pure-Stock-`3.0.35` Stage 2 initrd combining:
+/// 1. Tiny uncompressed `newc` action overlay (`/gl-fh/factory-sector0.bin` + `/gl-fh/action.env`)
+/// 2. Verified Stock `3.0.35` `stock_initrd` (carrying the vehicle's own FlashFX modules)
+/// 3. Verified `stage2-overlay.cpio[.gz]` (carrying `/mzd-boot`, `/bin/mzd-carrier`, and
+///    `/lib/mzd-boot/oc_kexec_jump.ko`)
+///
+/// Ordering honors Linux `3.0.35` `init/initramfs.c::unpack_to_rootfs`: uncompressed `newc`
+/// segments precede gzip streams whenever possible, and gzipped `stage2-overlay.cpio.gz` follows
+/// `stock_initrd` with 4-byte zero padding (matching `#38` Stage 1's exact concatenation order).
+pub fn build_stage2_overlay_initrd(
+    inputs: &Stage2OverlayBuildInputs<'_>,
+) -> Result<Stage2OverlayBuildResult, KexecStockError> {
+    if inputs.stock_initrd.len() < 16 {
+        return Err(KexecStockError::InvalidInput(
+            "stock_initrd is empty or too small for Stage 2 overlay".to_string(),
+        ));
+    }
+    validate_factory_sector0_for_helper(inputs.factory_sector0)?;
+
+    if inputs.stage2_overlay.len() < 16
+        || inputs.stage2_overlay.len() as u64 > MAX_STAGE2_OVERLAY_BYTES
+    {
+        return Err(KexecStockError::InvalidInput(format!(
+            "stage2_overlay size {} outside [16, {MAX_STAGE2_OVERLAY_BYTES}]",
+            inputs.stage2_overlay.len()
+        )));
+    }
+    let overlay_is_newc = inputs.stage2_overlay.starts_with(b"070701")
+        || inputs.stage2_overlay.starts_with(b"070702");
+    let overlay_is_gzip = inputs.stage2_overlay.starts_with(&[0x1f, 0x8b]);
+    if !overlay_is_newc && !overlay_is_gzip {
+        return Err(KexecStockError::InvalidInput(
+            "stage2_overlay must be a gzipped or uncompressed SVR4 newc CPIO archive".to_string(),
+        ));
+    }
+
+    let factory_sector0_sha256 = Sha256::hash_bytes(inputs.factory_sector0);
+    let stage2_overlay_sha256 = Sha256::hash_bytes(inputs.stage2_overlay);
+    let action_env = build_stage2_action_env(inputs)?;
+    let action_overlay = build_stage2_action_overlay(inputs.factory_sector0, &action_env);
 
     let pad1 = align4(action_overlay.len()) - action_overlay.len();
     let (second, third) = if overlay_is_newc {

@@ -16,19 +16,35 @@ fn temp_path(tag: &str) -> PathBuf {
     std::env::temp_dir().join(format!("mzd-check-test-{tag}-{}-{id}", std::process::id()))
 }
 
-/// Build a synthetic 32-bit little-endian ARM ELF with custom `.ARM.attributes`, `.gnu.version_r`,
-/// `.dynamic` (`DT_NEEDED`), `.dynsym`, `.dynstr`, and `.rodata`.
-#[allow(clippy::too_many_arguments)]
-fn build_synthetic_arm_elf(
+struct SyntheticElfSpec<'a> {
     e_flags: u32,
-    cpu_name: &str,
+    cpu_name: &'a str,
     fp_arch: u8,
     vfp_args: u8,
-    needed: &[&str],
-    glibc_vers: &[&str],
-    undef_syms: &[&str],
-    rodata: &[u8],
-) -> Vec<u8> {
+    needed: &'a [&'a str],
+    glibc_vers: &'a [&'a str],
+    undef_syms: &'a [&'a str],
+    rodata: &'a [u8],
+}
+
+impl Default for SyntheticElfSpec<'_> {
+    fn default() -> Self {
+        Self {
+            e_flags: 0x0500_0400,
+            cpu_name: "7-A",
+            fp_arch: 4,  // VFPv3-D16
+            vfp_args: 1, // VFP registers
+            needed: &["libc.so.6"],
+            glibc_vers: &["GLIBC_2.28"],
+            undef_syms: &[],
+            rodata: b"",
+        }
+    }
+}
+
+/// Build a synthetic 32-bit little-endian ARM ELF with custom `.ARM.attributes`, `.gnu.version_r`,
+/// `.dynamic` (`DT_NEEDED`), `.dynsym`, `.dynstr`, and `.rodata`.
+fn build_synthetic_arm_elf(spec: &SyntheticElfSpec<'_>) -> Vec<u8> {
     let mut out = vec![0u8; 52];
     out[0..4].copy_from_slice(b"\x7fELF");
     out[4] = 1; // ELFCLASS32
@@ -37,7 +53,7 @@ fn build_synthetic_arm_elf(
     out[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
     out[18..20].copy_from_slice(&40u16.to_le_bytes()); // EM_ARM
     out[20..24].copy_from_slice(&1u32.to_le_bytes());
-    out[36..40].copy_from_slice(&e_flags.to_le_bytes());
+    out[36..40].copy_from_slice(&spec.e_flags.to_le_bytes());
     out[40..42].copy_from_slice(&52u16.to_le_bytes());
     out[46..48].copy_from_slice(&40u16.to_le_bytes());
 
@@ -52,7 +68,7 @@ fn build_synthetic_arm_elf(
 
     // Build .dynamic (section 2)
     let mut dynamic = Vec::new();
-    for lib in needed {
+    for lib in spec.needed {
         let off = add_str(lib);
         dynamic.extend_from_slice(&1u32.to_le_bytes()); // DT_NEEDED
         dynamic.extend_from_slice(&off.to_le_bytes());
@@ -61,17 +77,21 @@ fn build_synthetic_arm_elf(
 
     // Build .gnu.version_r (section 3)
     let mut verneed = Vec::new();
-    if !glibc_vers.is_empty() {
+    if !spec.glibc_vers.is_empty() {
         let libc_off = add_str("libc.so.6");
         // Elf32_Verneed (16 bytes)
         verneed.extend_from_slice(&1u16.to_le_bytes()); // vn_version
-        verneed.extend_from_slice(&(glibc_vers.len() as u16).to_le_bytes()); // vn_cnt
+        verneed.extend_from_slice(&(spec.glibc_vers.len() as u16).to_le_bytes()); // vn_cnt
         verneed.extend_from_slice(&libc_off.to_le_bytes()); // vn_file
         verneed.extend_from_slice(&16u32.to_le_bytes()); // vn_aux
         verneed.extend_from_slice(&0u32.to_le_bytes()); // vn_next
-        for (idx, gv) in glibc_vers.iter().enumerate() {
+        for (idx, gv) in spec.glibc_vers.iter().enumerate() {
             let name_off = add_str(gv);
-            let next = if idx + 1 < glibc_vers.len() { 16u32 } else { 0 };
+            let next = if idx + 1 < spec.glibc_vers.len() {
+                16u32
+            } else {
+                0
+            };
             verneed.extend_from_slice(&0u32.to_le_bytes()); // vna_hash
             verneed.extend_from_slice(&0u16.to_le_bytes()); // vna_flags
             verneed.extend_from_slice(&((idx + 2) as u16).to_le_bytes()); // vna_other
@@ -82,7 +102,7 @@ fn build_synthetic_arm_elf(
 
     // Build .dynsym (section 4)
     let mut dynsym = vec![0u8; 16]; // STN_UNDEF
-    for sym in undef_syms {
+    for sym in spec.undef_syms {
         let off = add_str(sym);
         let mut ent = [0u8; 16];
         ent[0..4].copy_from_slice(&off.to_le_bytes());
@@ -93,11 +113,11 @@ fn build_synthetic_arm_elf(
     // Build .ARM.attributes (section 5)
     let mut file_attrs = Vec::new();
     file_attrs.push(5); // Tag_CPU_name
-    file_attrs.extend_from_slice(cpu_name.as_bytes());
+    file_attrs.extend_from_slice(spec.cpu_name.as_bytes());
     file_attrs.push(0);
     file_attrs.extend_from_slice(&[6, 10]); // Tag_CPU_arch = ARMv7 (10)
-    file_attrs.extend_from_slice(&[10, fp_arch]); // Tag_FP_arch
-    file_attrs.extend_from_slice(&[28, vfp_args]); // Tag_ABI_VFP_args
+    file_attrs.extend_from_slice(&[10, spec.fp_arch]); // Tag_FP_arch
+    file_attrs.extend_from_slice(&[28, spec.vfp_args]); // Tag_ABI_VFP_args
     let sub_len = (5 + file_attrs.len()) as u32;
     let mut aeabi_body = Vec::new();
     aeabi_body.extend_from_slice(b"aeabi\0");
@@ -116,7 +136,7 @@ fn build_synthetic_arm_elf(
         (0x6FFF_FFFE, &verneed, 1, 0),   // 3: SHT_GNU_VERNEED
         (11, &dynsym, 1, 16),            // 4: SHT_DYNSYM
         (0x7000_0003, &arm_attrs, 0, 0), // 5: SHT_ARM_ATTRIBUTES
-        (1, rodata, 0, 0),               // 6: SHT_PROGBITS (.rodata)
+        (1, spec.rodata, 0, 0),          // 6: SHT_PROGBITS (.rodata)
     ];
 
     let mut offsets = Vec::new();
@@ -148,47 +168,33 @@ fn build_synthetic_arm_elf(
 
 #[test]
 fn elf_checker_passes_clean_armv7_hf_and_catches_every_abi_violation() {
-    let clean = build_synthetic_arm_elf(
-        0x0500_0400,
-        "7-A",
-        4, // VFPv3-D16
-        1, // VFP registers
-        &["libc.so.6", "libGLESv2.so.2"],
-        &["GLIBC_2.4", "GLIBC_2.34"],
-        &["printf", "mmap"],
-        b"clean-guest-binary\0",
-    );
+    let clean = build_synthetic_arm_elf(&SyntheticElfSpec {
+        needed: &["libc.so.6", "libGLESv2.so.2"],
+        glibc_vers: &["GLIBC_2.4", "GLIBC_2.34"],
+        undef_syms: &["printf", "mmap"],
+        rodata: b"clean-guest-binary\0",
+        ..SyntheticElfSpec::default()
+    });
     let rep = check_elf_bytes(&clean, GlibcVersion(2, 34, 0));
     assert!(rep.is_ok(), "unexpected violations: {:?}", rep.violations);
     assert_eq!(rep.cpu_name.as_deref(), Some("7-A"));
     assert_eq!(rep.max_glibc_found, Some(GlibcVersion(2, 34, 0)));
 
     // 1. GLIBC > 2.34 rejected
-    let too_new = build_synthetic_arm_elf(
-        0x0500_0400,
-        "7-A",
-        4,
-        1,
-        &["libc.so.6"],
-        &["GLIBC_2.38"],
-        &[],
-        b"",
-    );
+    let too_new = build_synthetic_arm_elf(&SyntheticElfSpec {
+        glibc_vers: &["GLIBC_2.38"],
+        ..SyntheticElfSpec::default()
+    });
     let rep_new = check_elf_bytes(&too_new, GlibcVersion(2, 34, 0));
     assert!(!rep_new.is_ok());
     assert!(rep_new.violations.iter().any(|v| v.contains("GLIBC_2.38")));
 
     // 2. libatomic & __atomic_load_8 rejected
-    let atomic_bad = build_synthetic_arm_elf(
-        0x0500_0400,
-        "7-A",
-        4,
-        1,
-        &["libatomic.so.1"],
-        &["GLIBC_2.28"],
-        &["__atomic_load_8"],
-        b"",
-    );
+    let atomic_bad = build_synthetic_arm_elf(&SyntheticElfSpec {
+        needed: &["libatomic.so.1"],
+        undef_syms: &["__atomic_load_8"],
+        ..SyntheticElfSpec::default()
+    });
     let rep_atom = check_elf_bytes(&atomic_bad, GlibcVersion(2, 34, 0));
     assert!(rep_atom.violations.iter().any(|v| v.contains("libatomic")));
     assert!(
@@ -202,30 +208,18 @@ fn elf_checker_passes_clean_armv7_hf_and_catches_every_abi_violation() {
     let mut bad_rodata = Vec::new();
     bad_rodata.extend_from_slice(b"/dev/");
     bad_rodata.extend_from_slice(b"spidev0.0\0");
-    let hw_bad = build_synthetic_arm_elf(
-        0x0500_0400,
-        "7-A",
-        4,
-        1,
-        &["libc.so.6"],
-        &["GLIBC_2.28"],
-        &[],
-        &bad_rodata,
-    );
+    let hw_bad = build_synthetic_arm_elf(&SyntheticElfSpec {
+        rodata: &bad_rodata,
+        ..SyntheticElfSpec::default()
+    });
     let rep_hw = check_elf_bytes(&hw_bad, GlibcVersion(2, 34, 0));
     assert!(rep_hw.violations.iter().any(|v| v.contains("raw SPI")));
 
     // 4. X11 DT_NEEDED rejected on both Layer-2 and Layer-1 ELFs
-    let x11_bad = build_synthetic_arm_elf(
-        0x0500_0400,
-        "7-A",
-        4,
-        1,
-        &["libc.so.6", "libX11.so.6", "libxcb.so.1"],
-        &["GLIBC_2.28"],
-        &[],
-        b"",
-    );
+    let x11_bad = build_synthetic_arm_elf(&SyntheticElfSpec {
+        needed: &["libc.so.6", "libX11.so.6", "libxcb.so.1"],
+        ..SyntheticElfSpec::default()
+    });
     let rep_x11 = check_elf_bytes(&x11_bad, GlibcVersion(2, 34, 0));
     assert!(rep_x11.violations.iter().any(|v| v.contains("libX11.so.6")));
     assert!(rep_x11.violations.iter().any(|v| v.contains("libxcb.so.1")));
@@ -234,16 +228,11 @@ fn elf_checker_passes_clean_armv7_hf_and_catches_every_abi_violation() {
     let mut vip_rodata = Vec::new();
     vip_rodata.extend_from_slice(b"/dev/");
     vip_rodata.extend_from_slice(b"spidev1.0\0");
-    let l1_ok = build_synthetic_arm_elf(
-        0x0500_0400,
-        "7-A",
-        4,
-        1,
-        &["libc.so.6"],
-        &["GLIBC_2.31"],
-        &[],
-        &vip_rodata,
-    );
+    let l1_ok = build_synthetic_arm_elf(&SyntheticElfSpec {
+        glibc_vers: &["GLIBC_2.31"],
+        rodata: &vip_rodata,
+        ..SyntheticElfSpec::default()
+    });
     assert!(
         !check_elf_bytes(&l1_ok, GlibcVersion(2, 34, 0)).is_ok(),
         "Layer-2 guest check must reject /dev/spidev1.0"
@@ -384,27 +373,24 @@ fn state_shm_seqlock_roundtrip_is_consistent_and_fast() {
     let _ = fs::remove_file(&p);
 }
 
+fn clean_guest_elf() -> Vec<u8> {
+    build_synthetic_arm_elf(&SyntheticElfSpec {
+        glibc_vers: &["GLIBC_2.4", "GLIBC_2.31"],
+        undef_syms: &["printf"],
+        rodata: b"clean-guest\0",
+        ..SyntheticElfSpec::default()
+    })
+}
+
 #[test]
-fn cli_package_binary_resolution_and_compat_warnings() {
+fn cli_package_missing_binary_reports_actionable_hints() {
     use std::process::Command;
 
     let bin = env!("CARGO_BIN_EXE_mzd-check");
-    let dir = temp_path("pkg-cli");
+    let dir = temp_path("pkg-cli-missing");
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
 
-    let clean_elf = build_synthetic_arm_elf(
-        0x0500_0400,
-        "7-A",
-        4,
-        1,
-        &["libc.so.6"],
-        &["GLIBC_2.4", "GLIBC_2.31"],
-        &["printf"],
-        b"clean-guest\0",
-    );
-
-    // 1. Missing binary without [guest] binary or --binary -> actionable error with Tried + fix hints
     let bare_manifest = dir.join("mzd-guest.toml");
     fs::write(
         &bare_manifest,
@@ -435,7 +421,22 @@ fn cli_package_binary_resolution_and_compat_warnings() {
         "got: {stderr_missing}"
     );
 
-    // 2. [guest] binary = "target/armv7-unknown-linux-gnueabihf/release/amber-os" + compatible 0.2.0 base & 0.3.0 crate -> PASS, 0 warnings!
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_package_resolves_manifest_binary_and_warns_on_pre_v1_lock() {
+    use std::process::Command;
+
+    let bin = env!("CARGO_BIN_EXE_mzd-check");
+    let dir = temp_path("pkg-cli-compat");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let clean_elf = clean_guest_elf();
+    let bare_manifest = dir.join("mzd-guest.toml");
+
+    // [guest] binary = "target/armv7-unknown-linux-gnueabihf/release/amber-os" + compatible 0.2.0 base & 0.3.0 crate -> PASS, 0 warnings!
     let rel_bin = "target/armv7-unknown-linux-gnueabihf/release/amber-os";
     fs::create_dir_all(dir.join("target/armv7-unknown-linux-gnueabihf/release")).unwrap();
     fs::write(dir.join(rel_bin), &clean_elf).unwrap();
@@ -490,7 +491,7 @@ fn cli_package_binary_resolution_and_compat_warnings() {
         "unexpected warning: {stderr_ok}"
     );
 
-    // 3. CLI --binary override works even to an external path + --lock with pre-v1 kit_version warns
+    // CLI --binary override works even to an external path + --lock with pre-v1 kit_version warns
     let alt_bin = dir.join("alt-amber-os");
     fs::write(&alt_bin, &clean_elf).unwrap();
     let old_lock = dir.join("old.lock");
@@ -519,8 +520,22 @@ fn cli_package_binary_resolution_and_compat_warnings() {
         "expected BASE_PRE_PROTOCOL_V1 warning, got: {stderr_ov}"
     );
 
-    // 4. `mzd-check package --lock` fails closed when a required `[[layers]]` is not pinned in mzd-kit.lock,
-    //    and passes once the layer is pinned (or marked `optional = true`).
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_package_enforces_required_layers_in_lockfile() {
+    use std::process::Command;
+
+    let bin = env!("CARGO_BIN_EXE_mzd-check");
+    let dir = temp_path("pkg-cli-layers");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let rel_bin = "target/armv7-unknown-linux-gnueabihf/release/amber-os";
+    fs::create_dir_all(dir.join("target/armv7-unknown-linux-gnueabihf/release")).unwrap();
+    fs::write(dir.join(rel_bin), clean_guest_elf()).unwrap();
+
     let layer_manifest = dir.join("mzd-guest-layers.toml");
     fs::write(
         &layer_manifest,

@@ -70,7 +70,7 @@ pub use pack::{
 };
 pub use platform::{
     ChainloadPlatform, KexecRequest, MockPlatform, PlatformConfig, PlatformError, PlatformEvent,
-    read_vault_handoff_mem, write_vault_handoff_mem,
+    ReversePolarity, read_vault_handoff_mem, write_vault_handoff_mem,
 };
 pub use sha256::{Digest, DigestParseError, Sha256};
 pub use stager::{

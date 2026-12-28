@@ -20,7 +20,7 @@ Your Mazda Connect Gen-1 car (2014–2018 Mazda3, 2016–2021 Mazda6/CX-3, 2016�
   aeharding/mzd-kit      Mazda Connect Gen-1 platform (THIS REPO)
    ├── boot/             Two-Stage mzd-boot (Stage 1 MZB1 v2, RO p3 Stage 2, p4 single OS slot, 4 Storage Guards, MZD_RECOVERY/ & Restore Factory)
    ├── bsp/              Linux 7.3.7 DTS/patches, CODA960 VPU, 60p Cam & mzd-persist
-   ├── mzdd/             Optional default HAL daemon (mzdd), clean libmzd boundary (mzd-hal-mazda-gen1 / mzdd-core) & mzdd-sim
+   ├── mzdd/             Optional default HAL daemon (mzdd) & clean libmzd boundary (mzd-hal-mazda-gen1 / mzdd-core)
    └── sdk/              mzd-protocol + mzd.h, mzdctl, mzd-vm, mzd-check, mzd-pack & hello-cmu
          │
          ▼  (pinned mzd-kit-base + pure binary /run/mzd/* ABI)

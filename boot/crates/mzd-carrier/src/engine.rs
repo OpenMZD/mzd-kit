@@ -264,45 +264,9 @@ pub fn execute_boot(
     // 3. Check persisted anti-bootloop attempt budget & one-shot `skip_next_boot` flag (#29),
     //    unless explicitly disabled for interactive user launches (`--no-bootloop-track`).
     let skip_bootloop = platform.skip_bootloop_tracking();
-    let next_state = if skip_bootloop {
-        BootState {
-            schema: STATE_SCHEMA_V1,
-            status: BootStatus::Settled,
-            remaining_attempts: manifest.safety.max_unsettled_boots,
-            max_attempts: manifest.safety.max_unsettled_boots,
-            boot_count: 0,
-            manifest_sha256: Some(manifest.fingerprint()),
-            skip_next_boot: false,
-        }
-    } else {
-        let existing_state = match state::load_state(boot_dir) {
-            Ok(st) => st,
-            Err(e) => {
-                return BootOutcome::FallthroughToStock {
-                    reason: map_state_error(e),
-                };
-            }
-        };
-        if let Some(ref st) = existing_state
-            && st.skip_next_boot
-        {
-            if let Err(e) = state::clear_skip_once(boot_dir, st) {
-                return BootOutcome::FallthroughToStock {
-                    reason: FallthroughReason::StatePersistFailed(e.to_string()),
-                };
-            }
-            return BootOutcome::FallthroughToStock {
-                reason: FallthroughReason::SkipOnceRequested,
-            };
-        }
-        match state::plan_next_attempt(existing_state.as_ref(), &manifest) {
-            Ok(p) => p.next_state,
-            Err(e) => {
-                return BootOutcome::FallthroughToStock {
-                    reason: map_state_error(e),
-                };
-            }
-        }
+    let next_state = match plan_boot_attempt(boot_dir, &manifest, skip_bootloop) {
+        Ok(st) => st,
+        Err(reason) => return BootOutcome::FallthroughToStock { reason },
     };
 
     // 4. Verify SHA-256 of all active payloads in a single RAM pass (`kexec_module`, `kernel`,
@@ -321,23 +285,9 @@ pub fn execute_boot(
     let initramfs_path = loaded.initramfs_path;
 
     // 4a. Fail closed BEFORE burning an attempt or quiescing storage if --ibc-emu was requested
-    //     but the verified oc_kexec_jump.ko does not advertise glkx_ibc_emu=1, or if external
-    //     manifest.initramfs was provided alongside --ibc-emu.
-    if platform.ibc_emu_mode().is_enabled() && !module_supports_ibc_emu(&module_bytes) {
-        return BootOutcome::FallthroughToStock {
-            reason: FallthroughReason::KernelStagingFailed(
-                "kexec_module does not advertise glkx_ibc_emu=1; refusing --ibc-emu boot"
-                    .to_string(),
-            ),
-        };
-    }
-    if platform.ibc_emu_mode().is_enabled() && staged_buffers.initramfs_bytes.is_some() {
-        return BootOutcome::FallthroughToStock {
-            reason: FallthroughReason::KernelStagingFailed(
-                "external manifest.initramfs is unsupported with --ibc-emu; use embedded-initrd zImage"
-                    .to_string(),
-            ),
-        };
+    //     with an incompatible module or external initramfs.
+    if let Err(reason) = validate_ibc_emu_preconditions(&module_bytes, &staged_buffers, platform) {
+        return BootOutcome::FallthroughToStock { reason };
     }
 
     // 4b. Re-check Reverse + Escape Hatch AFTER multi-second payload hashing and BEFORE
@@ -361,9 +311,99 @@ pub fn execute_boot(
         };
     }
 
-    // 6a. GLK2 cached staging for `oc_kexec_jump.ko`: stage optional `<8 KiB` `GLV1` RAM vault at
-    //     0x37ff2000 (non-fatal; Linux 7 falls back to `/dev/sda4`), pin assembled `zImage || dtb`
-    //     in userspace RAM, and publish the 32-byte `"GLK2"` descriptor at 0x37ff1000.
+    // 6a. GLK2 cached staging for `oc_kexec_jump.ko`.
+    let (vault_staged, staged_summary) =
+        match stage_for_glk2(boot_dir, &module_bytes, staged_buffers, platform) {
+            Ok(staged) => staged,
+            Err(reason) => return BootOutcome::FallthroughToStock { reason },
+        };
+
+    // 6b. Final FMVSS 111 Reverse check immediately BEFORE SYS_init_module!
+    if let Some(reason) = check_final_reverse_interlock(&manifest, platform) {
+        rollback_staged_boot(platform, vault_staged, true);
+        return BootOutcome::FallthroughToStock { reason };
+    }
+
+    // 7. Invoke SYS_init_module(oc_kexec*.ko) with exact verified module bytes.
+    let req = KexecRequest {
+        module_bytes: &module_bytes,
+        module_path: payload_path(&report, PayloadKind::KexecModule),
+        kernel_path: payload_path(&report, PayloadKind::Kernel),
+        dtb_path: payload_path(&report, PayloadKind::Dtb),
+        initramfs_path: initramfs_path.as_deref(),
+        cmdline: manifest.cmdline.as_deref(),
+        module_params,
+    };
+
+    if let Err(e) = platform.kexec_load_module(&req) {
+        rollback_staged_boot(platform, vault_staged, true);
+        return BootOutcome::FallthroughToStock {
+            reason: FallthroughReason::KexecFailed(e.to_string()),
+        };
+    }
+
+    BootOutcome::Chainloaded {
+        manifest: Box::new(manifest),
+        report,
+        persisted_state: next_state,
+        staged_summary: Some(staged_summary),
+    }
+}
+
+fn plan_boot_attempt(
+    boot_dir: &Path,
+    manifest: &BootManifest,
+    skip_bootloop: bool,
+) -> Result<BootState, FallthroughReason> {
+    if skip_bootloop {
+        return Ok(BootState {
+            schema: STATE_SCHEMA_V1,
+            status: BootStatus::Settled,
+            remaining_attempts: manifest.safety.max_unsettled_boots,
+            max_attempts: manifest.safety.max_unsettled_boots,
+            boot_count: 0,
+            manifest_sha256: Some(manifest.fingerprint()),
+            skip_next_boot: false,
+        });
+    }
+    let existing_state = state::load_state(boot_dir).map_err(map_state_error)?;
+    if let Some(ref st) = existing_state
+        && st.skip_next_boot
+    {
+        state::clear_skip_once(boot_dir, st)
+            .map_err(|e| FallthroughReason::StatePersistFailed(e.to_string()))?;
+        return Err(FallthroughReason::SkipOnceRequested);
+    }
+    state::plan_next_attempt(existing_state.as_ref(), manifest)
+        .map(|p| p.next_state)
+        .map_err(map_state_error)
+}
+
+fn validate_ibc_emu_preconditions(
+    module_bytes: &[u8],
+    staged_buffers: &verify::StagedBootBuffers,
+    platform: &dyn ChainloadPlatform,
+) -> Result<(), FallthroughReason> {
+    if platform.ibc_emu_mode().is_enabled() && !module_supports_ibc_emu(module_bytes) {
+        return Err(FallthroughReason::KernelStagingFailed(
+            "kexec_module does not advertise glkx_ibc_emu=1; refusing --ibc-emu boot".to_string(),
+        ));
+    }
+    if platform.ibc_emu_mode().is_enabled() && staged_buffers.initramfs_bytes.is_some() {
+        return Err(FallthroughReason::KernelStagingFailed(
+            "external manifest.initramfs is unsupported with --ibc-emu; use embedded-initrd zImage"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn stage_for_glk2(
+    boot_dir: &Path,
+    module_bytes: &[u8],
+    staged_buffers: verify::StagedBootBuffers,
+    platform: &mut dyn ChainloadPlatform,
+) -> Result<(bool, StagedSummary), FallthroughReason> {
     let vault_staged = match platform.stage_vault_for_boot(boot_dir) {
         Ok(bytes) => bytes > 0,
         Err(e) => {
@@ -374,19 +414,18 @@ pub fn execute_boot(
         }
     };
 
-    if !module_supports_glk2_cached(&module_bytes) {
+    if !module_supports_glk2_cached(module_bytes) {
         eprintln!(
             "WARN: kexec_module does not advertise glkx_abi=v2_cached; continuing with GLK2 handoff"
         );
     }
-
-    if staged_buffers.initramfs_bytes.is_some() && !module_supports_glk2_dtb_r2(&module_bytes) {
+    if staged_buffers.initramfs_bytes.is_some() && !module_supports_glk2_dtb_r2(module_bytes) {
         eprintln!(
             "WARN: kexec_module does not advertise glkx_dtb_r2=1; if booting a CONFIG_ARM_ATAG_DTB_COMPAT=y kernel, rebuild oc_kexec_jump.ko so stale 0x10000100 ATAGs cannot override linux,initrd-start"
         );
     }
 
-    let staged_summary = match prepare_cached_stage_payload_with_initramfs(
+    match prepare_cached_stage_payload_with_initramfs(
         staged_buffers.kernel_bytes,
         &staged_buffers.dtb_bytes,
         staged_buffers.initramfs_bytes.as_deref(),
@@ -399,87 +438,40 @@ pub fn execute_boot(
             .stage_kernel_cached_v2(prepared, &stage_plan)
             .map_err(|e| e.to_string())
     }) {
-        Ok(summary) => Some(summary),
+        Ok(summary) => Ok((vault_staged, summary)),
         Err(msg) => {
-            if vault_staged {
-                let _ = platform.clear_staged_vault();
-            }
-            let _ = platform.clear_staged_kernel();
-            let _ = platform.restore_storage();
-            return BootOutcome::FallthroughToStock {
-                reason: FallthroughReason::KernelStagingFailed(msg),
-            };
-        }
-    };
-
-    // 6b. Final FMVSS 111 Reverse check immediately BEFORE SYS_init_module!
-    //     If Reverse asserted during fsync/quiesce/staging, invalidate GLK2 header,
-    //     zero-scrub any staged RAM vault, restore stock storage RW, and fall through cleanly.
-    if manifest.safety.defer_on_reverse {
-        match platform.is_reverse_engaged() {
-            Ok(true) => {
-                if vault_staged {
-                    let _ = platform.clear_staged_vault();
-                }
-                if staged_summary.is_some() {
-                    let _ = platform.clear_staged_kernel();
-                }
-                let _ = platform.restore_storage();
-                return BootOutcome::FallthroughToStock {
-                    reason: FallthroughReason::ReverseEngaged,
-                };
-            }
-            Ok(false) => {}
-            Err(e) => {
-                if vault_staged {
-                    let _ = platform.clear_staged_vault();
-                }
-                if staged_summary.is_some() {
-                    let _ = platform.clear_staged_kernel();
-                }
-                let _ = platform.restore_storage();
-                return BootOutcome::FallthroughToStock {
-                    reason: FallthroughReason::ReverseProbeFailed(e.to_string()),
-                };
-            }
+            rollback_staged_boot(platform, vault_staged, true);
+            Err(FallthroughReason::KernelStagingFailed(msg))
         }
     }
+}
 
-    // 7. Invoke SYS_init_module(oc_kexec*.ko) with exact verified module bytes.
-    let module_path = payload_path(&report, PayloadKind::KexecModule);
-    let kernel_path = payload_path(&report, PayloadKind::Kernel);
-    let dtb_path = payload_path(&report, PayloadKind::Dtb);
-
-    let req = KexecRequest {
-        module_bytes: &module_bytes,
-        module_path,
-        kernel_path,
-        dtb_path,
-        initramfs_path: initramfs_path.as_deref(),
-        cmdline: manifest.cmdline.as_deref(),
-        module_params,
-    };
-
-    if let Err(e) = platform.kexec_load_module(&req) {
-        // Zero-scrub vault, invalidate GLKX header (if staged), and restore stock storage RW!
-        if vault_staged {
-            let _ = platform.clear_staged_vault();
-        }
-        if staged_summary.is_some() {
-            let _ = platform.clear_staged_kernel();
-        }
-        let _ = platform.restore_storage();
-        return BootOutcome::FallthroughToStock {
-            reason: FallthroughReason::KexecFailed(e.to_string()),
-        };
+fn check_final_reverse_interlock(
+    manifest: &BootManifest,
+    platform: &mut dyn ChainloadPlatform,
+) -> Option<FallthroughReason> {
+    if !manifest.safety.defer_on_reverse {
+        return None;
     }
-
-    BootOutcome::Chainloaded {
-        manifest: Box::new(manifest),
-        report,
-        persisted_state: next_state,
-        staged_summary,
+    match platform.is_reverse_engaged() {
+        Ok(true) => Some(FallthroughReason::ReverseEngaged),
+        Ok(false) => None,
+        Err(e) => Some(FallthroughReason::ReverseProbeFailed(e.to_string())),
     }
+}
+
+fn rollback_staged_boot(
+    platform: &mut dyn ChainloadPlatform,
+    vault_staged: bool,
+    clear_kernel: bool,
+) {
+    if vault_staged {
+        let _ = platform.clear_staged_vault();
+    }
+    if clear_kernel {
+        let _ = platform.clear_staged_kernel();
+    }
+    let _ = platform.restore_storage();
 }
 
 fn check_safety_interlocks(

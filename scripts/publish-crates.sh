@@ -52,9 +52,9 @@ if [ "$MODE" = "execute" ] && [ -z "${CARGO_REGISTRY_TOKEN:-}" ]; then
   exit 2
 fi
 
-# Strict topological publish order (10 crates):
+# Strict topological publish order (11 crates):
 #   Tier 0: mzd-boot-layout, mzd-protocol
-#   Tier 1: mzd-boot-kexec, mzd-dmabuf-egl, mzd-display
+#   Tier 1: mzdd-core, mzd-boot-kexec, mzd-dmabuf-egl, mzd-display
 #   Tier 2: mzd-boot-menu
 #   Tier 3: mzd-option-a2-ffx00
 #   Tier 4: mzd-pack
@@ -62,6 +62,7 @@ fi
 CRATES=(
   mzd-boot-layout
   mzd-protocol
+  mzdd-core
   mzd-boot-kexec
   mzd-dmabuf-egl
   mzd-display

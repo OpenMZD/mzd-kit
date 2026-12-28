@@ -3,7 +3,6 @@
 //! Regenerate via `boot/scripts/gen-inter-atlas.sh`.
 
 #![forbid(unsafe_code)]
-#![allow(clippy::too_many_lines)]
 
 #[derive(Debug, Clone, Copy)]
 pub struct GlyphMetric {

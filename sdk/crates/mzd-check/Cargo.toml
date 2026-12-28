@@ -23,3 +23,6 @@ path = "src/main.rs"
 libc.workspace = true
 mzd-pack = { path = "../mzd-pack", version = "0.4.3" }
 mzd-protocol = { path = "../mzd-protocol", version = "0.4.3" }
+
+[lints]
+workspace = true

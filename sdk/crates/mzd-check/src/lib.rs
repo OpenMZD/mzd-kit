@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! `mzd-check` — Static ABI, GLSL ES 1.00 & live `PROTOCOL_V1` conformance checker.
 //!
-//! Runs 1:1 identically against BOTH local `mzd-vm` / `mzdd-sim` AND real Mazda Connect Gen-1
+//! Runs 1:1 identically against BOTH local `mzd-vm` AND real Mazda Connect Gen-1
 //! bench hardware (`/run/mzd` or `$MZD_RUN_DIR`), using canonical `mzd-protocol` binary codecs.
 
 pub mod elf;

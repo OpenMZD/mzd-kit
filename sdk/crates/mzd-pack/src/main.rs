@@ -4,8 +4,8 @@
 #![forbid(unsafe_code)]
 
 use mzd_pack::{
-    OutputFormat, PackOptions, check_lock_bundle_compatibility, pack_guest, verify_live_usb_dir,
-    write_lock_for_bundle_and_layers,
+    OutputFormat, PackOptions, check_lock_bundle_compatibility, pack_guest,
+    verify_live_usb_dir_with_options, write_lock_for_bundle_and_layers,
 };
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -22,11 +22,11 @@ USAGE:
                   [--format live-usb]
                   [--rootfs-dir <DIR> | --rootfs-tar <FILE>]
                   [--stage1-bin <FILE> --stage2-overlay <FILE> [--slot-initramfs <FILE>]]
-                  [--allow-host-binary] [--allow-bench-cmdline]
+                  [--allow-host-binary] [--allow-bench-cmdline] [--live-only-no-rootfs]
   mzd-pack lock   --base <mzd-kit-base.tar.zst> --kit-version <VER>
                   [--profile sd-only|fastboot-emmc-boot1]
                   [--layer <id>=<PATH>]... --out <mzd-kit.lock>
-  mzd-pack verify --dir <LIVE_USB_DIR>
+  mzd-pack verify --dir <LIVE_USB_DIR> [--allow-no-rootfs]
 ",
         env!("CARGO_PKG_VERSION")
     );
@@ -51,7 +51,15 @@ fn next_val(args: &[String], i: &mut usize, flag: &str) -> Result<String, String
         .ok_or_else(|| format!("missing value for `{flag}`"))
 }
 
-fn cmd_pack(args: &[String]) -> i32 {
+fn next_non_empty_path(args: &[String], i: &mut usize, flag: &str) -> Result<PathBuf, String> {
+    let v = next_val(args, i, flag)?;
+    if v.is_empty() {
+        return Err(format!("{flag} requires a non-empty path"));
+    }
+    Ok(PathBuf::from(v))
+}
+
+fn parse_pack_args(args: &[String]) -> Result<PackOptions, String> {
     let mut guest_manifest_path = PathBuf::from("mzd-guest.toml");
     let mut lock_path = PathBuf::from("mzd-kit.lock");
     let mut binary_override: Option<PathBuf> = None;
@@ -66,157 +74,67 @@ fn cmd_pack(args: &[String]) -> i32 {
     let mut slot_initramfs: Option<PathBuf> = None;
     let mut allow_host_binary = false;
     let mut allow_bench_cmdline = false;
+    let mut allow_live_only_no_rootfs = false;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--guest" => match next_val(args, &mut i, "--guest") {
-                Ok(v) => guest_manifest_path = PathBuf::from(v),
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    return 2;
-                }
-            },
-            "--lock" => match next_val(args, &mut i, "--lock") {
-                Ok(v) => lock_path = PathBuf::from(v),
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    return 2;
-                }
-            },
-            "--binary" => match next_val(args, &mut i, "--binary") {
-                Ok(v) if !v.is_empty() => binary_override = Some(PathBuf::from(v)),
-                Ok(_) => {
-                    eprintln!("error: --binary requires a non-empty path");
-                    return 2;
-                }
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    return 2;
-                }
-            },
-            "--base" => match next_val(args, &mut i, "--base") {
-                Ok(v) => base_bundle_override = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    return 2;
-                }
-            },
-            "--layer" => match next_val(args, &mut i, "--layer") {
-                Ok(v) => match parse_layer_kv(&v) {
-                    Ok((id, path)) => {
-                        layer_overrides.insert(id, path);
-                    }
-                    Err(e) => {
-                        eprintln!("error: {e}");
-                        return 2;
-                    }
-                },
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    return 2;
-                }
-            },
-            "--out" => match next_val(args, &mut i, "--out") {
-                Ok(v) => out_dir = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    return 2;
-                }
-            },
-            "--format" => match next_val(args, &mut i, "--format") {
-                Ok(v) => match v.as_str() {
+            "--guest" => guest_manifest_path = PathBuf::from(next_val(args, &mut i, "--guest")?),
+            "--lock" => lock_path = PathBuf::from(next_val(args, &mut i, "--lock")?),
+            "--binary" => binary_override = Some(next_non_empty_path(args, &mut i, "--binary")?),
+            "--base" => {
+                base_bundle_override = Some(PathBuf::from(next_val(args, &mut i, "--base")?))
+            }
+            "--layer" => {
+                let (id, path) = parse_layer_kv(&next_val(args, &mut i, "--layer")?)?;
+                layer_overrides.insert(id, path);
+            }
+            "--out" => out_dir = Some(PathBuf::from(next_val(args, &mut i, "--out")?)),
+            "--format" => {
+                let v = next_val(args, &mut i, "--format")?;
+                match v.as_str() {
                     "live-usb" => format = OutputFormat::LiveUsb,
                     "split-toob" | "both" => {
-                        eprintln!(
-                            "error: --format `{v}` was retired with Split-TOOB; use `--format live-usb`"
-                        );
-                        return 2;
+                        return Err(format!(
+                            "--format `{v}` was retired with Split-TOOB; use `--format live-usb`"
+                        ));
                     }
                     other => {
-                        eprintln!("error: invalid --format `{other}` (expected `live-usb`)");
-                        return 2;
+                        return Err(format!("invalid --format `{other}` (expected `live-usb`)"));
                     }
-                },
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    return 2;
                 }
-            },
-            "--rootfs-dir" => match next_val(args, &mut i, "--rootfs-dir") {
-                Ok(v) if !v.is_empty() => rootfs_dir = Some(PathBuf::from(v)),
-                Ok(_) => {
-                    eprintln!("error: --rootfs-dir requires a non-empty path");
-                    return 2;
-                }
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    return 2;
-                }
-            },
-            "--rootfs-tar" => match next_val(args, &mut i, "--rootfs-tar") {
-                Ok(v) if !v.is_empty() => rootfs_tar = Some(PathBuf::from(v)),
-                Ok(_) => {
-                    eprintln!("error: --rootfs-tar requires a non-empty path");
-                    return 2;
-                }
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    return 2;
-                }
-            },
-            "--mzd-boot-initramfs" => {
-                eprintln!(
-                    "error: --mzd-boot-initramfs was retired (Two-Stage mzd-boot uses --stage1-bin + --stage2-overlay)"
-                );
-                return 2;
             }
-            "--stage1-bin" => match next_val(args, &mut i, "--stage1-bin") {
-                Ok(v) if !v.is_empty() => stage1_bin = Some(PathBuf::from(v)),
-                Ok(_) => {
-                    eprintln!("error: --stage1-bin requires a non-empty path");
-                    return 2;
-                }
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    return 2;
-                }
-            },
-            "--stage2-overlay" => match next_val(args, &mut i, "--stage2-overlay") {
-                Ok(v) if !v.is_empty() => stage2_overlay = Some(PathBuf::from(v)),
-                Ok(_) => {
-                    eprintln!("error: --stage2-overlay requires a non-empty path");
-                    return 2;
-                }
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    return 2;
-                }
-            },
-            "--slot-initramfs" => match next_val(args, &mut i, "--slot-initramfs") {
-                Ok(v) if !v.is_empty() => slot_initramfs = Some(PathBuf::from(v)),
-                Ok(_) => {
-                    eprintln!("error: --slot-initramfs requires a non-empty path");
-                    return 2;
-                }
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    return 2;
-                }
-            },
+            "--rootfs-dir" => {
+                rootfs_dir = Some(next_non_empty_path(args, &mut i, "--rootfs-dir")?);
+            }
+            "--rootfs-tar" => {
+                rootfs_tar = Some(next_non_empty_path(args, &mut i, "--rootfs-tar")?);
+            }
+            "--mzd-boot-initramfs" => {
+                return Err(
+                    "--mzd-boot-initramfs was retired (Two-Stage mzd-boot uses --stage1-bin + --stage2-overlay)"
+                        .to_string(),
+                );
+            }
+            "--stage1-bin" => {
+                stage1_bin = Some(next_non_empty_path(args, &mut i, "--stage1-bin")?);
+            }
+            "--stage2-overlay" => {
+                stage2_overlay = Some(next_non_empty_path(args, &mut i, "--stage2-overlay")?);
+            }
+            "--slot-initramfs" => {
+                slot_initramfs = Some(next_non_empty_path(args, &mut i, "--slot-initramfs")?);
+            }
             "--allow-host-binary" => allow_host_binary = true,
             "--allow-bench-cmdline" => allow_bench_cmdline = true,
-            other => {
-                eprintln!("error: unknown argument `{other}`");
-                return 2;
-            }
+            "--live-only-no-rootfs" => allow_live_only_no_rootfs = true,
+            other => return Err(format!("unknown argument `{other}`")),
         }
         i += 1;
     }
 
     let Some(out_dir) = out_dir else {
-        eprintln!("error: --out <DIR> is required");
-        return 2;
+        return Err("--out <DIR> is required".to_string());
     };
     let guest_dir = guest_manifest_path
         .parent()
@@ -224,7 +142,7 @@ fn cmd_pack(args: &[String]) -> i32 {
         .unwrap_or_else(|| std::path::Path::new("."))
         .to_path_buf();
 
-    let opts = PackOptions {
+    Ok(PackOptions {
         guest_dir,
         guest_manifest_path,
         lock_path,
@@ -240,6 +158,17 @@ fn cmd_pack(args: &[String]) -> i32 {
         slot_initramfs,
         allow_host_binary,
         allow_bench_cmdline,
+        allow_live_only_no_rootfs,
+    })
+}
+
+fn cmd_pack(args: &[String]) -> i32 {
+    let opts = match parse_pack_args(args) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 2;
+        }
     };
 
     match pack_guest(&opts) {
@@ -373,6 +302,7 @@ fn cmd_lock(args: &[String]) -> i32 {
 
 fn cmd_verify(args: &[String]) -> i32 {
     let mut dir: Option<PathBuf> = None;
+    let mut allow_no_rootfs = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -383,6 +313,7 @@ fn cmd_verify(args: &[String]) -> i32 {
                     return 2;
                 }
             },
+            "--allow-no-rootfs" => allow_no_rootfs = true,
             other => {
                 eprintln!("error: unknown argument `{other}`");
                 return 2;
@@ -394,7 +325,7 @@ fn cmd_verify(args: &[String]) -> i32 {
         eprintln!("error: --dir <LIVE_USB_DIR> is required");
         return 2;
     };
-    match verify_live_usb_dir(&dir) {
+    match verify_live_usb_dir_with_options(&dir, allow_no_rootfs) {
         Ok(m) => {
             println!(
                 "MZD_VERIFY_OK: name={} board={} kernel={} dtb={} initramfs={}",

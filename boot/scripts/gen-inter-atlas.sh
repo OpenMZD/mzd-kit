@@ -75,8 +75,7 @@ static int emit_file(FT_Library lib, const char *out_path, const StrikeSpec *spe
     fprintf(out, "// SPDX-License-Identifier: GPL-3.0-or-later\n");
     fprintf(out, "//! Generated proportional Inter 4-bit antialiased glyph atlas (SIL OFL 1.1).\n");
     fprintf(out, "//! Regenerate via `boot/scripts/gen-inter-atlas.sh`.\n\n");
-    fprintf(out, "#![forbid(unsafe_code)]\n");
-    fprintf(out, "#![allow(clippy::too_many_lines)]\n\n");
+    fprintf(out, "#![forbid(unsafe_code)]\n\n");
     fprintf(out, "#[derive(Debug, Clone, Copy)]\n");
     fprintf(out, "pub struct GlyphMetric {\n");
     fprintf(out, "    pub data_offset: u32,\n");

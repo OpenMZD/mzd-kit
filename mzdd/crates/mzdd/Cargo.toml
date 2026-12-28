@@ -17,3 +17,6 @@ mzd-protocol = { path = "../../../sdk/crates/mzd-protocol" }
 mzdd-core = { path = "../mzdd-core" }
 mzd-hal-mazda-gen1 = { path = "../mzd-hal-mazda-gen1" }
 libc.workspace = true
+
+[lints]
+workspace = true

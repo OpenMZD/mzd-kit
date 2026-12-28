@@ -13,3 +13,6 @@ categories = ["embedded", "hardware-support", "os::linux-apis"]
 
 [dependencies]
 libc.workspace = true
+
+[lints]
+workspace = true

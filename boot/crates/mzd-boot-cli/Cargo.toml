@@ -15,3 +15,6 @@ path = "src/main.rs"
 mzd-boot-kexec = { path = "../mzd-boot-kexec" }
 mzd-boot-layout = { path = "../mzd-boot-layout" }
 mzd-boot-menu = { path = "../mzd-boot-menu" }
+
+[lints]
+workspace = true
