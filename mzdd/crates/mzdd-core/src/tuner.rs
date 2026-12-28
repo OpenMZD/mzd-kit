@@ -3,7 +3,7 @@
 
 use crate::bus::HwBusCommand;
 use crate::rds::{RdsGroupDecoder, RdsMetadataUpdate, RdsRawGroup};
-use crate::settings::{VehicleSettingsController, VehicleSettingsStep};
+use crate::settings::{SettingWriteContext, VehicleSettingsController, VehicleSettingsStep};
 use mzd_protocol::{
     AckStatus, CapabilitySupport, HalEvent, HudGuidanceSource, RadioBand, VehicleRegion,
     VehicleSettingDescriptor, VehicleSettingKey, VehicleSettingValue, AM_NA_MAX_KHZ, AM_NA_MIN_KHZ,
@@ -281,28 +281,16 @@ impl OemControls {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn set_vehicle_setting(
         &mut self,
         key_id: VehicleSettingKey,
         key: &str,
         value: VehicleSettingValue,
-        reverse_active: bool,
-        ignition_active: bool,
-        is_parked: bool,
-        now_ms: u64,
+        ctx: SettingWriteContext,
     ) -> Result<(VehicleSettingKey, String, HwBusCommand), (AckStatus, &'static str)> {
         self.settings
             .sync_policy(self.policy.bcm_live_tx, self.policy.hud_live_tx);
-        self.settings.try_write(
-            key_id,
-            key,
-            value,
-            reverse_active,
-            ignition_active,
-            is_parked,
-            now_ms,
-        )
+        self.settings.try_write(key_id, key, value, ctx)
     }
 
     pub fn sync_hud_settings(

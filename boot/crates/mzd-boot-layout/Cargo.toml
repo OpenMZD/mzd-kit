@@ -12,3 +12,6 @@ keywords = ["mazda", "automotive", "bootloader", "emmc", "embedded"]
 categories = ["embedded", "hardware-support", "os::linux-apis"]
 
 [dependencies]
+
+[lints]
+workspace = true

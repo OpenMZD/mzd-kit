@@ -10,3 +10,6 @@ description = "Zero-bloat CLI for inspecting and controlling mzd-kit (/run/mzd/*
 [dependencies]
 libc.workspace = true
 mzd-protocol = { path = "../mzd-protocol" }
+
+[lints]
+workspace = true

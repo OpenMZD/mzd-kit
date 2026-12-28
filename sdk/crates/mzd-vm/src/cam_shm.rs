@@ -322,17 +322,10 @@ mod tests {
         assert_eq!(xrgb8888_to_rgb565(0x00C0_C0C0), 0xC618);
     }
 
-    #[test]
-    fn camera_shm_publisher_layout_ping_pong_and_no_signal_match_abi() {
-        let dir = temp_cam_dir("abi");
-        let path = endpoint_path(&dir, CAM_SHM_FILE);
-        let mut pub_shm = CameraShmPublisher::create(&path).expect("create camera.shm");
-
-        let meta = fs::metadata(&path).expect("metadata");
+    fn assert_initial_cam_shm_abi(path: &Path, init: &CamShmHeader) {
+        let meta = fs::metadata(path).expect("metadata");
         assert_eq!(meta.len() as usize, CAM_SHM_TOTAL_BYTES);
         assert_eq!(meta.permissions().mode() & 0o777, 0o640);
-
-        let init = pub_shm.read_header();
         assert_eq!(init.magic, CAM_SHM_MAGIC);
         assert_eq!(init.active, 0);
         assert_eq!(init.frame_seq, 0);
@@ -341,6 +334,14 @@ mod tests {
         assert_eq!(init.provider_kind, CAM_SHM_PROVIDER_MZD_CAM);
         assert_eq!(init.pixel_format, CAM_PIXFMT_RGB565_PINGPONG);
         assert_eq!(init.slot_stride_bytes as usize, CAM_SHM_SLOT_STRIDE_BYTES);
+    }
+
+    #[test]
+    fn camera_shm_publisher_layout_ping_pong_and_no_signal_match_abi() {
+        let dir = temp_cam_dir("abi");
+        let path = endpoint_path(&dir, CAM_SHM_FILE);
+        let mut pub_shm = CameraShmPublisher::create(&path).expect("create camera.shm");
+        assert_initial_cam_shm_abi(&path, &pub_shm.read_header());
 
         // Publish Frame 1 -> Slot 0 with pure red (0xF800), Frame 2 -> Slot 1 with pure blue (0x001F)
         let red_frame = encode_xrgb_to_rgb565_le(&vec![
@@ -359,12 +360,17 @@ mod tests {
             CAM_SHM_SIM_FPS_X10,
             CAM_SHM_SIGNAL_LOCKED,
         );
-        assert_eq!(seq1, 1);
         let h1 = pub_shm.read_header();
-        assert_eq!(h1.active, 1);
-        assert_eq!(h1.frame_seq, 1);
-        assert_eq!(h1.active_slot, 0);
-        assert_eq!(h1.camera_signal_state, CAM_SHM_SIGNAL_LOCKED);
+        assert_eq!(
+            (
+                seq1,
+                h1.active,
+                h1.frame_seq,
+                h1.active_slot,
+                h1.camera_signal_state
+            ),
+            (1, 1, 1, 0, CAM_SHM_SIGNAL_LOCKED)
+        );
 
         let seq2 = pub_shm.publish_rgb565_frame(
             &blue_frame,
@@ -373,11 +379,11 @@ mod tests {
             CAM_SHM_SIM_FPS_X10,
             CAM_SHM_SIGNAL_LOCKED,
         );
-        assert_eq!(seq2, 2);
         let h2 = pub_shm.read_header();
-        assert_eq!(h2.active, 1);
-        assert_eq!(h2.frame_seq, 2);
-        assert_eq!(h2.active_slot, 1);
+        assert_eq!(
+            (seq2, h2.active, h2.frame_seq, h2.active_slot),
+            (2, 1, 2, 1)
+        );
 
         // Verify both ping-pong slots hold distinct intact RGB565 payloads on disk.
         let raw = fs::read(&path).expect("read camera.shm");
@@ -395,9 +401,10 @@ mod tests {
         // NoSignal clears active=0 and sets unlocked/warming=1 without advancing frame_seq.
         pub_shm.set_no_signal();
         let h_ns = pub_shm.read_header();
-        assert_eq!(h_ns.active, 0);
-        assert_eq!(h_ns.camera_signal_state, CAM_SHM_SIGNAL_WARMING);
-        assert_eq!(h_ns.frame_seq, 2);
+        assert_eq!(
+            (h_ns.active, h_ns.camera_signal_state, h_ns.frame_seq),
+            (0, CAM_SHM_SIGNAL_WARMING, 2)
+        );
 
         drop(pub_shm);
         let _ = fs::remove_dir_all(&dir);

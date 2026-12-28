@@ -372,6 +372,16 @@ mod tests {
         }
     }
 
+    fn sample_v2_block() -> Mzb1ControlBlock {
+        Mzb1ControlBlock {
+            p3_start_lba: 3_620_864,
+            p3_sectors: 32_768,
+            p4_start_lba: 3_653_632,
+            p4_sectors: 4_030_464,
+            ..Mzb1ControlBlock::default()
+        }
+    }
+
     #[test]
     fn mzb1_boot1_io_initial_writes_both_then_alternates_and_preserves_siblings() {
         let img = TempBoot1::new("alt");
@@ -388,14 +398,7 @@ mod tests {
         assert!(read_mzb1_from_boot1(&img.0, true).unwrap().is_none());
 
         // Initial write populates BOTH sector 1 & sector 5 with seq=1
-        let blk = Mzb1ControlBlock {
-            p3_start_lba: 3_620_864,
-            p3_sectors: 32_768,
-            p4_start_lba: 3_653_632,
-            p4_sectors: 4_030_464,
-            ..Mzb1ControlBlock::default()
-        };
-        let arb1 = write_mzb1_atomic_to_boot1(&img.0, &blk, true).unwrap();
+        let arb1 = write_mzb1_atomic_to_boot1(&img.0, &sample_v2_block(), true).unwrap();
         assert_eq!(arb1.block.seq, 1);
         assert!(arb1.copy_a_valid && arb1.copy_b_valid);
         assert_eq!(arb1.active_sector, MZB1_SECTOR_A);
@@ -443,7 +446,10 @@ mod tests {
         assert!(bytes[2 * 512..4 * 512].iter().all(|&b| b == 0x22));
         assert!(bytes[4 * 512..5 * 512].iter().all(|&b| b == 0x44));
         assert!(bytes[6 * 512..8 * 512].iter().all(|&b| b == 0x66));
+    }
 
+    #[test]
+    fn mzb1_boot1_io_legacy_v1_upgrade_and_hardware_allowlist() {
         // Legacy v1 -> v2 upgrade recovers geometry and keeps seq strictly monotonic across both sectors.
         let v1_img = TempBoot1::new("v1-upgrade");
         let mut v1 = [0u8; MZB1_SIZE];
@@ -474,7 +480,7 @@ mod tests {
         assert_eq!(recovered.seq, 42);
         assert_eq!(recovered.p3_start_lba, 3_620_864);
         assert_eq!(recovered.p4_start_lba, 3_653_632);
-        let upg = write_mzb1_atomic_to_boot1(&v1_img.0, &blk, true).unwrap();
+        let upg = write_mzb1_atomic_to_boot1(&v1_img.0, &sample_v2_block(), true).unwrap();
         assert_eq!(upg.block.seq, 43);
         assert!(upg.copy_a_valid && upg.copy_b_valid);
         assert!(!has_legacy_v1_mzb1_on_boot1(&v1_img.0, true).unwrap());

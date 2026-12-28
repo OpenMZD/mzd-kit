@@ -39,12 +39,13 @@ jobs:
       - name: Cache Cargo Build Artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      - name: Install BusyBox, D-Bus, zstd, Host/ARMv7 Toolchains & Zero-X11 Headless Wayland Stack
+      - name: Install BusyBox, D-Bus, zstd, ShellCheck, Host/ARMv7 Toolchains & Zero-X11 Headless Wayland Stack
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             busybox-static \
             dbus \
+            shellcheck \
             zstd \
             gcc \
             g++ \
@@ -57,6 +58,41 @@ jobs:
             fonts-dejavu-core \
             fontconfig
           test -x /usr/bin/dbus-daemon
+          command -v shellcheck >/dev/null
+
+      - name: Enforce Structural LOC & Clippy Suppression Ratchet + ShellCheck
+        run: |
+          ./scripts/check-structure.sh
+          python3 -B -m unittest discover -s scripts/lib -p 'test_*.py'
+          shellcheck -S warning \
+            scripts/build-armhf-bins.sh \
+            scripts/patch-base-overlay.sh \
+            scripts/check-structure.sh
+          shellcheck -S warning -x -P . -s bash scripts/check-safety-invariants.sh
+          for f in scripts/lib/safety_gates/*.sh; do
+            shellcheck -S warning -e SC2154 -x -P . -s bash "$f"
+          done
+          for f in \
+            bsp/mazda-gen1/init/init \
+            bsp/mazda-gen1/init/drive-diag.sh \
+            bsp/mazda-gen1/layers/cprxd/etc/mzd/services.d/cprxd.sh; do
+            shellcheck -S warning -x -P . -s sh "$f"
+          done
+          for f in bsp/mazda-gen1/init/lib-*.sh; do
+            shellcheck -S warning -e SC2034,SC2154 -x -P . -s sh "$f"
+          done
+          for f in \
+            bsp/scripts/build-base-image.sh \
+            bsp/scripts/build-etnaviv-userspace.sh \
+            bsp/scripts/lib/base-image-container.sh \
+            bsp/scripts/lib/etnaviv-bookworm-lean.sh \
+            bsp/scripts/lib/etnaviv-trixie-lean.sh \
+            bsp/scripts/lib/etnaviv-deb.sh; do
+            shellcheck -S warning -x -P . -s bash "$f"
+          done
+          for f in bsp/scripts/lib/*.sh; do
+            shellcheck -S warning -e SC2034,SC2154 -x -P . -s bash "$f"
+          done
 
       - name: Verify Target POSIX Scripts with BusyBox ash
         run: |
@@ -191,10 +227,8 @@ jobs:
           test -s "${TMP_MAC}/out.png"
 
   armv7-abi:
-    name: ARMv7 Release ELF Link & ABI Gate (glibc <= 2.34)
+    name: ARMv7 Release ELF Link & ABI Gate (Pinned Bookworm, glibc <= 2.34)
     runs-on: ubuntu-latest
-    container:
-      image: mirror.gcr.io/library/rust:1-bullseye
     timeout-minutes: 20
     steps:
       - name: Checkout
@@ -202,18 +236,55 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Pinned Rust Toolchain & ARMv7 Cross-Toolchain (Debian 11 / glibc 2.31)
+      - name: Compute Pinned Bookworm ARMv7 Builder Cache Key
+        id: armhf_key
         run: |
-          apt-get update -qq
-          apt-get install -y -qq --no-install-recommends \
-            gcc-arm-linux-gnueabihf \
-            g++-arm-linux-gnueabihf \
-            libc6-dev-armhf-cross
-          rustup toolchain install "${RUST_TOOLCHAIN_VERSION}" --profile minimal --target armv7-unknown-linux-gnueabihf
-          rustup default "${RUST_TOOLCHAIN_VERSION}"
+          set -euo pipefail
+          DF_HASH="$(sha256sum bsp/docker/Dockerfile.rust-armhf | awk '{print substr($1,1,12)}')"
+          LOCK_HASH="$(sha256sum Cargo.lock | awk '{print substr($1,1,12)}')"
+          printf 'image_tag=mzd-kit-armhf:%s\n' "${DF_HASH}" >> "${GITHUB_OUTPUT}"
+          printf 'cargo_cache_key=mzd-armv7-abi-v1-%s-%s\n' "${DF_HASH}" "${LOCK_HASH}" >> "${GITHUB_OUTPUT}"
 
-      - name: Cache Cargo Build Artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Restore ARMv7 Cargo Registry & Target Cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/mzd-armv7-cargo/registry
+            ${{ runner.temp }}/mzd-armv7-cargo/git
+            ${{ runner.temp }}/mzd-armv7-cargo/target
+          key: ${{ steps.armhf_key.outputs.cargo_cache_key }}-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ${{ steps.armhf_key.outputs.cargo_cache_key }}-
+
+      - name: Build Pinned Bookworm ARMv7 Cross-Builder (Dockerfile.rust-armhf)
+        env:
+          IMAGE_TAG: ${{ steps.armhf_key.outputs.image_tag }}
+        run: |
+          set -euo pipefail
+          docker build -f bsp/docker/Dockerfile.rust-armhf \
+            -t "${IMAGE_TAG}" bsp/docker
 
       - name: Cross-Compile ARMv7 Release ELFs & Enforce mzd-check elf (--max-glibc 2.34)
-        run: ./scripts/check-armv7-release-abi.sh --max-glibc 2.34
+        env:
+          IMAGE_TAG: ${{ steps.armhf_key.outputs.image_tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/mzd-armv7-cargo/registry" \
+            "${RUNNER_TEMP}/mzd-armv7-cargo/git" \
+            "${RUNNER_TEMP}/mzd-armv7-cargo/target"
+          docker run --rm \
+            -v "${GITHUB_WORKSPACE}:/src:ro" \
+            -v "${RUNNER_TEMP}/mzd-armv7-cargo/registry:/usr/local/cargo/registry" \
+            -v "${RUNNER_TEMP}/mzd-armv7-cargo/git:/usr/local/cargo/git" \
+            -v "${RUNNER_TEMP}/mzd-armv7-cargo/target:/cargo-target" \
+            -e CARGO_TARGET_DIR=/cargo-target \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
+            -w /src \
+            "${IMAGE_TAG}" \
+            bash -c '
+              set -euo pipefail
+              trap "chown -R \"${HOST_UID}:${HOST_GID}\" /cargo-target /usr/local/cargo/registry /usr/local/cargo/git 2>/dev/null || true" EXIT
+              ./scripts/check-armv7-release-abi.sh --max-glibc 2.34
+              ./scripts/build-armhf-bins.sh --in-container --ci --targets mzdd,mzdctl --out-dir /tmp/mzd-ci-bins
+            '

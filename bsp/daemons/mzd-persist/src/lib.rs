@@ -30,11 +30,11 @@ pub use shader_archive::{
 };
 
 pub use integrity::{
-    DoubleBufferLoad, FRAME_MAGIC, FrameHeader, IntegrityError, ZeroizingBytes, atomic_write_file,
-    atomic_write_file_on_dev, b64_decode, b64_encode, compute_frame_crc32, crc32, decode_framed,
-    encode_framed, load_double_buffered, load_double_buffered_validated, read_regular_bounded,
-    save_double_buffered, save_double_buffered_on_dev, verify_dir_st_dev, zeroize_bytes,
-    zeroize_string,
+    DoubleBufferLoad, DoubleBufferSpec, FRAME_MAGIC, FrameHeader, IntegrityError, ZeroizingBytes,
+    atomic_write_file, atomic_write_file_on_dev, b64_decode, b64_encode, compute_frame_crc32,
+    crc32, decode_framed, encode_framed, load_double_buffered, load_double_buffered_validated,
+    read_regular_bounded, save_double_buffered, save_double_buffered_on_dev, verify_dir_st_dev,
+    zeroize_bytes, zeroize_string,
 };
 pub use live_usb::{
     ACC_OFF_USB_LOCK_TIMEOUT, DEFAULT_LIVE_USB_DEV_FILE, DEFAULT_LIVE_USB_MOUNT,
@@ -51,8 +51,8 @@ pub use live_usb::{
 pub use manager::{
     ACC_OFF_USB_POWER_CUT_WINDOW, CARPLAY_PAIRINGS_FILENAME, DEFAULT_ACC_OFF_QUIESCE_BUDGET,
     LoadStatus, MAX_PAIRINGS_BYTES, MAX_SETTINGS_BYTES, PersistConfig, PersistError,
-    PersistManager, QUIESCE_SYNC_REMOUNT_HEADROOM, QuiesceReport, QuiesceState, SETTINGS_FILENAME,
-    WriteOutcome,
+    PersistManager, QUIESCE_SYNC_REMOUNT_HEADROOM, QuiesceReport, QuiesceState,
+    QuiesceStorageStatus, SETTINGS_FILENAME, WriteOutcome,
 };
 pub use schema::{
     AM_MAX_KHZ, AM_MIN_KHZ, AudioSettings, AudioSource, AutoScreenOff, CARPLAY_PAIRINGS_SCHEMA_V1,

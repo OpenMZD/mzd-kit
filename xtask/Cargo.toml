@@ -13,3 +13,6 @@ mzd-hal-mazda-gen1 = { path = "../mzdd/crates/mzd-hal-mazda-gen1" }
 mzd-pack = { path = "../sdk/crates/mzd-pack" }
 mzd-protocol = { path = "../sdk/crates/mzd-protocol" }
 mzd-vm = { path = "../sdk/crates/mzd-vm", default-features = false }
+
+[lints]
+workspace = true

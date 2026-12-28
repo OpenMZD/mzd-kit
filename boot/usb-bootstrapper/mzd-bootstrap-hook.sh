@@ -18,20 +18,13 @@
 #   hold-back / skip-once 14, or error 15), cleans up temp files, unmounts any hook mount,
 #   restores RO on pre-mounted CMUBOOT, AND ensures `/tmp/mnt/data_persist` is left RW so
 #   Open Connect and Stock Mazda Connect boot normally with zero interference.
-# - Self-Updating Hook (Mode A Upgrade): before launching the carrier, if
-#   `$BOOT_DIR/mzd-bootstrap/mzd-bootstrap-hook.sh` + `SHA256SUMS` exist and differ from
-#   the installed hook (`! cmp -s`), stages to `0700` RAM `/tmp`, verifies exact SHA-256
-#   + `sh -n` syntax + hook identity, atomically replaces the installed hook (remounting
-#   `/` RW->RO only when live `/jci/scripts/` is RO), and re-execs once with
-#   `MZD_HOOK_SELF_UPDATED=1` loop guard. Identical hooks incur 0 ms & zero flash writes.
-# - Post-Reverse Deferred Boot Auto-Retry: when the carrier exits strictly `13`
-#   (`defer_on_reverse`), immediately cleans up & returns `0` to Stock Mazda while spawning
-#   a single detached RAM-only watcher (`/tmp/mzd-boot-defer.lock`, bounded 90 s max wait,
-#   500 ms poll, 2 consecutive non-Reverse reads) that re-invokes the carrier automatically
-#   once Reverse clears (if USB/SD is still present).
+# - Self-Updating Hook & Post-Reverse Deferred Boot Watcher live in sibling
+#   `mzd-bootstrap-hook-lib.sh` (installed alongside this hook and self-healed fail-closed
+#   from verified USB `SHA256SUMS` after legacy single-file upgrades).
 
 SELF_DIR=$(cd "$(dirname "$0")" 2>/dev/null && pwd)
 SELF_SCRIPT="${SELF_DIR}/$(basename "$0")"
+SELF_HOOK_LIB="${SELF_DIR}/mzd-bootstrap-hook-lib.sh"
 
 DEFER_WATCH_MODE=0
 WATCH_BOOT_DIR=""
@@ -96,11 +89,13 @@ REMOUNTED_RO_RESTORE=0
 ROOT_REMOUNTED=0
 UPD_TMP=""
 UPD_DST_TMP=""
+LIB_BOOT_TMP=""
 BOOT_DIR=""
 BOOT_DEV=""
 TMP_EXEC=""
 EXEC_BIN=""
 CARRIER_RC=0
+HOOK_LIB_LOADED=0
 
 mount_has_opt() {
     target="$1"
@@ -136,6 +131,10 @@ cleanup() {
     if [ -n "$UPD_TMP" ]; then
         rm -rf "$UPD_TMP" 2>/dev/null || true
         UPD_TMP=""
+    fi
+    if [ -n "$LIB_BOOT_TMP" ]; then
+        rm -rf "$LIB_BOOT_TMP" 2>/dev/null || true
+        LIB_BOOT_TMP=""
     fi
     if [ -n "$TMP_EXEC" ]; then
         rm -f "$TMP_EXEC" 2>/dev/null || true
@@ -183,215 +182,6 @@ compute_sha256() {
     else
         return 1
     fi
-}
-
-# Mode A Bootstrap Upgrade:
-# Returns 0 ONLY when `$SELF_SCRIPT` was atomically updated from a SHA-256 & syntax-verified
-# copy on `$BOOT_DIR/mzd-bootstrap/` (caller must then `cleanup` and re-exec once with
-# `MZD_HOOK_SELF_UPDATED=1`). Returns 1 on up-to-date no-op or any validation failure (leaving
-# the existing installed hook 100% untouched).
-maybe_self_update_hook() {
-    [ "${MZD_HOOK_SELF_UPDATED:-0}" != "1" ] || return 1
-    [ "$DISABLE_SELF_UPDATE" != "1" ] || return 1
-    [ -n "$SELF_DIR" ] && [ -d "$SELF_DIR" ] && [ ! -L "$SELF_DIR" ] || return 1
-    [ -n "$SELF_SCRIPT" ] && [ -f "$SELF_SCRIPT" ] && [ ! -L "$SELF_SCRIPT" ] || return 1
-    [ -n "$BOOT_DIR" ] && [ -d "$BOOT_DIR" ] && [ ! -L "$BOOT_DIR" ] || return 1
-
-    # Respect uninstall and escape-hatch markers (never mutate rootfs when escaping/uninstalling).
-    if [ -e "$BOOT_DIR/UNINSTALL_MZD_BOOTSTRAP" ] || [ -L "$BOOT_DIR/UNINSTALL_MZD_BOOTSTRAP" ] \
-        || [ -e "$BOOT_DIR/UNINSTALL_GREENLIGHT_BOOTSTRAP" ] || [ -L "$BOOT_DIR/UNINSTALL_GREENLIGHT_BOOTSTRAP" ]; then
-        return 1
-    fi
-    if has_escape_hatch_flag; then
-        return 1
-    fi
-
-    upd_dir="$BOOT_DIR/mzd-bootstrap"
-    upd_hook="$upd_dir/mzd-bootstrap-hook.sh"
-    upd_sums="$upd_dir/SHA256SUMS"
-    [ -d "$upd_dir" ] && [ ! -L "$upd_dir" ] || return 1
-    [ -f "$upd_hook" ] && [ ! -L "$upd_hook" ] || return 1
-    [ -f "$upd_sums" ] && [ ! -L "$upd_sums" ] || return 1
-
-    # Fast 0 ms identical check: already up to date -> zero flash writes.
-    if cmp -s "$upd_hook" "$SELF_SCRIPT" 2>/dev/null; then
-        return 1
-    fi
-
-    hook_sz=$(wc -c < "$upd_hook" 2>/dev/null | tr -d ' \t\r\n')
-    sums_sz=$(wc -c < "$upd_sums" 2>/dev/null | tr -d ' \t\r\n')
-    case "$hook_sz" in
-        ""|*[!0-9]*) self_update_log "SELF_UPDATE_REJECT: bad_hook_size"; return 1 ;;
-    esac
-    case "$sums_sz" in
-        ""|*[!0-9]*) self_update_log "SELF_UPDATE_REJECT: bad_sums_size"; return 1 ;;
-    esac
-    if [ "$hook_sz" -le 0 ] || [ "$hook_sz" -gt "$MAX_HOOK_BYTES" ] \
-        || [ "$sums_sz" -le 0 ] || [ "$sums_sz" -gt "$MAX_HOOK_BYTES" ]; then
-        self_update_log "SELF_UPDATE_REJECT: size_out_of_bounds hook=$hook_sz sums=$sums_sz"
-        return 1
-    fi
-
-    # Stage BOTH files into private 0700 RAM temp dir FIRST (closes TOCTOU!).
-    UPD_TMP="${TMP_EXEC_DIR}/mzd-hook-upd.$$"
-    rm -rf "$UPD_TMP" 2>/dev/null || true
-    if ! ( umask 077 && mkdir -p "$UPD_TMP" && chmod 700 "$UPD_TMP" \
-        && cp -f "$upd_sums" "$UPD_TMP/SHA256SUMS" \
-        && cp -f "$upd_hook" "$UPD_TMP/mzd-bootstrap-hook.sh" ); then
-        rm -rf "$UPD_TMP" 2>/dev/null || true
-        UPD_TMP=""
-        self_update_log "SELF_UPDATE_REJECT: stage_failed"
-        return 1
-    fi
-
-    # Parse SHA256SUMS fail-closed for exact single `mzd-bootstrap-hook.sh` digest.
-    exp_hash=""
-    seen_hook=0
-    bad_sums=0
-    while IFS= read -r line || [ -n "$line" ]; do
-        [ -n "$line" ] || continue
-        h=$(printf '%s\n' "$line" | awk '{print $1}')
-        f=$(printf '%s\n' "$line" | awk '{print $2}')
-        extra=$(printf '%s\n' "$line" | awk '{print $3}')
-        if [ -n "$extra" ] || [ "${#h}" -ne 64 ]; then
-            bad_sums=1
-            break
-        fi
-        case "$h" in
-            *[!0-9a-f]*) bad_sums=1; break ;;
-        esac
-        if [ "$f" = "mzd-bootstrap-hook.sh" ]; then
-            exp_hash="$h"
-            seen_hook=$((seen_hook + 1))
-        fi
-    done < "$UPD_TMP/SHA256SUMS"
-
-    if [ "$bad_sums" -ne 0 ] || [ "$seen_hook" -ne 1 ] || [ -z "$exp_hash" ]; then
-        rm -rf "$UPD_TMP" 2>/dev/null || true
-        UPD_TMP=""
-        self_update_log "SELF_UPDATE_REJECT: invalid_sha256sums seen=$seen_hook"
-        return 1
-    fi
-
-    if ! got_hash=$(compute_sha256 "$UPD_TMP/mzd-bootstrap-hook.sh"); then
-        rm -rf "$UPD_TMP" 2>/dev/null || true
-        UPD_TMP=""
-        self_update_log "SELF_UPDATE_REJECT: no_sha256_tool"
-        return 1
-    fi
-    if [ "$got_hash" != "$exp_hash" ]; then
-        rm -rf "$UPD_TMP" 2>/dev/null || true
-        UPD_TMP=""
-        self_update_log "SELF_UPDATE_REJECT: sha256_mismatch exp=$exp_hash got=$got_hash"
-        return 1
-    fi
-
-    # Validate POSIX syntax and hook identity sentinel before touching installed hook.
-    if ! sh -n "$UPD_TMP/mzd-bootstrap-hook.sh" >/dev/null 2>&1; then
-        rm -rf "$UPD_TMP" 2>/dev/null || true
-        UPD_TMP=""
-        self_update_log "SELF_UPDATE_REJECT: syntax_check_failed"
-        return 1
-    fi
-    first_line=$(head -n 1 "$UPD_TMP/mzd-bootstrap-hook.sh" 2>/dev/null || true)
-    if [ "$first_line" != "#!/bin/sh" ] \
-        || ! awk 'index($0, "has_valid_cmuboot") > 0 { ok = 1; exit } END { exit(ok ? 0 : 1) }' "$UPD_TMP/mzd-bootstrap-hook.sh" 2>/dev/null; then
-        rm -rf "$UPD_TMP" 2>/dev/null || true
-        UPD_TMP=""
-        self_update_log "SELF_UPDATE_REJECT: sentinel_check_failed"
-        return 1
-    fi
-
-    # Remount `/` RW ONLY on live CMU `/jci/scripts/` when `/` is RO and remount is enabled.
-    ROOT_REMOUNTED=0
-    if [ "$SELF_UPDATE_NO_REMOUNT" != "1" ]; then
-        case "$SELF_SCRIPT" in
-            /jci/scripts/*)
-                if mount_has_opt "/" "ro"; then
-                    if mount -o remount,rw / 2>/dev/null; then
-                        ROOT_REMOUNTED=1
-                    else
-                        rm -rf "$UPD_TMP" 2>/dev/null || true
-                        UPD_TMP=""
-                        self_update_log "SELF_UPDATE_REJECT: root_remount_rw_failed"
-                        return 1
-                    fi
-                fi
-                ;;
-        esac
-    fi
-
-    UPD_DST_TMP="${SELF_SCRIPT}.upd.$$"
-    upd_ok=0
-    if [ ! -L "$UPD_DST_TMP" ] && [ ! -L "$SELF_SCRIPT" ]; then
-        if cp -f "$UPD_TMP/mzd-bootstrap-hook.sh" "$UPD_DST_TMP" 2>/dev/null \
-            && chmod 755 "$UPD_DST_TMP" 2>/dev/null \
-            && sync \
-            && mv -f "$UPD_DST_TMP" "$SELF_SCRIPT" 2>/dev/null \
-            && sync \
-            && cmp -s "$UPD_TMP/mzd-bootstrap-hook.sh" "$SELF_SCRIPT" 2>/dev/null; then
-            upd_ok=1
-            UPD_DST_TMP=""
-        else
-            rm -f "$UPD_DST_TMP" 2>/dev/null || true
-            UPD_DST_TMP=""
-        fi
-    else
-        UPD_DST_TMP=""
-    fi
-
-    if [ "$ROOT_REMOUNTED" -eq 1 ]; then
-        sync
-        mount -o remount,ro / 2>/dev/null || true
-        ROOT_REMOUNTED=0
-    fi
-    rm -rf "$UPD_TMP" 2>/dev/null || true
-    UPD_TMP=""
-
-    if [ "$upd_ok" -eq 1 ]; then
-        self_update_log "SELF_UPDATE_OK: sha256=$exp_hash"
-        return 0
-    fi
-    self_update_log "SELF_UPDATE_REJECT: atomic_replace_failed"
-    return 1
-}
-
-release_defer_lock() {
-    if [ "$DEFER_LOCK_OWNED" -eq 1 ]; then
-        rm -f "$DEFER_LOCK_DIR/pid" 2>/dev/null || true
-        rmdir "$DEFER_LOCK_DIR" 2>/dev/null || true
-        DEFER_LOCK_OWNED=0
-    fi
-}
-
-cleanup_defer() {
-    cleanup
-    release_defer_lock
-}
-
-# Atomic single-watcher lock guard (`/tmp/mzd-boot-defer.lock`) with single bounded
-# dead-PID stale reclaim (zero infinite loop; never disturbs a live watcher).
-acquire_defer_lock() {
-    [ ! -L "$DEFER_LOCK_DIR" ] || return 1
-    if mkdir "$DEFER_LOCK_DIR" 2>/dev/null; then
-        return 0
-    fi
-    if [ -d "$DEFER_LOCK_DIR" ] && [ -f "$DEFER_LOCK_DIR/pid" ] && [ ! -L "$DEFER_LOCK_DIR/pid" ]; then
-        old_pid=$(head -n 1 "$DEFER_LOCK_DIR/pid" 2>/dev/null | tr -d ' \t\r\n')
-        case "$old_pid" in
-            ""|*[!0-9]*) ;;
-            *)
-                if ! kill -0 "$old_pid" 2>/dev/null; then
-                    rm -f "$DEFER_LOCK_DIR/pid" 2>/dev/null || true
-                    rmdir "$DEFER_LOCK_DIR" 2>/dev/null || true
-                    if mkdir "$DEFER_LOCK_DIR" 2>/dev/null; then
-                        return 0
-                    fi
-                fi
-                ;;
-        esac
-    fi
-    return 1
 }
 
 resolve_usb_carrier_bin() {
@@ -525,178 +315,89 @@ run_carrier_bin() {
     fi
 }
 
-watch_usb_present() {
-    if [ -n "$WATCH_BOOT_DIR" ]; then
-        has_valid_cmuboot "$WATCH_BOOT_DIR"
-        return $?
-    fi
-    for cand in $MOUNT_CANDIDATES; do
-        if has_valid_cmuboot "$cand"; then
-            return 0
-        fi
-    done
-    if [ -n "$WATCH_BOOT_DEV" ] && [ -b "$WATCH_BOOT_DEV" ]; then
-        return 0
-    fi
-    return 1
-}
-
-reacquire_watch_boot_dir() {
-    BOOT_DIR=""
-    if [ -n "$WATCH_BOOT_DIR" ]; then
-        if has_valid_cmuboot "$WATCH_BOOT_DIR"; then
-            BOOT_DIR="$WATCH_BOOT_DIR"
-            return 0
-        fi
+# Self-heal bridge for cars upgrading from pre-modular single-file `mzd-bootstrap-hook.sh`:
+# verifies `$BOOT_DIR/mzd-bootstrap/mzd-bootstrap-hook-lib.sh` against `SHA256SUMS` + `sh -n`
+# inside a `0700` RAM temp dir before sourcing it so `maybe_self_update_hook` can install it.
+bootstrap_hook_lib_from_usb() {
+    # Respect uninstall and escape-hatch markers (never source USB code when escaping/uninstalling).
+    if [ -e "$BOOT_DIR/UNINSTALL_MZD_BOOTSTRAP" ] || [ -L "$BOOT_DIR/UNINSTALL_MZD_BOOTSTRAP" ] \
+        || [ -e "$BOOT_DIR/UNINSTALL_GREENLIGHT_BOOTSTRAP" ] || [ -L "$BOOT_DIR/UNINSTALL_GREENLIGHT_BOOTSTRAP" ]; then
         return 1
     fi
-    for cand in $MOUNT_CANDIDATES; do
-        if has_valid_cmuboot "$cand"; then
-            BOOT_DIR="$cand"
-            return 0
-        fi
-    done
-    if [ -n "$WATCH_BOOT_DEV" ] && [ -b "$WATCH_BOOT_DEV" ]; then
-        mkdir -p "$MOUNT_DIR" 2>/dev/null || true
-        if mount -t vfat -o ro,noatime,nosuid,nodev,noexec "$WATCH_BOOT_DEV" "$MOUNT_DIR" 2>/dev/null; then
-            if has_valid_cmuboot "$MOUNT_DIR"; then
-                if mount -o remount,rw,noatime,sync,nosuid,nodev "$MOUNT_DIR" 2>/dev/null; then
-                    MOUNTED_BY_HOOK=1
-                    BOOT_DIR="$MOUNT_DIR"
-                    return 0
-                fi
-            fi
-            umount "$MOUNT_DIR" 2>/dev/null || true
-        fi
+    if has_escape_hatch_flag; then
+        return 1
     fi
+
+    b_dir="$BOOT_DIR/mzd-bootstrap"
+    b_lib="$b_dir/mzd-bootstrap-hook-lib.sh"
+    b_sums="$b_dir/SHA256SUMS"
+    [ -d "$b_dir" ] && [ ! -L "$b_dir" ] || return 1
+    [ -f "$b_lib" ] && [ ! -L "$b_lib" ] || return 1
+    [ -f "$b_sums" ] && [ ! -L "$b_sums" ] || return 1
+
+    b_sz=$(wc -c < "$b_lib" 2>/dev/null | tr -d ' \t\r\n')
+    s_sz=$(wc -c < "$b_sums" 2>/dev/null | tr -d ' \t\r\n')
+    case "$b_sz" in ""|*[!0-9]*) return 1 ;; esac
+    case "$s_sz" in ""|*[!0-9]*) return 1 ;; esac
+    if [ "$b_sz" -le 0 ] || [ "$b_sz" -gt "$MAX_HOOK_BYTES" ] \
+        || [ "$s_sz" -le 0 ] || [ "$s_sz" -gt "$MAX_HOOK_BYTES" ]; then
+        return 1
+    fi
+
+    LIB_BOOT_TMP="${TMP_EXEC_DIR}/mzd-hook-lib.$$"
+    rm -rf "$LIB_BOOT_TMP" 2>/dev/null || true
+    if ! ( umask 077 && mkdir -p "$LIB_BOOT_TMP" && chmod 700 "$LIB_BOOT_TMP" \
+        && cp -f "$b_sums" "$LIB_BOOT_TMP/SHA256SUMS" \
+        && cp -f "$b_lib" "$LIB_BOOT_TMP/mzd-bootstrap-hook-lib.sh" ); then
+        rm -rf "$LIB_BOOT_TMP" 2>/dev/null || true
+        LIB_BOOT_TMP=""
+        return 1
+    fi
+
+    exp_l=""
+    seen_l=0
+    while IFS= read -r line || [ -n "$line" ]; do
+        [ -n "$line" ] || continue
+        h=$(printf '%s\n' "$line" | awk '{print $1}')
+        f=$(printf '%s\n' "$line" | awk '{print $2}')
+        extra=$(printf '%s\n' "$line" | awk '{print $3}')
+        [ -z "$extra" ] && [ "${#h}" -eq 64 ] || { seen_l=99; break; }
+        case "$h" in *[!0-9a-f]*) seen_l=99; break ;; esac
+        if [ "$f" = "mzd-bootstrap-hook-lib.sh" ]; then
+            exp_l="$h"
+            seen_l=$((seen_l + 1))
+        fi
+    done < "$LIB_BOOT_TMP/SHA256SUMS"
+
+    got_l=$(compute_sha256 "$LIB_BOOT_TMP/mzd-bootstrap-hook-lib.sh" 2>/dev/null || true)
+    first_l=$(head -n 1 "$LIB_BOOT_TMP/mzd-bootstrap-hook-lib.sh" 2>/dev/null || true)
+    if [ "$seen_l" -eq 1 ] && [ -n "$exp_l" ] && [ "$got_l" = "$exp_l" ] \
+        && [ "$first_l" = "#!/bin/sh" ] \
+        && sh -n "$LIB_BOOT_TMP/mzd-bootstrap-hook-lib.sh" >/dev/null 2>&1 \
+        && awk 'index($0, "maybe_self_update_hook") > 0 { ok = 1; exit } END { exit(ok ? 0 : 1) }' "$LIB_BOOT_TMP/mzd-bootstrap-hook-lib.sh" 2>/dev/null; then
+        # shellcheck source=boot/usb-bootstrapper/mzd-bootstrap-hook-lib.sh
+        . "$LIB_BOOT_TMP/mzd-bootstrap-hook-lib.sh"
+        HOOK_LIB_LOADED=1
+        rm -rf "$LIB_BOOT_TMP" 2>/dev/null || true
+        LIB_BOOT_TMP=""
+        return 0
+    fi
+    rm -rf "$LIB_BOOT_TMP" 2>/dev/null || true
+    LIB_BOOT_TMP=""
     return 1
 }
 
-# ---------------------------------------------------------------------------
-# Detached Post-Reverse Deferred Boot Watcher Mode (--defer-reverse-watch)
-# ---------------------------------------------------------------------------
+if [ -f "$SELF_HOOK_LIB" ] && [ ! -L "$SELF_HOOK_LIB" ] \
+    && sh -n "$SELF_HOOK_LIB" >/dev/null 2>&1 \
+    && awk 'index($0, "maybe_self_update_hook") > 0 { ok = 1; exit } END { exit(ok ? 0 : 1) }' "$SELF_HOOK_LIB" 2>/dev/null; then
+    # shellcheck source=boot/usb-bootstrapper/mzd-bootstrap-hook-lib.sh
+    . "$SELF_HOOK_LIB"
+    HOOK_LIB_LOADED=1
+fi
+
 if [ "$DEFER_WATCH_MODE" -eq 1 ]; then
-    trap cleanup_defer EXIT TERM INT
-    if [ "${MZD_HOOK_DEFER_HANDED_OFF:-0}" = "1" ]; then
-        if [ ! -d "$DEFER_LOCK_DIR" ] || [ -L "$DEFER_LOCK_DIR" ]; then
-            exit 0
-        fi
-        DEFER_LOCK_OWNED=1
-    else
-        if ! acquire_defer_lock; then
-            exit 0
-        fi
-        DEFER_LOCK_OWNED=1
-    fi
-    ( umask 077 && printf '%s\n' "$$" > "$DEFER_LOCK_DIR/pid" ) 2>/dev/null || true
-
-    if [ -z "$WATCH_BOOT_DIR" ] && [ -z "$WATCH_BOOT_DEV" ]; then
-        defer_log "DEFER_ABORT: missing_watch_target"
-        exit 0
-    fi
-
-    defer_log "DEFER_WATCH_START: max_s=$DEFER_MAX_S poll_us=$DEFER_POLL_US boot_dir=${WATCH_BOOT_DIR:-none} boot_dev=${WATCH_BOOT_DEV:-none}"
-
-    use_usleep=0
-    if command -v usleep >/dev/null 2>&1; then
-        use_usleep=1
-        poll_ms=$((DEFER_POLL_US / 1000))
-        [ "$poll_ms" -lt 10 ] && poll_ms=10
-        max_ticks=$(( (DEFER_MAX_S * 1000 + poll_ms - 1) / poll_ms ))
-    else
-        max_ticks="$DEFER_MAX_S"
-    fi
-    [ "$max_ticks" -lt 1 ] && max_ticks=1
-
-    tick=0
-    clear_streak=0
-    retries=0
-    while [ "$tick" -lt "$max_ticks" ]; do
-        if [ "$use_usleep" -eq 1 ]; then
-            usleep "$DEFER_POLL_US" 2>/dev/null || sleep 1
-        else
-            sleep 1
-        fi
-        tick=$((tick + 1))
-
-        if ! watch_usb_present; then
-            defer_log "DEFER_ABORT: usb_removed tick=$tick"
-            exit 0
-        fi
-        if has_escape_hatch_flag; then
-            defer_log "DEFER_ABORT: escape_hatch tick=$tick"
-            exit 0
-        fi
-
-        if is_reverse_clear; then
-            clear_streak=$((clear_streak + 1))
-        else
-            clear_streak=0
-            continue
-        fi
-        if [ "$clear_streak" -lt "$DEFER_CLEAR_READS" ]; then
-            continue
-        fi
-
-        # 2 consecutive clear reads (~1.0s settle): acquire hook lock and re-invoke mzd-carrier
-        lk_try=0
-        while [ "$lk_try" -lt 4 ]; do
-            if mkdir "$LOCK_DIR" 2>/dev/null; then
-                LOCK_ACQUIRED=1
-                break
-            fi
-            if [ "$use_usleep" -eq 1 ]; then
-                usleep 250000 2>/dev/null || sleep 1
-            else
-                sleep 1
-            fi
-            lk_try=$((lk_try + 1))
-        done
-        if [ "$LOCK_ACQUIRED" -ne 1 ]; then
-            clear_streak=0
-            continue
-        fi
-
-        if ! reacquire_watch_boot_dir; then
-            cleanup
-            defer_log "DEFER_ABORT: usb_removed tick=$tick"
-            exit 0
-        fi
-        if ! prepare_carrier_exec; then
-            cleanup
-            defer_log "DEFER_ABORT: prepare_failed tick=$tick"
-            exit 0
-        fi
-        # Final pre-exec FMVSS 111 check: if Reverse re-asserted during mount/stage, yield immediately
-        if ! is_reverse_clear; then
-            cleanup
-            clear_streak=0
-            continue
-        fi
-
-        retries=$((retries + 1))
-        defer_log "DEFER_RETRY: attempt=$retries boot_dir=$BOOT_DIR tick=$tick"
-        run_carrier_bin 1
-        cleanup
-
-        if [ "$CARRIER_RC" -eq 0 ]; then
-            defer_log "DEFER_RETRY_OK: attempt=$retries"
-            exit 0
-        elif [ "$CARRIER_RC" -eq 13 ]; then
-            defer_log "DEFER_RETRY_DEFERRED: attempt=$retries rc=13"
-            if [ "$retries" -ge "$DEFER_MAX_RETRIES" ]; then
-                defer_log "DEFER_MAX_RETRIES: exhausted=$retries"
-                exit 0
-            fi
-            clear_streak=0
-            continue
-        else
-            defer_log "DEFER_ABORT: non_defer_exit rc=$CARRIER_RC"
-            exit 0
-        fi
-    done
-
-    defer_log "DEFER_TIMEOUT: max_s=$DEFER_MAX_S ticks=$tick"
+    [ "$HOOK_LIB_LOADED" -eq 1 ] || exit 0
+    run_defer_reverse_watch
     exit 0
 fi
 
@@ -772,12 +473,19 @@ if [ -z "$BOOT_DIR" ]; then
 fi
 
 # 3b. Mode A Bootstrap Upgrade: if the USB/SD ships a newer SHA-256-verified
-#     `mzd-bootstrap/mzd-bootstrap-hook.sh`, atomically update `$SELF_SCRIPT` and
-#     re-exec once (`MZD_HOOK_SELF_UPDATED=1`) BEFORE writing `$STATE_FILE` or running carrier.
-if maybe_self_update_hook; then
+#     `mzd-bootstrap/mzd-bootstrap-hook{,-lib}.sh`, atomically update installed hook
+#     and re-exec once (`MZD_HOOK_SELF_UPDATED=1`) BEFORE writing `$STATE_FILE` or running carrier.
+#     On Boot #1 right after a legacy single-file hook self-updated (`MZD_HOOK_SELF_UPDATED=1`
+#     with `mzd-bootstrap-hook-lib.sh` still absent on flash), `MZD_HOOK_LIB_HEALED=1` permits
+#     a single bounded lib-only self-heal so post-Reverse deferred retry works on Boot #1.
+if [ "$HOOK_LIB_LOADED" -ne 1 ] && [ "${MZD_HOOK_LIB_HEALED:-0}" != "1" ] && [ "$DISABLE_SELF_UPDATE" != "1" ]; then
+    bootstrap_hook_lib_from_usb || true
+fi
+if [ "$HOOK_LIB_LOADED" -eq 1 ] && maybe_self_update_hook; then
     cleanup
     MZD_HOOK_SELF_UPDATED=1
-    export MZD_HOOK_SELF_UPDATED
+    MZD_HOOK_LIB_HEALED=1
+    export MZD_HOOK_SELF_UPDATED MZD_HOOK_LIB_HEALED
     exec sh "$SELF_SCRIPT"
 fi
 
@@ -809,27 +517,7 @@ cleanup
 # 7. Post-Reverse Deferred Boot Auto-Retry: ONLY on exact exit code 13 (defer_on_reverse)
 #    spawn a single detached background watcher (redirected to $DEFER_LOG_FILE, never >/dev/null
 #    2>&1 &) so Stock UI & FMVSS 111 backup camera incur 0 ms delay while preserving diagnostics.
-if [ "$CARRIER_RC" -eq 13 ] && [ "$DEFER_MAX_S" -gt 0 ] \
-    && [ -f "$SELF_SCRIPT" ] && [ ! -L "$SELF_SCRIPT" ] \
-    && { [ -n "$watch_boot_dir" ] || [ -n "$watch_boot_dev" ]; }; then
-    if [ -n "$REVERSE_GPIO_OVERRIDE" ] || [ -d /sys/class/gpio ] || [ -d /sys/devices/virtual/gpio ]; then
-        if acquire_defer_lock; then
-            if [ -n "$DEFER_LOG_FILE" ] && [ ! -L "$DEFER_LOG_FILE" ] && [ ! -d "$DEFER_LOG_FILE" ]; then
-                MZD_HOOK_DEFER_HANDED_OFF=1 \
-                    sh "$SELF_SCRIPT" --defer-reverse-watch "$watch_boot_dir" "$watch_boot_dev" </dev/null >>"$DEFER_LOG_FILE" 2>&1 &
-            else
-                echo "MZD_HOOK_WARN: unsafe DEFER_LOG_FILE='${DEFER_LOG_FILE}'; watcher inheriting stderr" >&2
-                MZD_HOOK_DEFER_HANDED_OFF=1 \
-                    sh "$SELF_SCRIPT" --defer-reverse-watch "$watch_boot_dir" "$watch_boot_dev" </dev/null >&2 &
-            fi
-            w_pid=$!
-            if [ -n "$w_pid" ]; then
-                ( umask 077 && printf '%s\n' "$w_pid" > "$DEFER_LOCK_DIR/pid" ) 2>/dev/null || true
-            else
-                DEFER_LOCK_OWNED=1
-                release_defer_lock
-            fi
-        fi
-    fi
+if [ "$CARRIER_RC" -eq 13 ] && [ "$HOOK_LIB_LOADED" -eq 1 ]; then
+    spawn_defer_reverse_watcher "$watch_boot_dir" "$watch_boot_dev"
 fi
 exit 0

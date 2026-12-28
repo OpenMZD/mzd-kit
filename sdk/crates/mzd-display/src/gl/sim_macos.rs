@@ -4,7 +4,8 @@
 //! Zero external crates, zero window-server dependency (works both inside `mzd-vm --gui` and
 //! headless `mzd-vm screenshot` / CI), zero hot-loop heap allocations.
 
-use super::{cstr_to_string, flip_rgba_rows_in_place, with_c_symbol, GlConfig};
+use super::util::{cstr_to_string, flip_rgba_rows_in_place, with_c_symbol};
+use super::GlConfig;
 use crate::drm_common::{
     compute_swap_telemetry, SwapTelemetry, DEFAULT_HEIGHT, DEFAULT_WIDTH, PIXEL_COUNT,
 };
@@ -220,7 +221,159 @@ fn load_mac_gl_libs() -> Result<&'static MacGlLibs, DisplayError> {
         .map_err(|e| DisplayError::LibraryLoad(e.clone()))
 }
 
-pub struct SimMacosGl {
+struct OffscreenFbo {
+    fbo: c_uint,
+    color_tex: c_uint,
+    depth_stencil_rbo: c_uint,
+}
+
+unsafe fn create_cgl_context(libs: &MacGlLibs) -> Result<CGLContextObj, DisplayError> {
+    let attrs_hw: [c_int; 9] = [
+        KCGL_PFA_OPENGL_PROFILE,
+        KCGL_OGLP_VERSION_LEGACY,
+        KCGL_PFA_COLOR_SIZE,
+        24,
+        KCGL_PFA_ALPHA_SIZE,
+        8,
+        KCGL_PFA_ACCELERATED,
+        KCGL_PFA_NO_RECOVERY,
+        0,
+    ];
+    let attrs_any: [c_int; 7] = [
+        KCGL_PFA_OPENGL_PROFILE,
+        KCGL_OGLP_VERSION_LEGACY,
+        KCGL_PFA_COLOR_SIZE,
+        24,
+        KCGL_PFA_ALPHA_SIZE,
+        8,
+        0,
+    ];
+
+    let mut pf: CGLPixelFormatObj = ptr::null_mut();
+    let mut npix: c_int = 0;
+    let mut err = (libs.choose_pixel_format)(attrs_hw.as_ptr(), &mut pf, &mut npix);
+    if err != 0 || pf.is_null() {
+        err = (libs.choose_pixel_format)(attrs_any.as_ptr(), &mut pf, &mut npix);
+    }
+    if err != 0 || pf.is_null() {
+        return Err(DisplayError::Gl(format!(
+            "CGLChoosePixelFormat failed (err={err})"
+        )));
+    }
+
+    let mut ctx: CGLContextObj = ptr::null_mut();
+    let err = (libs.create_context)(pf, ptr::null_mut(), &mut ctx);
+    let _ = (libs.destroy_pixel_format)(pf);
+    if err != 0 || ctx.is_null() {
+        return Err(DisplayError::Gl(format!(
+            "CGLCreateContext failed (err={err})"
+        )));
+    }
+    let err = (libs.set_current_context)(ctx);
+    if err != 0 {
+        let _ = (libs.destroy_context)(ctx);
+        return Err(DisplayError::Gl(format!(
+            "CGLSetCurrentContext failed (err={err})"
+        )));
+    }
+    Ok(ctx)
+}
+
+unsafe fn attach_depth_stencil_rbo(libs: &MacGlLibs, config: GlConfig) -> c_uint {
+    if config.depth_bits == 0 && config.stencil_bits == 0 {
+        return 0;
+    }
+    let mut rbo: c_uint = 0;
+    (libs.gen_renderbuffers)(1, &mut rbo);
+    (libs.bind_renderbuffer)(GL_RENDERBUFFER, rbo);
+    let w = DEFAULT_WIDTH as c_int;
+    let h = DEFAULT_HEIGHT as c_int;
+    if config.depth_bits > 0 && config.stencil_bits > 0 {
+        (libs.renderbuffer_storage)(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, w, h);
+        (libs.framebuffer_renderbuffer)(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, rbo);
+        (libs.framebuffer_renderbuffer)(
+            GL_FRAMEBUFFER,
+            GL_STENCIL_ATTACHMENT,
+            GL_RENDERBUFFER,
+            rbo,
+        );
+    } else if config.depth_bits > 0 {
+        let fmt = if config.depth_bits <= 16 {
+            GL_DEPTH_COMPONENT16
+        } else {
+            GL_DEPTH_COMPONENT24
+        };
+        (libs.renderbuffer_storage)(GL_RENDERBUFFER, fmt, w, h);
+        (libs.framebuffer_renderbuffer)(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, rbo);
+    } else {
+        (libs.renderbuffer_storage)(GL_RENDERBUFFER, GL_STENCIL_INDEX8, w, h);
+        (libs.framebuffer_renderbuffer)(
+            GL_FRAMEBUFFER,
+            GL_STENCIL_ATTACHMENT,
+            GL_RENDERBUFFER,
+            rbo,
+        );
+    }
+    (libs.bind_renderbuffer)(GL_RENDERBUFFER, 0);
+    rbo
+}
+
+unsafe fn create_offscreen_fbo(
+    libs: &MacGlLibs,
+    config: GlConfig,
+) -> Result<OffscreenFbo, DisplayError> {
+    let mut color_tex: c_uint = 0;
+    let mut fbo: c_uint = 0;
+
+    (libs.gen_textures)(1, &mut color_tex);
+    (libs.bind_texture)(GL_TEXTURE_2D, color_tex);
+    (libs.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    (libs.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    (libs.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    (libs.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    (libs.tex_image_2d)(
+        GL_TEXTURE_2D,
+        0,
+        GL_RGBA as c_int,
+        DEFAULT_WIDTH as c_int,
+        DEFAULT_HEIGHT as c_int,
+        0,
+        GL_RGBA,
+        GL_UNSIGNED_BYTE,
+        ptr::null(),
+    );
+    (libs.bind_texture)(GL_TEXTURE_2D, 0);
+
+    (libs.gen_framebuffers)(1, &mut fbo);
+    (libs.bind_framebuffer)(GL_FRAMEBUFFER, fbo);
+    (libs.framebuffer_texture_2d)(
+        GL_FRAMEBUFFER,
+        GL_COLOR_ATTACHMENT0,
+        GL_TEXTURE_2D,
+        color_tex,
+        0,
+    );
+
+    let depth_stencil_rbo = attach_depth_stencil_rbo(libs, config);
+    let status = (libs.check_framebuffer_status)(GL_FRAMEBUFFER);
+    if status != GL_FRAMEBUFFER_COMPLETE {
+        if depth_stencil_rbo != 0 {
+            (libs.delete_renderbuffers)(1, &depth_stencil_rbo);
+        }
+        (libs.delete_framebuffers)(1, &fbo);
+        (libs.delete_textures)(1, &color_tex);
+        return Err(DisplayError::Gl(format!(
+            "macOS CGL 800x480 offscreen FBO incomplete (status=0x{status:x})"
+        )));
+    }
+    Ok(OffscreenFbo {
+        fbo,
+        color_tex,
+        depth_stencil_rbo,
+    })
+}
+
+pub(super) struct SimMacosGl {
     libs: &'static MacGlLibs,
     ctx: CGLContextObj,
     fbo: c_uint,
@@ -239,163 +392,22 @@ pub struct SimMacosGl {
 unsafe impl Send for SimMacosGl {}
 
 impl SimMacosGl {
-    pub fn open(shm_path: &Path, config: GlConfig) -> Result<Self, DisplayError> {
+    pub(super) fn open(shm_path: &Path, config: GlConfig) -> Result<Self, DisplayError> {
         let shm_guest = DisplayShmGuest::open(shm_path)?;
         let libs = load_mac_gl_libs()?;
 
+        // SAFETY: `libs` holds resolved OpenGL.framework symbols and `ctx` is made current
+        // before creating FBO attachments and querying GL strings.
         unsafe {
-            let attrs_hw: [c_int; 9] = [
-                KCGL_PFA_OPENGL_PROFILE,
-                KCGL_OGLP_VERSION_LEGACY,
-                KCGL_PFA_COLOR_SIZE,
-                24,
-                KCGL_PFA_ALPHA_SIZE,
-                8,
-                KCGL_PFA_ACCELERATED,
-                KCGL_PFA_NO_RECOVERY,
-                0,
-            ];
-            let attrs_any: [c_int; 7] = [
-                KCGL_PFA_OPENGL_PROFILE,
-                KCGL_OGLP_VERSION_LEGACY,
-                KCGL_PFA_COLOR_SIZE,
-                24,
-                KCGL_PFA_ALPHA_SIZE,
-                8,
-                0,
-            ];
-
-            let mut pf: CGLPixelFormatObj = ptr::null_mut();
-            let mut npix: c_int = 0;
-            let mut err = (libs.choose_pixel_format)(attrs_hw.as_ptr(), &mut pf, &mut npix);
-            if err != 0 || pf.is_null() {
-                err = (libs.choose_pixel_format)(attrs_any.as_ptr(), &mut pf, &mut npix);
-            }
-            if err != 0 || pf.is_null() {
-                return Err(DisplayError::Gl(format!(
-                    "CGLChoosePixelFormat failed (err={err})"
-                )));
-            }
-
-            let mut ctx: CGLContextObj = ptr::null_mut();
-            let err = (libs.create_context)(pf, ptr::null_mut(), &mut ctx);
-            let _ = (libs.destroy_pixel_format)(pf);
-            if err != 0 || ctx.is_null() {
-                return Err(DisplayError::Gl(format!(
-                    "CGLCreateContext failed (err={err})"
-                )));
-            }
-            let err = (libs.set_current_context)(ctx);
-            if err != 0 {
-                let _ = (libs.destroy_context)(ctx);
-                return Err(DisplayError::Gl(format!(
-                    "CGLSetCurrentContext failed (err={err})"
-                )));
-            }
-
-            let mut color_tex: c_uint = 0;
-            let mut fbo: c_uint = 0;
-            let mut depth_stencil_rbo: c_uint = 0;
-
-            (libs.gen_textures)(1, &mut color_tex);
-            (libs.bind_texture)(GL_TEXTURE_2D, color_tex);
-            (libs.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-            (libs.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-            (libs.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-            (libs.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-            (libs.tex_image_2d)(
-                GL_TEXTURE_2D,
-                0,
-                GL_RGBA as c_int,
-                DEFAULT_WIDTH as c_int,
-                DEFAULT_HEIGHT as c_int,
-                0,
-                GL_RGBA,
-                GL_UNSIGNED_BYTE,
-                ptr::null(),
-            );
-            (libs.bind_texture)(GL_TEXTURE_2D, 0);
-
-            (libs.gen_framebuffers)(1, &mut fbo);
-            (libs.bind_framebuffer)(GL_FRAMEBUFFER, fbo);
-            (libs.framebuffer_texture_2d)(
-                GL_FRAMEBUFFER,
-                GL_COLOR_ATTACHMENT0,
-                GL_TEXTURE_2D,
-                color_tex,
-                0,
-            );
-
-            if config.depth_bits > 0 || config.stencil_bits > 0 {
-                (libs.gen_renderbuffers)(1, &mut depth_stencil_rbo);
-                (libs.bind_renderbuffer)(GL_RENDERBUFFER, depth_stencil_rbo);
-                if config.depth_bits > 0 && config.stencil_bits > 0 {
-                    (libs.renderbuffer_storage)(
-                        GL_RENDERBUFFER,
-                        GL_DEPTH24_STENCIL8,
-                        DEFAULT_WIDTH as c_int,
-                        DEFAULT_HEIGHT as c_int,
-                    );
-                    (libs.framebuffer_renderbuffer)(
-                        GL_FRAMEBUFFER,
-                        GL_DEPTH_ATTACHMENT,
-                        GL_RENDERBUFFER,
-                        depth_stencil_rbo,
-                    );
-                    (libs.framebuffer_renderbuffer)(
-                        GL_FRAMEBUFFER,
-                        GL_STENCIL_ATTACHMENT,
-                        GL_RENDERBUFFER,
-                        depth_stencil_rbo,
-                    );
-                } else if config.depth_bits > 0 {
-                    let fmt = if config.depth_bits <= 16 {
-                        GL_DEPTH_COMPONENT16
-                    } else {
-                        GL_DEPTH_COMPONENT24
-                    };
-                    (libs.renderbuffer_storage)(
-                        GL_RENDERBUFFER,
-                        fmt,
-                        DEFAULT_WIDTH as c_int,
-                        DEFAULT_HEIGHT as c_int,
-                    );
-                    (libs.framebuffer_renderbuffer)(
-                        GL_FRAMEBUFFER,
-                        GL_DEPTH_ATTACHMENT,
-                        GL_RENDERBUFFER,
-                        depth_stencil_rbo,
-                    );
-                } else {
-                    (libs.renderbuffer_storage)(
-                        GL_RENDERBUFFER,
-                        GL_STENCIL_INDEX8,
-                        DEFAULT_WIDTH as c_int,
-                        DEFAULT_HEIGHT as c_int,
-                    );
-                    (libs.framebuffer_renderbuffer)(
-                        GL_FRAMEBUFFER,
-                        GL_STENCIL_ATTACHMENT,
-                        GL_RENDERBUFFER,
-                        depth_stencil_rbo,
-                    );
+            let ctx = create_cgl_context(libs)?;
+            let target = match create_offscreen_fbo(libs, config) {
+                Ok(t) => t,
+                Err(err) => {
+                    let _ = (libs.set_current_context)(ptr::null_mut());
+                    let _ = (libs.destroy_context)(ctx);
+                    return Err(err);
                 }
-                (libs.bind_renderbuffer)(GL_RENDERBUFFER, 0);
-            }
-
-            let status = (libs.check_framebuffer_status)(GL_FRAMEBUFFER);
-            if status != GL_FRAMEBUFFER_COMPLETE {
-                if depth_stencil_rbo != 0 {
-                    (libs.delete_renderbuffers)(1, &depth_stencil_rbo);
-                }
-                (libs.delete_framebuffers)(1, &fbo);
-                (libs.delete_textures)(1, &color_tex);
-                let _ = (libs.set_current_context)(ptr::null_mut());
-                let _ = (libs.destroy_context)(ctx);
-                return Err(DisplayError::Gl(format!(
-                    "macOS CGL 800x480 offscreen FBO incomplete (status=0x{status:x})"
-                )));
-            }
+            };
 
             (libs.viewport)(0, 0, DEFAULT_WIDTH as c_int, DEFAULT_HEIGHT as c_int);
             let _ = (libs.get_error)();
@@ -410,9 +422,9 @@ impl SimMacosGl {
             Ok(Self {
                 libs,
                 ctx,
-                fbo,
-                color_tex,
-                depth_stencil_rbo,
+                fbo: target.fbo,
+                color_tex: target.color_tex,
+                depth_stencil_rbo: target.depth_stencil_rbo,
                 shm_guest,
                 shm_path: shm_path.to_path_buf(),
                 readback_buf: vec![0u8; PIXEL_COUNT * 4],
@@ -424,30 +436,30 @@ impl SimMacosGl {
     }
 
     #[inline]
-    pub fn device_path(&self) -> &Path {
+    pub(super) fn device_path(&self) -> &Path {
         &self.shm_path
     }
 
     #[inline]
-    pub fn renderer_info(&self) -> &str {
+    pub(super) fn renderer_info(&self) -> &str {
         &self.renderer_info
     }
 
     #[inline]
-    pub fn default_framebuffer(&self) -> u32 {
+    pub(super) fn default_framebuffer(&self) -> u32 {
         self.fbo
     }
 
     #[inline]
-    pub fn is_master(&self) -> bool {
+    pub(super) fn is_master(&self) -> bool {
         self.master_held
     }
 
-    pub fn get_proc_address(&self, name: &str) -> *const c_void {
+    pub(super) fn get_proc_address(&self, name: &str) -> *const c_void {
         with_c_symbol(name, |cname| unsafe { libc::dlsym(self.libs.lib, cname) })
     }
 
-    pub fn make_current(&mut self) -> Result<(), DisplayError> {
+    pub(super) fn make_current(&mut self) -> Result<(), DisplayError> {
         let err = unsafe { (self.libs.set_current_context)(self.ctx) };
         if err != 0 {
             return Err(DisplayError::Gl(format!(
@@ -460,7 +472,7 @@ impl SimMacosGl {
         Ok(())
     }
 
-    pub fn present(&mut self) -> Result<SwapTelemetry, DisplayError> {
+    pub(super) fn present(&mut self) -> Result<SwapTelemetry, DisplayError> {
         if !self.master_held {
             return Err(DisplayError::MasterDropped);
         }
@@ -512,12 +524,12 @@ impl SimMacosGl {
         Ok(compute_swap_telemetry(frame_delta_us, gpu_wait_us))
     }
 
-    pub fn drop_master(&mut self) {
+    pub(super) fn drop_master(&mut self) {
         self.master_held = false;
         self.last_swap_instant = None;
     }
 
-    pub fn reclaim_master(&mut self) {
+    pub(super) fn reclaim_master(&mut self) {
         self.master_held = true;
         self.last_swap_instant = None;
     }

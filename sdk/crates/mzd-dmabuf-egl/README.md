@@ -14,7 +14,7 @@ Connect any Rust compositor or embedded UI directly to Layer-1 media daemons —
   - Preserves `GL_ACTIVE_TEXTURE` across binding and guarantees `eglDestroyImageKHR` runs strictly before closing underlying DMABUF FDs.
 - **GLSL ES 1.00 reference shaders (`shaders`):** `FULLSCREEN_QUAD_VERT`, `EXTERNAL_OES_FRAG`, and `TEXTURE_2D_FRAG` (attributes `aPos`, `aUv`; uniforms `uUvCrop`, `uTex`, `uFlipY`, `uAlpha`) compliant with `mzd-check glsl` and GC2000 hardware limits.
 - **Cross-platform Guest builds:** Gate `mzd-dmabuf-egl` under `[target.'cfg(target_os = "linux")'.dependencies]` in your Guest `Cargo.toml` and construct with `DmabufTextureStream::new_disconnected(resolve_video_sock_path(), importer, tex_id)` so your OS starts cleanly even before `mzd-vpu` binds `/run/mzd/video.sock`!
-- **Strict drop order:** Always drop `DmabufTextureStream` and `EglDmabufImporter` **before** dropping `mzd_display::GlDisplay` so `eglDestroyImageKHR` runs while the `EGLDisplay` is still valid (see [`sdk/templates/hello-gles2/src/main.rs`](../../templates/hello-gles2/src/main.rs)).
+- **Strict drop order:** Always drop `DmabufTextureStream` and `EglDmabufImporter` **before** dropping `mzd_display::GlDisplay` so `eglDestroyImageKHR` runs while the `EGLDisplay` is still valid (see [`sdk/templates/hello-gles2/src/renderer.rs`](../../templates/hello-gles2/src/renderer.rs)).
 
 ## Quick Example
 

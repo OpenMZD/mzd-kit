@@ -1,0 +1,453 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Unit tests for Stage 1 `TOOB` installation, dynamic `/dev/ffx00` layouts, and durable atomic
+//! backup file writes.
+
+use super::*;
+use crate::sha256::Sha256;
+use mzd_boot_layout::mzd1::build_synthetic_mzd1_image;
+use std::fs;
+use std::path::Path;
+
+fn encode_toob_sector0(entries: &[(u32, u32, u32, u32)]) -> [u8; SECTOR_SIZE] {
+    let mut sec0 = [0u8; SECTOR_SIZE];
+    sec0[0..4].copy_from_slice(&TOOB_MAGIC.to_le_bytes());
+    sec0[4..8].copy_from_slice(&(entries.len() as u32).to_le_bytes());
+    for (idx, (kind, payload_bytes, start_sector, num_sectors)) in entries.iter().enumerate() {
+        let off = TOOB_ENTRIES_OFFSET + idx * (TOOB_ENTRY_SIZE as usize);
+        sec0[off..off + 4].copy_from_slice(&kind.to_le_bytes());
+        sec0[off + 4..off + 8].copy_from_slice(&TOOB_ENTRY_SIZE.to_le_bytes());
+        sec0[off + 8..off + 12].copy_from_slice(&payload_bytes.to_le_bytes());
+        sec0[off + 12..off + 16].copy_from_slice(&start_sector.to_le_bytes());
+        sec0[off + 16..off + 20].copy_from_slice(&num_sectors.to_le_bytes());
+    }
+    sec0
+}
+
+fn make_synthetic_factory_ffx00(path: &Path) -> [u8; SECTOR_SIZE] {
+    let mut img = vec![0xfeu8; FFX00_TOTAL_BYTES as usize];
+    // Synthetic Stock kernel (sectors 1..=32), initrd (33..=40), cmdline (41..=41)
+    let mut k = vec![0x11u8; 16 * 1024];
+    let k_len = k.len() as u32;
+    k[0x24..0x28].copy_from_slice(&ARM_ZIMAGE_MAGIC_LE);
+    k[0x28..0x2c].copy_from_slice(&0u32.to_le_bytes());
+    k[0x2c..0x30].copy_from_slice(&k_len.to_le_bytes());
+    let initrd = b"070701synthetic-stock-initrd-bytes".to_vec();
+    let cmd = b"console=ttymxc1,115200 video=mxcfb0:dev=ldb\0";
+
+    let sec0 = encode_toob_sector0(&[
+        (
+            TOOB_TYPE_KERNEL,
+            k.len() as u32,
+            1,
+            (k.len() / SECTOR_SIZE) as u32,
+        ),
+        (TOOB_TYPE_INITRD, initrd.len() as u32, 33, 1),
+        (TOOB_TYPE_CMDLINE, cmd.len() as u32, 41, 1),
+    ]);
+    img[0..SECTOR_SIZE].copy_from_slice(&sec0);
+    img[SECTOR_SIZE..SECTOR_SIZE + k.len()].copy_from_slice(&k);
+    img[33 * SECTOR_SIZE..33 * SECTOR_SIZE + initrd.len()].copy_from_slice(&initrd);
+    img[41 * SECTOR_SIZE..41 * SECTOR_SIZE + cmd.len()].copy_from_slice(cmd);
+    fs::write(path, &img).unwrap();
+    sec0
+}
+
+fn build_larger_stock_fixture_image(total_sectors: u32) -> (Vec<u8>, [u8; SECTOR_SIZE]) {
+    let total_bytes = (total_sectors as usize) * SECTOR_SIZE;
+    let mut img = vec![0xfeu8; total_bytes];
+    // Stock kernel: sectors 1..=5,700 (5,700 sectors), cmdline: 5,701 (1), initrd: 5,702..=9,499 (3,798) -> end = 9,500
+    let sec0 = encode_toob_sector0(&[
+        (TOOB_TYPE_KERNEL, 5_700 * 512 - 17, 1, 5_700),
+        (TOOB_TYPE_CMDLINE, 128, 5_701, 1),
+        (TOOB_TYPE_INITRD, 3_798 * 512 - 33, 5_702, 3_798),
+    ]);
+    img[0..SECTOR_SIZE].copy_from_slice(&sec0);
+    // Seed deterministic Stock bytes across sectors 1..9,505 (including the 5-sector guard band!)
+    for sec in 1..9_505usize {
+        img[sec * SECTOR_SIZE..(sec + 1) * SECTOR_SIZE].fill(((sec * 37 + 13) & 0xff) as u8);
+    }
+    // Stamp valid ARM32 zImage header + NUL cmdline + CPIO/gzip initrd header so
+    // `extract_stock_components_from_ffx00` validates Stock components cleanly.
+    let k_bytes = 5_700u32 * 512 - 17;
+    img[SECTOR_SIZE + 0x24..SECTOR_SIZE + 0x28].copy_from_slice(&ARM_ZIMAGE_MAGIC_LE);
+    img[SECTOR_SIZE + 0x28..SECTOR_SIZE + 0x2c].copy_from_slice(&0u32.to_le_bytes());
+    img[SECTOR_SIZE + 0x2c..SECTOR_SIZE + 0x30].copy_from_slice(&k_bytes.to_le_bytes());
+    let cmd_off = 5_701 * SECTOR_SIZE;
+    img[cmd_off..cmd_off + SECTOR_SIZE].fill(0);
+    let cmd_bytes = b"console=ttymxc1,115200 video=mxcfb0:dev=ldb\0";
+    img[cmd_off..cmd_off + cmd_bytes.len()].copy_from_slice(cmd_bytes);
+    let ir_off = 5_702 * SECTOR_SIZE;
+    img[ir_off..ir_off + 6].copy_from_slice(b"070701");
+    (img, sec0)
+}
+
+fn verify_dynamic_larger_stock_roundtrip(total_sectors: u32) {
+    let dir = std::env::temp_dir().join(format!(
+        "mzd-dyn-ffx-{total_sectors}-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let (img, factory_sec0) = build_larger_stock_fixture_image(total_sectors);
+    let (_parsed_factory, layout) =
+        Ffx00Layout::from_factory_toob(&factory_sec0, total_sectors).unwrap();
+    assert_eq!(layout.stock_entries_end_excl, 9_500);
+    assert_eq!(layout.stock_protected_end_excl, 9_505);
+    assert_eq!(layout.cmdline_sector, 9_728);
+    assert_eq!(layout.payload_start_sector, 9_744);
+    assert_eq!(layout.max_end_sector_excl, total_sectors - 64);
+
+    let orig_stock_bytes = img[SECTOR_SIZE..9_505 * SECTOR_SIZE].to_vec();
+    let orig_stock_sha = Sha256::hash_bytes(&orig_stock_bytes);
+
+    let ffx = dir.join("ffx00.img");
+    fs::write(&ffx, &img).unwrap();
+    let boot1 = dir.join("boot1.img");
+    fs::write(&boot1, vec![0u8; 1024 * 1024]).unwrap();
+
+    let s1 = build_synthetic_mzd1_image(1, 0, 0, 1, &vec![0x9au8; 80 * 1024]);
+    let s1_path = dir.join("mzd-stage1.bin");
+    fs::write(&s1_path, &s1).unwrap();
+    let s1_sha = Sha256::hash_bytes(&s1);
+
+    let rep = install_stage1_toob(
+        &ffx,
+        &s1_path,
+        &factory_sec0,
+        &Stage1InstallOptions {
+            cmdline: DEFAULT_STAGE1_CMDLINE.to_string(),
+            expected_stock_sha256: Some(orig_stock_sha),
+            expected_stage1_sha256: Some(s1_sha),
+            boot1_path: Some(boot1.clone()),
+            require_clean_canvas: true,
+            allow_upgrade_from_option_a2: false,
+            dry_run: false,
+            auth: WriteSafetyAuth {
+                allow_regular_file: true,
+                human_signoff_and_backup: false,
+                confirmed_device_size: None,
+            },
+        },
+    )
+    .expect("install Stage 1 onto dynamic larger Stock /dev/ffx00");
+    assert_eq!(rep.stock_protected_sha256, orig_stock_sha);
+
+    // Verify Stage 1 placed at dynamic sector 9,744 (NOT hardcoded 8,208!) and Stock 1..9,505 untouched!
+    let post_img = fs::read(&ffx).unwrap();
+    assert_eq!(
+        &post_img[SECTOR_SIZE..9_505 * SECTOR_SIZE],
+        orig_stock_bytes.as_slice()
+    );
+    let live_toob =
+        parse_toob_sector_for_total(post_img[0..SECTOR_SIZE].try_into().unwrap(), total_sectors)
+            .unwrap();
+    assert_eq!(
+        live_toob
+            .entries
+            .iter()
+            .find(|e| e.kind == TOOB_TYPE_CMDLINE)
+            .unwrap()
+            .start_sector,
+        9_728
+    );
+    assert_eq!(
+        live_toob
+            .entries
+            .iter()
+            .find(|e| e.kind == TOOB_TYPE_KERNEL)
+            .unwrap()
+            .start_sector,
+        9_744
+    );
+
+    // Live inspect + Stock extraction + full revert all work dynamically!
+    let live_s1 = inspect_installed_stage1_mzd1(&ffx)
+        .unwrap()
+        .expect("Stage 1 detected at dynamic offset");
+    assert_eq!(live_s1.sha256, s1_sha);
+
+    let extracted = extract_stock_components_from_ffx00(&ffx, &factory_sec0).unwrap();
+    assert_eq!(extracted.stock_zimage.len(), 5_700 * 512 - 17);
+    assert_eq!(extracted.stock_initrd.len(), 3_798 * 512 - 33);
+
+    revert_to_factory_from_bytes(
+        &ffx,
+        &factory_sec0,
+        &RevertOptions {
+            expected_stock_sha256: Some(orig_stock_sha),
+            restore_erased_fill: true,
+            boot1_path: Some(boot1),
+            scrub_boot1: true,
+            dry_run: false,
+            auth: WriteSafetyAuth {
+                allow_regular_file: true,
+                human_signoff_and_backup: false,
+                confirmed_device_size: None,
+            },
+        },
+    )
+    .expect("revert dynamic ffx00 back to exact factory bytes");
+    assert_eq!(fs::read(&ffx).unwrap(), img);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stage1_toob_install_upgrade_inspect_and_stock_extract_roundtrip() {
+    let dir = std::env::temp_dir().join(format!("mzd-stage1-toob-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let ffx = dir.join("ffx00.img");
+    let boot1 = dir.join("boot1.img");
+    fs::write(&boot1, vec![0u8; 4 * 1024 * 1024]).unwrap();
+    let factory_sec0 = make_synthetic_factory_ffx00(&ffx);
+
+    // 1. Extract Stock components directly from live ffx00 (zero redistribution!)
+    let stock =
+        extract_stock_components_from_ffx00(&ffx, &factory_sec0).expect("extract stock components");
+    assert_eq!(stock.stock_zimage.len(), 16 * 1024);
+    assert!(stock.stock_initrd.starts_with(b"070701"));
+    assert_eq!(
+        stock.stock_cmdline,
+        "console=ttymxc1,115200 video=mxcfb0:dev=ldb"
+    );
+    assert!(inspect_installed_stage1_mzd1(&ffx).unwrap().is_none());
+
+    // 2. Install Stage 1 v1.0.0 into ffx00
+    let s1_v1 = build_synthetic_mzd1_image(1, 0, 0, 1, &vec![0xaau8; 76 * 1024]);
+    let s1_v1_path = dir.join("mzd-stage1-v1.bin");
+    fs::write(&s1_v1_path, &s1_v1).unwrap();
+    let s1_v1_sha = Sha256::hash_bytes(&s1_v1);
+
+    let rep1 = install_stage1_toob(
+        &ffx,
+        &s1_v1_path,
+        &factory_sec0,
+        &Stage1InstallOptions {
+            cmdline: DEFAULT_STAGE1_CMDLINE.to_string(),
+            expected_stock_sha256: None,
+            expected_stage1_sha256: Some(s1_v1_sha),
+            boot1_path: Some(boot1.clone()),
+            require_clean_canvas: true,
+            allow_upgrade_from_option_a2: false,
+            dry_run: false,
+            auth: WriteSafetyAuth {
+                allow_regular_file: true,
+                human_signoff_and_backup: false,
+                confirmed_device_size: None,
+            },
+        },
+    )
+    .expect("install Stage 1 v1.0.0");
+    assert!(rep1.sector0_flipped);
+    assert!(!rep1.stage0_reverted_stock);
+    assert_eq!(rep1.stage1_header.semver_string(), "1.0.0");
+    assert!(rep1.tail_margin_sectors >= 64);
+
+    // Live inspect reads MZD1 v1.0.0 + exact SHA-256!
+    let info1 = inspect_installed_stage1_mzd1(&ffx)
+        .unwrap()
+        .expect("Stage 1 detected");
+    assert_eq!(info1.header.semver_string(), "1.0.0");
+    assert_eq!(info1.sha256, s1_v1_sha);
+
+    // Protected Stock 1..=7,788 can STILL be extracted via factory_sec0 even after Stage 1 flash!
+    let stock_after = extract_stock_components_from_ffx00(&ffx, &factory_sec0)
+        .expect("extract stock after Stage 1 install");
+    assert_eq!(stock_after.stock_zimage, stock.stock_zimage);
+    assert_eq!(stock_after.stock_initrd, stock.stock_initrd);
+
+    // 3. Upgrade to Stage 1 v1.1.0 triggers Stage-0 Stock-first revert!
+    let s1_v2 = build_synthetic_mzd1_image(1, 1, 0, 1, &vec![0xbbu8; 79 * 1024]);
+    let s1_v2_path = dir.join("mzd-stage1-v2.bin");
+    fs::write(&s1_v2_path, &s1_v2).unwrap();
+    let s1_v2_sha = Sha256::hash_bytes(&s1_v2);
+
+    let rep2 = install_stage1_toob(
+        &ffx,
+        &s1_v2_path,
+        &factory_sec0,
+        &Stage1InstallOptions {
+            cmdline: DEFAULT_STAGE1_CMDLINE.to_string(),
+            expected_stock_sha256: Some(rep1.stock_protected_sha256),
+            expected_stage1_sha256: Some(s1_v2_sha),
+            boot1_path: Some(boot1.clone()),
+            require_clean_canvas: true,
+            allow_upgrade_from_option_a2: true,
+            dry_run: false,
+            auth: WriteSafetyAuth {
+                allow_regular_file: true,
+                human_signoff_and_backup: false,
+                confirmed_device_size: None,
+            },
+        },
+    )
+    .expect("upgrade Stage 1 v1.1.0");
+    assert!(rep2.stage0_reverted_stock);
+    assert_eq!(rep2.stage1_header.semver_string(), "1.1.0");
+    let info2 = inspect_installed_stage1_mzd1(&ffx)
+        .unwrap()
+        .expect("Stage 1 v1.1.0 detected");
+    assert_eq!(info2.header.semver_string(), "1.1.0");
+    assert_eq!(info2.sha256, s1_v2_sha);
+
+    // 4. Tampered MZD1 CRC fails closed BEFORE touching Sector 0!
+    let mut bad_s1 = s1_v2;
+    bad_s1[0x90] ^= 0x55;
+    let bad_path = dir.join("mzd-stage1-bad.bin");
+    fs::write(&bad_path, &bad_s1).unwrap();
+    assert!(
+        install_stage1_toob(
+            &ffx,
+            &bad_path,
+            &factory_sec0,
+            &Stage1InstallOptions {
+                cmdline: DEFAULT_STAGE1_CMDLINE.to_string(),
+                expected_stock_sha256: None,
+                expected_stage1_sha256: None,
+                boot1_path: Some(boot1),
+                require_clean_canvas: true,
+                allow_upgrade_from_option_a2: true,
+                dry_run: false,
+                auth: WriteSafetyAuth {
+                    allow_regular_file: true,
+                    human_signoff_and_backup: false,
+                    confirmed_device_size: None,
+                },
+            },
+        )
+        .is_err()
+    );
+    // Live ffx00 remains untouched on v1.1.0!
+    assert_eq!(
+        inspect_installed_stage1_mzd1(&ffx).unwrap().unwrap().sha256,
+        s1_v2_sha
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dynamic_ffx00_layout_parity_74_and_larger_stock_and_varied_ffx_sizes() {
+    // 1. Exact 74.00.324A parity check
+    let ref_layout = Ffx00Layout::reference_74();
+    assert_eq!(ref_layout.total_sectors, FFX00_TOTAL_SECTORS);
+    assert_eq!(ref_layout.stock_entries_end_excl, 7_784);
+    assert_eq!(
+        ref_layout.stock_protected_end_excl,
+        STOCK_PROTECTED_LAST_SECTOR_INCL + 1
+    );
+    assert_eq!(ref_layout.cmdline_sector, LINUX7_CMDLINE_SECTOR);
+    assert_eq!(ref_layout.payload_start_sector, LINUX7_KERNEL_START_SECTOR);
+    assert_eq!(ref_layout.max_end_sector_excl, LINUX7_MAX_END_SECTOR_EXCL);
+
+    // 2. Synthetic larger Stock firmware (entries_end = 9,500 -> protected = 9,505 ->
+    //    cmdline = 9,728 -> payload = 9,744) on BOTH smaller (32,768 sectors = 16 MiB) and
+    //    larger (65,536 sectors = 32 MiB) /dev/ffx00 images!
+    for total_sectors in [32_768u32, FFX00_TOTAL_SECTORS, 65_536u32] {
+        verify_dynamic_larger_stock_roundtrip(total_sectors);
+    }
+
+    // 3. Overflow / insufficient headroom fails closed!
+    let tight_s0 = encode_toob_sector0(&[
+        (TOOB_TYPE_KERNEL, 10_000 * 512, 1, 10_000),
+        (TOOB_TYPE_INITRD, 6_300 * 512, 10_001, 6_300),
+    ]);
+    assert!(Ffx00Layout::from_factory_toob(&tight_s0, 16_384).is_err());
+
+    // 4. Shifted custom TOOB with type=0 starting at >= 512 (e.g. sector 1000, not a valid
+    //    Option A2 aligned table) MUST be rejected by Ffx00Layout::from_factory_toob()!
+    let shifted_s0 = encode_toob_sector0(&[
+        (TOOB_TYPE_KERNEL, 2_000 * 512, 1_000, 2_000),
+        (TOOB_TYPE_INITRD, 1_000 * 512, 3_000, 1_000),
+    ]);
+    assert!(Ffx00Layout::from_factory_toob(&shifted_s0, FFX00_TOTAL_SECTORS).is_err());
+    assert!(validate_factory_sector0_for_total(&shifted_s0, FFX00_TOTAL_SECTORS).is_err());
+    assert!(validate_factory_sector0(&shifted_s0).is_err());
+}
+
+#[test]
+fn write_atomic_regular_backup_syncs_parent_dir_overwrites_cleanly_and_rejects_symlinks() {
+    let dir = std::env::temp_dir().join(format!(
+        "mzd-atomic-bak-durability-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+
+    // 1. Fresh atomic write commits via rename + fsync(parent_dir) with zero leftover `.tmp-a2`.
+    let dst = dir.join("stage2-overlay.cpio.gz");
+    let tmp = dst.with_extension("tmp-a2");
+    let v1 = b"stage2-overlay-v1-payload".to_vec();
+    let d1 = write_atomic_regular_backup(&dst, &v1).expect("fresh atomic write");
+    assert_eq!(d1, Sha256::hash_bytes(&v1));
+    assert_eq!(fs::read(&dst).unwrap(), v1);
+    assert!(!tmp.exists(), "no orphaned .tmp-a2 after fresh write");
+
+    // 2. Clean atomic overwrite replaces bytes durably and leaves zero `.tmp-a2`.
+    let v2 = b"stage2-overlay-v2-updated-payload-bytes".to_vec();
+    let d2 = write_atomic_regular_backup(&dst, &v2).expect("atomic overwrite");
+    assert_eq!(d2, Sha256::hash_bytes(&v2));
+    assert_eq!(fs::read(&dst).unwrap(), v2);
+    assert!(!tmp.exists(), "no orphaned .tmp-a2 after overwrite");
+    let entries: Vec<String> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries, vec!["stage2-overlay.cpio.gz"]);
+
+    // 3. `sync_parent_dir_durable` enforces O_DIRECTORY (passes on dir, fails on non-dir/missing).
+    assert!(sync_parent_dir_durable(&dst).is_ok());
+    assert!(sync_parent_dir_durable(&dst.join("child")).is_err());
+    assert!(sync_parent_dir_durable(&dir.join("missing-parent/file.bin")).is_err());
+
+    // 4. Symlink destination and symlink `.tmp-a2` are rejected fail-closed.
+    let decoy = dir.join("decoy.bin");
+    fs::write(&decoy, b"untouched").unwrap();
+    let sym_dst = dir.join("sym-out.bin");
+    std::os::unix::fs::symlink(&decoy, &sym_dst).unwrap();
+    assert!(matches!(
+        write_atomic_regular_backup(&sym_dst, b"overwrite"),
+        Err(OptionA2Error::ForbiddenTarget(_))
+    ));
+    assert_eq!(fs::read(&decoy).unwrap(), b"untouched");
+
+    let dst_with_sym_tmp = dir.join("sym-tmp-target.bin");
+    std::os::unix::fs::symlink(&decoy, dst_with_sym_tmp.with_extension("tmp-a2")).unwrap();
+    assert!(matches!(
+        write_atomic_regular_backup(&dst_with_sym_tmp, b"overwrite"),
+        Err(OptionA2Error::ForbiddenTarget(_))
+    ));
+    assert_eq!(fs::read(&decoy).unwrap(), b"untouched");
+
+    // 5. Multi-chunk (> 1 MiB) `write_atomic_regular_backup_with_progress` emits strictly
+    //    monotonic incremental writeback progress points and verifies exact SHA-256!
+    let big_dst = dir.join("zImage");
+    let big_payload: Vec<u8> = (0..(1_600 * 1024usize)).map(|i| (i % 251) as u8).collect();
+    let mut pts = Vec::new();
+    let big_sha =
+        write_atomic_regular_backup_with_progress(&big_dst, &big_payload, |done, total| {
+            pts.push((done, total))
+        })
+        .expect("chunked atomic write");
+    assert_eq!(big_sha, Sha256::hash_bytes(&big_payload));
+    assert_eq!(fs::read(&big_dst).unwrap(), big_payload);
+    assert!(!big_dst.with_extension("tmp-a2").exists());
+    assert_eq!(pts.first(), Some(&(0, big_payload.len() as u64)));
+    assert_eq!(
+        pts.last(),
+        Some(&(big_payload.len() as u64, big_payload.len() as u64))
+    );
+    assert!(
+        pts.len() >= 4,
+        "expected multi-chunk incremental progress ticks, got {pts:?}"
+    );
+    for w in pts.windows(2) {
+        assert!(w[1].0 >= w[0].0 && w[1].1 == w[0].1);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
