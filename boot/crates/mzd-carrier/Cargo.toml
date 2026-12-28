@@ -21,3 +21,6 @@ mzd-boot-kexec = { path = "../mzd-boot-kexec" }
 
 [dev-dependencies]
 mzd-option-a2-ffx00 = { path = "../mzd-option-a2-ffx00" }
+
+[lints]
+workspace = true

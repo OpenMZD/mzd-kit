@@ -306,12 +306,15 @@ pub fn encode_shader_cache_dir(
     Ok((buf, entries.len(), truncated))
 }
 
-/// Validate and unpack a `GLM1` shader cache archive into `shader_dir`, rejecting symlinks,
-/// duplicate/colliding paths, and path traversal before writing any file.
-pub fn restore_shader_cache_archive(
+struct DecodedShaderEntry<'a> {
+    rel_path: &'a str,
+    mode: u32,
+    data: &'a [u8],
+}
+
+fn parse_shader_archive_entries(
     archive: &[u8],
-    shader_dir: &Path,
-) -> Result<(usize, usize), ShaderArchiveError> {
+) -> Result<(Vec<DecodedShaderEntry<'_>>, usize), ShaderArchiveError> {
     if archive.len() < 4 {
         return Err(ShaderArchiveError::CorruptPayload(
             "GLM1 archive < 4 bytes".to_string(),
@@ -326,7 +329,7 @@ pub fn restore_shader_cache_archive(
 
     let mut pos = 4usize;
     let mut seen = BTreeSet::new();
-    let mut decoded: Vec<(&str, u32, &[u8])> = Vec::with_capacity(count);
+    let mut decoded = Vec::with_capacity(count);
     let mut total_raw = 0usize;
 
     for _ in 0..count {
@@ -373,7 +376,11 @@ pub fn restore_shader_cache_archive(
         }
         let data = &archive[path_end..data_end];
         total_raw = total_raw.saturating_add(data.len());
-        decoded.push((rel, (mode & 0o644) | 0o600, data));
+        decoded.push(DecodedShaderEntry {
+            rel_path: rel,
+            mode: (mode & 0o644) | 0o600,
+            data,
+        });
         pos = data_end;
     }
 
@@ -383,71 +390,68 @@ pub fn restore_shader_cache_archive(
             archive.len() - pos
         )));
     }
+    Ok((decoded, total_raw))
+}
 
-    match fs::symlink_metadata(shader_dir) {
+fn ensure_shader_dir_nofollow(
+    path: &Path,
+    create_parents: bool,
+    not_dir_msg: &str,
+) -> Result<(), ShaderArchiveError> {
+    match fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
-                return Err(ShaderArchiveError::SymlinkRejected(
-                    shader_dir.to_path_buf(),
-                ));
+                return Err(ShaderArchiveError::SymlinkRejected(path.to_path_buf()));
             }
             if !meta.file_type().is_dir() {
                 return Err(ShaderArchiveError::Io {
-                    path: shader_dir.to_path_buf(),
-                    source: "shader_dir is not a directory".to_string(),
+                    path: path.to_path_buf(),
+                    source: not_dir_msg.to_string(),
                 });
             }
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            fs::create_dir_all(shader_dir).map_err(|e| ShaderArchiveError::Io {
-                path: shader_dir.to_path_buf(),
+            let create_res = if create_parents {
+                fs::create_dir_all(path)
+            } else {
+                DirBuilder::new().mode(0o755).create(path)
+            };
+            create_res.map_err(|e| ShaderArchiveError::Io {
+                path: path.to_path_buf(),
                 source: e.to_string(),
             })?;
         }
         Err(e) => {
             return Err(ShaderArchiveError::Io {
-                path: shader_dir.to_path_buf(),
+                path: path.to_path_buf(),
                 source: e.to_string(),
             });
         }
     }
+    Ok(())
+}
+
+/// Validate and unpack a `GLM1` shader cache archive into `shader_dir`, rejecting symlinks,
+/// duplicate/colliding paths, and path traversal before writing any file.
+pub fn restore_shader_cache_archive(
+    archive: &[u8],
+    shader_dir: &Path,
+) -> Result<(usize, usize), ShaderArchiveError> {
+    let (decoded, total_raw) = parse_shader_archive_entries(archive)?;
+    let count = decoded.len();
+
+    ensure_shader_dir_nofollow(shader_dir, true, "shader_dir is not a directory")?;
     let _ = open_dir_nofollow(shader_dir, None).map_err(|e| ShaderArchiveError::Io {
         path: shader_dir.to_path_buf(),
         source: e.to_string(),
     })?;
 
-    for (rel, mode, data) in decoded {
+    for entry in decoded {
         let mut target = shader_dir.to_path_buf();
-        let segs: Vec<&str> = rel.split('/').collect();
+        let segs: Vec<&str> = entry.rel_path.split('/').collect();
         for dir_seg in &segs[..segs.len() - 1] {
             target.push(dir_seg);
-            match fs::symlink_metadata(&target) {
-                Ok(meta) => {
-                    if meta.file_type().is_symlink() {
-                        return Err(ShaderArchiveError::SymlinkRejected(target));
-                    }
-                    if !meta.file_type().is_dir() {
-                        return Err(ShaderArchiveError::Io {
-                            path: target,
-                            source: "shader cache parent is not a directory".to_string(),
-                        });
-                    }
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    DirBuilder::new().mode(0o755).create(&target).map_err(|e| {
-                        ShaderArchiveError::Io {
-                            path: target.clone(),
-                            source: e.to_string(),
-                        }
-                    })?;
-                }
-                Err(e) => {
-                    return Err(ShaderArchiveError::Io {
-                        path: target,
-                        source: e.to_string(),
-                    });
-                }
-            }
+            ensure_shader_dir_nofollow(&target, false, "shader cache parent is not a directory")?;
         }
         let fname = segs[segs.len() - 1];
         let full = target.join(fname);
@@ -456,9 +460,11 @@ pub fn restore_shader_cache_archive(
         {
             return Err(ShaderArchiveError::SymlinkRejected(full));
         }
-        atomic_write_file(&target, fname, data, mode).map_err(|e| ShaderArchiveError::Io {
-            path: full,
-            source: e.to_string(),
+        atomic_write_file(&target, fname, entry.data, entry.mode).map_err(|e| {
+            ShaderArchiveError::Io {
+                path: full,
+                source: e.to_string(),
+            }
         })?;
     }
 

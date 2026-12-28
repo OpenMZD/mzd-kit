@@ -20,7 +20,6 @@ members = [
     "mzdd/crates/mzdd-core",
     "mzdd/crates/mzd-hal-mazda-gen1",
     "mzdd/crates/mzdd",
-    "mzdd/crates/mzdd-sim",
     "xtask",
 ]
 resolver = "2"
@@ -36,6 +35,14 @@ rust-version = "1.75"
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[workspace.lints.clippy]
+too_many_lines = "warn"
+too_many_arguments = "warn"
+cognitive_complexity = "warn"
+struct_excessive_bools = "warn"
+fn_params_excessive_bools = "warn"
+large_enum_variant = "warn"
 
 [profile.release]
 opt-level = "z"

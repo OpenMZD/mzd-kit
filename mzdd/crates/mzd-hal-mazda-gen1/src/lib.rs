@@ -30,9 +30,9 @@
 //! - [`vip_capture`]: bounded, zero-`serde` JSONL VIP frame capture with targeted/full unthrottled bypass
 //! - [`vip_catalog`]: sorted machine-readable catalog of Mazda Connect Gen-1 VIP SPI MsgIDs
 //! - [`lvds_uart`]: `/dev/ttymxc0` 230400 8E1 Display MCU codec & 100 Hz RT touch/PWM driver
-//! - [`sdlp`]: `/dev/ttymxc4` 500 kbps 8N1 RS-485 `jciTds` SDLP wire codec (RDS-TMC / HD / VICS / DSQM)
+//! - [`sdlp`]: `/dev/ttymxc4` 500 kbps 8N1 RS-485 TAU Tuner Data Services SDLP wire codec (RDS-TMC / HD / VICS / DSQM)
 //! - [`linux_hw`] (`target_os = "linux"`): zero-alloc `pread` `GPIO43` Reverse poller, coalescing
-//!   ALSA card 0 TI TLV320AIC310x worker, and UART5 RS-485 `jciTds` SDLP reader
+//!   ALSA card 0 TI TLV320AIC310x worker, and UART5 RS-485 TAU Tuner Data Services SDLP reader
 //! - [`core`]: re-export of [`mzdd_core`] (deterministic `MzdCoreEngine`, `HwBusCommand`/`HwBusEvent`,
 //!   `DualSourceReverse`, audio/backlight/power/tuner/RDS state machines)
 //! - [`protocol`]: re-export of [`mzd_protocol`] (normalized C-ABI types & constants)

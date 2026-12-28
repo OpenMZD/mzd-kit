@@ -21,7 +21,7 @@
 use mzd_persist::{
     ACC_OFF_USB_POWER_CUT_WINDOW, AccessMode, AudioSource, AutoScreenOff, CMUBOOT_MARKER_FILE,
     CarPlayPairingRegistry, DATA_SUBDIR_NAME, DEFAULT_ACC_OFF_QUIESCE_BUDGET, DeviceSafety,
-    DiscoveryConfig, FavoritesAction, HomeButtonMode, IntegrityError, LoadStatus,
+    DiscoveryConfig, DoubleBufferSpec, FavoritesAction, HomeButtonMode, IntegrityError, LoadStatus,
     MAX_BACKLIGHT_LEVEL, MAX_RADIO_PRESETS, MAX_VAULT_RECURSION_DEPTH, MAX_VEHICLE_PREF_KEY_LEN,
     MAX_VEHICLE_PREFERENCES, MockStoragePlatform, PairedController, PersistConfig, PersistError,
     PersistManager, PreservedMountFlags, QUIESCE_SYNC_REMOUNT_HEADROOM, QuiesceState,
@@ -682,7 +682,7 @@ fn p1_6_flush_carplay_pairings_skips_when_clean_and_failed_write_leaves_no_tmp()
 // ── 4. Zero-Brick Removable Storage Guard Tests (incl. P0-1, P0-2, P1-4, P2-3) ──
 
 #[test]
-fn zero_brick_device_classifier_allows_removable_sd_usb_and_forbids_all_internal_flash() {
+fn zero_brick_device_classifier_allows_verified_removable_sd_and_usb() {
     // SAFE: Mazda Gen-1 USB SD card reader (usbh1 0424:4040 -> /dev/sda4, even if removable=0 on USB hub)
     assert_eq!(
         classify_device(
@@ -728,7 +728,16 @@ fn zero_brick_device_classifier_allows_removable_sd_usb_and_forbids_all_internal
         DeviceSafety::SafeRemovable
     );
 
-    // P0-2: Missing sysfs_target MUST fail closed even when removable == Some(true)!
+    assert_eq!(base_block_device("/dev/sda4").as_deref(), Some("sda"));
+    assert_eq!(
+        base_block_device("/dev/mmcblk0p4").as_deref(),
+        Some("mmcblk0")
+    );
+}
+
+#[test]
+fn zero_brick_device_classifier_rejects_unverified_and_emmc_device_types() {
+    // Missing sysfs_target MUST fail closed even when removable == Some(true).
     assert!(matches!(
         classify_device(
             "/dev/sdb1",
@@ -754,7 +763,7 @@ fn zero_brick_device_classifier_allows_removable_sd_usb_and_forbids_all_internal
         DeviceSafety::Unverified(_)
     ));
 
-    // P0-2: mmcblk* with device/type == "MMC" (eMMC) or missing device/type MUST be rejected even if removable=true!
+    // mmcblk* with device/type == "MMC" (eMMC) or missing device/type MUST be rejected even if removable=true.
     assert!(matches!(
         classify_device(
             "/dev/mmcblk0p4",
@@ -783,7 +792,10 @@ fn zero_brick_device_classifier_allows_removable_sd_usb_and_forbids_all_internal
         ),
         DeviceSafety::Unverified(_)
     ));
+}
 
+#[test]
+fn zero_brick_device_classifier_forbids_internal_flash_controllers_and_volatile_ram() {
     // FORBIDDEN: Mazda Gen-1 internal eMMC (usdhc3 @ 2198000.mmc) & usdhc4 @ 219c000 — EVEN IF removable & SD!
     for ctrl in [
         "/sys/devices/soc0/2198000.mmc/block/mmcblk1",
@@ -808,7 +820,7 @@ fn zero_brick_device_classifier_allows_removable_sd_usb_and_forbids_all_internal
         );
     }
 
-    // P0-2: Mainline Linux DT `112000.nand-controller` & `112000.gpmi` MUST be forbidden!
+    // Mainline Linux DT `112000.nand-controller` & `112000.gpmi` MUST be forbidden.
     for ctrl in [
         "/sys/devices/soc0/soc/112000.nand-controller/mtd/mtd0",
         "/sys/devices/soc0/soc/112000.gpmi/mtd0",
@@ -869,12 +881,6 @@ fn zero_brick_device_classifier_allows_removable_sd_usb_and_forbids_all_internal
         classify_device("rootfs", "rootfs", &SysBlockInfo::default()),
         DeviceSafety::VolatileRam(_)
     ));
-
-    assert_eq!(base_block_device("/dev/sda4").as_deref(), Some("sda"));
-    assert_eq!(
-        base_block_device("/dev/mmcblk0p4").as_deref(),
-        Some("mmcblk0")
-    );
 }
 
 #[test]
@@ -945,12 +951,14 @@ fn p0_1_zero_brick_guard_rejects_traversal_symlinks_unmounted_mp_and_st_dev_mism
     let vanished = mnt.path().join("vanished_mount");
     let err2 = save_double_buffered_on_dev(
         &vanished,
-        SETTINGS_FILENAME,
-        SETTINGS_SCHEMA_V1,
+        DoubleBufferSpec {
+            filename: SETTINGS_FILENAME,
+            schema: SETTINGS_SCHEMA_V1,
+            mode: 0o644,
+            max_bytes: 4096,
+        },
         1,
         &UserSettings::default(),
-        0o644,
-        4096,
         Some(real_dev),
     )
     .unwrap_err();
@@ -1530,12 +1538,12 @@ fn acc_off_quiesce_flushes_dirty_state_syncs_fs_remounts_ro_and_defers_later_wri
     assert!(mgr.settings_dirty());
 
     let report = mgr.quiesce_for_power_loss(DEFAULT_ACC_OFF_QUIESCE_BUDGET);
-    assert!(report.within_power_cut_window);
+    assert!(report.within_power_cut_window());
     assert!(report.elapsed < ACC_OFF_USB_POWER_CUT_WINDOW);
     assert!(report.flushed_settings);
     assert_eq!(report.synced_vaults, vec![VaultKind::Bluez]);
-    assert!(report.filesystem_synced);
-    assert!(report.remounted_read_only);
+    assert!(report.filesystem_synced());
+    assert!(report.remounted_read_only());
     assert!(report.warnings.is_empty());
     assert_eq!(mgr.quiesce_state(), QuiesceState::ReadOnlyQuiesced);
     assert!(!mgr.settings_dirty());
@@ -1553,8 +1561,8 @@ fn acc_off_quiesce_flushes_dirty_state_syncs_fs_remounts_ro_and_defers_later_wri
     let rep2 = mgr.quiesce_for_power_loss(DEFAULT_ACC_OFF_QUIESCE_BUDGET);
     assert!(!rep2.flushed_settings);
     assert!(rep2.synced_vaults.is_empty());
-    assert!(rep2.filesystem_synced);
-    assert!(rep2.remounted_read_only);
+    assert!(rep2.filesystem_synced());
+    assert!(rep2.remounted_read_only());
 
     // ACC turned back ON before VIP deep sleep -> resume_writable() remounts RW and flushes!
     mgr.resume_writable().unwrap();
@@ -1607,8 +1615,8 @@ fn quiesce_with_tight_budget_reserves_headroom_for_syncfs_and_remount_ro() {
     let report = mgr.quiesce_for_power_loss(QUIESCE_SYNC_REMOUNT_HEADROOM);
     assert!(report.skipped_due_to_budget);
     assert!(!report.flushed_settings);
-    assert!(report.filesystem_synced);
-    assert!(report.remounted_read_only);
+    assert!(report.filesystem_synced());
+    assert!(report.remounted_read_only());
     assert_eq!(mgr.quiesce_state(), QuiesceState::ReadOnlyQuiesced);
 }
 
@@ -1616,11 +1624,11 @@ fn quiesce_with_tight_budget_reserves_headroom_for_syncfs_and_remount_ro() {
 fn p0_4_quiesce_partial_state_honestly_retries_ebusy_and_preserves_mount_flags() {
     // 1. Remount flag preservation parser covers noatime, sync, nosuid, nodev, noexec
     let parsed = PreservedMountFlags::from_proc_options("ro,noatime,sync,nosuid,nodev,noexec");
-    assert!(parsed.noatime);
-    assert!(parsed.synchronous);
-    assert!(parsed.nosuid);
-    assert!(parsed.nodev);
-    assert!(parsed.noexec);
+    assert!(parsed.noatime());
+    assert!(parsed.synchronous());
+    assert!(parsed.nosuid());
+    assert!(parsed.nodev());
+    assert!(parsed.noexec());
 
     // 2. First quiesce encounters EBUSY on remount_ro -> records QuiescedPartial (NEVER lies!);
     //    second quiesce retries ONLY remount_ro and succeeds into ReadOnlyQuiesced!
@@ -1649,8 +1657,8 @@ fn p0_4_quiesce_partial_state_honestly_retries_ebusy_and_preserves_mount_flags()
 
     let mut mgr = PersistManager::open(cfg, Box::new(plat));
     let rep1 = mgr.quiesce_for_power_loss(DEFAULT_ACC_OFF_QUIESCE_BUDGET);
-    assert!(rep1.filesystem_synced);
-    assert!(!rep1.remounted_read_only);
+    assert!(rep1.filesystem_synced());
+    assert!(!rep1.remounted_read_only());
     assert!(!rep1.warnings.is_empty());
     assert_eq!(
         mgr.quiesce_state(),
@@ -1662,8 +1670,8 @@ fn p0_4_quiesce_partial_state_honestly_retries_ebusy_and_preserves_mount_flags()
 
     // Retry once EBUSY clears -> MUST retry remount_ro (and NOT re-run syncfs) and reach ReadOnlyQuiesced!
     let rep2 = mgr.quiesce_for_power_loss(DEFAULT_ACC_OFF_QUIESCE_BUDGET);
-    assert!(rep2.filesystem_synced);
-    assert!(rep2.remounted_read_only);
+    assert!(rep2.filesystem_synced());
+    assert!(rep2.remounted_read_only());
     assert!(rep2.warnings.is_empty());
     assert_eq!(mgr.quiesce_state(), QuiesceState::ReadOnlyQuiesced);
 }
@@ -1697,8 +1705,8 @@ fn p0_4_quiesce_mounted_only_never_automounts_or_creates_data_dir() {
         Instant::now(),
         DEFAULT_ACC_OFF_QUIESCE_BUDGET,
     );
-    assert!(!rep.storage_was_persistent);
-    assert!(rep.within_power_cut_window);
+    assert!(!rep.storage_was_persistent());
+    assert!(rep.within_power_cut_window());
     assert!(!auto_mp.path().join(DATA_SUBDIR_NAME).exists());
 
     let mounted = TempDir::new("p0-4-mounted-only");
@@ -1724,10 +1732,10 @@ fn p0_4_quiesce_mounted_only_never_automounts_or_creates_data_dir() {
         Instant::now(),
         DEFAULT_ACC_OFF_QUIESCE_BUDGET,
     );
-    assert!(wrep.storage_was_persistent);
-    assert!(wrep.filesystem_synced);
-    assert!(wrep.remounted_read_only);
-    assert!(wrep.within_power_cut_window);
+    assert!(wrep.storage_was_persistent());
+    assert!(wrep.filesystem_synced());
+    assert!(wrep.remounted_read_only());
+    assert!(wrep.within_power_cut_window());
     assert!(!mounted.path().join(DATA_SUBDIR_NAME).exists());
 }
 
@@ -1766,14 +1774,14 @@ fn in_memory_fallback_works_cleanly_for_bench_and_simulator() {
     assert!(matches!(bad, Err(PersistError::Validation(_))));
 
     let rep = mgr.quiesce_for_power_loss(DEFAULT_ACC_OFF_QUIESCE_BUDGET);
-    assert!(!rep.storage_was_persistent);
-    assert!(rep.within_power_cut_window);
+    assert!(!rep.storage_was_persistent());
+    assert!(rep.within_power_cut_window());
 }
 
 // ── 7. End-to-End CLI Integration Tests ──────────────────────────────────────
 
 #[test]
-fn cli_end_to_end_status_sync_restore_settings_ro_and_quiesce() {
+fn cli_end_to_end_status_sync_restore_and_ro_settings() {
     let bin = env!("CARGO_BIN_EXE_mzd-persist");
     let data = TempDir::new("cli-data");
     let bt_src = TempDir::new("cli-bt-src");
@@ -1887,8 +1895,24 @@ fn cli_end_to_end_status_sync_restore_settings_ro_and_quiesce() {
     assert!(String::from_utf8_lossy(&show.stdout).contains("StockMazda"));
 
     fs::set_permissions(data.path(), fs::Permissions::from_mode(0o755)).unwrap();
+}
 
-    // 5. quiesce (fast path, starts timer at entry)
+#[test]
+fn cli_end_to_end_quiesce_and_wifi_psk_persistence() {
+    let bin = env!("CARGO_BIN_EXE_mzd-persist");
+    let data = TempDir::new("cli-quiesce-psk");
+    let bt_src = TempDir::new("cli-q-bt-src");
+    let cp_src = TempDir::new("cli-q-cp-src");
+
+    fs::create_dir_all(bt_src.path().join("AA:BB:CC:DD:EE:FF")).unwrap();
+    fs::write(
+        bt_src.path().join("AA:BB:CC:DD:EE:FF/settings"),
+        b"[General]\nDiscoverable=false\n",
+    )
+    .unwrap();
+    fs::write(cp_src.path().join("accessory.key"), b"ed25519-key-material").unwrap();
+
+    // 1. quiesce (fast path, starts timer at entry)
     let q = Command::new(bin)
         .args([
             "quiesce",
@@ -1907,7 +1931,7 @@ fn cli_end_to_end_status_sync_restore_settings_ro_and_quiesce() {
     assert!(q.status.success());
     assert!(String::from_utf8_lossy(&q.stdout).contains("within_410ms=true"));
 
-    // 6. wifi-psk --out writes 0600 CSPRNG passphrase, persists across runs, and never leaks PSK to stdout
+    // 2. wifi-psk --out writes 0600 CSPRNG passphrase, persists across runs, and never leaks PSK to stdout
     let psk_out = data.path().join("run-wifi-psk");
     let w1 = Command::new(bin)
         .args([
@@ -1932,11 +1956,10 @@ fn cli_end_to_end_status_sync_restore_settings_ro_and_quiesce() {
     assert!(w1_stdout.contains("WIFI_PSK_OK"));
     assert!(
         !w1_stdout.contains(&psk1),
-        "PSK must never be printed to stdout when --out is used!"
+        "PSK must never be printed to stdout when --out is used"
     );
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         let mode = fs::metadata(&psk_out).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
     }
@@ -1959,7 +1982,7 @@ fn cli_end_to_end_status_sync_restore_settings_ro_and_quiesce() {
 }
 
 #[test]
-fn issue27_display_settings_timezone_wpa2_psk_and_quiesce_resume() {
+fn issue27_timezone_wpa2_psk_and_legacy_display_settings_compat() {
     use mzd_persist::{
         DEFAULT_TIMEZONE, IlluminationMode, generate_wpa2_passphrase, sanitize_timezone,
         validate_wpa2_passphrase,
@@ -2000,6 +2023,11 @@ fn issue27_display_settings_timezone_wpa2_psk_and_quiesce_resume() {
     assert_eq!(ds_compat.night_brightness, 1200);
     assert!(ds_compat.time_format_24h);
     assert_eq!(ds_compat.timezone, DEFAULT_TIMEZONE);
+}
+
+#[test]
+fn issue27_deferred_settings_flush_across_quiesce_and_resume() {
+    use mzd_persist::IlluminationMode;
 
     // Deferred dirty settings flush inside quiesce_for_power_loss -> resume_writable
     let dir = TempDir::new("issue27-quiesce");
@@ -2014,7 +2042,7 @@ fn issue27_display_settings_timezone_wpa2_psk_and_quiesce_resume() {
     });
     let rep = mgr.quiesce_for_power_loss(DEFAULT_ACC_OFF_QUIESCE_BUDGET);
     assert!(rep.flushed_settings);
-    assert!(rep.within_power_cut_window);
+    assert!(rep.within_power_cut_window());
     assert_eq!(mgr.quiesce_state(), QuiesceState::ReadOnlyQuiesced);
     mgr.resume_writable().unwrap();
     assert_eq!(mgr.quiesce_state(), QuiesceState::Active);
@@ -2132,7 +2160,7 @@ fn linux_storage_platform_reads_proc_mounts_syncs_and_falls_back_in_memory_witho
 }
 
 #[test]
-fn real_silicon_acc_off_usb_disconnect_emits_clear_quiesce_diagnostic_and_handles_already_ro() {
+fn real_silicon_acc_off_usb_disconnect_emits_clear_quiesce_diagnostic() {
     // Case 1: Real Mazda Gen-1 ACC cut (T+130 ms USB hub collapse -> /sys/block/sda vanished
     // before VIP 0x0044 arrived at T+1032 ms). `/mnt/data` is still listed in /proc/mounts,
     // while `inspect_sys_block("sda")` returns empty SysBlockInfo.
@@ -2159,7 +2187,7 @@ fn real_silicon_acc_off_usb_disconnect_emits_clear_quiesce_diagnostic_and_handle
         Instant::now(),
         DEFAULT_ACC_OFF_QUIESCE_BUDGET,
     );
-    assert!(!rep_gone.storage_was_persistent);
+    assert!(!rep_gone.storage_was_persistent());
     assert_eq!(rep_gone.warnings.len(), 1);
     assert!(
         rep_gone.warnings[0].contains("already disconnected before quiesce")
@@ -2176,9 +2204,12 @@ fn real_silicon_acc_off_usb_disconnect_emits_clear_quiesce_diagnostic_and_handle
         Instant::now(),
         DEFAULT_ACC_OFF_QUIESCE_BUDGET,
     );
-    assert!(!rep_empty.storage_was_persistent);
+    assert!(!rep_empty.storage_was_persistent());
     assert!(rep_empty.warnings.is_empty());
+}
 
+#[test]
+fn real_silicon_quiesce_fast_handles_already_ro_and_prefers_rw_secondary() {
     // Case 2: Already-RO verified removable mount during QuiesceFast -> reports persistent=true,
     // remounted_read_only=true, warnings empty, ZERO disk writes or remounts!
     let ro_mnt = TempDir::new("acc-already-ro");
@@ -2204,9 +2235,9 @@ fn real_silicon_acc_off_usb_disconnect_emits_clear_quiesce_diagnostic_and_handle
         Instant::now(),
         DEFAULT_ACC_OFF_QUIESCE_BUDGET,
     );
-    assert!(rep_ro.storage_was_persistent);
-    assert!(rep_ro.remounted_read_only);
-    assert!(!rep_ro.filesystem_synced);
+    assert!(rep_ro.storage_was_persistent());
+    assert!(rep_ro.remounted_read_only());
+    assert!(!rep_ro.filesystem_synced());
     assert!(rep_ro.warnings.is_empty());
 
     // Case 3: Already-RO primary mount paired with active RW secondary removable mount ->
@@ -2240,9 +2271,9 @@ fn real_silicon_acc_off_usb_disconnect_emits_clear_quiesce_diagnostic_and_handle
         Instant::now(),
         DEFAULT_ACC_OFF_QUIESCE_BUDGET,
     );
-    assert!(rep_mixed.storage_was_persistent);
-    assert!(rep_mixed.filesystem_synced);
-    assert!(rep_mixed.remounted_read_only);
+    assert!(rep_mixed.storage_was_persistent());
+    assert!(rep_mixed.filesystem_synced());
+    assert!(rep_mixed.remounted_read_only());
     assert!(rep_mixed.warnings.is_empty());
 
     // Case 4: RemovableOnly + explicit_dir on an already-RO mount under QuiesceFast!
@@ -2271,8 +2302,8 @@ fn real_silicon_acc_off_usb_disconnect_emits_clear_quiesce_diagnostic_and_handle
         Instant::now(),
         DEFAULT_ACC_OFF_QUIESCE_BUDGET,
     );
-    assert!(rep_exp_ro.storage_was_persistent);
-    assert!(rep_exp_ro.remounted_read_only);
+    assert!(rep_exp_ro.storage_was_persistent());
+    assert!(rep_exp_ro.remounted_read_only());
     assert!(rep_exp_ro.warnings.is_empty());
 }
 

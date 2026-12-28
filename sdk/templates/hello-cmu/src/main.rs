@@ -22,7 +22,8 @@ mod ui;
 use mzd_display::CooperativeDrmYield;
 use mzd_protocol::{
     endpoint_path, runtime_dir, AckStatus, AudioStream, HalClient, HalCommand, HalEvent, HalFrame,
-    InputClient, ProtocolError, StateShmReader, HAL_SOCK_FILE, INPUT_SOCK_FILE, STATE_SHM_FILE,
+    InputClient, MzdStateShm, ProtocolError, StateShmReader, HAL_SOCK_FILE, INPUT_SOCK_FILE,
+    STATE_SHM_FILE,
 };
 use std::io;
 use std::os::unix::io::AsRawFd;
@@ -112,167 +113,188 @@ fn send_cmd_checked(
     }
 }
 
-/// Run the Guest event loop. Returns after clean shutdown or when `max_input_events` are handled.
-fn run_guest(run_dir: &Path, max_input_events: Option<usize>) -> Result<(), String> {
-    run_guest_with_display(run_dir, None, true, max_input_events)
+enum LoopFlow {
+    Continue,
+    Exit,
 }
 
-fn run_guest_with_display(
-    run_dir: &Path,
-    explicit_display: Option<GuestDisplay>,
-    auto_open_display: bool,
+struct GuestSession {
+    shm: StateShmReader,
+    input: InputClient,
+    hal: HalClient,
+    display: OptionalDisplay,
+    drm_yield: CooperativeDrmYield,
+    ui: DashboardState,
+    next_id: u32,
+    brightness: u8,
+    last_reverse: bool,
+    last_snap: MzdStateShm,
+    last_rendered: Option<RenderFingerprint>,
+    handled_inputs: usize,
     max_input_events: Option<usize>,
-) -> Result<(), String> {
-    // 1. Open 64-byte state.shm for < 50 ns lock-free Reverse & vehicle polling.
-    let shm = StateShmReader::open(&endpoint_path(run_dir, STATE_SHM_FILE))
-        .map_err(|e| format!("open state.shm failed: {e}"))?;
-    let snap = shm
-        .try_read()
-        .ok_or_else(|| "state.shm header invalid or uninitialized".to_string())?;
-    let mut last_reverse = snap.is_reverse();
-    let mut brightness = if snap.backlight_pct > 0 {
-        snap.backlight_pct
-    } else {
-        70
-    };
-    println!(
-        "[hello-cmu] state.shm seq={} reverse={} backlight={}% vol={}/{}",
-        snap.seq, last_reverse, snap.backlight_pct, snap.volume, snap.max_volume
-    );
+}
 
-    // 2. Connect to 16-byte binary input.sock and binary C-ABI + TLV hal.sock.
-    let mut input = InputClient::connect(&endpoint_path(run_dir, INPUT_SOCK_FILE))
-        .map_err(|e| format!("connect input.sock failed: {e}"))?;
-    let mut hal = HalClient::connect(&endpoint_path(run_dir, HAL_SOCK_FILE))
-        .map_err(|e| format!("connect hal.sock failed: {e}"))?;
-    hal.set_nonblocking(true)
-        .map_err(|e| format!("hal nonblocking failed: {e}"))?;
+impl GuestSession {
+    fn start(
+        run_dir: &Path,
+        explicit_display: Option<GuestDisplay>,
+        auto_open_display: bool,
+        max_input_events: Option<usize>,
+    ) -> Result<Self, String> {
+        let shm = StateShmReader::open(&endpoint_path(run_dir, STATE_SHM_FILE))
+            .map_err(|e| format!("open state.shm failed: {e}"))?;
+        let snap = shm
+            .try_read()
+            .ok_or_else(|| "state.shm header invalid or uninitialized".to_string())?;
+        let last_reverse = snap.is_reverse();
+        let brightness = if snap.backlight_pct > 0 {
+            snap.backlight_pct
+        } else {
+            70
+        };
+        println!(
+            "[hello-cmu] state.shm seq={} reverse={} backlight={}% vol={}/{}",
+            snap.seq, last_reverse, snap.backlight_pct, snap.volume, snap.max_volume
+        );
 
-    // 3. Open unified Display + CooperativeDrmYield, render Frame 0, and send CmdGuestReady(0).
-    let mut ui = DashboardState::default();
-    let mut next_id: u32 = 1;
-    let ack_timeout = Duration::from_secs(2);
-    let mut drm_yield = if snap.is_drm_failover() && snap.is_reverse() {
-        CooperativeDrmYield::new_yielded()
-    } else {
-        if snap.is_drm_failover() {
-            let _ = send_cmd_checked(
-                &mut hal,
-                &mut next_id,
-                HalCommand::ClaimDrmMaster,
-                ack_timeout,
-                &mut ui,
-            );
-        }
-        CooperativeDrmYield::new()
-    };
+        let input = InputClient::connect(&endpoint_path(run_dir, INPUT_SOCK_FILE))
+            .map_err(|e| format!("connect input.sock failed: {e}"))?;
+        let mut hal = HalClient::connect(&endpoint_path(run_dir, HAL_SOCK_FILE))
+            .map_err(|e| format!("connect hal.sock failed: {e}"))?;
+        hal.set_nonblocking(true)
+            .map_err(|e| format!("hal nonblocking failed: {e}"))?;
 
-    let mut display = OptionalDisplay {
-        inner: explicit_display.or_else(|| {
-            if auto_open_display && !drm_yield.is_yielded() {
-                GuestDisplay::open()
-            } else {
-                None
-            }
-        }),
-        auto_open: auto_open_display,
-    };
-
-    let _ = send_cmd_checked(
-        &mut hal,
-        &mut next_id,
-        HalCommand::SetBrightness {
-            percent: brightness,
-        },
-        ack_timeout,
-        &mut ui,
-    )?;
-    let _ = send_cmd_checked(
-        &mut hal,
-        &mut next_id,
-        HalCommand::SetVolume {
-            level: snap.volume.min(snap.max_volume.max(1)),
-            stream: Some(AudioStream::Media),
-        },
-        ack_timeout,
-        &mut ui,
-    )?;
-
-    let mut last_rendered: Option<RenderFingerprint> = None;
-    let cur = shm.try_read().unwrap_or(snap);
-    if !drm_yield.is_yielded() {
-        render_if_changed(&mut display, &cur, &mut ui, &mut last_rendered);
-    }
-
-    let ready_status = send_cmd_checked(
-        &mut hal,
-        &mut next_id,
-        HalCommand::GuestReady { caps: 0 },
-        ack_timeout,
-        &mut ui,
-    )?;
-    if ready_status != AckStatus::Ok {
-        return Err(format!("CmdGuestReady rejected: {ready_status:?}"));
-    }
-    println!("[hello-cmu] ready (CmdGuestReady acked; mzdd manages healthy)");
-
-    // 4. Zero-spin poll(2) main loop over input.sock + hal.sock + < 50 ns state.shm snapshot.
-    let mut handled_inputs: usize = 0;
-    let mut last_snap = snap;
-    while !STOP.load(Ordering::SeqCst) {
-        if let Some(live) = shm.try_read() {
-            last_snap = live;
-            let rev = live.is_reverse();
-            if rev != last_reverse {
-                last_reverse = rev;
-                println!(
-                    "[hello-cmu] FMVSS 111 Reverse transition: active={rev} drm_failover={}",
-                    live.is_drm_failover()
+        let mut ui = DashboardState::default();
+        let mut next_id: u32 = 1;
+        let ack_timeout = Duration::from_secs(2);
+        let drm_yield = if snap.is_drm_failover() && snap.is_reverse() {
+            CooperativeDrmYield::new_yielded()
+        } else {
+            if snap.is_drm_failover() {
+                let _ = send_cmd_checked(
+                    &mut hal,
+                    &mut next_id,
+                    HalCommand::ClaimDrmMaster,
+                    ack_timeout,
+                    &mut ui,
                 );
             }
+            CooperativeDrmYield::new()
+        };
+
+        let mut display = OptionalDisplay {
+            inner: explicit_display.or_else(|| {
+                if auto_open_display && !drm_yield.is_yielded() {
+                    GuestDisplay::open()
+                } else {
+                    None
+                }
+            }),
+            auto_open: auto_open_display,
+        };
+
+        let _ = send_cmd_checked(
+            &mut hal,
+            &mut next_id,
+            HalCommand::SetBrightness {
+                percent: brightness,
+            },
+            ack_timeout,
+            &mut ui,
+        )?;
+        let _ = send_cmd_checked(
+            &mut hal,
+            &mut next_id,
+            HalCommand::SetVolume {
+                level: snap.volume.min(snap.max_volume.max(1)),
+                stream: Some(AudioStream::Media),
+            },
+            ack_timeout,
+            &mut ui,
+        )?;
+
+        let mut last_rendered: Option<RenderFingerprint> = None;
+        let cur = shm.try_read().unwrap_or(snap);
+        if !drm_yield.is_yielded() {
+            render_if_changed(&mut display, &cur, &mut ui, &mut last_rendered);
         }
 
-        match drm_yield.poll_reclaim(&last_snap, &mut display, &hal, next_id) {
-            Ok(true) => next_id = next_id.wrapping_add(1).max(1),
-            Ok(false) => {}
-            Err(e) => eprintln!("[hello-cmu] warn: drm reclaim tick failed: {e}"),
+        let ready_status = send_cmd_checked(
+            &mut hal,
+            &mut next_id,
+            HalCommand::GuestReady { caps: 0 },
+            ack_timeout,
+            &mut ui,
+        )?;
+        if ready_status != AckStatus::Ok {
+            return Err(format!("CmdGuestReady rejected: {ready_status:?}"));
         }
+        println!("[hello-cmu] ready (CmdGuestReady acked; mzdd manages healthy)");
 
+        Ok(Self {
+            shm,
+            input,
+            hal,
+            display,
+            drm_yield,
+            ui,
+            next_id,
+            brightness,
+            last_reverse,
+            last_snap: snap,
+            last_rendered,
+            handled_inputs: 0,
+            max_input_events,
+        })
+    }
+
+    fn render_if_active(&mut self) {
+        let cur = self.shm.try_read().unwrap_or(self.last_snap);
+        if !self.drm_yield.is_yielded() {
+            render_if_changed(
+                &mut self.display,
+                &cur,
+                &mut self.ui,
+                &mut self.last_rendered,
+            );
+        }
+    }
+
+    fn drain_input(&mut self) -> Result<LoopFlow, String> {
         loop {
-            match input.try_recv() {
+            match self.input.try_recv() {
                 Ok(Some(ev)) => {
                     handle_input(
                         &ev,
-                        &last_snap,
-                        &mut brightness,
-                        &hal,
-                        &mut next_id,
-                        &mut ui,
+                        &self.last_snap,
+                        &mut self.brightness,
+                        &self.hal,
+                        &mut self.next_id,
+                        &mut self.ui,
                         Instant::now(),
                     );
-                    handled_inputs += 1;
-                    if let Some(limit) = max_input_events {
-                        if handled_inputs >= limit {
-                            let cur = shm.try_read().unwrap_or(last_snap);
-                            if !drm_yield.is_yielded() {
-                                render_if_changed(&mut display, &cur, &mut ui, &mut last_rendered);
-                            }
-                            return Ok(());
+                    self.handled_inputs += 1;
+                    if let Some(limit) = self.max_input_events {
+                        if self.handled_inputs >= limit {
+                            self.render_if_active();
+                            return Ok(LoopFlow::Exit);
                         }
                     }
                 }
-                Ok(None) => break,
-                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+                Ok(None) => return Ok(LoopFlow::Continue),
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(LoopFlow::Exit),
                 Err(e) => return Err(format!("input.sock read failed: {e}")),
             }
         }
+    }
 
+    fn drain_hal(&mut self) -> Result<LoopFlow, String> {
         loop {
-            match hal.try_recv() {
+            match self.hal.try_recv() {
                 Ok(Some(HalFrame::Ack { id, ack })) => {
-                    match drm_yield.on_ack(id, &ack, &mut display) {
+                    match self.drm_yield.on_ack(id, &ack, &mut self.display) {
                         Ok(true) => {
-                            last_rendered = None;
+                            self.last_rendered = None;
                             println!("[hello-cmu] DRM master reclaimed after failover");
                         }
                         Ok(false) => {}
@@ -286,12 +308,11 @@ fn run_guest_with_display(
                     println!(
                         "[hello-cmu] shutdown requested ({reason:?}, budget={deadline_ms} ms) — flushing"
                     );
-                    let cur = shm.try_read().unwrap_or(last_snap);
-                    if !drm_yield.is_yielded() {
-                        render_if_changed(&mut display, &cur, &mut ui, &mut last_rendered);
-                    }
-                    let _ = hal.send_cmd(next_id, true, HalCommand::PowerdownReady);
-                    return Ok(());
+                    self.render_if_active();
+                    let _ = self
+                        .hal
+                        .send_cmd(self.next_id, true, HalCommand::PowerdownReady);
+                    return Ok(LoopFlow::Exit);
                 }
                 Ok(Some(HalFrame::Event(HalEvent::YieldDrmMaster {
                     reason,
@@ -300,10 +321,13 @@ fn run_guest_with_display(
                     println!(
                         "[hello-cmu] DRM yield requested ({reason:?}, budget={deadline_ms} ms) — dropping master"
                     );
-                    last_rendered = None;
-                    let id = next_id;
-                    next_id = next_id.wrapping_add(1).max(1);
-                    if let Err(e) = drm_yield.on_yield_requested(&mut display, &hal, id) {
+                    self.last_rendered = None;
+                    let id = self.next_id;
+                    self.next_id = self.next_id.wrapping_add(1).max(1);
+                    if let Err(e) =
+                        self.drm_yield
+                            .on_yield_requested(&mut self.display, &self.hal, id)
+                    {
                         eprintln!("[hello-cmu] warn: drm yield failed: {e}");
                     }
                 }
@@ -313,13 +337,13 @@ fn run_guest_with_display(
                     station,
                     ..
                 }))) => {
-                    ui.band = band;
-                    ui.freq_khz = freq_khz;
-                    ui.station = station.unwrap_or_default();
+                    self.ui.band = band;
+                    self.ui.freq_khz = freq_khz;
+                    self.ui.station = station.unwrap_or_default();
                 }
                 Ok(Some(HalFrame::Event(HalEvent::VolumeUi(vol)))) => {
                     if vol.user_initiated {
-                        ui.last_input = if vol.music_muted {
+                        self.ui.last_input = if vol.music_muted {
                             format!("Volume {}/{} (Muted)", vol.level, vol.max_level)
                         } else {
                             format!("Volume {}/{}", vol.level, vol.max_level)
@@ -329,53 +353,104 @@ fn run_guest_with_display(
                 }
                 Ok(Some(HalFrame::Event(ev))) => println!("[hello-cmu] hal event: {ev:?}"),
                 Ok(Some(_)) => {}
-                Ok(None) => break,
+                Ok(None) => return Ok(LoopFlow::Continue),
                 Err(ProtocolError::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof => {
-                    return Ok(());
+                    return Ok(LoopFlow::Exit);
                 }
                 Err(e) => return Err(format!("hal.sock decode failed: {e}")),
             }
         }
-
-        let frame_now = Instant::now();
-        if ui.is_animating() {
-            let dt = frame_now
-                .saturating_duration_since(ui.last_anim_at)
-                .as_secs_f32();
-            ui.last_anim_at = frame_now;
-            ui.step_animations(dt);
-        } else {
-            ui.last_anim_at = frame_now;
-        }
-
-        let cur = shm.try_read().unwrap_or(last_snap);
-        if !drm_yield.is_yielded() {
-            render_if_changed(&mut display, &cur, &mut ui, &mut last_rendered);
-        }
-
-        let mut pfds = [
-            libc::pollfd {
-                fd: input.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: hal.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
-        let poll_ms = if ui.is_animating() || drm_yield.is_yielded() {
-            16
-        } else {
-            100
-        };
-        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, poll_ms) };
-        if rc < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
-            return Err(format!("poll failed: {}", io::Error::last_os_error()));
-        }
     }
-    Ok(())
+
+    fn run(mut self) -> Result<(), String> {
+        while !STOP.load(Ordering::SeqCst) {
+            if let Some(live) = self.shm.try_read() {
+                self.last_snap = live;
+                let rev = live.is_reverse();
+                if rev != self.last_reverse {
+                    self.last_reverse = rev;
+                    println!(
+                        "[hello-cmu] FMVSS 111 Reverse transition: active={rev} drm_failover={}",
+                        live.is_drm_failover()
+                    );
+                }
+            }
+
+            match self.drm_yield.poll_reclaim(
+                &self.last_snap,
+                &mut self.display,
+                &self.hal,
+                self.next_id,
+            ) {
+                Ok(true) => self.next_id = self.next_id.wrapping_add(1).max(1),
+                Ok(false) => {}
+                Err(e) => eprintln!("[hello-cmu] warn: drm reclaim tick failed: {e}"),
+            }
+
+            if matches!(self.drain_input()?, LoopFlow::Exit) {
+                return Ok(());
+            }
+            if matches!(self.drain_hal()?, LoopFlow::Exit) {
+                return Ok(());
+            }
+
+            let frame_now = Instant::now();
+            if self.ui.is_animating() {
+                let dt = frame_now
+                    .saturating_duration_since(self.ui.last_anim_at)
+                    .as_secs_f32();
+                self.ui.last_anim_at = frame_now;
+                self.ui.step_animations(dt);
+            } else {
+                self.ui.last_anim_at = frame_now;
+            }
+
+            self.render_if_active();
+
+            let mut pfds = [
+                libc::pollfd {
+                    fd: self.input.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: self.hal.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            let poll_ms = if self.ui.is_animating() || self.drm_yield.is_yielded() {
+                16
+            } else {
+                100
+            };
+            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, poll_ms) };
+            if rc < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                return Err(format!("poll failed: {}", io::Error::last_os_error()));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Run the Guest event loop. Returns after clean shutdown or when `max_input_events` are handled.
+fn run_guest(run_dir: &Path, max_input_events: Option<usize>) -> Result<(), String> {
+    run_guest_with_display(run_dir, None, true, max_input_events)
+}
+
+fn run_guest_with_display(
+    run_dir: &Path,
+    explicit_display: Option<GuestDisplay>,
+    auto_open_display: bool,
+    max_input_events: Option<usize>,
+) -> Result<(), String> {
+    GuestSession::start(
+        run_dir,
+        explicit_display,
+        auto_open_display,
+        max_input_events,
+    )?
+    .run()
 }
 
 fn main() -> ExitCode {

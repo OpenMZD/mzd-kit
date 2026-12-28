@@ -217,9 +217,8 @@ fn has_shutdown(events: &[HalEvent], expected_reason: ShutdownReason) -> bool {
 // 1. Audio / Bose Latch, Music-Only Mute, Prompt Floor, & Auto-Unmute
 // ============================================================================
 
-#[test]
-fn bose_audio_sticky_latch_music_only_mute_prompt_min4_and_auto_unmute_over_mzd_api() {
-    let mut b = FakeHwBench::new("bose-audio", true);
+fn setup_routed_bose_bench(name: &str) -> FakeHwBench {
+    let mut b = FakeHwBench::new(name, true);
     let (ack, _) = b.send_cmd(
         HalCommand::GuestReady {
             caps: GUEST_CAP_REVERSE_RENDER,
@@ -229,7 +228,7 @@ fn bose_audio_sticky_latch_music_only_mute_prompt_min4_and_auto_unmute_over_mzd_
     assert_eq!(ack.status, AckStatus::Ok);
     let _ = b.drain_hal_events();
 
-    // 1. VBS Ready + LastMode routes Bose CMUMEDIA once ACC is ON.
+    // VBS Ready + LastMode routes Bose CMUMEDIA once ACC is ON.
     b.send_bus(
         &[
             HwBusEvent::VbsReady,
@@ -252,7 +251,7 @@ fn bose_audio_sticky_latch_music_only_mute_prompt_min4_and_auto_unmute_over_mzd_
     }));
     let _ = b.tick(180);
 
-    // 2. Bose 0x019b double boot burst (< 500 ms) updates media volume silently (ZERO overlay!).
+    // Bose 0x019b double boot burst (< 500 ms) updates media volume silently (ZERO overlay!).
     b.send_bus(
         &[HwBusEvent::AmpStatus2(AmpStatus2Snapshot {
             sw_mute: Some(false),
@@ -284,8 +283,14 @@ fn bose_audio_sticky_latch_music_only_mute_prompt_min4_and_auto_unmute_over_mzd_
     assert!(!ui2.user_initiated);
     assert_eq!(b.snap().volume, 20);
     assert_eq!(b.snap().max_volume, 63);
+    b
+}
 
-    // 3. Nav prompt starts -> Bose TauNaviInterrupt(true), knob adjusts Nav with PROMPT_MIN_VOLUME=4!
+#[test]
+fn bose_audio_nav_prompt_min4_and_hud_hold_pin_over_mzd_api() {
+    let mut b = setup_routed_bose_bench("bose-audio-nav");
+
+    // 1. Nav prompt starts -> Bose TauNaviInterrupt(true), knob adjusts Nav with PROMPT_MIN_VOLUME=4!
     let (ack_nav, nav_step) = b.send_cmd(
         HalCommand::SetAudioFocus {
             stream: AudioStream::Nav,
@@ -312,7 +317,7 @@ fn bose_audio_sticky_latch_music_only_mute_prompt_min4_and_auto_unmute_over_mzd_
     assert_eq!(ui_down.level, PROMPT_MIN_VOLUME);
     assert_eq!(b.snap().volume, PROMPT_MIN_VOLUME);
 
-    // 4. Nav ends while Guest holds Volume HUD open -> Bose stays in TauNaviInterrupt(true),
+    // 2. Nav ends while Guest holds Volume HUD open -> Bose stays in TauNaviInterrupt(true),
     //    sticky latch stays on Nav, and knob turns still send TauVolume to Bose!
     let (ack_hold, _) = b.send_cmd(HalCommand::SetVolumeHudHold { active: true }, 1_100);
     assert_eq!(ack_hold.status, AckStatus::Ok);
@@ -358,10 +363,35 @@ fn bose_audio_sticky_latch_music_only_mute_prompt_min4_and_auto_unmute_over_mzd_
         med_bg_step.bus_tx.is_empty(),
         "explicit Media volume update must not send TauVolume while HUD hold pins Bose Nav channel"
     );
+}
+
+#[test]
+fn bose_audio_music_only_mute_deferred_flush_and_nav_latch_refresh_over_mzd_api() {
+    let mut b = setup_routed_bose_bench("bose-audio-mute-latch");
+
+    // Establish HUD-held Nav sticky latch at PROMPT_MIN_VOLUME + 2.
+    let _ = b.send_cmd(
+        HalCommand::SetAudioFocus {
+            stream: AudioStream::Nav,
+            active: true,
+        },
+        1_000,
+    );
+    let ev_down = b.next_rotary(RotaryId::Volume, -50, 1_050);
+    let _ = b.send_bus(&[ev_down], 1_050);
+    let _ = b.send_cmd(HalCommand::SetVolumeHudHold { active: true }, 1_100);
+    let _ = b.send_cmd(
+        HalCommand::SetAudioFocus {
+            stream: AudioStream::Nav,
+            active: false,
+        },
+        1_120,
+    );
+    let ev_up = b.next_rotary(RotaryId::Volume, 2, 1_200);
+    let _ = b.send_bus(&[ev_up], 1_200);
     let _ = b.drain_hal_events();
 
-    // 5. SwcMute during Nav latch -> mutes Media ONLY, preserves & refreshes Nav latch,
-    //    and next Nav knob turn MUST NOT unmute Media!
+    // 1. SwcMute during Nav latch -> mutes Media ONLY, preserves & refreshes Nav latch!
     let ev_mute = b.next_key(CarKey::SwcMute, true, 3_000);
     let _ = b.send_bus(&[ev_mute], 3_000);
     let ui_mute = find_volume_ui(&b.drain_hal_events()).expect("mute VolumeUi");
@@ -371,8 +401,8 @@ fn bose_audio_sticky_latch_music_only_mute_prompt_min4_and_auto_unmute_over_mzd_
     assert_eq!(ui_mute.latched_stream, AudioStream::Nav);
     assert!(ui_mute.music_muted);
 
-    // Release HUD hold -> immediately releases Bose TauNaviInterrupt(false) AND flushes pending
-    // Bose soft-mute (`TauMute(true, SOFT)`) that was deferred while HUD hold pinned Nav!
+    // 2. Release HUD hold -> immediately releases Bose TauNaviInterrupt(false) AND flushes pending
+    //    Bose soft-mute (`TauMute(true, SOFT)`) that was deferred while HUD hold pinned Nav!
     let (ack_hold_off, hold_off_step) =
         b.send_cmd(HalCommand::SetVolumeHudHold { active: false }, 3_100);
     assert_eq!(ack_hold_off.status, AckStatus::Ok);
@@ -388,7 +418,7 @@ fn bose_audio_sticky_latch_music_only_mute_prompt_min4_and_auto_unmute_over_mzd_
         "releasing volume_hud_hold must exit Nav interrupt and flush deferred Bose soft mute"
     );
 
-    // Still inside refreshed 2,500 ms sticky window after SwcMute at t=3000 -> adjusts Nav, Media stays muted!
+    // 3. Still inside refreshed 2,500 ms sticky window after SwcMute at t=3000 -> adjusts Nav, Media stays muted!
     let ev_nav2 = b.next_rotary(RotaryId::Volume, 3, 5_000);
     let _ = b.send_bus(&[ev_nav2], 5_000);
     let ui_nav2 = find_volume_ui(&b.drain_hal_events()).expect("post-mute nav VolumeUi");
@@ -399,11 +429,22 @@ fn bose_audio_sticky_latch_music_only_mute_prompt_min4_and_auto_unmute_over_mzd_
         ui_nav2.music_muted,
         "adjusting Nav volume MUST NEVER unmute muted Media"
     );
+    assert!(
+        b.drain_inputs().is_empty(),
+        "L1-consumed volume/mute controls must never leak onto input.sock"
+    );
+}
 
-    // 6. After sticky window expires (> 5000 + 2500 ms):
-    //    - Turning Volume CCW while Media muted keeps Media muted.
-    //    - Turning Volume CW while Media muted auto-unmutes Media and emits TauMute(false) + TauVolume!
-    let t_media = 5_000 + STICKY_LATCH_MS + 100;
+#[test]
+fn bose_audio_auto_unmute_and_remembered_media_volume_over_mzd_api() {
+    let mut b = setup_routed_bose_bench("bose-audio-unmute");
+
+    // 1. Mute Media, then verify CCW keeps muted while CW auto-unmutes and emits TauMute(false) + TauVolume!
+    let ev_mute = b.next_key(CarKey::SwcMute, true, 1_000);
+    let _ = b.send_bus(&[ev_mute], 1_000);
+    let _ = b.drain_hal_events();
+
+    let t_media = 1_000 + STICKY_LATCH_MS + 100;
     let ev_ccw = b.next_rotary(RotaryId::Volume, -1, t_media);
     let ccw_step = b.send_bus(&[ev_ccw], t_media);
     assert!(!ccw_step.bus_tx.contains(&HwBusCommand::TauMute {
@@ -430,7 +471,7 @@ fn bose_audio_sticky_latch_music_only_mute_prompt_min4_and_auto_unmute_over_mzd_
     assert!(!ui_cw.music_muted);
     assert_eq!(ui_cw.level, 21);
 
-    // 7. Hardware 0x019b reporting Media vol=0 with sw_mute=true preserves remembered_media_vol (21),
+    // 2. Hardware 0x019b reporting Media vol=0 with sw_mute=true preserves remembered_media_vol (21),
     //    so SwcMute unmute restores 21 instead of stranding driver at 0!
     b.send_bus(
         &[HwBusEvent::AmpStatus2(AmpStatus2Snapshot {
@@ -458,8 +499,8 @@ fn bose_audio_sticky_latch_music_only_mute_prompt_min4_and_auto_unmute_over_mzd_
     assert!(!ui_unmute.music_muted);
     assert_eq!(ui_unmute.level, 21);
 
-    // 7b. Explicitly turning Media down to 0 while unmuted clears remembered_media_vol to 0,
-    //     so muting at 0 and turning CW steps cleanly 0 -> 1 (never jumping back to 21!).
+    // 3. Explicitly turning Media down to 0 while unmuted clears remembered_media_vol to 0,
+    //    so muting at 0 and turning CW steps cleanly 0 -> 1 (never jumping back to 21!).
     let ev_zero = b.next_rotary(RotaryId::Volume, -30, t_media + 320);
     let _ = b.send_bus(&[ev_zero], t_media + 320);
     assert_eq!(b.server.engine.audio.media_volume(), 0);
@@ -470,8 +511,18 @@ fn bose_audio_sticky_latch_music_only_mute_prompt_min4_and_auto_unmute_over_mzd_
     let ui_one = find_volume_ui(&b.drain_hal_events()).expect("up from 0 VolumeUi");
     assert!(!ui_one.music_muted);
     assert_eq!(ui_one.level, 1);
+    assert!(
+        b.drain_inputs().is_empty(),
+        "L1-consumed volume/mute controls must never leak onto input.sock"
+    );
+}
 
-    // 8. Voice & Call focus priority (Call > Voice > Nav > Media) + MicPower + Bose source routing.
+#[test]
+fn bose_audio_voice_and_call_focus_priority_and_mic_power_over_mzd_api() {
+    let mut b = setup_routed_bose_bench("bose-audio-focus");
+    let t_media = 1_000;
+
+    // Voice & Call focus priority (Call > Voice > Nav > Media) + MicPower + Bose source routing.
     let (_, voice_step) = b.send_cmd(
         HalCommand::SetAudioFocus {
             stream: AudioStream::Voice,
@@ -532,57 +583,58 @@ fn bose_audio_sticky_latch_music_only_mute_prompt_min4_and_auto_unmute_over_mzd_
 // ============================================================================
 
 #[test]
-fn post_drive_power_hold_battery_cutoffs_hysteresis_stale_atod_and_driving_guard_over_mzd_api() {
-    // A. P0 Driving Guard: CmdPowerHold(true) while ACC ON MUST NEVER shut down while driving!
-    {
-        let mut b = FakeHwBench::new("pwr-drive", true);
-        let (ack, _) = b.send_cmd(HalCommand::PowerHold { hold: true }, 1_000);
-        assert_eq!(ack.status, AckStatus::Ok);
-        assert_eq!(b.server.engine.power.power_phase(), PowerPhase::Running);
-        let _ = b.drain_hal_events();
+fn post_drive_power_hold_driving_guard_and_uncalibrated_cap_over_mzd_api() {
+    // Driving Guard: CmdPowerHold(true) while ACC ON MUST NEVER shut down while driving!
+    let mut b = FakeHwBench::new("pwr-drive", true);
+    let (ack, _) = b.send_cmd(HalCommand::PowerHold { hold: true }, 1_000);
+    assert_eq!(ack.status, AckStatus::Ok);
+    assert_eq!(b.server.engine.power.power_phase(), PowerPhase::Running);
+    let _ = b.drain_hal_events();
 
-        // Drive for 120 seconds (> 50 s MAX_POWER_HOLD_MS): must stay Running with ZERO shutdown!
-        let drive_out = b.tick(121_000);
-        assert!(!drive_out.bus_tx.contains(&HwBusCommand::PowerdownReady));
-        assert!(!drive_out.bus_tx.contains(&HwBusCommand::PowerHold(false)));
-        assert_eq!(b.server.engine.power.power_phase(), PowerPhase::Running);
-        assert!(b.snap().is_acc_on());
-        assert!(b.drain_hal_events().is_empty());
+    // Drive for 120 seconds (> 50 s MAX_POWER_HOLD_MS): must stay Running with ZERO shutdown!
+    let drive_out = b.tick(121_000);
+    assert!(!drive_out.bus_tx.contains(&HwBusCommand::PowerdownReady));
+    assert!(!drive_out.bus_tx.contains(&HwBusCommand::PowerHold(false)));
+    assert_eq!(b.server.engine.power.power_phase(), PowerPhase::Running);
+    assert!(b.snap().is_acc_on());
+    assert!(b.drain_hal_events().is_empty());
 
-        // Now turn ACC OFF at t=125_000 (uncalibrated: no battery sample seen) -> 45 s conservative cap!
-        b.send_bus(&[HwBusEvent::AccChanged(false)], 125_000);
-        assert_eq!(b.server.engine.power.power_phase(), PowerPhase::PowerHold);
-        assert!(b.server.engine.power.is_post_drive_hold_active());
-        assert_eq!(b.snap().power_phase, PowerPhase::PowerHold as u8);
-        assert!(b.snap().is_power_hold_active());
-        assert!(!b.snap().is_battery_fresh());
-        let _ = b.drain_hal_events();
+    // Now turn ACC OFF at t=125_000 (uncalibrated: no battery sample seen) -> 45 s conservative cap!
+    b.send_bus(&[HwBusEvent::AccChanged(false)], 125_000);
+    assert_eq!(b.server.engine.power.power_phase(), PowerPhase::PowerHold);
+    assert!(b.server.engine.power.is_post_drive_hold_active());
+    assert_eq!(b.snap().power_phase, PowerPhase::PowerHold as u8);
+    assert!(b.snap().is_power_hold_active());
+    assert!(!b.snap().is_battery_fresh());
+    let _ = b.drain_hal_events();
 
-        b.tick(125_000 + UNCALIBRATED_POWER_HOLD_MS - 1);
-        assert_eq!(b.server.engine.power.power_phase(), PowerPhase::PowerHold);
-        assert!(b.drain_hal_events().is_empty());
+    b.tick(125_000 + UNCALIBRATED_POWER_HOLD_MS - 1);
+    assert_eq!(b.server.engine.power.power_phase(), PowerPhase::PowerHold);
+    assert!(b.drain_hal_events().is_empty());
 
-        b.tick(125_000 + UNCALIBRATED_POWER_HOLD_MS);
-        assert_eq!(b.server.engine.power.power_phase(), PowerPhase::Quiescing);
-        assert!(has_shutdown(&b.drain_hal_events(), ShutdownReason::AccOff));
+    b.tick(125_000 + UNCALIBRATED_POWER_HOLD_MS);
+    assert_eq!(b.server.engine.power.power_phase(), PowerPhase::Quiescing);
+    assert!(has_shutdown(&b.drain_hal_events(), ShutdownReason::AccOff));
 
-        // Guest finishes flush & sends CmdPowerdownReady -> PowerdownReady + PowerHold(false) on VIP!
-        let (ack_pd, pd_step) = b.send_cmd(
-            HalCommand::PowerdownReady,
-            125_000 + UNCALIBRATED_POWER_HOLD_MS + 40,
-        );
-        assert_eq!(ack_pd.status, AckStatus::Ok);
-        assert!(pd_step.bus_tx.contains(&HwBusCommand::PowerdownReady));
-        assert!(pd_step.bus_tx.contains(&HwBusCommand::PowerHold(false)));
-        assert_eq!(
-            b.server.engine.power.power_phase(),
-            PowerPhase::PoweringDown
-        );
-        assert_eq!(b.snap().power_phase, PowerPhase::PoweringDown as u8);
-        assert!(!b.snap().is_power_hold_active());
-    }
+    // Guest finishes flush & sends CmdPowerdownReady -> PowerdownReady + PowerHold(false) on VIP!
+    let (ack_pd, pd_step) = b.send_cmd(
+        HalCommand::PowerdownReady,
+        125_000 + UNCALIBRATED_POWER_HOLD_MS + 40,
+    );
+    assert_eq!(ack_pd.status, AckStatus::Ok);
+    assert!(pd_step.bus_tx.contains(&HwBusCommand::PowerdownReady));
+    assert!(pd_step.bus_tx.contains(&HwBusCommand::PowerHold(false)));
+    assert_eq!(
+        b.server.engine.power.power_phase(),
+        PowerPhase::PoweringDown
+    );
+    assert_eq!(b.snap().power_phase, PowerPhase::PoweringDown as u8);
+    assert!(!b.snap().is_power_hold_active());
+}
 
-    // B. Calibrated ATOD: sustained low-V (<11.9V x2) + 150mV hysteresis + implausible CAN SNA guard!
+#[test]
+fn post_drive_power_hold_low_voltage_hysteresis_and_critical_cutoff_over_mzd_api() {
+    // Calibrated ATOD: sustained low-V (<11.9V x2) + 150mV hysteresis + implausible CAN SNA guard!
     {
         let mut b = FakeHwBench::new("pwr-hyst", true);
         let (ack, _) = b.send_cmd(HalCommand::PowerHold { hold: true }, 100);
@@ -642,7 +694,7 @@ fn post_drive_power_hold_battery_cutoffs_hysteresis_stale_atod_and_driving_guard
         ));
     }
 
-    // C. Single-sample critical cutoff (<= 11.5 V) across PowerHold & Quiescing!
+    // Single-sample critical cutoff (<= 11.5 V) across PowerHold & Quiescing!
     {
         let mut b = FakeHwBench::new("pwr-crit", true);
         let _ = b.send_cmd(HalCommand::PowerHold { hold: true }, 100);
@@ -669,9 +721,11 @@ fn post_drive_power_hold_battery_cutoffs_hysteresis_stale_atod_and_driving_guard
         assert_eq!(b.snap().power_phase, PowerPhase::PoweringDown as u8);
         assert!(!b.snap().is_power_hold_active());
     }
+}
 
-    // D. Calibrated stale-ATOD guard (15 s) + implausible reading cannot refresh staleness +
-    //    calibrated 50 s ceiling (< 53 s VIP cut)!
+#[test]
+fn post_drive_power_hold_stale_atod_and_calibrated_50s_wake_release_over_mzd_api() {
+    // Calibrated stale-ATOD guard (15 s) + implausible reading cannot refresh staleness!
     {
         let mut b = FakeHwBench::new("pwr-stale", true);
         let _ = b.send_cmd(HalCommand::PowerHold { hold: true }, 100);
@@ -697,8 +751,8 @@ fn post_drive_power_hold_battery_cutoffs_hysteresis_stale_atod_and_driving_guard
         ));
     }
 
-    // E. Calibrated healthy samples hold cleanly past 45 s up to exact 50 s ceiling;
-    //    early release enters clean Quiescing; ACC-ON mid-hold wakes dimmed screen!
+    // Calibrated healthy samples hold cleanly past 45 s up to exact 50 s ceiling;
+    // early release enters clean Quiescing; ACC-ON mid-hold wakes dimmed screen!
     {
         let mut b = FakeHwBench::new("pwr-cal50", true);
         let _ = b.send_cmd(
@@ -752,9 +806,8 @@ fn post_drive_power_hold_battery_cutoffs_hysteresis_stale_atod_and_driving_guard
 // ============================================================================
 
 #[test]
-fn reverse_inhibits_powerdown_power_hold_release_safe_shutdown_and_backlight_blanking_over_mzd_api()
-{
-    let mut b = FakeHwBench::new("rev-policy", true);
+fn reverse_backlight_floor_inhibit_and_acc_recovery_over_mzd_api() {
+    let mut b = FakeHwBench::new("rev-policy-floor", true);
     let (ack_ready, _) = b.send_cmd(
         HalCommand::GuestReady {
             caps: GUEST_CAP_REVERSE_RENDER,
@@ -797,20 +850,20 @@ fn reverse_inhibits_powerdown_power_hold_release_safe_shutdown_and_backlight_bla
     let (ack_ph, ph_step) = b.send_cmd(HalCommand::PowerHold { hold: false }, 1_100);
     assert_eq!(ack_ph.status, AckStatus::InhibitedByReverse);
     assert!(ph_step.bus_tx.is_empty());
-    assert!(b.server.engine.power.hw_power_hold());
+    assert!(b.server.engine.power.is_power_hold_active());
 
     let (ack_pd, pd_step) = b.send_cmd(HalCommand::PowerdownReady, 1_110);
     assert_eq!(ack_pd.status, AckStatus::InhibitedByReverse);
     assert!(pd_step.bus_tx.is_empty());
-    assert!(b.server.engine.power.hw_power_hold());
+    assert!(b.server.engine.power.is_power_hold_active());
 
     // 3. ACC-OFF + SafeShutdown during Reverse are INHIBITED while Reverse is active!
     b.send_bus(&[HwBusEvent::AccChanged(false)], 1_200);
     b.send_bus(&[HwBusEvent::SafeShutdown], 1_250);
     let _ = b.drain_hal_events();
     b.tick(20_000);
-    assert!(b.server.engine.power.hw_power_hold());
-    assert!(!b.server.engine.power.quiescing);
+    assert!(b.server.engine.power.is_power_hold_active());
+    assert!(!b.server.engine.power.is_quiescing());
     assert!(b.server.engine.power.has_deferred_shutdown());
     assert!(
         !has_shutdown(&b.drain_hal_events(), ShutdownReason::LowVoltage),
@@ -829,8 +882,21 @@ fn reverse_inhibits_powerdown_power_hold_release_safe_shutdown_and_backlight_bla
         .drain_hal_events()
         .iter()
         .all(|e| !matches!(e, HalEvent::ShutdownRequested { .. })));
+}
 
-    // 5. ACC-OFF without client hold -> Reverse mid-debounce MUST NOT wipe acc_off_since_ms!
+#[test]
+fn reverse_preserves_acc_debounce_and_pauses_quiescing_until_exit_over_mzd_api() {
+    let mut b = FakeHwBench::new("rev-policy-defer", true);
+    let (ack_ready, _) = b.send_cmd(
+        HalCommand::GuestReady {
+            caps: GUEST_CAP_REVERSE_RENDER,
+        },
+        10,
+    );
+    assert_eq!(ack_ready.status, AckStatus::Ok);
+    let _ = b.drain_hal_events();
+
+    // 1. ACC-OFF without client hold -> Reverse mid-debounce MUST NOT wipe acc_off_since_ms!
     let (ack_rel, _) = b.send_cmd(HalCommand::PowerHold { hold: false }, 21_500);
     assert_eq!(ack_rel.status, AckStatus::Ok);
     b.send_bus(&[HwBusEvent::AccChanged(false)], 22_000);
@@ -838,24 +904,24 @@ fn reverse_inhibits_powerdown_power_hold_release_safe_shutdown_and_backlight_bla
         b.server.engine.power.power_phase(),
         PowerPhase::AccOffDebounce
     );
-    // Shift into Reverse at t=24_000 (2s into 6s debounce), stay in Reverse past 6s until t=30_000
+    // Shift into Reverse at t=24_000 (2 s into 3 s debounce), stay in Reverse past 3 s until t=30_000
     b.gpio43(true, 24_000);
     b.tick(29_000);
-    assert!(!b.server.engine.power.quiescing);
-    assert!(b.server.engine.power.hw_power_hold());
+    assert!(!b.server.engine.power.is_quiescing());
+    assert!(b.server.engine.power.is_power_hold_active());
     let _ = b.drain_hal_events();
-    // Exit Reverse at t=30_000 (ACC still OFF, > 6s since t=22_000) -> immediately shuts down on tick!
+    // Exit Reverse at t=30_000 (ACC still OFF, > 3 s since t=22_000) -> immediately shuts down on tick!
     b.gpio43(false, 30_000);
     b.tick(30_010);
     assert_eq!(b.server.engine.power.power_phase(), PowerPhase::Quiescing);
     assert!(has_shutdown(&b.drain_hal_events(), ShutdownReason::AccOff));
 
-    // 6. Reverse engaging mid-Quiescing pauses shutdown and preserves deferred shutdown until exit!
+    // 2. Reverse engaging mid-Quiescing pauses shutdown and preserves deferred shutdown until exit!
     b.gpio43(true, 30_050);
-    assert!(!b.server.engine.power.quiescing);
+    assert!(!b.server.engine.power.is_quiescing());
     assert!(b.server.engine.power.has_deferred_shutdown());
     b.tick(35_000);
-    assert!(b.server.engine.power.hw_power_hold());
+    assert!(b.server.engine.power.is_power_hold_active());
     let _ = b.drain_hal_events();
 
     // SafeShutdown during Reverse upgrades/keeps deferred LowVoltage shutdown and fires on exit!
@@ -881,16 +947,56 @@ fn reverse_inhibits_powerdown_power_hold_release_safe_shutdown_and_backlight_bla
 }
 
 #[test]
-fn acc_off_debounce_critical_voltage_and_fresh_low_battery_on_acc_off_fail_closed() {
+fn acc_off_debounce_crank_ride_through_and_post_debounce_low_battery_fail_closed() {
+    // 1. Without post-drive CmdPowerHold, KOEO 11.45 V + brief ACC-OFF starter crank (1.2 s)
+    //    with 9.8 V crank sag rides cleanly through `AccOffDebounce` (3 s) with ZERO shutdown!
+    let mut b_crank = FakeHwBench::new("pwr-crank-ok", true);
+    b_crank.send_bus(&[HwBusEvent::BatteryMv(11_450)], 1_000);
+    assert_eq!(
+        b_crank.server.engine.power.power_phase(),
+        PowerPhase::Running
+    );
+    let _ = b_crank.drain_hal_events();
+
+    b_crank.send_bus(&[HwBusEvent::AccChanged(false)], 2_000);
+    assert_eq!(
+        b_crank.server.engine.power.power_phase(),
+        PowerPhase::AccOffDebounce
+    );
+    b_crank.send_bus(&[HwBusEvent::BatteryMv(9_800)], 2_400);
+    assert_eq!(
+        b_crank.server.engine.power.power_phase(),
+        PowerPhase::AccOffDebounce
+    );
+    b_crank.tick(3_100);
+    b_crank.send_bus(&[HwBusEvent::AccChanged(true)], 3_200);
+    assert_eq!(
+        b_crank.server.engine.power.power_phase(),
+        PowerPhase::Running
+    );
+    assert!(b_crank
+        .drain_hal_events()
+        .iter()
+        .all(|e| !matches!(e, HalEvent::ShutdownRequested { .. })));
+
+    // 2. If ACC stays OFF past `ACC_OFF_DEBOUNCE_MS` (3 s) with fresh 11.45 V, fires LowVoltage!
     let mut b = FakeHwBench::new("pwr-acc-crit", true);
     b.send_bus(&[HwBusEvent::BatteryMv(11_450)], 1_000);
-    // While ACC ON, critical battery does NOT drop driving power (e.g. starter cranking sag)
     assert_eq!(b.server.engine.power.power_phase(), PowerPhase::Running);
-    assert!(!b.server.engine.power.quiescing);
+    assert!(!b.server.engine.power.is_quiescing());
 
-    // If ACC turns OFF while fresh 11.45 V reading is present, immediately begin LowVoltage quiesce!
     let _ = b.drain_hal_events();
     b.send_bus(&[HwBusEvent::AccChanged(false)], 2_000);
+    assert_eq!(
+        b.server.engine.power.power_phase(),
+        PowerPhase::AccOffDebounce
+    );
+    b.tick(2_000 + ACC_OFF_DEBOUNCE_MS - 1);
+    assert_eq!(
+        b.server.engine.power.power_phase(),
+        PowerPhase::AccOffDebounce
+    );
+    b.tick(2_000 + ACC_OFF_DEBOUNCE_MS);
     assert_eq!(b.server.engine.power.power_phase(), PowerPhase::Quiescing);
     assert!(has_shutdown(
         &b.drain_hal_events(),
@@ -898,19 +1004,35 @@ fn acc_off_debounce_critical_voltage_and_fresh_low_battery_on_acc_off_fail_close
     ));
 
     // Engaging Reverse mid-LowVoltage Quiescing (without SafeShutdown) preserves exact LowVoltage reason!
-    b.gpio43(true, 2_050);
-    assert!(!b.server.engine.power.quiescing);
+    b.gpio43(true, 2_000 + ACC_OFF_DEBOUNCE_MS + 50);
+    assert!(!b.server.engine.power.is_quiescing());
     assert!(b.server.engine.power.has_deferred_shutdown());
     let _ = b.drain_hal_events();
-    b.gpio43(false, 2_500);
+    b.gpio43(false, 2_000 + ACC_OFF_DEBOUNCE_MS + 500);
     assert_eq!(b.server.engine.power.power_phase(), PowerPhase::Quiescing);
     assert!(has_shutdown(
         &b.drain_hal_events(),
         ShutdownReason::LowVoltage
     ));
 
-    // Confirm ACC-OFF debounce boundary still honors 6s when battery is healthy
-    let mut b2 = FakeHwBench::new("pwr-acc-6s", true);
+    // 3. With explicit post-drive CmdPowerHold, fresh 11.45 V on ACC-OFF immediately enters
+    //    LowVoltage Quiescing (critical battery guard stays immediate in PowerHold!).
+    let mut b_hold = FakeHwBench::new("pwr-hold-crit", true);
+    let _ = b_hold.send_cmd(HalCommand::PowerHold { hold: true }, 100);
+    b_hold.send_bus(&[HwBusEvent::BatteryMv(11_450)], 1_000);
+    let _ = b_hold.drain_hal_events();
+    b_hold.send_bus(&[HwBusEvent::AccChanged(false)], 2_000);
+    assert_eq!(
+        b_hold.server.engine.power.power_phase(),
+        PowerPhase::Quiescing
+    );
+    assert!(has_shutdown(
+        &b_hold.drain_hal_events(),
+        ShutdownReason::LowVoltage
+    ));
+
+    // 4. Confirm ACC-OFF debounce boundary honors 3 s when battery is healthy
+    let mut b2 = FakeHwBench::new("pwr-acc-3s", true);
     b2.send_bus(&[HwBusEvent::BatteryMv(12_700)], 1_000);
     b2.send_bus(&[HwBusEvent::AccChanged(false)], 2_000);
     assert_eq!(

@@ -282,6 +282,81 @@ impl Sha256 {
     }
 }
 
+#[inline(always)]
+fn load_be_words(block: &[u8; 64]) -> [u32; 16] {
+    let mut w = [0u32; 16];
+    let (chunks, _) = block.as_chunks::<4>();
+    for (slot, chunk) in w.iter_mut().zip(chunks) {
+        *slot = u32::from_be_bytes(*chunk);
+    }
+    w
+}
+
+macro_rules! sha256_round {
+    ($a:ident, $b:ident, $c:ident, $d:ident, $e:ident, $f:ident, $g:ident, $h:ident, $k:expr, $w:expr) => {{
+        let s1 = $e.rotate_right(6) ^ $e.rotate_right(11) ^ $e.rotate_right(25);
+        let ch = ($e & $f) ^ ((!$e) & $g);
+        let temp1 = $h
+            .wrapping_add(s1)
+            .wrapping_add(ch)
+            .wrapping_add($k)
+            .wrapping_add($w);
+        let s0 = $a.rotate_right(2) ^ $a.rotate_right(13) ^ $a.rotate_right(22);
+        let maj = ($a & $b) ^ ($a & $c) ^ ($b & $c);
+        $d = $d.wrapping_add(temp1);
+        $h = temp1.wrapping_add(s0.wrapping_add(maj));
+    }};
+}
+
+macro_rules! sha256_expand {
+    ($w:ident, $i:expr) => {{
+        let w15 = $w[($i + 1) & 15];
+        let w2 = $w[($i + 14) & 15];
+        let s0 = w15.rotate_right(7) ^ w15.rotate_right(18) ^ (w15 >> 3);
+        let s1 = w2.rotate_right(17) ^ w2.rotate_right(19) ^ (w2 >> 10);
+        let nw = $w[$i & 15]
+            .wrapping_add(s0)
+            .wrapping_add($w[($i + 9) & 15])
+            .wrapping_add(s1);
+        $w[$i & 15] = nw;
+        nw
+    }};
+}
+
+macro_rules! sha256_expand_final {
+    ($w:ident, $i:expr) => {{
+        let w15 = $w[($i + 1) & 15];
+        let w2 = $w[($i + 14) & 15];
+        let s0 = w15.rotate_right(7) ^ w15.rotate_right(18) ^ (w15 >> 3);
+        let s1 = w2.rotate_right(17) ^ w2.rotate_right(19) ^ (w2 >> 10);
+        $w[$i & 15]
+            .wrapping_add(s0)
+            .wrapping_add($w[($i + 9) & 15])
+            .wrapping_add(s1)
+    }};
+}
+
+macro_rules! sha256_eight_expanded_rounds {
+    ($w:ident, $a:ident, $b:ident, $c:ident, $d:ident, $e:ident, $f:ident, $g:ident, $h:ident, $base:expr) => {{
+        let w0 = sha256_expand!($w, $base);
+        sha256_round!($a, $b, $c, $d, $e, $f, $g, $h, K[$base], w0);
+        let w1 = sha256_expand!($w, $base + 1);
+        sha256_round!($h, $a, $b, $c, $d, $e, $f, $g, K[$base + 1], w1);
+        let w2 = sha256_expand!($w, $base + 2);
+        sha256_round!($g, $h, $a, $b, $c, $d, $e, $f, K[$base + 2], w2);
+        let w3 = sha256_expand!($w, $base + 3);
+        sha256_round!($f, $g, $h, $a, $b, $c, $d, $e, K[$base + 3], w3);
+        let w4 = sha256_expand!($w, $base + 4);
+        sha256_round!($e, $f, $g, $h, $a, $b, $c, $d, K[$base + 4], w4);
+        let w5 = sha256_expand!($w, $base + 5);
+        sha256_round!($d, $e, $f, $g, $h, $a, $b, $c, K[$base + 5], w5);
+        let w6 = sha256_expand!($w, $base + 6);
+        sha256_round!($c, $d, $e, $f, $g, $h, $a, $b, K[$base + 6], w6);
+        let w7 = sha256_expand!($w, $base + 7);
+        sha256_round!($b, $c, $d, $e, $f, $g, $h, $a, K[$base + 7], w7);
+    }};
+}
+
 /// Rolling 16-word, 64-round unrolled FIPS 180-4 SHA-256 block compression (zero `unsafe`).
 ///
 /// Unrolling by 8 rounds eliminates register-copy shuffles and array bounds checks so
@@ -289,136 +364,53 @@ impl Sha256 {
 /// `#[inline(never)]` keeps one hot copy resident in Cortex-A9's 32 KiB L1 I-cache.
 #[inline(never)]
 fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
-    let mut w = [
-        u32::from_be_bytes([block[0], block[1], block[2], block[3]]),
-        u32::from_be_bytes([block[4], block[5], block[6], block[7]]),
-        u32::from_be_bytes([block[8], block[9], block[10], block[11]]),
-        u32::from_be_bytes([block[12], block[13], block[14], block[15]]),
-        u32::from_be_bytes([block[16], block[17], block[18], block[19]]),
-        u32::from_be_bytes([block[20], block[21], block[22], block[23]]),
-        u32::from_be_bytes([block[24], block[25], block[26], block[27]]),
-        u32::from_be_bytes([block[28], block[29], block[30], block[31]]),
-        u32::from_be_bytes([block[32], block[33], block[34], block[35]]),
-        u32::from_be_bytes([block[36], block[37], block[38], block[39]]),
-        u32::from_be_bytes([block[40], block[41], block[42], block[43]]),
-        u32::from_be_bytes([block[44], block[45], block[46], block[47]]),
-        u32::from_be_bytes([block[48], block[49], block[50], block[51]]),
-        u32::from_be_bytes([block[52], block[53], block[54], block[55]]),
-        u32::from_be_bytes([block[56], block[57], block[58], block[59]]),
-        u32::from_be_bytes([block[60], block[61], block[62], block[63]]),
-    ];
-
+    let mut w = load_be_words(block);
     let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
 
-    macro_rules! round {
-        ($a:ident, $b:ident, $c:ident, $d:ident, $e:ident, $f:ident, $g:ident, $h:ident, $k:expr, $w:expr) => {{
-            let s1 = $e.rotate_right(6) ^ $e.rotate_right(11) ^ $e.rotate_right(25);
-            let ch = ($e & $f) ^ ((!$e) & $g);
-            let temp1 = $h
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add($k)
-                .wrapping_add($w);
-            let s0 = $a.rotate_right(2) ^ $a.rotate_right(13) ^ $a.rotate_right(22);
-            let maj = ($a & $b) ^ ($a & $c) ^ ($b & $c);
-            $d = $d.wrapping_add(temp1);
-            $h = temp1.wrapping_add(s0.wrapping_add(maj));
-        }};
-    }
-
-    macro_rules! expand {
-        ($i:expr) => {{
-            let w15 = w[($i + 1) & 15];
-            let w2 = w[($i + 14) & 15];
-            let s0 = w15.rotate_right(7) ^ w15.rotate_right(18) ^ (w15 >> 3);
-            let s1 = w2.rotate_right(17) ^ w2.rotate_right(19) ^ (w2 >> 10);
-            let nw = w[$i & 15]
-                .wrapping_add(s0)
-                .wrapping_add(w[($i + 9) & 15])
-                .wrapping_add(s1);
-            w[$i & 15] = nw;
-            nw
-        }};
-    }
-
     // Rounds 0..16 (initial 16 message words)
-    round!(a, b, c, d, e, f, g, h, K[0], w[0]);
-    round!(h, a, b, c, d, e, f, g, K[1], w[1]);
-    round!(g, h, a, b, c, d, e, f, K[2], w[2]);
-    round!(f, g, h, a, b, c, d, e, K[3], w[3]);
-    round!(e, f, g, h, a, b, c, d, K[4], w[4]);
-    round!(d, e, f, g, h, a, b, c, K[5], w[5]);
-    round!(c, d, e, f, g, h, a, b, K[6], w[6]);
-    round!(b, c, d, e, f, g, h, a, K[7], w[7]);
+    sha256_round!(a, b, c, d, e, f, g, h, K[0], w[0]);
+    sha256_round!(h, a, b, c, d, e, f, g, K[1], w[1]);
+    sha256_round!(g, h, a, b, c, d, e, f, K[2], w[2]);
+    sha256_round!(f, g, h, a, b, c, d, e, K[3], w[3]);
+    sha256_round!(e, f, g, h, a, b, c, d, K[4], w[4]);
+    sha256_round!(d, e, f, g, h, a, b, c, K[5], w[5]);
+    sha256_round!(c, d, e, f, g, h, a, b, K[6], w[6]);
+    sha256_round!(b, c, d, e, f, g, h, a, K[7], w[7]);
 
-    round!(a, b, c, d, e, f, g, h, K[8], w[8]);
-    round!(h, a, b, c, d, e, f, g, K[9], w[9]);
-    round!(g, h, a, b, c, d, e, f, K[10], w[10]);
-    round!(f, g, h, a, b, c, d, e, K[11], w[11]);
-    round!(e, f, g, h, a, b, c, d, K[12], w[12]);
-    round!(d, e, f, g, h, a, b, c, K[13], w[13]);
-    round!(c, d, e, f, g, h, a, b, K[14], w[14]);
-    round!(b, c, d, e, f, g, h, a, K[15], w[15]);
+    sha256_round!(a, b, c, d, e, f, g, h, K[8], w[8]);
+    sha256_round!(h, a, b, c, d, e, f, g, K[9], w[9]);
+    sha256_round!(g, h, a, b, c, d, e, f, K[10], w[10]);
+    sha256_round!(f, g, h, a, b, c, d, e, K[11], w[11]);
+    sha256_round!(e, f, g, h, a, b, c, d, K[12], w[12]);
+    sha256_round!(d, e, f, g, h, a, b, c, K[13], w[13]);
+    sha256_round!(c, d, e, f, g, h, a, b, K[14], w[14]);
+    sha256_round!(b, c, d, e, f, g, h, a, K[15], w[15]);
 
-    // Rounds 16..64 (rolling 16-word schedule, 8 rounds per block)
-    macro_rules! eight_expanded_rounds {
-        ($base:expr) => {{
-            let w0 = expand!($base);
-            round!(a, b, c, d, e, f, g, h, K[$base], w0);
-            let w1 = expand!($base + 1);
-            round!(h, a, b, c, d, e, f, g, K[$base + 1], w1);
-            let w2 = expand!($base + 2);
-            round!(g, h, a, b, c, d, e, f, K[$base + 2], w2);
-            let w3 = expand!($base + 3);
-            round!(f, g, h, a, b, c, d, e, K[$base + 3], w3);
-            let w4 = expand!($base + 4);
-            round!(e, f, g, h, a, b, c, d, K[$base + 4], w4);
-            let w5 = expand!($base + 5);
-            round!(d, e, f, g, h, a, b, c, K[$base + 5], w5);
-            let w6 = expand!($base + 6);
-            round!(c, d, e, f, g, h, a, b, K[$base + 6], w6);
-            let w7 = expand!($base + 7);
-            round!(b, c, d, e, f, g, h, a, K[$base + 7], w7);
-        }};
-    }
-
-    macro_rules! expand_final {
-        ($i:expr) => {{
-            let w15 = w[($i + 1) & 15];
-            let w2 = w[($i + 14) & 15];
-            let s0 = w15.rotate_right(7) ^ w15.rotate_right(18) ^ (w15 >> 3);
-            let s1 = w2.rotate_right(17) ^ w2.rotate_right(19) ^ (w2 >> 10);
-            w[$i & 15]
-                .wrapping_add(s0)
-                .wrapping_add(w[($i + 9) & 15])
-                .wrapping_add(s1)
-        }};
-    }
-
-    eight_expanded_rounds!(16);
-    eight_expanded_rounds!(24);
-    eight_expanded_rounds!(32);
-    eight_expanded_rounds!(40);
-    eight_expanded_rounds!(48);
+    // Rounds 16..56 (rolling 16-word schedule, 8 rounds per block)
+    sha256_eight_expanded_rounds!(w, a, b, c, d, e, f, g, h, 16);
+    sha256_eight_expanded_rounds!(w, a, b, c, d, e, f, g, h, 24);
+    sha256_eight_expanded_rounds!(w, a, b, c, d, e, f, g, h, 32);
+    sha256_eight_expanded_rounds!(w, a, b, c, d, e, f, g, h, 40);
+    sha256_eight_expanded_rounds!(w, a, b, c, d, e, f, g, h, 48);
 
     // Final 8 rounds (56..64): rounds 56..62 still feed w[i-2] for rounds 58..63;
     // only rounds 62 and 63 are never read again.
-    let w56 = expand!(56);
-    round!(a, b, c, d, e, f, g, h, K[56], w56);
-    let w57 = expand!(57);
-    round!(h, a, b, c, d, e, f, g, K[57], w57);
-    let w58 = expand!(58);
-    round!(g, h, a, b, c, d, e, f, K[58], w58);
-    let w59 = expand!(59);
-    round!(f, g, h, a, b, c, d, e, K[59], w59);
-    let w60 = expand!(60);
-    round!(e, f, g, h, a, b, c, d, K[60], w60);
-    let w61 = expand!(61);
-    round!(d, e, f, g, h, a, b, c, K[61], w61);
-    let w62 = expand_final!(62);
-    round!(c, d, e, f, g, h, a, b, K[62], w62);
-    let w63 = expand_final!(63);
-    round!(b, c, d, e, f, g, h, a, K[63], w63);
+    let w56 = sha256_expand!(w, 56);
+    sha256_round!(a, b, c, d, e, f, g, h, K[56], w56);
+    let w57 = sha256_expand!(w, 57);
+    sha256_round!(h, a, b, c, d, e, f, g, K[57], w57);
+    let w58 = sha256_expand!(w, 58);
+    sha256_round!(g, h, a, b, c, d, e, f, K[58], w58);
+    let w59 = sha256_expand!(w, 59);
+    sha256_round!(f, g, h, a, b, c, d, e, K[59], w59);
+    let w60 = sha256_expand!(w, 60);
+    sha256_round!(e, f, g, h, a, b, c, d, K[60], w60);
+    let w61 = sha256_expand!(w, 61);
+    sha256_round!(d, e, f, g, h, a, b, c, K[61], w61);
+    let w62 = sha256_expand_final!(w, 62);
+    sha256_round!(c, d, e, f, g, h, a, b, K[62], w62);
+    let w63 = sha256_expand_final!(w, 63);
+    sha256_round!(b, c, d, e, f, g, h, a, K[63], w63);
 
     state[0] = state[0].wrapping_add(a);
     state[1] = state[1].wrapping_add(b);

@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Real ARMv7 release ELF cross-compile + `mzd-check elf --max-glibc 2.34` ABI gate.
 #
-# Intended to run inside a Debian 11 (`rust:1-bullseye`, glibc 2.31 <= 2.34) environment
-# with `gcc-arm-linux-gnueabihf`, `g++-arm-linux-gnueabihf`, and `libc6-dev-armhf-cross`
-# installed (zero QEMU required).
+# Intended to run inside the pinned Debian 12 Bookworm ARMv7 cross-builder
+# (`bsp/docker/Dockerfile.rust-armhf`) with `gcc-arm-linux-gnueabihf`,
+# `g++-arm-linux-gnueabihf`, and `libc6-dev-armhf-cross` installed (zero QEMU required).
 #
 # Audits real linked release ARMv7-A hard-float ELFs across Layer-1 daemons, SDK CLI,
 # C/C++ media daemons, and Rust + C11 starter templates for:
@@ -49,7 +49,9 @@ done
 
 cd "${ROOT_DIR}"
 
+export TZ=UTC LC_ALL=C SOURCE_DATE_EPOCH=0 CARGO_INCREMENTAL=0
 export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER="arm-linux-gnueabihf-gcc"
+export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_RUSTFLAGS="-C target-cpu=cortex-a9 -C debuginfo=0 --remap-path-prefix=${ROOT_DIR}=/mzd-kit --remap-path-prefix=/usr/local/cargo=/cargo --remap-path-prefix=/usr/local/rustup=/rustup"
 TARGET="armv7-unknown-linux-gnueabihf"
 TARGET_DIR="${CARGO_TARGET_DIR:-${ROOT_DIR}/target}"
 

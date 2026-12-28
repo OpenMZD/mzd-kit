@@ -1,0 +1,303 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Zero-Brick `/dev/mmcblk0boot1` target validation, positioned I/O, and `force_ro` RAII guard.
+
+use crate::OptionA2Error;
+use crate::mzf1::DEFAULT_BOOT1_DEVICE;
+use crate::preflight::{MAX_BOOT1_BYTES, MIN_BOOT1_BYTES};
+use std::fs::{File, OpenOptions};
+use std::io::{Seek, SeekFrom};
+use std::os::unix::fs::{FileExt, FileTypeExt, OpenOptionsExt};
+use std::path::Path;
+
+/// Strictly validate a `boot1` target path under Zero-Brick locks.
+///
+/// - When `allow_regular_file == false` (hardware CMU mode): ONLY exact `/dev/mmcblk0boot1` is
+///   permitted. All other paths (`mmcblk0`, `mmcblk0p*`, `mmcblk0boot0`, `mmcblk0rpmb`, `mtd*`,
+///   `spidev*`, `ocotp`, `nvmem`, `ffx*`, `/dev/mem`) are unconditionally rejected.
+/// - When `allow_regular_file == true` (offline test image mode): still rejects any forbidden
+///   hardware device path or symlink.
+pub fn validate_boot1_target_path(
+    path: &Path,
+    allow_regular_file: bool,
+) -> Result<(), OptionA2Error> {
+    let raw = path.to_string_lossy();
+    let lower = raw.to_ascii_lowercase();
+    if lower.is_empty() {
+        return Err(OptionA2Error::ForbiddenTarget(
+            "empty boot1 target path".to_string(),
+        ));
+    }
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    for forbidden in [
+        "spidev",
+        "ocotp",
+        "nvmem",
+        "mtdblock",
+        "mmcblk0boot0",
+        "mmcblk0rpmb",
+    ] {
+        if lower.contains(forbidden) {
+            return Err(OptionA2Error::ForbiddenTarget(format!(
+                "refusing forbidden path `{raw}` for boot1 anchor/scrub"
+            )));
+        }
+    }
+    if fname.starts_with("mtd")
+        || fname.starts_with("ffx")
+        || fname == "mem"
+        || fname == "kmem"
+        || fname == "port"
+        || fname == "mmcblk0"
+        || fname.starts_with("mmcblk0p")
+    {
+        return Err(OptionA2Error::ForbiddenTarget(format!(
+            "refusing non-boot1 hardware path `{raw}` (only {DEFAULT_BOOT1_DEVICE} is permitted)"
+        )));
+    }
+    if !allow_regular_file && raw != DEFAULT_BOOT1_DEVICE {
+        return Err(OptionA2Error::ForbiddenTarget(format!(
+            "hardware boot1 write/scrub ONLY permits `{DEFAULT_BOOT1_DEVICE}` (got `{raw}`)"
+        )));
+    }
+    Ok(())
+}
+
+fn query_file_or_blkdev_size(file: &File, path: &Path) -> Result<u64, OptionA2Error> {
+    let meta = file
+        .metadata()
+        .map_err(|e| OptionA2Error::Io(format!("fstat {}: {e}", path.display())))?;
+    let ft = meta.file_type();
+    if ft.is_file() {
+        Ok(meta.len())
+    } else if ft.is_block_device() {
+        let mut f = file;
+        let end = f
+            .seek(SeekFrom::End(0))
+            .map_err(|e| OptionA2Error::Io(format!("seek end {}: {e}", path.display())))?;
+        let _ = f.seek(SeekFrom::Start(0));
+        Ok(end)
+    } else {
+        Err(OptionA2Error::InvalidInput(format!(
+            "{} must be a regular file or block device",
+            path.display()
+        )))
+    }
+}
+
+pub(super) fn open_boot1(
+    path: &Path,
+    writable: bool,
+    allow_regular_file: bool,
+) -> Result<(File, u64, bool), OptionA2Error> {
+    validate_boot1_target_path(path, allow_regular_file)?;
+    let sym = std::fs::symlink_metadata(path)
+        .map_err(|e| OptionA2Error::Io(format!("lstat {}: {e}", path.display())))?;
+    if sym.file_type().is_symlink() {
+        return Err(OptionA2Error::ForbiddenTarget(format!(
+            "refusing symlink boot1 target: {}",
+            path.display()
+        )));
+    }
+    let is_block = sym.file_type().is_block_device();
+    if !is_block && !allow_regular_file {
+        return Err(OptionA2Error::ForbiddenTarget(format!(
+            "refusing non-block boot1 target without allow_regular_file: {}",
+            path.display()
+        )));
+    }
+    if is_block && path.to_string_lossy() != DEFAULT_BOOT1_DEVICE {
+        return Err(OptionA2Error::ForbiddenTarget(format!(
+            "refusing non-boot1 block device: {}",
+            path.display()
+        )));
+    }
+
+    let file = OpenOptions::new()
+        .read(true)
+        .write(writable)
+        .custom_flags(crate::os_o_nofollow() | crate::os_o_cloexec())
+        .open(path)
+        .map_err(|e| {
+            OptionA2Error::Io(format!(
+                "open {} ({}): {e}",
+                path.display(),
+                if writable { "rw" } else { "ro" }
+            ))
+        })?;
+    let size = query_file_or_blkdev_size(&file, path)?;
+    if !(MIN_BOOT1_BYTES..=MAX_BOOT1_BYTES).contains(&size) {
+        return Err(OptionA2Error::SafetyInterlock(format!(
+            "boot1 target {} size {size} bytes outside safe bounds [{MIN_BOOT1_BYTES}, {MAX_BOOT1_BYTES}]",
+            path.display()
+        )));
+    }
+    Ok((file, size, is_block))
+}
+
+pub(super) fn read_exact_at(
+    file: &File,
+    buf: &mut [u8],
+    offset: u64,
+    path: &Path,
+) -> Result<(), OptionA2Error> {
+    let mut done = 0usize;
+    while done < buf.len() {
+        let n = file
+            .read_at(&mut buf[done..], offset + done as u64)
+            .map_err(|e| {
+                OptionA2Error::Io(format!(
+                    "pread {} @ 0x{:x}: {e}",
+                    path.display(),
+                    offset + done as u64
+                ))
+            })?;
+        if n == 0 {
+            return Err(OptionA2Error::Io(format!(
+                "unexpected EOF reading {} @ 0x{:x}",
+                path.display(),
+                offset + done as u64
+            )));
+        }
+        done += n;
+    }
+    Ok(())
+}
+
+pub(super) fn write_all_at(
+    file: &File,
+    buf: &[u8],
+    offset: u64,
+    path: &Path,
+) -> Result<(), OptionA2Error> {
+    let mut done = 0usize;
+    while done < buf.len() {
+        let n = file
+            .write_at(&buf[done..], offset + done as u64)
+            .map_err(|e| {
+                OptionA2Error::Io(format!(
+                    "pwrite {} @ 0x{:x}: {e}",
+                    path.display(),
+                    offset + done as u64
+                ))
+            })?;
+        if n == 0 {
+            return Err(OptionA2Error::Io(format!(
+                "zero-byte write on {} @ 0x{:x}",
+                path.display(),
+                offset + done as u64
+            )));
+        }
+        done += n;
+    }
+    Ok(())
+}
+
+/// RAII guard temporarily unlocking `/sys/block/mmcblk0boot1/force_ro` on Linux hardware and
+/// unconditionally re-locking `force_ro = 1` on drop.
+pub(super) struct Boot1ForceRoGuard {
+    #[cfg(target_os = "linux")]
+    unlocked: bool,
+}
+
+impl Boot1ForceRoGuard {
+    pub(super) fn acquire(is_hardware_block: bool) -> Result<Self, OptionA2Error> {
+        #[cfg(target_os = "linux")]
+        {
+            if !is_hardware_block {
+                return Ok(Self { unlocked: false });
+            }
+            const FORCE_RO: &str = "/sys/block/mmcblk0boot1/force_ro";
+            let p = Path::new(FORCE_RO);
+            if p.exists() {
+                let sym = std::fs::symlink_metadata(p)
+                    .map_err(|e| OptionA2Error::Io(format!("lstat {FORCE_RO}: {e}")))?;
+                if sym.file_type().is_symlink() {
+                    return Err(OptionA2Error::ForbiddenTarget(format!(
+                        "refusing symlink {FORCE_RO}"
+                    )));
+                }
+                let mut f = OpenOptions::new()
+                    .write(true)
+                    .custom_flags(crate::os_o_nofollow() | crate::os_o_cloexec())
+                    .open(p)
+                    .map_err(|e| OptionA2Error::Io(format!("open {FORCE_RO} rw: {e}")))?;
+                std::io::Write::write_all(&mut f, b"0\n")
+                    .map_err(|e| OptionA2Error::Io(format!("unlock {FORCE_RO}: {e}")))?;
+                return Ok(Self { unlocked: true });
+            }
+            Ok(Self { unlocked: false })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = is_hardware_block;
+            Ok(Self {})
+        }
+    }
+}
+
+impl Drop for Boot1ForceRoGuard {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        if self.unlocked {
+            const FORCE_RO: &str = "/sys/block/mmcblk0boot1/force_ro";
+            if let Ok(mut f) = OpenOptions::new()
+                .write(true)
+                .custom_flags(crate::os_o_nofollow() | crate::os_o_cloexec())
+                .open(FORCE_RO)
+            {
+                let _ = std::io::Write::write_all(&mut f, b"1\n");
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn flush_blkdev_cache(file: &File, is_block: bool) {
+    let _ = file.sync_all();
+    if is_block {
+        use std::os::unix::io::AsRawFd;
+        const BLKFLSBUF: usize = 0x1261;
+        unsafe extern "C" {
+            fn ioctl(fd: std::ffi::c_int, request: usize, ...) -> std::ffi::c_int;
+        }
+        // SAFETY: Valid open block-device fd with no pointer argument for BLKFLSBUF.
+        unsafe {
+            let _ = ioctl(file.as_raw_fd(), BLKFLSBUF);
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn flush_blkdev_cache(file: &File, _is_block: bool) {
+    let _ = file.sync_all();
+}
+
+/// On Linux hardware, perform a strictly read-only 512-byte read from `/dev/mmcblk0` offset 0
+/// so the kernel `mmc_block` driver switches `EXT_CSD[179]` `PARTITION_ACCESS` back to `0`
+/// (User Data Area) before rebooting into Stock IBC/U-Boot.
+#[cfg(target_os = "linux")]
+pub(super) fn switch_emmc_back_to_user_area_ro() {
+    use crate::SECTOR_SIZE;
+    use std::io::Read;
+
+    let p = Path::new("/dev/mmcblk0");
+    if let Ok(sym) = std::fs::symlink_metadata(p)
+        && !sym.file_type().is_symlink()
+        && sym.file_type().is_block_device()
+        && let Ok(mut f) = OpenOptions::new()
+            .read(true)
+            .custom_flags(crate::os_o_nofollow() | crate::os_o_cloexec())
+            .open(p)
+    {
+        let mut sec0 = [0u8; SECTOR_SIZE];
+        let _ = f.read_exact(&mut sec0);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn switch_emmc_back_to_user_area_ro() {}

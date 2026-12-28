@@ -179,8 +179,7 @@ fn crc32_chunk(kind: &[u8; 4], data: &[u8]) -> u32 {
 mod tests {
     use super::*;
 
-    /// Independent PNG + stored-DEFLATE verifier proving byte-exact RGB pixel fidelity and valid CRCs.
-    pub fn verify_and_decode_stored_png(bytes: &[u8]) -> (u32, u32, Vec<u8>) {
+    fn verify_png_chunks(bytes: &[u8]) -> (u32, u32, Vec<u8>) {
         assert!(bytes.len() > 8 + 25 + 12, "PNG too short");
         assert_eq!(&bytes[0..8], &PNG_SIG, "invalid PNG signature");
 
@@ -213,11 +212,7 @@ mod tests {
                     assert_eq!(len, 13);
                     width = u32::from_be_bytes(data[0..4].try_into().unwrap());
                     height = u32::from_be_bytes(data[4..8].try_into().unwrap());
-                    assert_eq!(data[8], 8);
-                    assert_eq!(data[9], 2);
-                    assert_eq!(data[10], 0);
-                    assert_eq!(data[11], 0);
-                    assert_eq!(data[12], 0);
+                    assert_eq!(&data[8..13], &[8, 2, 0, 0, 0]);
                     saw_ihdr = true;
                 }
                 b"IDAT" => idat.extend_from_slice(data),
@@ -229,8 +224,10 @@ mod tests {
             }
         }
         assert!(saw_ihdr && saw_iend, "missing IHDR or IEND");
+        (width, height, idat)
+    }
 
-        // Verify zlib header + stored DEFLATE blocks + Adler-32.
+    fn verify_and_inflate_stored_zlib(idat: &[u8]) -> Vec<u8> {
         assert!(idat.len() >= 6);
         assert_eq!(idat[0], 0x78);
         assert_eq!(
@@ -244,8 +241,7 @@ mod tests {
             assert!(zoff + 5 <= idat.len() - 4, "truncated DEFLATE block header");
             let bhdr = idat[zoff];
             let bfinal = (bhdr & 1) != 0;
-            let btype = (bhdr >> 1) & 3;
-            assert_eq!(btype, 0, "expected stored DEFLATE block");
+            assert_eq!((bhdr >> 1) & 3, 0, "expected stored DEFLATE block");
             let blen = u16::from_le_bytes([idat[zoff + 1], idat[zoff + 2]]);
             let bnlen = u16::from_le_bytes([idat[zoff + 3], idat[zoff + 4]]);
             assert_eq!(blen, !bnlen, "DEFLATE LEN/NLEN mismatch");
@@ -266,6 +262,13 @@ mod tests {
             a2 = (a2 + a1) % ADLER_MOD;
         }
         assert_eq!(got_adler, (a2 << 16) | a1, "Adler-32 mismatch");
+        raw
+    }
+
+    /// Independent PNG + stored-DEFLATE verifier proving byte-exact RGB pixel fidelity and valid CRCs.
+    pub fn verify_and_decode_stored_png(bytes: &[u8]) -> (u32, u32, Vec<u8>) {
+        let (width, height, idat) = verify_png_chunks(bytes);
+        let raw = verify_and_inflate_stored_zlib(&idat);
 
         let row_stride = 1 + (width as usize) * 3;
         assert_eq!(raw.len(), row_stride * (height as usize));

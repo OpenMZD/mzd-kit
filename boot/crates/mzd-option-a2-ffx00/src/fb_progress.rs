@@ -330,8 +330,10 @@ mod tests {
             tip: Some("Restore to stock removes everything like it was never there."),
         });
         assert_ne!(f0, f50);
+    }
 
-        // Complete screen renders distinct auto-restart Install vs amber-gated Restore frames!
+    #[test]
+    fn complete_frames_distinguish_install_and_restore_states() {
         let ci_3s = render_complete_frame(&FbCompleteSpec {
             kind: FbProgressKind::Installing,
             media_removed: false,
@@ -359,8 +361,10 @@ mod tests {
         assert_ne!(ci_3s, ci_1s);
         assert_ne!(ci_3s, cr_wait);
         assert_ne!(cr_wait, cr_done);
+    }
 
-        // Error screen classification: pre-write vs mid-write recovery guidance
+    #[test]
+    fn error_classification_and_frames_distinguish_pre_and_mid_write() {
         let pre = classify_pid1_error(FbProgressKind::Installing, "not enough free space", false);
         assert_eq!(pre.title, "Install Canceled");
         assert!(pre.reassurance.contains("not modified"));
@@ -373,8 +377,10 @@ mod tests {
         let f_mid = render_error_frame(&mid);
         assert!(f_pre.contains(&COL_AMBER));
         assert_ne!(f_pre, f_mid);
+    }
 
-        // Upgrading kind maps to ProgressKind::Upgrading, CompleteKind::Update, and Update error copy
+    #[test]
+    fn upgrading_kind_renders_distinct_frames_and_error_copy() {
         assert_eq!(
             FbProgressKind::Upgrading.to_progress_kind(),
             ProgressKind::Upgrading

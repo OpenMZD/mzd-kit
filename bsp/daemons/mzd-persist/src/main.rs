@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! `greenlight-persist` CLI — Removable SD/USB Persistent State & Key Vault Tool.
+//! `mzd-persist` CLI — Removable SD/USB Persistent State & Key Vault Tool.
 //!
 //! Subcommands:
 //!   status           Show detected storage mode (Removable vs InMemory), settings & vaults (zero writes)
@@ -10,14 +10,14 @@
 //!   settings show    Print current validated UserSettings JSON (zero writes)
 //!   settings reset   Reset UserSettings to clean defaults and persist atomically
 
+mod cli_args;
+
+use cli_args::{next_val, parse_common, print_usage};
 use mzd_persist::{
-    AccessMode, DEFAULT_ACC_OFF_QUIESCE_BUDGET, DEFAULT_BLUEZ_RUNTIME_DIR,
-    DEFAULT_CARPLAY_RUNTIME_DIR, DEFAULT_GUEST_RUNTIME_ROOT, DEFAULT_LIVE_USB_MOUNT,
-    DEFAULT_MESA_BUILD_ID, DEFAULT_MESA_SHADER_CACHE_DIR, DEFAULT_USB_FAT32_LOCK_FILE,
-    DEFAULT_USB_LOCK_TIMEOUT, DiscoveryConfig, LiveUsbBurstRequest, LiveUsbError, LiveUsbPolicy,
-    LiveUsbStore, PersistConfig, PersistManager, StorageMode, StoragePolicy, UsbFat32Lock,
-    VaultBinding, VaultRestoreOutcome, VaultSyncOutcome, atomic_write_file,
-    native_storage_platform, zeroize_string,
+    AccessMode, DEFAULT_MESA_SHADER_CACHE_DIR, DEFAULT_USB_FAT32_LOCK_FILE,
+    DEFAULT_USB_LOCK_TIMEOUT, LiveUsbBurstRequest, LiveUsbError, LiveUsbStore, PersistManager,
+    StorageMode, UsbFat32Lock, VaultBinding, VaultRestoreOutcome, VaultSyncOutcome,
+    atomic_write_file, native_storage_platform, zeroize_string,
 };
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -49,206 +49,6 @@ fn main() -> ExitCode {
         }
     };
     ExitCode::from(code as u8)
-}
-
-fn print_usage() {
-    println!(
-        "\
-mzd-persist {} — Crash-Safe Removable SD/USB & Guest Persistence (Zero SPI-NOR Writes)
-
-USAGE:
-  mzd-persist status   [OPTIONS]
-  mzd-persist restore  [OPTIONS]
-  mzd-persist sync     [OPTIONS]
-  mzd-persist quiesce  [OPTIONS] [--budget-ms <MS>]
-  mzd-persist wifi-psk [OPTIONS] [--out <FILE>]
-  mzd-persist settings show|reset [OPTIONS]
-  mzd-persist usb-lock [--lock-file <FILE>] [--timeout-ms <MS>] -- <CMD> [ARGS...]
-
-OPTIONS:
-  --data-dir <DIR>       Explicit data directory (validated removable unless --explicit-dir)
-  --explicit-dir         Allow non-removable/desktop directory (for dev/sim/tests)
-  --bluez-dir <DIR>      Live BlueZ runtime dir (default: {DEFAULT_BLUEZ_RUNTIME_DIR})
-  --carplay-dir <DIR>    Live CarPlay/HomeKit key dir (default: {DEFAULT_CARPLAY_RUNTIME_DIR})
-  --guest-id <ID>        Persist/restore guest app state at <guest-root>/<ID>/ (repeatable)
-  --guest-root <DIR>     Guest state root dir (default: {DEFAULT_GUEST_RUNTIME_ROOT})
-  --budget-ms <MS>       ACC-OFF quiesce flush budget in ms (default: 250; power cut at 410 ms)
-  --out <FILE>           (wifi-psk) Atomically write 0600 passphrase file instead of stdout
-  --live-usb <DEV>       On-demand FAT32 Live-USB block device (e.g. /dev/sda1; strict USB guard)
-  --live-usb-dir <DIR>   Explicit mock Live-USB root directory (tests/offline inspection only)
-  --live-usb-mount <DIR> Transient Live-USB mountpoint (default: {DEFAULT_LIVE_USB_MOUNT})
-  --usb-lock-file <FILE> Shared FAT32 flock file (default: {DEFAULT_USB_FAT32_LOCK_FILE})
-  --shader-dir <DIR>     Mesa shader cache dir (default: {DEFAULT_MESA_SHADER_CACHE_DIR})
-  --wifi-psk-out <FILE>  (restore) Write restored 0600 Wi-Fi PSK to FILE
-  --timezone-out <FILE>  (restore) Write restored POSIX timezone to FILE
-  --last-bt-mac-out <F>  (live-usb restore) Write restored last-paired BT MAC to FILE
-  --build-id <STR>       Mesa build ID for GLM1 cache validation (default: {DEFAULT_MESA_BUILD_ID})
-
-ENVIRONMENT:
-  MZD_DATA_DIR           Default for --data-dir if set",
-        env!("CARGO_PKG_VERSION")
-    );
-}
-
-struct CommonOpts {
-    cfg: PersistConfig,
-    budget: Duration,
-    out_file: Option<PathBuf>,
-    live_usb_target: Option<(PathBuf, LiveUsbPolicy)>,
-    live_usb_mount: PathBuf,
-    usb_lock_file: PathBuf,
-    shader_dir: Option<PathBuf>,
-    wifi_psk_out: Option<PathBuf>,
-    timezone_out: Option<PathBuf>,
-    last_bt_mac_out: Option<PathBuf>,
-    mesa_build_id: String,
-    bluez_dir: PathBuf,
-    carplay_dir: PathBuf,
-    guest_vaults: Vec<VaultBinding>,
-}
-
-fn parse_common(
-    args: &[String],
-    allow_budget: bool,
-    allow_out: bool,
-    access_mode: AccessMode,
-) -> Result<CommonOpts, String> {
-    let mut data_dir = std::env::var("MZD_DATA_DIR")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
-    let mut explicit_dir = false;
-    let mut bluez_dir = PathBuf::from(DEFAULT_BLUEZ_RUNTIME_DIR);
-    let mut carplay_dir = PathBuf::from(DEFAULT_CARPLAY_RUNTIME_DIR);
-    let mut guest_root = PathBuf::from(DEFAULT_GUEST_RUNTIME_ROOT);
-    let mut guest_ids: Vec<String> = Vec::new();
-    let mut budget = DEFAULT_ACC_OFF_QUIESCE_BUDGET;
-    let mut out_file = None;
-    let mut live_usb_target: Option<(PathBuf, LiveUsbPolicy)> = None;
-    let mut live_usb_mount = PathBuf::from(DEFAULT_LIVE_USB_MOUNT);
-    let mut usb_lock_file = PathBuf::from(DEFAULT_USB_FAT32_LOCK_FILE);
-    let mut shader_dir: Option<PathBuf> = None;
-    let mut wifi_psk_out: Option<PathBuf> = None;
-    let mut timezone_out: Option<PathBuf> = None;
-    let mut last_bt_mac_out: Option<PathBuf> = None;
-    let mut mesa_build_id = DEFAULT_MESA_BUILD_ID.to_string();
-
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--data-dir" => data_dir = Some(PathBuf::from(next_val(args, &mut i, "--data-dir")?)),
-            "--explicit-dir" => explicit_dir = true,
-            "--bluez-dir" => bluez_dir = PathBuf::from(next_val(args, &mut i, "--bluez-dir")?),
-            "--carplay-dir" => {
-                carplay_dir = PathBuf::from(next_val(args, &mut i, "--carplay-dir")?)
-            }
-            "--guest-id" => {
-                guest_ids.push(next_val(args, &mut i, "--guest-id")?);
-            }
-            "--guest-root" => {
-                guest_root = PathBuf::from(next_val(args, &mut i, "--guest-root")?);
-            }
-            "--boot1" | "--boot1-image" => {
-                return Err(format!(
-                    "{} was retired with GLC1/boot1 persistence (installed cars use mmcblk0p4 ext4)",
-                    args[i]
-                ));
-            }
-            "--live-usb" => {
-                let dev = PathBuf::from(next_val(args, &mut i, "--live-usb")?);
-                live_usb_target = Some((dev, LiveUsbPolicy::HardwareLiveUsbOnly));
-            }
-            "--live-usb-dir" => {
-                let dir = PathBuf::from(next_val(args, &mut i, "--live-usb-dir")?);
-                live_usb_target = Some((dir, LiveUsbPolicy::ExplicitRootDir));
-            }
-            "--live-usb-mount" => {
-                live_usb_mount = PathBuf::from(next_val(args, &mut i, "--live-usb-mount")?);
-            }
-            "--usb-lock-file" => {
-                usb_lock_file = PathBuf::from(next_val(args, &mut i, "--usb-lock-file")?);
-            }
-            "--shader-dir" => {
-                shader_dir = Some(PathBuf::from(next_val(args, &mut i, "--shader-dir")?));
-            }
-            "--wifi-psk-out" => {
-                wifi_psk_out = Some(PathBuf::from(next_val(args, &mut i, "--wifi-psk-out")?));
-            }
-            "--timezone-out" => {
-                timezone_out = Some(PathBuf::from(next_val(args, &mut i, "--timezone-out")?));
-            }
-            "--last-bt-mac-out" => {
-                last_bt_mac_out = Some(PathBuf::from(next_val(args, &mut i, "--last-bt-mac-out")?));
-            }
-            "--build-id" => {
-                mesa_build_id = next_val(args, &mut i, "--build-id")?;
-            }
-            "--budget-ms" if allow_budget => {
-                let raw = next_val(args, &mut i, "--budget-ms")?;
-                let ms: u64 = raw
-                    .parse()
-                    .map_err(|_| format!("invalid --budget-ms `{raw}`"))?;
-                budget = Duration::from_millis(ms);
-            }
-            "--out" if allow_out => {
-                out_file = Some(PathBuf::from(next_val(args, &mut i, "--out")?));
-            }
-            other => return Err(format!("unknown argument `{other}`")),
-        }
-        i += 1;
-    }
-
-    let policy = if explicit_dir {
-        StoragePolicy::ExplicitDirectory
-    } else {
-        StoragePolicy::RemovableOnly
-    };
-
-    let mut guest_vaults = Vec::with_capacity(guest_ids.len());
-    for gid in &guest_ids {
-        let binding = VaultBinding::guest(gid, &guest_root)
-            .map_err(|e| format!("invalid --guest-id `{gid}`: {e}"))?;
-        guest_vaults.push(binding);
-    }
-    let mut vaults = vec![
-        VaultBinding::bluez(bluez_dir.clone()),
-        VaultBinding::carplay_homekit(carplay_dir.clone()),
-    ];
-    vaults.extend(guest_vaults.iter().cloned());
-
-    let cfg = PersistConfig {
-        discovery: DiscoveryConfig {
-            policy,
-            access_mode,
-            explicit_dir: data_dir,
-            ..DiscoveryConfig::default()
-        },
-        vaults,
-    };
-
-    Ok(CommonOpts {
-        cfg,
-        budget,
-        out_file,
-        live_usb_target,
-        live_usb_mount,
-        usb_lock_file,
-        shader_dir,
-        wifi_psk_out,
-        timezone_out,
-        last_bt_mac_out,
-        mesa_build_id,
-        bluez_dir,
-        carplay_dir,
-        guest_vaults,
-    })
-}
-
-fn next_val(args: &[String], idx: &mut usize, flag: &str) -> Result<String, String> {
-    *idx += 1;
-    args.get(*idx)
-        .cloned()
-        .ok_or_else(|| format!("missing value for `{flag}`"))
 }
 
 fn cmd_status(args: &[String]) -> i32 {
@@ -382,19 +182,7 @@ fn cmd_restore(args: &[String]) -> i32 {
         ) {
             Ok(rep) => {
                 for o in &rep.vault_outcomes {
-                    match o {
-                        VaultRestoreOutcome::Restored {
-                            vault,
-                            file_count,
-                            raw_bytes,
-                            recovered_from_backup,
-                        } => println!(
-                            "RESTORE_OK [{vault}]: files={file_count} bytes={raw_bytes} recovered_from_backup={recovered_from_backup}"
-                        ),
-                        VaultRestoreOutcome::NoPersistedVault { vault } => {
-                            println!("RESTORE_SKIP [{vault}]: no persisted vault yet")
-                        }
-                    }
+                    print_restore_outcome(o);
                 }
                 println!(
                     "LIVE_USB_RESTORE_OK: target={} wifi_psk={} tz={} last_bt_mac={} vault_fallback={} shaders={:?}",
@@ -416,26 +204,30 @@ fn cmd_restore(args: &[String]) -> i32 {
     let mgr = PersistManager::open(opts.cfg, native_storage_platform());
     match mgr.restore_all_vaults() {
         Ok(outcomes) => {
-            for o in outcomes {
-                match o {
-                    VaultRestoreOutcome::Restored {
-                        vault,
-                        file_count,
-                        raw_bytes,
-                        recovered_from_backup,
-                    } => println!(
-                        "RESTORE_OK [{vault}]: files={file_count} bytes={raw_bytes} recovered_from_backup={recovered_from_backup}"
-                    ),
-                    VaultRestoreOutcome::NoPersistedVault { vault } => {
-                        println!("RESTORE_SKIP [{vault}]: no persisted vault yet")
-                    }
-                }
+            for o in &outcomes {
+                print_restore_outcome(o);
             }
             0
         }
         Err(e) => {
             eprintln!("RESTORE_FAIL: {e}");
             1
+        }
+    }
+}
+
+fn print_restore_outcome(outcome: &VaultRestoreOutcome) {
+    match outcome {
+        VaultRestoreOutcome::Restored {
+            vault,
+            file_count,
+            raw_bytes,
+            recovered_from_backup,
+        } => println!(
+            "RESTORE_OK [{vault}]: files={file_count} bytes={raw_bytes} recovered_from_backup={recovered_from_backup}"
+        ),
+        VaultRestoreOutcome::NoPersistedVault { vault } => {
+            println!("RESTORE_SKIP [{vault}]: no persisted vault yet")
         }
     }
 }
@@ -522,7 +314,7 @@ fn cmd_sync(args: &[String]) -> i32 {
 }
 
 fn cmd_quiesce(args: &[String]) -> i32 {
-    // P0-4: Start ACC-OFF timer immediately at entry, skip write-probe & JSON load!
+    // Start ACC-OFF timer immediately at entry, skip write-probe & JSON load.
     let started = Instant::now();
     let opts = match parse_common(args, true, false, AccessMode::QuiesceFast) {
         Ok(v) => v,
@@ -540,18 +332,18 @@ fn cmd_quiesce(args: &[String]) -> i32 {
     println!(
         "QUIESCE_DONE: elapsed_ms={} within_410ms={} persistent={} synced_fs={} remounted_ro={} synced_vaults={}",
         rep.elapsed.as_millis(),
-        rep.within_power_cut_window,
-        rep.storage_was_persistent,
-        rep.filesystem_synced,
-        rep.remounted_read_only,
+        rep.within_power_cut_window(),
+        rep.storage_was_persistent(),
+        rep.filesystem_synced(),
+        rep.remounted_read_only(),
         rep.synced_vaults.len()
     );
     for w in &rep.warnings {
         eprintln!("QUIESCE_WARN: {w}");
     }
-    if rep.storage_was_persistent
-        && !rep.filesystem_synced
-        && !(rep.remounted_read_only && rep.warnings.is_empty())
+    if rep.storage_was_persistent()
+        && !rep.filesystem_synced()
+        && !(rep.remounted_read_only() && rep.warnings.is_empty())
     {
         1
     } else {

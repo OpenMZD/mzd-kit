@@ -13,3 +13,6 @@ mzd-protocol = { path = "../../crates/mzd-protocol" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 mzd-dmabuf-egl = { path = "../../crates/mzd-dmabuf-egl" }
+
+[lints]
+workspace = true
