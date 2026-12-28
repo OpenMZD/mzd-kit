@@ -1,0 +1,31 @@
+{
+  "ceilings": {
+    "rs_inline_test_loc": 200,
+    "rs_prod_loc": 600,
+    "sh_loc": 600
+  },
+  "data_table_exemptions": {
+    "boot/crates/mzd-boot-menu/src/font_inter.rs": "Generated proportional Inter 4-bit antialiased glyph atlas (boot/scripts/gen-inter-atlas.sh)",
+    "mzdd/crates/mzd-hal-mazda-gen1/src/vip_catalog.rs": "Generated Mazda Gen-1 VIP frame catalog data tables (cargo xtask docs)",
+    "sdk/crates/mzd-protocol/src/catalog.rs": "Canonical PROTOCOL_V1 wire/HAL event & capability catalog tables"
+  },
+  "max_file_lint_suppressions": {
+    "sdk/crates/mzd-protocol/src/catalog.rs": {
+      "clippy::too_many_lines": 5
+    },
+    "sdk/crates/mzd-protocol/src/hal/hello.rs": {
+      "clippy::struct_excessive_bools": 1
+    }
+  },
+  "max_lint_suppressions": {
+    "clippy::cognitive_complexity": 0,
+    "clippy::fn_params_excessive_bools": 0,
+    "clippy::large_enum_variant": 0,
+    "clippy::struct_excessive_bools": 1,
+    "clippy::too_many_arguments": 0,
+    "clippy::too_many_lines": 5
+  },
+  "rs_files": {},
+  "schema_version": 1,
+  "sh_files": {}
+}

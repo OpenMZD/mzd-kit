@@ -4,7 +4,7 @@
 #
 # Provides a zero-Open-Connect-dependency path for bone-stock Mazda Connect Gen-1 v70 / v74
 # CMUs where factory USB autorun is locked:
-# 1. Optional `--stage-usb <DIR>`: copies `mzd-bootstrap.sh` + `mzd-bootstrap-hook.sh`
+# 1. Optional `--stage-usb <DIR>`: copies `mzd-bootstrap{,-lib}.sh` + `mzd-bootstrap-hook{,-lib}.sh`
 #    + `SHA256SUMS` cleanly onto a FAT32 USB stick (refusing symlinks and host system paths).
 # 2. Prints the exact, honest, copy-pasteable 3-wire 3.3 V TTL UART (`115200 8N1`) instructions
 #    and minimal CMU shell commands (install, verify, and 1-command uninstall).
@@ -19,8 +19,7 @@
 set -eu
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-BOOTSTRAP_CLI="${SCRIPT_DIR}/mzd-bootstrap.sh"
-BOOTSTRAP_HOOK="${SCRIPT_DIR}/mzd-bootstrap-hook.sh"
+SERIAL_FILES="mzd-bootstrap.sh mzd-bootstrap-lib.sh mzd-bootstrap-hook.sh mzd-bootstrap-hook-lib.sh"
 
 STAGE_USB=""
 SERIAL_DEV=""
@@ -69,11 +68,12 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-if [ ! -f "$BOOTSTRAP_CLI" ] || [ -L "$BOOTSTRAP_CLI" ] \
-    || [ ! -f "$BOOTSTRAP_HOOK" ] || [ -L "$BOOTSTRAP_HOOK" ]; then
-    echo "ERROR: Missing bootstrap scripts in $SCRIPT_DIR" >&2
-    exit 1
-fi
+for f in $SERIAL_FILES; do
+    if [ ! -f "${SCRIPT_DIR}/${f}" ] || [ -L "${SCRIPT_DIR}/${f}" ]; then
+        echo "ERROR: Missing or symlinked bootstrap script (${f}) in $SCRIPT_DIR" >&2
+        exit 1
+    fi
+done
 
 sha256_file() {
     f="$1"
@@ -129,25 +129,28 @@ if [ -n "$STAGE_USB" ]; then
     done
 
     DEST="${STAGE_USB}/mzd-bootstrap"
-    for p in "$DEST" "$DEST/mzd-bootstrap.sh" "$DEST/mzd-bootstrap-hook.sh" "$DEST/SHA256SUMS"; do
+    for p in "$DEST" "$DEST/SHA256SUMS"; do
         if [ -L "$p" ]; then
             echo "ERROR: Refusing to follow pre-existing symlink at output path: $p" >&2
             exit 1
         fi
     done
+    for f in $SERIAL_FILES; do
+        if [ -L "$DEST/$f" ]; then
+            echo "ERROR: Refusing to follow pre-existing symlink at output path: $DEST/$f" >&2
+            exit 1
+        fi
+    done
     mkdir -p "$DEST"
-    cp -f "$BOOTSTRAP_CLI" "$DEST/mzd-bootstrap.sh"
-    cp -f "$BOOTSTRAP_HOOK" "$DEST/mzd-bootstrap-hook.sh"
-    chmod 755 "$DEST/mzd-bootstrap.sh" "$DEST/mzd-bootstrap-hook.sh"
-    HASH_CLI=$(sha256_file "$DEST/mzd-bootstrap.sh")
-    HASH_HOOK=$(sha256_file "$DEST/mzd-bootstrap-hook.sh")
-    cat > "$DEST/SHA256SUMS" << EOF
-${HASH_CLI}  mzd-bootstrap.sh
-${HASH_HOOK}  mzd-bootstrap-hook.sh
-EOF
+    : > "$DEST/SHA256SUMS"
     echo "SERIAL_USB_STAGED: $DEST"
-    echo "  mzd-bootstrap.sh      sha256=$HASH_CLI"
-    echo "  mzd-bootstrap-hook.sh sha256=$HASH_HOOK"
+    for f in $SERIAL_FILES; do
+        cp -f "${SCRIPT_DIR}/${f}" "$DEST/${f}"
+        chmod 755 "$DEST/${f}"
+        h=$(sha256_file "$DEST/${f}")
+        printf '%s  %s\n' "$h" "$f" >> "$DEST/SHA256SUMS"
+        echo "  ${f} sha256=${h}"
+    done
     echo "  SHA256SUMS"
     echo ""
 fi

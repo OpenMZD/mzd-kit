@@ -155,7 +155,7 @@ pub enum VerificationStatus {
     VerifiedOnCar,
     /// Proven on real Mazda Connect Gen-1 bench CMU silicon (no vehicle CAN/BCM) with in-repo evidence.
     VerifiedOnBench,
-    /// Implemented in `mzd-vm` / `mzdd-sim` only; not yet confirmed on car or bench hardware.
+    /// Implemented in `mzd-vm` only; not yet confirmed on car or bench hardware.
     SimulatorOnly,
     /// Known to exist in Stock Mazda Connect firmware, not yet decoded or wired in `mzd-kit`.
     KnownInStockNotDecoded,
@@ -392,22 +392,22 @@ pub const ALL_CAPABILITIES: &[CapabilityId] = &[
 ];
 
 const EV_GOLDEN_CAR_TRACE: VerificationEvidence = VerificationEvidence {
-    file: "mzdd/crates/mzd-hal-mazda-gen1/src/vip.rs",
+    file: "mzdd/crates/mzd-hal-mazda-gen1/src/vip/tests/core_and_traces.rs",
     symbol: "fn replay_sanitized_mazda3_gen1_golden_silicon_trace",
 };
 
 const EV_COLD_BOOT_TRACE: VerificationEvidence = VerificationEvidence {
-    file: "mzdd/crates/mzd-hal-mazda-gen1/src/vip.rs",
+    file: "mzdd/crates/mzd-hal-mazda-gen1/src/vip/tests/core_and_traces.rs",
     symbol: "fn replay_cold_boot_handshake_acc_only_0x00e2_and_bose_0x019b_boot_burst_deglitching",
 };
 
 const EV_VIP_CODEC_MAP: VerificationEvidence = VerificationEvidence {
-    file: "mzdd/crates/mzd-hal-mazda-gen1/src/vip.rs",
+    file: "mzdd/crates/mzd-hal-mazda-gen1/src/vip/tests/core_and_traces.rs",
     symbol: "fn vip_frame_codec_command_encoder_and_switch_map",
 };
 
 const EV_LVDS_TOUCH: VerificationEvidence = VerificationEvidence {
-    file: "mzdd/crates/mzd-hal-mazda-gen1/src/lvds_uart.rs",
+    file: "mzdd/crates/mzd-hal-mazda-gen1/src/lvds_uart/tests.rs",
     symbol: "fn touch_frame_decodes_zero_alloc_batch",
 };
 
@@ -417,17 +417,17 @@ const EV_BACKLIGHT_CURVES: VerificationEvidence = VerificationEvidence {
 };
 
 const EV_AUDIO_EQ: VerificationEvidence = VerificationEvidence {
-    file: "mzdd/crates/mzdd-core/src/audio.rs",
+    file: "mzdd/crates/mzdd-core/src/audio/tests.rs",
     symbol: "fn audio_controller_enforces_bose_eq_music_mute_and_mic_bias",
 };
 
 const EV_COEX_WL12XX: VerificationEvidence = VerificationEvidence {
-    file: "mzdd/crates/mzd-hal-mazda-gen1/src/linux_hw.rs",
+    file: "mzdd/crates/mzd-hal-mazda-gen1/src/linux_hw/wifi_coex.rs",
     symbol: "pub fn write_wl12xx_bt_coex",
 };
 
 const EV_ESCAPE_INTERLOCKS: VerificationEvidence = VerificationEvidence {
-    file: "mzdd/crates/mzdd-core/src/power.rs",
+    file: "mzdd/crates/mzdd-core/src/power/tests.rs",
     symbol: "fn interlocks_and_early_boot_back_and_camera_power_policy",
 };
 
@@ -462,32 +462,33 @@ const EV_CPRXD_LAYER: VerificationEvidence = VerificationEvidence {
 };
 
 const EV_VIP_TELEMETRY_RX: VerificationEvidence = VerificationEvidence {
-    file: "mzdd/crates/mzd-hal-mazda-gen1/src/vip.rs",
+    file: "mzdd/crates/mzd-hal-mazda-gen1/src/vip/tests/core_and_traces.rs",
     symbol: "fn vip_0x0100_wheel_speed_decodes_real_car_standstill_moving_and_rejects_sna",
 };
 
 const EV_VIP_ILLUM_RX: VerificationEvidence = VerificationEvidence {
-    file: "mzdd/crates/mzd-hal-mazda-gen1/src/vip.rs",
+    file: "mzdd/crates/mzd-hal-mazda-gen1/src/vip/tests/core_and_traces.rs",
     symbol:
         "fn vip_0x0118_hec_illumination_never_emits_reverse_and_decodes_parking_brake_and_dimmer",
 };
 
 const EV_VIP_GEAR_RX: VerificationEvidence = VerificationEvidence {
-    file: "mzdd/crates/mzd-hal-mazda-gen1/src/vip.rs",
+    file: "mzdd/crates/mzd-hal-mazda-gen1/src/vip/tests/core_and_traces.rs",
     symbol: "fn vip_0x011a_trans_gear_decodes_at_lever_and_combined_pid_mask",
 };
 
 const EV_VIP_POWERTRAIN_RX: VerificationEvidence = VerificationEvidence {
-    file: "mzdd/crates/mzd-hal-mazda-gen1/src/vip.rs",
+    file: "mzdd/crates/mzd-hal-mazda-gen1/src/vip/tests/core_and_traces.rs",
     symbol: "fn decode_real_car_tier1_powertrain_telemetry_frames",
 };
 
 const EV_CAM_TEST_PATTERN: VerificationEvidence = VerificationEvidence {
-    file: "mzdd/crates/mzdd-core/src/engine.rs",
-    symbol: "HalCommand::CameraTestPattern",
+    file: "mzdd/crates/mzdd-core/src/engine/commands.rs",
+    symbol: "fn handle_camera_test_pattern",
 };
 
 /// Return the canonical [`CapabilityEntry`] for any [`CapabilityId`] (exhaustive match).
+#[allow(clippy::too_many_lines)]
 pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
     match id {
         // 01. Screen & Camera
@@ -1270,7 +1271,7 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
             direction: CapabilityDirection::OsToCarWrite,
             status: VerificationStatus::SimulatorOnly,
             notes: "Script fake Reverse shifts, knob twists, low-battery events, and radio stations inside the laptop simulator for automated testing. Permanently disabled on real cars.",
-            tech_note: "`CmdSimInject` (`0x0F00`) works only in `mzd-vm`/`mzdd-sim`; real hardware `mzdd` always fails closed with `AckStatus::Unsupported`.",
+            tech_note: "`CmdSimInject` (`0x0F00`) works only in `mzd-vm`; real hardware `mzdd` always fails closed with `AckStatus::Unsupported`.",
             wire_ref: WireRef::Protocol {
                 label: "PROTOCOL_V1 §6.3 (0x0F00)",
                 protocol_anchor: "63-commands-guest--mzdd-0x01000x0170--0x0f00",
@@ -1323,6 +1324,7 @@ const _: fn(&MzdStateShm) = |s| {
         camera_sig_state: _,
         boot_phase: _,
         power_phase: _,
+        display_power_mode: _,
         _reserved: _,
     } = s;
 };
@@ -1350,6 +1352,7 @@ pub enum StateShmField {
     CameraSigState,
     BootPhase,
     PowerPhase,
+    DisplayPowerMode,
     Reserved,
 }
 
@@ -1385,9 +1388,11 @@ pub const ALL_STATE_SHM_FIELDS: &[StateShmField] = &[
     StateShmField::CameraSigState,
     StateShmField::BootPhase,
     StateShmField::PowerPhase,
+    StateShmField::DisplayPowerMode,
     StateShmField::Reserved,
 ];
 
+#[allow(clippy::too_many_lines)]
 pub const fn state_shm_field_meta(field: StateShmField) -> StateShmFieldMeta {
     match field {
         StateShmField::Magic => StateShmFieldMeta {
@@ -1563,12 +1568,22 @@ pub const fn state_shm_field_meta(field: StateShmField) -> StateShmFieldMeta {
                 "`0`=running, `1`=prewake, `2`=acc_off_debounce, `3`=power_hold, `4`=quiescing, `5`=powering_down",
             capability: Some(CapabilityId::PowerAccIgnitionAndQuiesce),
         },
+        StateShmField::DisplayPowerMode => StateShmFieldMeta {
+            field,
+            name: "display_power_mode",
+            offset: offset_of!(MzdStateShm, display_power_mode),
+            size: size_of::<u8>(),
+            wire_type: "u8",
+            meaning:
+                "`0`=awake (incl. crank ride-through), `1`=stealth_dark, `2`=quiescing (authoritative iff `HAS_DISPLAY_POWER_MODE`)",
+            capability: Some(CapabilityId::PowerAccIgnitionAndQuiesce),
+        },
         StateShmField::Reserved => StateShmFieldMeta {
             field,
             name: "_reserved",
             offset: offset_of!(MzdStateShm, _reserved),
-            size: size_of::<[u8; 24]>(),
-            wire_type: "[u8; 24]",
+            size: size_of::<[u8; 23]>(),
+            wire_type: "[u8; 23]",
             meaning: "Zero-filled for additive v1 fields",
             capability: None,
         },
@@ -1601,6 +1616,7 @@ pub enum StateShmFlag {
     PowerHoldActive,
     BatteryFresh,
     LiveUsb,
+    HasDisplayPowerMode,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1635,8 +1651,10 @@ pub const ALL_STATE_SHM_FLAGS: &[StateShmFlag] = &[
     StateShmFlag::PowerHoldActive,
     StateShmFlag::BatteryFresh,
     StateShmFlag::LiveUsb,
+    StateShmFlag::HasDisplayPowerMode,
 ];
 
+#[allow(clippy::too_many_lines)]
 pub const fn state_shm_flag_meta(flag: StateShmFlag) -> StateShmFlagMeta {
     match flag {
         StateShmFlag::ReverseGpio => StateShmFlagMeta {
@@ -1793,6 +1811,13 @@ pub const fn state_shm_flag_meta(flag: StateShmFlag) -> StateShmFlagMeta {
             note: Some("Live-USB Try mode"),
             capability: CapabilityId::LifecycleStockRevertAndUpdate,
         },
+        StateShmFlag::HasDisplayPowerMode => StateShmFlagMeta {
+            flag,
+            bit: 22,
+            name: "HAS_DISPLAY_POWER_MODE",
+            note: Some("byte 40 display_power_mode valid"),
+            capability: CapabilityId::PowerAccIgnitionAndQuiesce,
+        },
     }
 }
 
@@ -1838,6 +1863,10 @@ const _: () = {
         (1u32 << state_shm_flag_meta(StateShmFlag::BatteryFresh).bit) == MzdFlags::BATTERY_FRESH
     );
     assert!((1u32 << state_shm_flag_meta(StateShmFlag::LiveUsb).bit) == MzdFlags::LIVE_USB);
+    assert!(
+        (1u32 << state_shm_flag_meta(StateShmFlag::HasDisplayPowerMode).bit)
+            == MzdFlags::HAS_DISPLAY_POWER_MODE
+    );
 };
 
 // ── 2. Exhaustive `input.sock` Mapping ───────────────────────────────────────
@@ -1917,6 +1946,8 @@ pub const fn hal_event_opcode(ev: &HalEvent) -> HalOpcode {
         HalEvent::HudStatus(_) => HalOpcode::EvtHudStatus,
         HalEvent::Maintenance(_) => HalOpcode::EvtMaintenance,
         HalEvent::VehicleWarnings(_) => HalOpcode::EvtVehicleWarnings,
+        HalEvent::BtDeviceBonded { .. } => HalOpcode::EvtBtDeviceBonded,
+        HalEvent::BtPairingEnded { .. } => HalOpcode::EvtBtPairingEnded,
         HalEvent::VehicleClock(_) => HalOpcode::EvtVehicleClock,
     }
 }
@@ -2020,6 +2051,8 @@ pub const ALL_HAL_OPCODES: &[HalOpcode] = &[
     HalOpcode::EvtHudStatus,
     HalOpcode::EvtMaintenance,
     HalOpcode::EvtVehicleWarnings,
+    HalOpcode::EvtBtDeviceBonded,
+    HalOpcode::EvtBtPairingEnded,
     HalOpcode::EvtVehicleClock,
     HalOpcode::Ack,
     // Commands (Guest -> `mzdd`)
@@ -2068,6 +2101,7 @@ pub const ALL_HAL_OPCODES: &[HalOpcode] = &[
 ];
 
 /// Exhaustive metadata lookup for every [`HalOpcode`] (compile error if any variant is missing).
+#[allow(clippy::too_many_lines)]
 pub const fn hal_opcode_meta(op: HalOpcode) -> HalOpcodeMeta {
     match op {
         // ── Events (`0x0001..=0x0013` + `0x00FF`) ────────────────────────
@@ -2076,7 +2110,7 @@ pub const fn hal_opcode_meta(op: HalOpcode) -> HalOpcodeMeta {
             wire_name: "EvtHello",
             is_command: false,
             payload_spec: "`40 B`",
-            wire_details: "`display[2]`, `caps_flags` (+`bit 5` `HUD`), `hud_support`, `max_volume`, `storage_backing`, `region` (`0`=unk,`1`=NA,`2`=EU,`3`=JP), `verified_eq_mask:u32`, `quota_bytes:u64`, `boot1_bytes:u64`, `verified_bcm_mask:u32` + TLVs: `BOARD_ID`, `GUEST_STORAGE_PATH`, `AUDIO_EQ_DESC`*, `VEH_SETTING_DESC`* (`8 B` hdr w/ typed `key_id:u16`)",
+            wire_details: "`display[2]`, `caps_flags` (+`bit 5` `HUD`), `hud_support`, `max_volume`, `storage_backing`, `region` (`0`=unk,`1`=NA,`2`=EU,`3`=JP), `verified_eq_mask:u32`, `quota_bytes:u64`, `boot1_bytes:u64`, `verified_bcm_mask:u32` + TLVs: `BOARD_ID`, `GUEST_STORAGE_PATH`, `AUDIO_EQ_DESC`*, `VEH_SETTING_DESC`* (`8 B` hdr w/ typed `key_id:u16`, `flags` `HAS_BOUNDS`, signed `min_val`/`max_val`)",
             site_brief: "caps (+HUD), region, verified EQ/BCM masks, quota & TLVs",
             capability: CapabilityId::ProtocolHandshakeAndAcks,
         },
@@ -2121,8 +2155,8 @@ pub const fn hal_opcode_meta(op: HalOpcode) -> HalOpcodeMeta {
             wire_name: "EvtPower",
             is_command: false,
             payload_spec: "`8 B`",
-            wire_details: "`ignition`, `flags` (`acc_on/prewake/stealth_dark/quiescing/power_hold_active/battery_fresh`), `battery_mv:u16` (`0`=unknown, `<= 20000`), `power_phase:u8` (`0..=5`)",
-            site_brief: "ACC, ignition, battery_mv, power_phase & freshness flags",
+            wire_details: "`ignition`, `flags` (`acc_on/prewake/stealth_dark/quiescing/power_hold_active/battery_fresh/has_display_mode`), `battery_mv:u16` (`0`=unknown, `<= 20000`), `power_phase:u8` (`0..=5`), `display_power_mode:u8` (`0`=awake, `1`=stealth_dark, `2`=quiescing)",
+            site_brief: "ACC, ignition, battery_mv, power_phase & display_power_mode",
             capability: CapabilityId::PowerAccIgnitionAndQuiesce,
         },
         HalOpcode::EvtDoorUnlockWake => HalOpcodeMeta {
@@ -2367,6 +2401,24 @@ pub const fn hal_opcode_meta(op: HalOpcode) -> HalOpcodeMeta {
             wire_details: "Opt-in (`GUEST_CAP_EXTENDED_TELEMETRY`): `warning_bits_lo:u64` (29 pairwise-disjoint `MZD_WARN_*` telltales across `0x0157`/`0x0106`/`0x0143`/`0x0102`/`0x0158`), `valid_mask:u32` (`MZD_WARN_SRC_*`), `tpms_state_raw` (`0x0143 p[8]`), `coolant_warn_raw` (`0x0143 p[4]`: `1`/`2`=overheat, `3`=cold blue), `epb_disp_raw` (`0x0102 p[2]`)",
             site_brief: "opt-in read-only vehicle warning telltales across 5 VIP sources",
             capability: CapabilityId::TelemetryVehicleWarnings,
+        },
+        HalOpcode::EvtBtDeviceBonded => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "EvtBtDeviceBonded",
+            is_command: false,
+            payload_spec: "`4 B` + TLVs",
+            wire_details: "Opt-in (`GUEST_CAP_BT_PAIRING_EVENTS`): `flags:u8` (`bit0`=connected, `bit1`=repaired) + `BT_ADDRESS`, opt `BT_NAME`; authoritative edge event for newly bonded or same-phone re-paired device",
+            site_brief: "opt-in authoritative Bluetooth bond / re-pair edge event",
+            capability: CapabilityId::BluetoothPairingAndDevices,
+        },
+        HalOpcode::EvtBtPairingEnded => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "EvtBtPairingEnded",
+            is_command: false,
+            payload_spec: "`4 B`",
+            wire_details: "Opt-in (`GUEST_CAP_BT_PAIRING_EVENTS`): `reason:u8` (`0`=bonded, `1`=cancelled, `2`=timed_out, `3`=fault); authoritative edge event when a Layer-1 pairing window closes",
+            site_brief: "opt-in authoritative Bluetooth pairing-window end reason",
+            capability: CapabilityId::BluetoothPairingAndDevices,
         },
         HalOpcode::EvtVehicleClock => HalOpcodeMeta {
             opcode: op,
@@ -2672,7 +2724,7 @@ pub const fn hal_opcode_meta(op: HalOpcode) -> HalOpcodeMeta {
             wire_name: "CmdGuestReady",
             is_command: true,
             payload_spec: "`4 B`: `[caps:u32]`",
-            wire_details: "`MZD_GUEST_CAP_REVERSE_RENDER` (`1 << 0` zero-interference Reverse opt-out) | `MZD_GUEST_CAP_BOOT_UI` (`1 << 1` zero-interference USB prompt opt-out) | `MZD_GUEST_CAP_EXTENDED_TELEMETRY` (`1 << 2` opt-in for `0x0018`..=`0x001E`/`0x0020`/`0x0021`/`0x0022`/`0x0025`); `mzdd` writes `/run/mzd/healthy`, sets `GUEST_READY`, enters `boot_phase=2`",
+            wire_details: "`MZD_GUEST_CAP_REVERSE_RENDER` (`1 << 0` zero-interference Reverse opt-out) | `MZD_GUEST_CAP_BOOT_UI` (`1 << 1` zero-interference USB prompt opt-out) | `MZD_GUEST_CAP_EXTENDED_TELEMETRY` (`1 << 2` opt-in for `0x0018`..=`0x001E`/`0x0020`/`0x0021`/`0x0022`/`0x0025`) | `MZD_GUEST_CAP_BT_PAIRING_EVENTS` (`1 << 3` opt-in for `0x0023`/`0x0024`); `mzdd` writes `/run/mzd/healthy`, sets `GUEST_READY`, enters `boot_phase=2`",
             site_brief: "declare Guest ready (caps); mzdd writes healthy",
             capability: CapabilityId::PowerWatchdogAndReadiness,
         },
@@ -2762,7 +2814,7 @@ pub const fn hal_opcode_meta(op: HalOpcode) -> HalOpcodeMeta {
             wire_name: "CmdSimInject",
             is_command: true,
             payload_spec: "`4 B` `[sim_kind:u8]` + body",
-            wire_details: "**Simulator only (`mzd-vm`/`mzdd-sim`)**; real `mzdd` ALWAYS fails closed with `Unsupported`",
+            wire_details: "**Simulator only (`mzd-vm`)**; real `mzdd` ALWAYS fails closed with `Unsupported`",
             site_brief: "simulator-only inject (real mzdd -> Unsupported)",
             capability: CapabilityId::DiagnosticsSimInject,
         },
@@ -2895,6 +2947,7 @@ pub const ALL_VEHICLE_SETTING_KEYS: &[VehicleSettingKey] = &[
     VehicleSettingKey::AfsEnabled,
 ];
 
+#[allow(clippy::too_many_lines)]
 pub const fn vehicle_setting_key_meta(key: VehicleSettingKey) -> VehicleSettingKeyMeta {
     match key {
         VehicleSettingKey::Custom => VehicleSettingKeyMeta {

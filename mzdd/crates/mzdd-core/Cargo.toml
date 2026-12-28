@@ -5,11 +5,18 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage = "https://github.com/aeharding/mzd-kit"
+readme = "README.md"
 rust-version.workspace = true
-description = "Board-agnostic deterministic Layer-1 engine and binary IPC server shared by mzdd and mzdd-sim"
+description = "Board-agnostic deterministic Layer-1 engine and binary IPC server shared by mzdd and mzd-vm"
+keywords = ["automotive", "embedded", "ipc", "hal", "mazda"]
+categories = ["embedded", "hardware-support", "os::linux-apis"]
 
 [dependencies]
-mzd-protocol = { path = "../../../sdk/crates/mzd-protocol" }
+mzd-protocol = { path = "../../../sdk/crates/mzd-protocol", version = "0.4.3" }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
+
+[lints]
+workspace = true

@@ -3256,7 +3256,7 @@ cargo run --release --bin mzd-pack -- pack \
                 <a class="cap-spec-link" href="https://github.com/aeharding/mzd-kit/issues/10" target="_blank" rel="noopener" title="Issue #10">Track #10 &rarr;</a>
               </div>
             </article>
-            <article class="cap-card" data-status="sim" data-search="power &amp; storage simulator test triggers simulator only simulator only script fake reverse shifts, knob twists, low-battery events, and radio stations inside the laptop simulator for automated testing. permanently disabled on real cars. `cmdsiminject` (`0x0f00`) works only in `mzd-vm`/`mzdd-sim`; real hardware `mzdd` always fails closed with `ackstatus::unsupported`. os → car">
+            <article class="cap-card" data-status="sim" data-search="power &amp; storage simulator test triggers simulator only simulator only script fake reverse shifts, knob twists, low-battery events, and radio stations inside the laptop simulator for automated testing. permanently disabled on real cars. `cmdsiminject` (`0x0f00`) works only in `mzd-vm`; real hardware `mzdd` always fails closed with `ackstatus::unsupported`. os → car">
               <div class="cap-card-meta">
                 <span class="cap-badge dot-sim" title="Simulator only"><span class="cap-dot" aria-hidden="true"></span>Simulator only</span>
                 <span class="cap-dir-chip" title="Control or output sent from your OS to the car">OS → Car</span>
@@ -3266,7 +3266,7 @@ cargo run --release --bin mzd-pack -- pack \
               <div class="cap-card-foot">
                 <details class="cap-tech">
                   <summary>Technical details</summary>
-                  <p class="cap-tech-body"><code>CmdSimInject</code> (<code>0x0F00</code>) works only in <code>mzd-vm</code>/<code>mzdd-sim</code>; real hardware <code>mzdd</code> always fails closed with <code>AckStatus::Unsupported</code>.</p>
+                  <p class="cap-tech-body"><code>CmdSimInject</code> (<code>0x0F00</code>) works only in <code>mzd-vm</code>; real hardware <code>mzdd</code> always fails closed with <code>AckStatus::Unsupported</code>.</p>
                 </details>
                 <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" data-from-cap="power-and-storage" title="Open PROTOCOL_V1 §6.3 (0x0F00) in API Reference">Wire spec &rarr;</a>
               </div>
@@ -4014,7 +4014,7 @@ cargo run --release --bin mzd-pack -- pack \
           </div>
           <div class="card">
             <h4><span class="badge b-green">LIVE</span> <code>mzdd/</code> — Optional HAL Daemon &amp; <code>libmzd</code></h4>
-            <p>Zero-<code>serde</code> optional default daemon plus a clean <code>libmzd</code> library boundary (<code>mzd-hal-mazda-gen1</code> / <code>mzdd-core</code>) for VIP SPI, GPIO, TAU/Bose audio, LVDS PWM, <code>DO_WDI</code>, and safe-by-default Reverse failover, plus 1:1 simulator <code>mzdd-sim</code>.</p>
+            <p>Zero-<code>serde</code> optional default daemon plus a clean <code>libmzd</code> library boundary (<code>mzd-hal-mazda-gen1</code> / <code>mzdd-core</code>) for VIP SPI, GPIO, TAU/Bose audio, LVDS PWM, <code>DO_WDI</code>, and safe-by-default Reverse failover (shared directly by <code>mzd-vm</code>).</p>
           </div>
           <div class="card">
             <h4><span class="badge b-cyan">LIVE</span> <code>sdk/</code> — Binary Contract &amp; Tools</h4>
@@ -4171,7 +4171,8 @@ cargo run --release --bin mzd-pack -- pack \
               <tr><td class="num">37..38</td><td class="num">1 B</td><td class="mono">camera_sig_state</td><td class="mono">u8</td><td><code>0</code>=unknown, <code>1</code>=no_signal, <code>2</code>=locked</td></tr>
               <tr><td class="num">38..39</td><td class="num">1 B</td><td class="mono">boot_phase</td><td class="mono">u8</td><td><code>0</code>=early_sock (<code>&lt; 20 ms</code>), <code>1</code>=hal_ready, <code>2</code>=normal_mode</td></tr>
               <tr><td class="num">39..40</td><td class="num">1 B</td><td class="mono">power_phase</td><td class="mono">u8</td><td><code>0</code>=running, <code>1</code>=prewake, <code>2</code>=acc_off_debounce, <code>3</code>=power_hold, <code>4</code>=quiescing, <code>5</code>=powering_down</td></tr>
-              <tr><td class="num">40..64</td><td class="num">24 B</td><td class="mono">_reserved</td><td class="mono">[u8; 24]</td><td>Zero-filled for additive v1 fields</td></tr>
+              <tr><td class="num">40..41</td><td class="num">1 B</td><td class="mono">display_power_mode</td><td class="mono">u8</td><td><code>0</code>=awake (incl. crank ride-through), <code>1</code>=stealth_dark, <code>2</code>=quiescing (authoritative iff <code>HAS_DISPLAY_POWER_MODE</code>)</td></tr>
+              <tr><td class="num">41..64</td><td class="num">23 B</td><td class="mono">_reserved</td><td class="mono">[u8; 23]</td><td>Zero-filled for additive v1 fields</td></tr>
               <!-- generated:site-state-shm-fields:end -->
             </tbody>
           </table>
@@ -4201,6 +4202,7 @@ cargo run --release --bin mzd-pack -- pack \
           <span class="pill"><b>19</b>POWER_HOLD_ACTIVE</span>
           <span class="pill"><b>20</b>BATTERY_FRESH</span>
           <span class="pill"><b>21</b>LIVE_USB</span>
+          <span class="pill"><b>22</b>HAS_DISPLAY_POWER_MODE</span>
           <!-- generated:site-state-shm-flags:end -->
         </div>
       </section>
@@ -4279,7 +4281,7 @@ cargo run --release --bin mzd-pack -- pack \
                 <tr><td class="num">0x0003</td><td><code>EvtCamera</code> (<code>4 B</code>) &mdash; signal lock, NTSC/PAL standard, power_good</td></tr>
                 <tr><td class="num">0x0004</td><td><code>EvtAudio</code> (<code>12 B</code>) &mdash; streams, latch, volumes, flags &amp; EQ_ENTRY TLVs</td></tr>
                 <tr><td class="num">0x0005</td><td><code>EvtDisplay</code> (<code>8 B</code>) &mdash; backlight %, scrim, night/screen_off/failover flags</td></tr>
-                <tr><td class="num">0x0006</td><td><code>EvtPower</code> (<code>8 B</code>) &mdash; ACC, ignition, battery_mv, power_phase &amp; freshness flags</td></tr>
+                <tr><td class="num">0x0006</td><td><code>EvtPower</code> (<code>8 B</code>) &mdash; ACC, ignition, battery_mv, power_phase &amp; display_power_mode</td></tr>
                 <tr><td class="num">0x0007</td><td><code>EvtDoorUnlockWake</code> (<code>0 B</code>) &mdash; key-fob pre-wake trigger (sim-only)</td></tr>
                 <tr><td class="num">0x0008</td><td><code>EvtShutdownRequested</code> (<code>8 B</code>) &mdash; reason + 250 ms Guest flush deadline</td></tr>
                 <tr><td class="num">0x0009</td><td><code>EvtWatchdogHeartbeat</code> (<code>16 B</code>) &mdash; DO_WDI / VIP heartbeat seq + uptime_ms</td></tr>
@@ -4307,6 +4309,8 @@ cargo run --release --bin mzd-pack -- pack \
                 <tr><td class="num">0x0020</td><td><code>EvtHudStatus</code> (<code>12 B</code>) &mdash; opt-in ADD HUD equipment, type, active, owner &amp; TSR status</td></tr>
                 <tr><td class="num">0x0021</td><td><code>EvtMaintenance</code> (<code>24 B</code>) &mdash; opt-in oil life %, oil level, wrench &amp; engine config</td></tr>
                 <tr><td class="num">0x0022</td><td><code>EvtVehicleWarnings</code> (<code>24 B</code>) &mdash; opt-in read-only vehicle warning telltales across 5 VIP sources</td></tr>
+                <tr><td class="num">0x0023</td><td><code>EvtBtDeviceBonded</code> (<code>4 B</code> + TLVs) &mdash; opt-in authoritative Bluetooth bond / re-pair edge event</td></tr>
+                <tr><td class="num">0x0024</td><td><code>EvtBtPairingEnded</code> (<code>4 B</code>) &mdash; opt-in authoritative Bluetooth pairing-window end reason</td></tr>
                 <tr><td class="num">0x0025</td><td><code>EvtVehicleClock</code> (<code>16 B</code>) &mdash; opt-in BCM GlobalRealTime clock, IG-on timer &amp; power mode</td></tr>
                 <tr><td class="num">0x00FF</td><td><code>Ack</code> (<code>0 B</code>) &mdash; status, correlation id, PERSISTED &amp; opt DETAIL_TEXT</td></tr>
                 <!-- generated:site-hal-events:end -->
@@ -4470,7 +4474,7 @@ mzdctl set-radio-coex wifi
 mzdctl diag
 mzdctl reboot-stock
 
-<span class="c-com"># Simulator injection (0x0F00 — honored by mzdd-sim, rejected by in-car mzdd)</span>
+<span class="c-com"># Simulator injection (0x0F00 — honored by mzd-vm, rejected by in-car mzdd)</span>
 mzdctl inject reverse on
 mzdctl inject acc on run
 mzdctl inject speed <span class="c-num">54.5</span> --steer <span class="c-num">-12.0</span> --gear drive
@@ -4495,7 +4499,7 @@ mzdctl inject touch down <span class="c-num">400</span> <span class="c-num">240<
 mzd-check elf target/armv7-unknown-linux-gnueabihf/release/hello-cmu --max-glibc <span class="c-num">2.34</span>
 mzd-check manifest sdk/templates/hello-cmu/mzd-guest.toml
 
-<span class="c-com"># Run live PROTOCOL_V1 conformance against mzdd-sim or mzd-vm</span>
+<span class="c-com"># Run live PROTOCOL_V1 conformance against mzd-vm</span>
 mzd-check live --run-dir /tmp/mzd-sim --test-sim-interlocks --require-healthy
 mzd-vm run -- mzd-check live --test-sim-interlocks
 

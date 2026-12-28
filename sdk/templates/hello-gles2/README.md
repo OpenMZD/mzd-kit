@@ -14,7 +14,7 @@ Minimal copy-pasteable GPU Guest for [`mzd-kit`](../../../README.md) with **zero
 cargo test -p hello-gles2
 
 # Static GC2000 GLSL ES 1.00 + manifest verification
-mzd-check glsl sdk/templates/hello-gles2/src/main.rs
+mzd-check glsl sdk/templates/hello-gles2/src/renderer.rs
 mzd-check manifest sdk/templates/hello-gles2/mzd-guest.toml
 
 # Run interactively in the native 800x480 mzd-vm window

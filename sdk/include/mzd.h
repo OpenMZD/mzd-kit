@@ -97,6 +97,10 @@ MZD_UNUSED static inline size_t mzd_align4(size_t len) {
 #define MZD_BRIGHTNESS_STEP_MIN        (-5)
 #define MZD_BRIGHTNESS_STEP_MAX        5
 
+#define MZD_HUD_BRIGHTNESS_STEP_MIN    (-20)
+#define MZD_HUD_BRIGHTNESS_STEP_MAX    20
+#define MZD_HUD_BRIGHTNESS_WIRE_MAX    40u
+
 #define MZD_FM_NA_MIN_KHZ              87700u
 #define MZD_FM_NA_MAX_KHZ              107900u
 #define MZD_FM_NA_STEP_KHZ             200u
@@ -142,8 +146,9 @@ MZD_UNUSED static inline size_t mzd_align4(size_t len) {
 #define MZD_FLAG_BT_PAIRING_ACTIVE (1u << 17)
 #define MZD_FLAG_CRASH_RECOVERY    (1u << 18)
 #define MZD_FLAG_POWER_HOLD_ACTIVE (1u << 19)
-#define MZD_FLAG_BATTERY_FRESH     (1u << 20)
-#define MZD_FLAG_LIVE_USB          (1u << 21)
+#define MZD_FLAG_BATTERY_FRESH          (1u << 20)
+#define MZD_FLAG_LIVE_USB               (1u << 21)
+#define MZD_FLAG_HAS_DISPLAY_POWER_MODE (1u << 22)
 
 #define MZD_STREAM_MEDIA     0u
 #define MZD_STREAM_NAV       1u
@@ -178,6 +183,10 @@ MZD_UNUSED static inline size_t mzd_align4(size_t len) {
 #define MZD_POWER_PHASE_QUIESCING        4u
 #define MZD_POWER_PHASE_POWERING_DOWN    5u
 
+#define MZD_DISPLAY_POWER_AWAKE          0u
+#define MZD_DISPLAY_POWER_STEALTH_DARK   1u
+#define MZD_DISPLAY_POWER_QUIESCING      2u
+
 struct mzd_state_shm {
     MZD_ALIGN64 uint8_t magic[4]; /* 0..4   "MZDS" (64-byte struct alignment) */
     uint16_t version;             /* 4..6   1 */
@@ -198,7 +207,8 @@ struct mzd_state_shm {
     uint8_t  camera_sig_state;    /* 37     MZD_CAM_SIG_* */
     uint8_t  boot_phase;          /* 38     MZD_BOOT_* */
     uint8_t  power_phase;         /* 39     MZD_POWER_PHASE_* */
-    uint8_t  _reserved[24];       /* 40..64 zero-filled */
+    uint8_t  display_power_mode;  /* 40     MZD_DISPLAY_POWER_* (valid iff MZD_FLAG_HAS_DISPLAY_POWER_MODE) */
+    uint8_t  _reserved[23];       /* 41..64 zero-filled */
 };
 
 /* ── 2. /run/mzd/input.sock (16-byte Binary Input Event) ─────────────────── */
@@ -308,6 +318,8 @@ struct mzd_input_event {
 #define MZD_OP_EVT_HUD_STATUS           0x0020u
 #define MZD_OP_EVT_MAINTENANCE          0x0021u
 #define MZD_OP_EVT_VEHICLE_WARNINGS     0x0022u
+#define MZD_OP_EVT_BT_DEVICE_BONDED     0x0023u
+#define MZD_OP_EVT_BT_PAIRING_ENDED     0x0024u
 #define MZD_OP_EVT_VEHICLE_CLOCK        0x0025u
 #define MZD_OP_ACK                    0x00FFu
 
@@ -524,6 +536,7 @@ struct mzd_input_event {
 #define MZD_GUEST_CAP_REVERSE_RENDER     (1u << 0) /* Guest owns Reverse rendering (zero interference) */
 #define MZD_GUEST_CAP_BOOT_UI            (1u << 1) /* Guest owns USB OS bundle prompt (zero interference) */
 #define MZD_GUEST_CAP_EXTENDED_TELEMETRY (1u << 2) /* Guest opts in to EvtVehicleCapabilities (0x0018), EvtKeylessAndDriver (0x0019), EvtBodyLightingWipers (0x001A), EvtSafetyAndAdas (0x001B), EvtParkingSensors (0x001C), EvtVehicleDynamics (0x001D), EvtEnergyEconomy (0x001E), EvtHudStatus (0x0020), EvtMaintenance (0x0021), EvtVehicleWarnings (0x0022), & EvtVehicleClock (0x0025) */
+#define MZD_GUEST_CAP_BT_PAIRING_EVENTS  (1u << 3) /* Guest opts in to EvtBtDeviceBonded (0x0023) & EvtBtPairingEnded (0x0024) */
 
 /* EvtYieldDrmMaster reasons */
 #define MZD_DRM_YIELD_REVERSE     1u
@@ -866,13 +879,16 @@ struct mzd_evt_hello {
     uint32_t _reserved;         /* 36..40 0 */
 };
 
+#define MZD_VEH_SETTING_DESC_FLAG_HAS_BOUNDS (1u << 0) /* min_val/max_val bytes valid */
+
 struct mzd_tlv_veh_setting_desc_hdr {
     uint8_t  support;    /* 0     MZD_CAP_* */
     uint8_t  value_kind; /* 1     MZD_SETTING_KIND_* */
     uint8_t  live_tx;    /* 2     0 or 1 */
-    uint8_t  _pad0;      /* 3     0 */
+    uint8_t  flags;      /* 3     MZD_VEH_SETTING_DESC_FLAG_* */
     uint16_t key_id;     /* 4..6  MZD_VEH_SETTING_* */
-    uint16_t _pad1;      /* 6..8  0 (optional UTF-8 key name follows) */
+    int8_t   min_val;    /* 6     signed inclusive min bound (valid iff HAS_BOUNDS) */
+    int8_t   max_val;    /* 7     signed inclusive max bound (valid iff HAS_BOUNDS; UTF-8 key follows) */
 };
 
 struct mzd_tlv_eq_desc {
@@ -918,12 +934,15 @@ struct mzd_evt_display {
     uint8_t _reserved[4];  /* 4..8 0 */
 };
 
+#define MZD_POWER_FLAG_HAS_DISPLAY_MODE (1u << 6) /* display_power_mode byte valid */
+
 struct mzd_evt_power {
-    uint8_t  ignition;     /* 0 MZD_IGN_* */
-    uint8_t  flags;        /* 1 bit0=acc_on, bit1=prewake, bit2=stealth_dark, bit3=quiescing, bit4=power_hold_active, bit5=battery_fresh */
-    uint16_t battery_mv;   /* 2..4 0=unknown/invalid, else <= 20000 */
-    uint8_t  power_phase;  /* 4 MZD_POWER_PHASE_* */
-    uint8_t  _reserved[3]; /* 5..8 0 */
+    uint8_t  ignition;           /* 0 MZD_IGN_* */
+    uint8_t  flags;              /* 1 bit0=acc_on, bit1=prewake, bit2=stealth_dark, bit3=quiescing, bit4=power_hold_active, bit5=battery_fresh, bit6=has_display_mode */
+    uint16_t battery_mv;         /* 2..4 0=unknown/invalid, else <= 20000 */
+    uint8_t  power_phase;        /* 4 MZD_POWER_PHASE_* */
+    uint8_t  display_power_mode; /* 5 MZD_DISPLAY_POWER_* (valid iff MZD_POWER_FLAG_HAS_DISPLAY_MODE) */
+    uint8_t  _reserved[2];       /* 6..8 0 */
 };
 
 struct mzd_evt_shutdown {
@@ -970,6 +989,25 @@ struct mzd_evt_bluetooth {
 
 struct mzd_evt_bt_ssp {
     uint32_t passkey; /* 0..4 0..=999999 */
+};
+
+#define MZD_BT_BOND_FLAG_CONNECTED (1u << 0)
+#define MZD_BT_BOND_FLAG_REPAIRED  (1u << 1)
+
+/* Followed by TLVs: MZD_TLV_BT_ADDRESS (required), opt MZD_TLV_BT_NAME */
+struct mzd_evt_bt_device_bonded {
+    uint8_t flags;        /* 0 MZD_BT_BOND_FLAG_* */
+    uint8_t _reserved[3]; /* 1..4 0 */
+};
+
+#define MZD_BT_PAIR_END_BONDED    0u
+#define MZD_BT_PAIR_END_CANCELLED 1u
+#define MZD_BT_PAIR_END_TIMED_OUT 2u
+#define MZD_BT_PAIR_END_FAULT     3u
+
+struct mzd_evt_bt_pairing_ended {
+    uint8_t reason;       /* 0 MZD_BT_PAIR_END_* */
+    uint8_t _reserved[3]; /* 1..4 0 */
 };
 
 struct mzd_setting_payload {
@@ -1435,7 +1473,8 @@ MZD_STATIC_ASSERT(offsetof(struct mzd_state_shm, scrim_alpha) == 31, "scrim_alph
 MZD_STATIC_ASSERT(offsetof(struct mzd_state_shm, volume) == 32, "volume offset must be 32");
 MZD_STATIC_ASSERT(offsetof(struct mzd_state_shm, boot_phase) == 38, "boot_phase offset must be 38");
 MZD_STATIC_ASSERT(offsetof(struct mzd_state_shm, power_phase) == 39, "power_phase offset must be 39");
-MZD_STATIC_ASSERT(offsetof(struct mzd_state_shm, _reserved) == 40, "_reserved offset must be 40");
+MZD_STATIC_ASSERT(offsetof(struct mzd_state_shm, display_power_mode) == 40, "display_power_mode offset must be 40");
+MZD_STATIC_ASSERT(offsetof(struct mzd_state_shm, _reserved) == 41, "_reserved offset must be 41");
 
 MZD_STATIC_ASSERT(sizeof(struct mzd_input_event) == 16, "mzd_input_event must be 16 bytes");
 MZD_STATIC_ASSERT(offsetof(struct mzd_input_event, kind) == 4, "kind offset must be 4");
@@ -1457,7 +1496,10 @@ MZD_STATIC_ASSERT(offsetof(struct mzd_evt_hello, quota_bytes) == 16, "quota_byte
 MZD_STATIC_ASSERT(offsetof(struct mzd_evt_hello, boot1_bytes) == 24, "boot1_bytes offset must be 24");
 MZD_STATIC_ASSERT(offsetof(struct mzd_evt_hello, verified_bcm_mask) == 32, "verified_bcm_mask offset must be 32");
 MZD_STATIC_ASSERT(sizeof(struct mzd_tlv_veh_setting_desc_hdr) == 8, "mzd_tlv_veh_setting_desc_hdr must be 8 bytes");
+MZD_STATIC_ASSERT(offsetof(struct mzd_tlv_veh_setting_desc_hdr, flags) == 3, "veh_setting_desc flags offset must be 3");
 MZD_STATIC_ASSERT(offsetof(struct mzd_tlv_veh_setting_desc_hdr, key_id) == 4, "veh_setting_desc key_id offset must be 4");
+MZD_STATIC_ASSERT(offsetof(struct mzd_tlv_veh_setting_desc_hdr, min_val) == 6, "veh_setting_desc min_val offset must be 6");
+MZD_STATIC_ASSERT(offsetof(struct mzd_tlv_veh_setting_desc_hdr, max_val) == 7, "veh_setting_desc max_val offset must be 7");
 MZD_STATIC_ASSERT(sizeof(struct mzd_tlv_eq_desc) == 8, "mzd_tlv_eq_desc must be 8 bytes");
 MZD_STATIC_ASSERT(sizeof(struct mzd_evt_reverse) == 4, "mzd_evt_reverse must be 4 bytes");
 MZD_STATIC_ASSERT(sizeof(struct mzd_evt_camera) == 4, "mzd_evt_camera must be 4 bytes");
@@ -1465,6 +1507,7 @@ MZD_STATIC_ASSERT(sizeof(struct mzd_evt_audio) == 12, "mzd_evt_audio must be 12 
 MZD_STATIC_ASSERT(sizeof(struct mzd_evt_display) == 8, "mzd_evt_display must be 8 bytes");
 MZD_STATIC_ASSERT(sizeof(struct mzd_evt_power) == 8, "mzd_evt_power must be 8 bytes");
 MZD_STATIC_ASSERT(offsetof(struct mzd_evt_power, power_phase) == 4, "evt_power power_phase offset must be 4");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_power, display_power_mode) == 5, "evt_power display_power_mode offset must be 5");
 MZD_STATIC_ASSERT(sizeof(struct mzd_evt_shutdown) == 8, "mzd_evt_shutdown must be 8 bytes");
 MZD_STATIC_ASSERT(sizeof(struct mzd_evt_watchdog) == 16, "mzd_evt_watchdog must be 16 bytes");
 MZD_STATIC_ASSERT(offsetof(struct mzd_evt_watchdog, uptime_ms) == 8, "uptime_ms offset must be 8");
@@ -1472,6 +1515,8 @@ MZD_STATIC_ASSERT(sizeof(struct mzd_evt_vehicle) == 12, "mzd_evt_vehicle must be
 MZD_STATIC_ASSERT(sizeof(struct mzd_evt_tuner) == 12, "mzd_evt_tuner must be 12 bytes");
 MZD_STATIC_ASSERT(sizeof(struct mzd_evt_bluetooth) == 8, "mzd_evt_bluetooth must be 8 bytes");
 MZD_STATIC_ASSERT(sizeof(struct mzd_evt_bt_ssp) == 4, "mzd_evt_bt_ssp must be 4 bytes");
+MZD_STATIC_ASSERT(sizeof(struct mzd_evt_bt_device_bonded) == 4, "mzd_evt_bt_device_bonded must be 4 bytes");
+MZD_STATIC_ASSERT(sizeof(struct mzd_evt_bt_pairing_ended) == 4, "mzd_evt_bt_pairing_ended must be 4 bytes");
 MZD_STATIC_ASSERT(sizeof(struct mzd_setting_payload) == 8, "mzd_setting_payload must be 8 bytes");
 MZD_STATIC_ASSERT(offsetof(struct mzd_setting_payload, key_id) == 2, "setting key_id offset must be 2");
 MZD_STATIC_ASSERT(sizeof(struct mzd_evt_lifecycle) == 8, "mzd_evt_lifecycle must be 8 bytes");
@@ -1647,6 +1692,58 @@ MZD_STATIC_ASSERT(offsetof(struct mzd_display_shm_hdr, pixel_format) == 28, "dis
 MZD_STATIC_ASSERT(offsetof(struct mzd_display_shm_hdr, active_slot) == 32, "display_shm active_slot offset must be 32");
 MZD_STATIC_ASSERT(offsetof(struct mzd_display_shm_hdr, slot_stride_bytes) == 36, "display_shm slot_stride_bytes offset must be 36");
 MZD_STATIC_ASSERT(offsetof(struct mzd_display_shm_hdr, _reserved) == 40, "display_shm _reserved offset must be 40");
+
+/* ── 5b. Canonical ADD HUD Brightness & DisplayPowerMode Helpers ─────────── */
+
+MZD_UNUSED static inline int32_t mzd_hud_brightness_pct_to_step(uint8_t percent) {
+    uint32_t pct = (percent > 100u) ? 100u : (uint32_t)percent;
+    return (int32_t)((pct * 40u + 50u) / 100u) - 20;
+}
+
+MZD_UNUSED static inline uint8_t mzd_hud_brightness_step_to_pct(int32_t step) {
+    int32_t s = step;
+    if (s < MZD_HUD_BRIGHTNESS_STEP_MIN) {
+        s = MZD_HUD_BRIGHTNESS_STEP_MIN;
+    } else if (s > MZD_HUD_BRIGHTNESS_STEP_MAX) {
+        s = MZD_HUD_BRIGHTNESS_STEP_MAX;
+    }
+    return (uint8_t)(((s + 20) * 100 + 20) / 40);
+}
+
+MZD_UNUSED static inline uint8_t mzd_derive_display_power_mode(bool stealth_dark,
+                                                               bool quiescing,
+                                                               uint8_t power_phase) {
+    if (quiescing ||
+        power_phase == MZD_POWER_PHASE_POWER_HOLD ||
+        power_phase == MZD_POWER_PHASE_QUIESCING ||
+        power_phase == MZD_POWER_PHASE_POWERING_DOWN) {
+        return (uint8_t)MZD_DISPLAY_POWER_QUIESCING;
+    }
+    if (stealth_dark || power_phase == MZD_POWER_PHASE_PREWAKE) {
+        return (uint8_t)MZD_DISPLAY_POWER_STEALTH_DARK;
+    }
+    return (uint8_t)MZD_DISPLAY_POWER_AWAKE;
+}
+
+MZD_UNUSED static inline uint8_t mzd_state_shm_display_power_mode(const struct mzd_state_shm *s) {
+    if ((s->flags & MZD_FLAG_HAS_DISPLAY_POWER_MODE) != 0u &&
+        s->display_power_mode <= (uint8_t)MZD_DISPLAY_POWER_QUIESCING) {
+        return s->display_power_mode;
+    }
+    return mzd_derive_display_power_mode((s->flags & MZD_FLAG_STEALTH_DARK) != 0u,
+                                         (s->flags & MZD_FLAG_QUIESCING) != 0u,
+                                         s->power_phase);
+}
+
+MZD_UNUSED static inline uint8_t mzd_evt_power_display_power_mode(const struct mzd_evt_power *e) {
+    if ((e->flags & MZD_POWER_FLAG_HAS_DISPLAY_MODE) != 0u &&
+        e->display_power_mode <= (uint8_t)MZD_DISPLAY_POWER_QUIESCING) {
+        return e->display_power_mode;
+    }
+    return mzd_derive_display_power_mode((e->flags & (1u << 2)) != 0u,
+                                         (e->flags & (1u << 3)) != 0u,
+                                         e->power_phase);
+}
 
 /* ── 6. Inline Lock-Free Seqlock Reader (C11, < 50 ns) ───────────────────── */
 

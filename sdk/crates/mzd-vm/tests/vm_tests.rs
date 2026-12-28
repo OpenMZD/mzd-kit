@@ -18,7 +18,9 @@ use mzd_vm::docker::{DockerRunSpec, build_docker_args, validate_container_name};
 use mzd_vm::inject::{parse_script, run_actions};
 use mzd_vm::render::{FrameSource, capture_screenshot};
 use mzd_vm::sim_server::{CAM_SHM_POST_REVERSE_COAST_MS, SimServerHandle};
-use mzd_vm::{GuiLaunchPlan, VmConfig, plan_gui_launch, read_state_summary, run_vm};
+use mzd_vm::{
+    GuiLaunchPlan, VmAmpProfile, VmConfig, VmMode, plan_gui_launch, read_state_summary, run_vm,
+};
 use std::fs::{self, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -153,6 +155,55 @@ fn mzdctl_cli_interoperates_1_to_1_with_mzd_vm_wire_protocol() {
     let _ = fs::remove_dir_all(&run_dir);
 }
 
+fn assert_canonical_injected_inputs(inp: &mut InputClient) {
+    let ev1 = recv_input_timeout(inp, 2000);
+    assert_eq!((ev1.kind, ev1.code, ev1.x), (InputKind::Rotary as u8, 0, 3));
+
+    let ev2 = recv_input_timeout(inp, 2000);
+    assert_eq!(
+        (ev2.kind, ev2.code, ev2.phase),
+        (
+            InputKind::Button as u8,
+            CarKey::Home as u8,
+            InputPhase::Down as u8
+        )
+    );
+    let ev3 = recv_input_timeout(inp, 2000);
+    assert_eq!(
+        (ev3.kind, ev3.code, ev3.phase),
+        (
+            InputKind::Button as u8,
+            CarKey::Home as u8,
+            InputPhase::Up as u8
+        )
+    );
+    let ev4 = recv_input_timeout(inp, 2000);
+    assert_eq!(
+        (ev4.kind, ev4.code, ev4.phase),
+        (
+            InputKind::Button as u8,
+            CarKey::Back as u8,
+            InputPhase::Down as u8
+        )
+    );
+
+    let ev5 = recv_input_timeout(inp, 2000);
+    assert_eq!(
+        (ev5.kind, ev5.phase, ev5.x, ev5.y),
+        (InputKind::Touch as u8, InputPhase::Down as u8, 400, 240)
+    );
+    let ev6 = recv_input_timeout(inp, 2000);
+    assert_eq!(
+        (ev6.kind, ev6.phase),
+        (InputKind::Touch as u8, InputPhase::Up as u8)
+    );
+    let ev7 = recv_input_timeout(inp, 2000);
+    assert_eq!(
+        (ev7.kind, ev7.phase),
+        (InputKind::Touch as u8, InputPhase::Cancel as u8)
+    );
+}
+
 #[test]
 fn inject_script_updates_shm_and_forwards_canonical_input_wire_codes() {
     let run_dir = temp_dir("inject-script");
@@ -179,60 +230,38 @@ fn inject_script_updates_shm_and_forwards_canonical_input_wire_codes() {
         acc off off\n";
 
     let actions = parse_script(script).expect("parse script");
-    let count = run_actions(&run_dir, &actions, 2000).expect("run actions");
-    assert_eq!(count, 13);
+    assert_eq!(
+        run_actions(&run_dir, &actions, 2000).expect("run actions"),
+        13
+    );
+    assert_canonical_injected_inputs(&mut inp);
 
-    // Verify exact canonical PROTOCOL_V1 wire codes (CarKey & InputPhase)!
-    let ev1 = recv_input_timeout(&mut inp, 2000);
-    assert_eq!(ev1.kind, InputKind::Rotary as u8);
-    assert_eq!(ev1.code, 0);
-    assert_eq!(ev1.x, 3);
-
-    let ev2 = recv_input_timeout(&mut inp, 2000);
-    assert_eq!(ev2.kind, InputKind::Button as u8);
-    assert_eq!(ev2.code, CarKey::Home as u8); // 1 (canonical!)
-    assert_eq!(ev2.phase, InputPhase::Down as u8); // 1
-
-    let ev3 = recv_input_timeout(&mut inp, 2000);
-    assert_eq!(ev3.kind, InputKind::Button as u8);
-    assert_eq!(ev3.code, CarKey::Home as u8); // 1
-    assert_eq!(ev3.phase, InputPhase::Up as u8); // 0 (canonical!)
-
-    let ev4 = recv_input_timeout(&mut inp, 2000);
-    assert_eq!(ev4.kind, InputKind::Button as u8);
-    assert_eq!(ev4.code, CarKey::Back as u8); // 3 (canonical!)
-    assert_eq!(ev4.phase, InputPhase::Down as u8); // 1
-
-    let ev5 = recv_input_timeout(&mut inp, 2000);
-    assert_eq!(ev5.kind, InputKind::Touch as u8);
-    assert_eq!(ev5.phase, InputPhase::Down as u8); // 1
-    assert_eq!(ev5.x, 400);
-    assert_eq!(ev5.y, 240);
-
-    let ev6 = recv_input_timeout(&mut inp, 2000);
-    assert_eq!(ev6.kind, InputKind::Touch as u8);
-    assert_eq!(ev6.phase, InputPhase::Up as u8); // 0 (canonical!)
-
-    let ev7 = recv_input_timeout(&mut inp, 2000);
-    assert_eq!(ev7.kind, InputKind::Touch as u8);
-    assert_eq!(ev7.phase, InputPhase::Cancel as u8); // 3 (canonical!)
-
-    // Verify final atomic state.shm snapshot reflects every mutation
     let snap = shm.read();
-    assert_eq!(snap.max_volume, mzd_protocol::AMP_MAX_VOLUME_STANDARD);
-    assert_eq!(snap.battery_mv, 13_450);
-    assert_eq!(snap.speed_kph_x10, 455);
-    assert_eq!(snap.steering_deg_x10, -125);
-    assert_eq!(snap.backlight_pct, 50); // Night brightness setting (dimmer_level is CAN cluster step)
-    assert_eq!(snap.camera_sig_state, 2);
-    assert_ne!(snap.flags & MzdFlags::NIGHT_MODE, 0);
-    assert_ne!(snap.flags & MzdFlags::CAMERA_LOCKED, 0);
-    assert_ne!(snap.flags & MzdFlags::REVERSE_ACTIVE, 0);
-    assert_ne!(snap.flags & MzdFlags::REVERSE_VIP, 0);
-    assert_eq!(snap.flags & MzdFlags::BOSE_AMP, 0);
-    assert_eq!(snap.flags & MzdFlags::ACC_ON, 0);
-    // Reverse holds power (FMVSS 111): ACC off while in Reverse keeps quiescing = 0!
-    assert_eq!(snap.flags & MzdFlags::QUIESCING, 0);
+    assert_eq!(
+        (
+            snap.max_volume,
+            snap.battery_mv,
+            snap.speed_kph_x10,
+            snap.steering_deg_x10,
+            snap.backlight_pct,
+            snap.camera_sig_state
+        ),
+        (
+            mzd_protocol::AMP_MAX_VOLUME_STANDARD,
+            13_450,
+            455,
+            -125,
+            50,
+            2
+        )
+    );
+    let expected_on = MzdFlags::NIGHT_MODE
+        | MzdFlags::CAMERA_LOCKED
+        | MzdFlags::REVERSE_ACTIVE
+        | MzdFlags::REVERSE_VIP;
+    let expected_off = MzdFlags::BOSE_AMP | MzdFlags::ACC_ON | MzdFlags::QUIESCING;
+    assert_eq!(snap.flags & expected_on, expected_on);
+    assert_eq!(snap.flags & expected_off, 0);
 
     let _ = fs::remove_dir_all(&run_dir);
 }
@@ -274,11 +303,8 @@ fn run_vm_executes_guest_with_contract_env_and_exits_cleanly() {
         run_dir: run_dir.clone(),
         data_dir: data_dir.clone(),
         guest_id: "hello-cmu".to_string(),
-        mzdd_sim_bin: None,
         script: Some("battery 12900\nbose on\n".to_string()),
-        exit_after_script: false,
-        interactive: false,
-        gui: false,
+        mode: VmMode::default(),
         screenshot_on_end: None,
         guest_cmd: vec![
             "/bin/sh".to_string(),
@@ -287,7 +313,7 @@ fn run_vm_executes_guest_with_contract_env_and_exits_cleanly() {
         ],
         docker: None,
         dry_run: false,
-        bose_amp: true,
+        amp_profile: VmAmpProfile::Bose,
     };
 
     let rc = run_vm(&cfg).expect("run_vm");
@@ -550,16 +576,13 @@ fn gui_launch_plan_never_spawns_native_guest_under_docker_and_sets_reapable_name
         run_dir: PathBuf::from("/tmp/mzd-run"),
         data_dir: PathBuf::from("/tmp/mzd-data"),
         guest_id: long_guest_id,
-        mzdd_sim_bin: None,
         script: None,
-        exit_after_script: false,
-        interactive: false,
-        gui: true,
+        mode: VmMode::Gui,
         screenshot_on_end: None,
         guest_cmd: vec!["/work/hello-cmu".to_string()],
         docker: Some(dspec),
         dry_run: false,
-        bose_amp: true,
+        amp_profile: VmAmpProfile::Bose,
     };
     match plan_gui_launch(&cfg_docker).expect("plan_gui_launch docker") {
         GuiLaunchPlan::DockerContainer {
@@ -697,11 +720,11 @@ fn script_wait_ready_and_exit_after_script_captures_live_screenshot_before_teard
         run_dir: crash_base.join("run"),
         data_dir: crash_base.join("data"),
         guest_id: "crash-guest".to_string(),
-        mzdd_sim_bin: None,
         script: Some("wait-ready 10000\n".to_string()),
-        exit_after_script: true,
-        interactive: false,
-        gui: false,
+        mode: VmMode::Headless {
+            interactive: false,
+            exit_after_script: true,
+        },
         screenshot_on_end: None,
         guest_cmd: vec![
             "/bin/sh".to_string(),
@@ -710,7 +733,7 @@ fn script_wait_ready_and_exit_after_script_captures_live_screenshot_before_teard
         ],
         docker: None,
         dry_run: false,
-        bose_amp: true,
+        amp_profile: VmAmpProfile::Bose,
     };
     let rc = run_vm(&crash_cfg).expect("run_vm early crash");
     assert_eq!(rc, 42);
@@ -725,6 +748,150 @@ fn script_wait_ready_and_exit_after_script_captures_live_screenshot_before_teard
     let _ = fs::remove_dir_all(&base);
 }
 
+fn read_le_u32(raw: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes(raw[off..off + 4].try_into().expect("4 bytes"))
+}
+
+fn assert_cam_shm_initial_abi(cam_path: &std::path::Path) {
+    let meta = fs::metadata(cam_path).expect("camera.shm must exist on boot");
+    assert_eq!(meta.len() as usize, CAM_SHM_TOTAL_BYTES);
+    assert_eq!(meta.permissions().mode() & 0o777, 0o640);
+    let raw0 = fs::read(cam_path).expect("read initial camera.shm");
+    assert_eq!(read_le_u32(&raw0, 0), CAM_SHM_MAGIC);
+    assert_eq!(read_le_u32(&raw0, 4), 0, "inactive while parked");
+    assert_eq!(read_le_u32(&raw0, 8), 0, "seq=0 while parked");
+    assert_eq!(read_le_u32(&raw0, 12), CAM_SHM_SIM_W);
+    assert_eq!(read_le_u32(&raw0, 16), CAM_SHM_SIM_H);
+    assert_eq!(read_le_u32(&raw0, 24), CAM_SHM_PROVIDER_MZD_CAM);
+    assert_eq!(read_le_u32(&raw0, 44), CAM_PIXFMT_RGB565_PINGPONG);
+    assert_eq!(read_le_u32(&raw0, 48) as usize, CAM_SHM_SLOT_STRIDE_BYTES);
+}
+
+fn assert_cam_shm_ping_pong_active(cam_path: &std::path::Path) {
+    let mut saw_slot0 = false;
+    let mut saw_slot1 = false;
+    let mut first_seq = 0u32;
+    let mut last_seq = 0u32;
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < deadline && !(saw_slot0 && saw_slot1 && last_seq >= first_seq + 2) {
+        let raw = fs::read(cam_path).expect("read camera.shm");
+        assert_eq!(read_le_u32(&raw, 0), CAM_SHM_MAGIC);
+        assert_eq!(read_le_u32(&raw, 4), 1, "active must be 1 in Reverse");
+        assert_eq!(read_le_u32(&raw, 36), CAM_SHM_SIGNAL_LOCKED);
+        let seq = read_le_u32(&raw, 8);
+        let slot = read_le_u32(&raw, 40) as usize;
+        assert!(slot <= 1);
+        if first_seq == 0 {
+            first_seq = seq;
+        }
+        last_seq = seq;
+        if slot == 0 {
+            saw_slot0 = true;
+        } else {
+            saw_slot1 = true;
+        }
+        let base = CAM_SHM_SLOT0_OFFSET + slot * CAM_SHM_SLOT_STRIDE_BYTES;
+        let row10 = base + 10 * (CAM_SHM_SIM_W as usize) * 2;
+        let left_px = u16::from_le_bytes([raw[row10], raw[row10 + 1]]);
+        let right_off = row10 + ((CAM_SHM_SIM_W as usize) - 1) * 2;
+        let right_px = u16::from_le_bytes([raw[right_off], raw[right_off + 1]]);
+        assert_eq!(left_px, xrgb8888_to_rgb565(0xC0C0C0));
+        assert_eq!(right_px, xrgb8888_to_rgb565(0x2B48B8));
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        saw_slot0 && saw_slot1 && last_seq > first_seq,
+        "camera.shm must alternate ping-pong slots and bump frame_seq (slot0={saw_slot0}, slot1={saw_slot1}, seq={first_seq}..{last_seq})"
+    );
+}
+
+fn assert_cam_shm_post_reverse_coast(
+    dir: &std::path::Path,
+    cam_path: &std::path::Path,
+    clock_offset_ms: &AtomicU64,
+) -> u32 {
+    let rev_off = parse_script("reverse off sim\n").expect("parse reverse off");
+    run_actions(dir, &rev_off, 2000).expect("reverse off");
+    let raw_coast = fs::read(cam_path).expect("read camera.shm during post-Reverse coast");
+    assert_eq!(read_le_u32(&raw_coast, 4), 1, "active during warm coast");
+    assert_eq!(read_le_u32(&raw_coast, 28), 0, "demand clears immediately");
+    assert_eq!(read_le_u32(&raw_coast, 36), CAM_SHM_SIGNAL_LOCKED);
+    let coast_seq_0 = read_le_u32(&raw_coast, 8);
+
+    clock_offset_ms.fetch_add(250, Ordering::Relaxed);
+    let mid_deadline = Instant::now() + Duration::from_millis(500);
+    let mut coast_seq_mid = coast_seq_0;
+    while Instant::now() < mid_deadline {
+        let raw = fs::read(cam_path).expect("read camera.shm mid-coast");
+        assert_eq!(read_le_u32(&raw, 4), 1, "must stay active at +250 ms");
+        let seq = read_le_u32(&raw, 8);
+        if seq > coast_seq_0 {
+            coast_seq_mid = seq;
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        coast_seq_mid > coast_seq_0,
+        "must keep publishing mid-coast"
+    );
+
+    clock_offset_ms.fetch_add(CAM_SHM_POST_REVERSE_COAST_MS, Ordering::Relaxed);
+    let coast_idle_deadline = Instant::now() + Duration::from_millis(500);
+    let mut idle_seq = coast_seq_mid;
+    let mut coast_idled = false;
+    while Instant::now() < coast_idle_deadline {
+        let raw = fs::read(cam_path).expect("read camera.shm after coast expiry");
+        if read_le_u32(&raw, 4) == 0 && read_le_u32(&raw, 36) == CAM_SHM_SIGNAL_UNKNOWN {
+            assert_eq!(read_le_u32(&raw, 28), 0);
+            idle_seq = read_le_u32(&raw, 8);
+            coast_idled = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(coast_idled, "must idle after 500 ms post-Reverse coast");
+    idle_seq
+}
+
+fn assert_cam_shm_external_demand(cam_path: &std::path::Path, idle_seq: u32) {
+    let mut f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(cam_path)
+        .expect("open camera.shm rw");
+    f.seek(SeekFrom::Start(28)).expect("seek demand");
+    f.write_all(&1u32.to_le_bytes()).expect("write demand=1");
+    f.flush().expect("flush demand=1");
+
+    let demand_deadline = Instant::now() + Duration::from_millis(500);
+    let mut demand_seq = idle_seq;
+    while Instant::now() < demand_deadline {
+        let raw = fs::read(cam_path).expect("read camera.shm under external demand");
+        if read_le_u32(&raw, 4) == 1 && read_le_u32(&raw, 8) > idle_seq {
+            demand_seq = read_le_u32(&raw, 8);
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(demand_seq > idle_seq, "demand=1 must trigger publishing");
+
+    f.seek(SeekFrom::Start(28)).expect("seek demand");
+    f.write_all(&0u32.to_le_bytes()).expect("write demand=0");
+    f.flush().expect("flush demand=0");
+    let idle_deadline = Instant::now() + Duration::from_millis(500);
+    let mut returned_idle = false;
+    while Instant::now() < idle_deadline {
+        let raw = fs::read(cam_path).expect("read camera.shm after clearing demand");
+        if read_le_u32(&raw, 4) == 0 {
+            returned_idle = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(returned_idle, "clearing demand=0 must idle camera.shm");
+}
+
 #[test]
 fn camera_shm_publishes_live_rgb565_ping_pong_and_handles_no_signal_and_demand() {
     let dir = temp_dir("cam-shm");
@@ -735,25 +902,8 @@ fn camera_shm_publishes_live_rgb565_ping_pong_and_handles_no_signal_and_demand()
     let shm_reader =
         StateShmReader::open(&endpoint_path(&dir, STATE_SHM_FILE)).expect("open state.shm");
 
-    let read_u32 = |raw: &[u8], off: usize| -> u32 {
-        u32::from_le_bytes(raw[off..off + 4].try_into().expect("4 bytes"))
-    };
+    assert_cam_shm_initial_abi(&cam_path);
 
-    // 1. Verify initial camera.shm ABI, size, permissions, and idle state at boot.
-    let meta = fs::metadata(&cam_path).expect("camera.shm must exist on boot");
-    assert_eq!(meta.len() as usize, CAM_SHM_TOTAL_BYTES);
-    assert_eq!(meta.permissions().mode() & 0o777, 0o640);
-    let raw0 = fs::read(&cam_path).expect("read initial camera.shm");
-    assert_eq!(read_u32(&raw0, 0), CAM_SHM_MAGIC);
-    assert_eq!(read_u32(&raw0, 4), 0, "inactive while parked");
-    assert_eq!(read_u32(&raw0, 8), 0, "seq=0 while parked");
-    assert_eq!(read_u32(&raw0, 12), CAM_SHM_SIM_W);
-    assert_eq!(read_u32(&raw0, 16), CAM_SHM_SIM_H);
-    assert_eq!(read_u32(&raw0, 24), CAM_SHM_PROVIDER_MZD_CAM);
-    assert_eq!(read_u32(&raw0, 44), CAM_PIXFMT_RGB565_PINGPONG);
-    assert_eq!(read_u32(&raw0, 48) as usize, CAM_SHM_SLOT_STRIDE_BYTES);
-
-    // 2. Register a CAP_REVERSE_RENDER=1 Guest (mirrors greenlightd) over hal.sock.
     let mut guest = HalClient::connect(&endpoint_path(&dir, HAL_SOCK_FILE)).expect("connect hal");
     guest.set_nonblocking(true).expect("nonblocking");
     guest
@@ -768,85 +918,27 @@ fn camera_shm_publishes_live_rgb565_ping_pong_and_handles_no_signal_and_demand()
     thread::sleep(Duration::from_millis(25));
     while let Ok(Some(_)) = guest.try_recv() {}
 
-    // 3. Engage Reverse -> CAP_REVERSE_RENDER=1 Guest keeps DRM (DRM_FAILOVER==0) while camera.shm
-    //    publishes live 720x480 RGB565 ping-pong frames into both slot 0 and slot 1!
     let rev_on = parse_script("reverse on sim\n").expect("parse reverse on");
     run_actions(&dir, &rev_on, 2000).expect("reverse on");
-
     let snap_rev = shm_reader.read();
-    assert!(snap_rev.is_reverse(), "state.shm must reflect Reverse");
-    assert!(
-        !snap_rev.is_drm_failover(),
-        "CAP_REVERSE_RENDER=1 Guest must retain DRM master without failover takeover"
-    );
+    assert!(snap_rev.is_reverse() && !snap_rev.is_drm_failover());
+    assert_cam_shm_ping_pong_active(&cam_path);
 
-    let mut saw_slot0 = false;
-    let mut saw_slot1 = false;
-    let mut first_seq = 0u32;
-    let mut last_seq = 0u32;
-    let deadline = Instant::now() + Duration::from_secs(1);
-    while Instant::now() < deadline && !(saw_slot0 && saw_slot1 && last_seq >= first_seq + 2) {
-        let raw = fs::read(&cam_path).expect("read camera.shm");
-        assert_eq!(read_u32(&raw, 0), CAM_SHM_MAGIC);
-        assert_eq!(read_u32(&raw, 4), 1, "active must be 1 in Reverse");
-        assert_eq!(
-            read_u32(&raw, 36),
-            CAM_SHM_SIGNAL_LOCKED,
-            "simulated Reverse camera must publish locked signal"
-        );
-        let seq = read_u32(&raw, 8);
-        let slot = read_u32(&raw, 40) as usize;
-        assert!(slot <= 1);
-        if first_seq == 0 {
-            first_seq = seq;
-        }
-        last_seq = seq;
-        if slot == 0 {
-            saw_slot0 = true;
-        } else {
-            saw_slot1 = true;
-        }
-        // Verify RGB565 SMPTE silver (left) and blue (right) pixel integrity in the active slot.
-        let base = CAM_SHM_SLOT0_OFFSET + slot * CAM_SHM_SLOT_STRIDE_BYTES;
-        let row10 = base + 10 * (CAM_SHM_SIM_W as usize) * 2;
-        let left_px = u16::from_le_bytes([raw[row10], raw[row10 + 1]]);
-        let right_off = row10 + ((CAM_SHM_SIM_W as usize) - 1) * 2;
-        let right_px = u16::from_le_bytes([raw[right_off], raw[right_off + 1]]);
-        assert_eq!(left_px, xrgb8888_to_rgb565(0xC0C0C0));
-        assert_eq!(right_px, xrgb8888_to_rgb565(0x2B48B8));
-        thread::sleep(Duration::from_millis(15));
-    }
-    assert!(
-        saw_slot0 && saw_slot1 && last_seq > first_seq,
-        "camera.shm must alternate ping-pong slots and bump frame_seq (slot0={saw_slot0}, slot1={saw_slot1}, seq={first_seq}..{last_seq})"
-    );
-
-    // 4. Switch Camera signal to NoSignal -> EvtCamera broadcast + camera.shm active=0 & unlocked
-    //    with frozen frame_seq (no stale locked frames published).
     let no_sig = parse_script("camera no-signal\n").expect("parse no-signal");
     run_actions(&dir, &no_sig, 2000).expect("camera no-signal");
     let raw_ns1 = fs::read(&cam_path).expect("read camera.shm on NoSignal");
     assert_eq!(
-        read_u32(&raw_ns1, 4),
-        0,
-        "active must drop to 0 on NoSignal"
+        (read_le_u32(&raw_ns1, 4), read_le_u32(&raw_ns1, 36)),
+        (0, CAM_SHM_SIGNAL_WARMING)
     );
-    assert_eq!(
-        read_u32(&raw_ns1, 36),
-        CAM_SHM_SIGNAL_WARMING,
-        "camera_signal_state must reflect unlocked on NoSignal"
-    );
-    let frozen_seq = read_u32(&raw_ns1, 8);
+    let frozen_seq = read_le_u32(&raw_ns1, 8);
     thread::sleep(Duration::from_millis(80));
     let raw_ns2 = fs::read(&cam_path).expect("read camera.shm after NoSignal dwell");
     assert_eq!(
-        read_u32(&raw_ns2, 8),
-        frozen_seq,
-        "frame_seq must not advance during NoSignal"
+        (read_le_u32(&raw_ns2, 8), read_le_u32(&raw_ns2, 4)),
+        (frozen_seq, 0)
     );
-    assert_eq!(read_u32(&raw_ns2, 4), 0);
 
-    // Confirm Guest received HalEvent::Camera { signal: NoSignal } over hal.sock.
     let mut saw_no_sig_ev = false;
     while let Ok(Some(frame)) = guest.try_recv() {
         if let HalFrame::Event(HalEvent::Camera { signal, .. }) = frame
@@ -855,119 +947,56 @@ fn camera_shm_publishes_live_rgb565_ping_pong_and_handles_no_signal_and_demand()
             saw_no_sig_ev = true;
         }
     }
-    assert!(
-        saw_no_sig_ev,
-        "Guest must receive EvtCamera(NoSignal) on hal.sock"
-    );
+    assert!(saw_no_sig_ev, "Guest must receive EvtCamera(NoSignal)");
 
-    // 5. Recover to Locked while still in Reverse -> publishing resumes immediately.
     let locked = parse_script("camera locked\n").expect("parse locked");
     run_actions(&dir, &locked, 2000).expect("camera locked");
     let raw_rec = fs::read(&cam_path).expect("read camera.shm after Locked");
-    assert_eq!(read_u32(&raw_rec, 4), 1);
-    assert_eq!(read_u32(&raw_rec, 36), CAM_SHM_SIGNAL_LOCKED);
-    assert!(read_u32(&raw_rec, 8) > frozen_seq);
-
-    // 6. Disengage Reverse -> demand drops to 0 immediately while camera.shm coasts warm for
-    //    CAM_SHM_POST_REVERSE_COAST_MS (500 ms) so Guest Reverse->Home crossfades never flash black,
-    //    then transitions cleanly to idle (active=0, CAM_SHM_SIGNAL_UNKNOWN).
-    let rev_off = parse_script("reverse off sim\n").expect("parse reverse off");
-    run_actions(&dir, &rev_off, 2000).expect("reverse off");
-    let raw_coast = fs::read(&cam_path).expect("read camera.shm during post-Reverse coast");
     assert_eq!(
-        read_u32(&raw_coast, 4),
-        1,
-        "camera.shm must stay active during post-Reverse warm coast"
+        (read_le_u32(&raw_rec, 4), read_le_u32(&raw_rec, 36)),
+        (1, CAM_SHM_SIGNAL_LOCKED)
     );
-    assert_eq!(read_u32(&raw_coast, 28), 0, "demand must clear immediately");
-    assert_eq!(read_u32(&raw_coast, 36), CAM_SHM_SIGNAL_LOCKED);
-    let coast_seq_0 = read_u32(&raw_coast, 8);
+    assert!(read_le_u32(&raw_rec, 8) > frozen_seq);
 
-    // Advance mock clock 250 ms (mid-coast, covering ~250 ms exit crossfade) -> still warm and advancing.
-    clock_offset_ms.fetch_add(250, Ordering::Relaxed);
-    let mid_deadline = Instant::now() + Duration::from_millis(500);
-    let mut coast_seq_mid = coast_seq_0;
-    while Instant::now() < mid_deadline {
-        let raw = fs::read(&cam_path).expect("read camera.shm mid-coast");
-        assert_eq!(read_u32(&raw, 4), 1, "must stay active at +250 ms");
-        let seq = read_u32(&raw, 8);
-        if seq > coast_seq_0 {
-            coast_seq_mid = seq;
-            break;
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-    assert!(
-        coast_seq_mid > coast_seq_0,
-        "camera.shm must keep publishing during the post-Reverse coast window"
-    );
-
-    // Advance past the 500 ms coast window -> transitions cleanly to idle (active=0, signal=UNKNOWN).
-    clock_offset_ms.fetch_add(CAM_SHM_POST_REVERSE_COAST_MS, Ordering::Relaxed);
-    let coast_idle_deadline = Instant::now() + Duration::from_millis(500);
-    let mut idle_seq = coast_seq_mid;
-    let mut coast_idled = false;
-    while Instant::now() < coast_idle_deadline {
-        let raw = fs::read(&cam_path).expect("read camera.shm after coast expiry");
-        if read_u32(&raw, 4) == 0 && read_u32(&raw, 36) == CAM_SHM_SIGNAL_UNKNOWN {
-            assert_eq!(read_u32(&raw, 28), 0);
-            idle_seq = read_u32(&raw, 8);
-            coast_idled = true;
-            break;
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-    assert!(
-        coast_idled,
-        "camera.shm must transition to active=0 after the 500 ms post-Reverse coast expires"
-    );
-
-    // 7. External demand=1 while Reverse is OFF still triggers live camera.shm publishing.
-    let mut f = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&cam_path)
-        .expect("open camera.shm rw");
-    f.seek(SeekFrom::Start(28)).expect("seek demand");
-    f.write_all(&1u32.to_le_bytes()).expect("write demand=1");
-    f.flush().expect("flush demand=1");
-
-    let demand_deadline = Instant::now() + Duration::from_millis(500);
-    let mut demand_seq = idle_seq;
-    while Instant::now() < demand_deadline {
-        let raw = fs::read(&cam_path).expect("read camera.shm under external demand");
-        if read_u32(&raw, 4) == 1 && read_u32(&raw, 8) > idle_seq {
-            demand_seq = read_u32(&raw, 8);
-            break;
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-    assert!(
-        demand_seq > idle_seq,
-        "setting demand=1 in camera.shm must trigger publishing even when Reverse is off"
-    );
-
-    // Clear external demand=0 -> idles again.
-    f.seek(SeekFrom::Start(28)).expect("seek demand");
-    f.write_all(&0u32.to_le_bytes()).expect("write demand=0");
-    f.flush().expect("flush demand=0");
-    let idle_deadline = Instant::now() + Duration::from_millis(500);
-    let mut returned_idle = false;
-    while Instant::now() < idle_deadline {
-        let raw = fs::read(&cam_path).expect("read camera.shm after clearing demand");
-        if read_u32(&raw, 4) == 0 {
-            returned_idle = true;
-            break;
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-    assert!(
-        returned_idle,
-        "clearing demand=0 must return camera.shm to active=0"
-    );
+    let idle_seq = assert_cam_shm_post_reverse_coast(&dir, &cam_path, &clock_offset_ms);
+    assert_cam_shm_external_demand(&cam_path, idle_seq);
 
     drop(guest);
     let _ = fs::remove_dir_all(&dir);
+}
+
+fn run_exit_after_script_case(
+    tag: &str,
+    script: &str,
+    screenshot_on_end: Option<&std::path::Path>,
+    shell_cmd: &str,
+) -> (PathBuf, std::process::Output) {
+    let dir = temp_dir(tag);
+    let script_path = dir.join("script.txt");
+    fs::write(&script_path, script).expect("write script");
+    let mut args = vec![
+        "run".to_string(),
+        "--run-dir".to_string(),
+        dir.to_str().unwrap().to_string(),
+        "--script".to_string(),
+        script_path.to_str().unwrap().to_string(),
+        "--exit-after-script".to_string(),
+    ];
+    if let Some(shot) = screenshot_on_end {
+        args.push("--screenshot-on-end".to_string());
+        args.push(shot.to_str().unwrap().to_string());
+    }
+    args.extend([
+        "--".to_string(),
+        "/bin/sh".to_string(),
+        "-c".to_string(),
+        shell_cmd.to_string(),
+    ]);
+    let out = Command::new(env!("CARGO_BIN_EXE_mzd-vm"))
+        .args(&args)
+        .output()
+        .expect("run mzd-vm --exit-after-script");
+    (dir, out)
 }
 
 #[test]
@@ -983,44 +1012,22 @@ fn headless_exit_after_script_emits_structured_mzd_vm_ok_stdout_line() {
         "MZD_VM_OK: ready_ms=none script_steps=3 screenshots=0"
     );
 
-    let bin = env!("CARGO_BIN_EXE_mzd-vm");
-
-    // 1. With live Guest + wait-ready + in-script screenshot + --screenshot-on-end ->
-    //    stdout contains exact MZD_VM_OK line with numeric ready_ms, script_steps=3, screenshots=2.
+    // 1. Live Guest + wait-ready + mid/end screenshots -> exact numeric ready_ms & counts.
     let dir1 = temp_dir("vm-ok-ready");
     let shot_mid = dir1.join("mid.png");
     let shot_end = dir1.join("end.png");
-    let script1 = dir1.join("s1.txt");
-    fs::write(
-        &script1,
-        format!(
+    let (case1_dir, out1) = run_exit_after_script_case(
+        "vm-ok-ready-run",
+        &format!(
             "wait-ready 5000\nnight on 40\nscreenshot {}\n",
             shot_mid.display()
         ),
-    )
-    .expect("write script1");
-
-    let out1 = Command::new(bin)
-        .args([
-            "run",
-            "--run-dir",
-            dir1.to_str().unwrap(),
-            "--script",
-            script1.to_str().unwrap(),
-            "--exit-after-script",
-            "--screenshot-on-end",
-            shot_end.to_str().unwrap(),
-            "--",
-            "/bin/sh",
-            "-c",
-            "touch \"$MZD_RUN_DIR/healthy\" && sleep 5",
-        ])
-        .output()
-        .expect("run mzd-vm with wait-ready");
+        Some(&shot_end),
+        "touch \"$MZD_RUN_DIR/healthy\" && sleep 5",
+    );
     assert!(
         out1.status.success(),
-        "expected exit 0, got {:?}\nstderr: {}",
-        out1.status,
+        "stderr: {}",
         String::from_utf8_lossy(&out1.stderr)
     );
     let stdout1 = String::from_utf8_lossy(&out1.stdout);
@@ -1028,222 +1035,81 @@ fn headless_exit_after_script_emits_structured_mzd_vm_ok_stdout_line() {
         .lines()
         .filter(|l| l.starts_with("MZD_VM_OK: "))
         .collect();
-    assert_eq!(
-        ok_lines1.len(),
-        1,
-        "expected exactly 1 MZD_VM_OK line on stdout, got:\n{stdout1}"
-    );
+    assert_eq!(ok_lines1.len(), 1, "stdout:\n{stdout1}");
     let toks1: Vec<&str> = ok_lines1[0].split_whitespace().collect();
-    assert_eq!(toks1.len(), 4, "unexpected token count: {}", ok_lines1[0]);
-    assert_eq!(toks1[0], "MZD_VM_OK:");
-    let ready_val = toks1[1]
-        .strip_prefix("ready_ms=")
-        .expect("ready_ms=<u64> token");
-    let parsed_ms: u64 = ready_val
-        .parse()
-        .unwrap_or_else(|e| panic!("expected numeric ready_ms, got '{ready_val}': {e}"));
-    assert!(parsed_ms < 5000, "unexpected ready_ms={parsed_ms}");
-    assert_eq!(toks1[2], "script_steps=3");
-    assert_eq!(toks1[3], "screenshots=2");
+    assert_eq!(toks1.len(), 4);
+    let parsed_ms: u64 = toks1[1].strip_prefix("ready_ms=").unwrap().parse().unwrap();
+    assert!(parsed_ms < 5000);
+    assert_eq!((toks1[2], toks1[3]), ("script_steps=3", "screenshots=2"));
     assert!(shot_mid.is_file() && shot_end.is_file());
+    let _ = fs::remove_dir_all(&case1_dir);
     let _ = fs::remove_dir_all(&dir1);
 
     // 2. Without wait-ready & without screenshots -> exact `ready_ms=none script_steps=2 screenshots=0`.
-    let dir2 = temp_dir("vm-ok-no-ready");
-    let script2 = dir2.join("s2.txt");
-    fs::write(&script2, "night on 60\nsleep 10\n").expect("write script2");
-    let out2 = Command::new(bin)
-        .args([
-            "run",
-            "--run-dir",
-            dir2.to_str().unwrap(),
-            "--script",
-            script2.to_str().unwrap(),
-            "--exit-after-script",
-            "--",
-            "/bin/sh",
-            "-c",
-            "sleep 5",
-        ])
-        .output()
-        .expect("run mzd-vm without wait-ready");
+    let (dir2, out2) =
+        run_exit_after_script_case("vm-ok-no-ready", "night on 60\nsleep 10\n", None, "sleep 5");
     assert!(
         out2.status.success(),
-        "expected exit 0, got {:?}\nstderr: {}",
-        out2.status,
+        "stderr: {}",
         String::from_utf8_lossy(&out2.stderr)
     );
-    let stdout2 = String::from_utf8_lossy(&out2.stdout);
     assert!(
-        stdout2
+        String::from_utf8_lossy(&out2.stdout)
             .lines()
-            .any(|l| l == "MZD_VM_OK: ready_ms=none script_steps=2 screenshots=0"),
-        "expected exact MZD_VM_OK line with ready_ms=none, got:\n{stdout2}"
+            .any(|l| l == "MZD_VM_OK: ready_ms=none script_steps=2 screenshots=0")
     );
     let _ = fs::remove_dir_all(&dir2);
 
-    // 3. Non-zero guest exit MUST NOT emit MZD_VM_OK on stdout.
-    let dir3 = temp_dir("vm-fail-guest");
-    let script3 = dir3.join("s3.txt");
-    fs::write(&script3, "wait-ready 5000\n").expect("write script3");
-    let out3 = Command::new(bin)
-        .args([
-            "run",
-            "--run-dir",
-            dir3.to_str().unwrap(),
-            "--script",
-            script3.to_str().unwrap(),
-            "--exit-after-script",
-            "--",
-            "/bin/sh",
-            "-c",
+    // 3-7. Crash / premature exit-0 failure cases MUST fail closed and NEVER emit MZD_VM_OK.
+    for (tag, script, cmd, expected_code) in [
+        ("vm-fail-guest", "wait-ready 5000\n", "exit 42", Some(42)),
+        (
+            "vm-premature-wait-ready",
+            "wait-ready 5000\n",
+            "exit 0",
+            None,
+        ),
+        (
+            "vm-crash-race",
+            "wait-ready 5000\nnight on 40\n",
+            "touch \"$MZD_RUN_DIR/healthy\" && exit 42",
+            Some(42),
+        ),
+        (
+            "vm-fast-crash",
+            "sleep 30\nnight on 40\n",
             "exit 42",
-        ])
-        .output()
-        .expect("run mzd-vm with failing guest");
-    assert_eq!(out3.status.code(), Some(42));
-    let stdout3 = String::from_utf8_lossy(&out3.stdout);
-    assert!(
-        !stdout3.contains("MZD_VM_OK:"),
-        "non-zero exit must never emit MZD_VM_OK, got:\n{stdout3}"
-    );
-    let _ = fs::remove_dir_all(&dir3);
+            Some(42),
+        ),
+    ] {
+        let (d, out) = run_exit_after_script_case(tag, script, None, cmd);
+        if let Some(code) = expected_code {
+            assert_eq!(out.status.code(), Some(code), "{tag}");
+        } else {
+            assert!(!out.status.success(), "{tag} must fail closed");
+        }
+        assert!(
+            !String::from_utf8_lossy(&out.stdout).contains("MZD_VM_OK:"),
+            "{tag} must never emit MZD_VM_OK"
+        );
+        let _ = fs::remove_dir_all(&d);
+    }
 
-    // 4. Premature Guest `exit 0` mid-script MUST fail closed (non-zero exit, zero MZD_VM_OK,
-    //    and unexecuted screenshot action never created).
-    let dir4 = temp_dir("vm-premature-exit0");
+    // Premature exit 0 mid-script must also not create unexecuted screenshot.
+    let dir4 = temp_dir("vm-premature-shot");
     let shot_never = dir4.join("never-taken.png");
-    let script4 = dir4.join("s4.txt");
-    fs::write(
-        &script4,
-        format!(
+    let (case4_dir, out4) = run_exit_after_script_case(
+        "vm-premature-exit0",
+        &format!(
             "sleep 500\nnight on 40\nscreenshot {}\n",
             shot_never.display()
         ),
-    )
-    .expect("write script4");
-    let out4 = Command::new(bin)
-        .args([
-            "run",
-            "--run-dir",
-            dir4.to_str().unwrap(),
-            "--script",
-            script4.to_str().unwrap(),
-            "--exit-after-script",
-            "--",
-            "/bin/sh",
-            "-c",
-            "exit 0",
-        ])
-        .output()
-        .expect("run mzd-vm with premature exit 0 guest");
-    assert!(
-        !out4.status.success(),
-        "premature Guest exit 0 mid-script must fail closed (non-zero), got {:?}\nstdout: {}\nstderr: {}",
-        out4.status,
-        String::from_utf8_lossy(&out4.stdout),
-        String::from_utf8_lossy(&out4.stderr)
+        None,
+        "exit 0",
     );
-    let stdout4 = String::from_utf8_lossy(&out4.stdout);
-    assert!(
-        !stdout4.contains("MZD_VM_OK:"),
-        "premature Guest exit 0 must never emit MZD_VM_OK, got:\n{stdout4}"
-    );
-    assert!(
-        !shot_never.exists(),
-        "aborted script must not create unexecuted screenshot"
-    );
+    assert!(!out4.status.success());
+    assert!(!String::from_utf8_lossy(&out4.stdout).contains("MZD_VM_OK:"));
+    assert!(!shot_never.exists());
+    let _ = fs::remove_dir_all(&case4_dir);
     let _ = fs::remove_dir_all(&dir4);
-
-    // 5. Premature Guest `exit 0` during `wait-ready` MUST fail closed (non-zero exit, zero MZD_VM_OK).
-    let dir5 = temp_dir("vm-premature-wait-ready");
-    let script5 = dir5.join("s5.txt");
-    fs::write(&script5, "wait-ready 5000\n").expect("write script5");
-    let out5 = Command::new(bin)
-        .args([
-            "run",
-            "--run-dir",
-            dir5.to_str().unwrap(),
-            "--script",
-            script5.to_str().unwrap(),
-            "--exit-after-script",
-            "--",
-            "/bin/sh",
-            "-c",
-            "exit 0",
-        ])
-        .output()
-        .expect("run mzd-vm with premature exit 0 during wait-ready");
-    assert!(
-        !out5.status.success(),
-        "premature Guest exit 0 during wait-ready must fail closed, got {:?}",
-        out5.status
-    );
-    assert!(
-        !String::from_utf8_lossy(&out5.stdout).contains("MZD_VM_OK:"),
-        "premature Guest exit 0 during wait-ready must never emit MZD_VM_OK"
-    );
-    let _ = fs::remove_dir_all(&dir5);
-
-    // 6. Guest crash (exit 42) occurring right after wait-ready / during the 10 ms poll
-    //    sleep window MUST preserve exit code 42 and never print MZD_VM_OK.
-    let dir6 = temp_dir("vm-crash-race");
-    let script6 = dir6.join("s6.txt");
-    fs::write(&script6, "wait-ready 5000\nnight on 40\n").expect("write script6");
-    let out6 = Command::new(bin)
-        .args([
-            "run",
-            "--run-dir",
-            dir6.to_str().unwrap(),
-            "--script",
-            script6.to_str().unwrap(),
-            "--exit-after-script",
-            "--",
-            "/bin/sh",
-            "-c",
-            "touch \"$MZD_RUN_DIR/healthy\" && exit 42",
-        ])
-        .output()
-        .expect("run mzd-vm with post-ready crash guest");
-    assert_eq!(
-        out6.status.code(),
-        Some(42),
-        "post-ready crash must return exit 42, got {:?}\nstdout: {}\nstderr: {}",
-        out6.status,
-        String::from_utf8_lossy(&out6.stdout),
-        String::from_utf8_lossy(&out6.stderr)
-    );
-    assert!(
-        !String::from_utf8_lossy(&out6.stdout).contains("MZD_VM_OK:"),
-        "post-ready crash must never emit MZD_VM_OK, got:\n{}",
-        String::from_utf8_lossy(&out6.stdout)
-    );
-    let _ = fs::remove_dir_all(&dir6);
-
-    // 7. Short fast-completing script (`night on 40`) paired with an immediate crash guest
-    //    must also catch exit 42 across the 10 ms poll sleep window (zero false-green).
-    let dir7 = temp_dir("vm-fast-crash");
-    let script7 = dir7.join("s7.txt");
-    fs::write(&script7, "sleep 30\nnight on 40\n").expect("write script7");
-    let out7 = Command::new(bin)
-        .args([
-            "run",
-            "--run-dir",
-            dir7.to_str().unwrap(),
-            "--script",
-            script7.to_str().unwrap(),
-            "--exit-after-script",
-            "--",
-            "/bin/sh",
-            "-c",
-            "exit 42",
-        ])
-        .output()
-        .expect("run mzd-vm with immediate crash guest");
-    assert_eq!(out7.status.code(), Some(42));
-    assert!(
-        !String::from_utf8_lossy(&out7.stdout).contains("MZD_VM_OK:"),
-        "immediate crash guest must never emit MZD_VM_OK"
-    );
-    let _ = fs::remove_dir_all(&dir7);
 }

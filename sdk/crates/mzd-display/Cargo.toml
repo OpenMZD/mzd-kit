@@ -18,3 +18,6 @@ gl = []
 [dependencies]
 libc.workspace = true
 mzd-protocol = { path = "../mzd-protocol", version = "0.4.3" }
+
+[lints]
+workspace = true

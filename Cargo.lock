@@ -1630,6 +1630,7 @@ dependencies = [
  "mzd-check",
  "mzd-protocol",
  "mzdctl",
+ "mzdd-core",
 ]
 
 [[package]]
@@ -1656,15 +1657,6 @@ version = "0.4.3"
 dependencies = [
  "libc",
  "mzd-protocol",
-]
-
-[[package]]
-name = "mzdd-sim"
-version = "0.4.3"
-dependencies = [
- "libc",
- "mzd-protocol",
- "mzdd-core",
 ]
 
 [[package]]

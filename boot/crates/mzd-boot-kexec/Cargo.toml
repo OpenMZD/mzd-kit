@@ -13,3 +13,6 @@ categories = ["embedded", "hardware-support", "os::linux-apis"]
 
 [dependencies]
 mzd-boot-layout = { path = "../mzd-boot-layout", version = "0.4.3" }
+
+[lints]
+workspace = true

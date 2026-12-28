@@ -4,9 +4,9 @@
 use super::*;
 use crate::ui::{FontEngine, FontWeight, GuestDisplay, MUTED_SLATE_XRGB};
 use mzd_protocol::{
-    AudioStream, CarKey, DrmYieldReason, HalAck, HalServer, InputPhase, InputServer, MzdFlags,
-    MzdInputEvent, RadioBand, RotaryId, ShutdownReason, StateShmWriter, StateSnapshot,
-    DISPLAY_SHM_PIXEL_COUNT, DISPLAY_SHM_WIDTH,
+    AudioStream, CarKey, DisplayShmHost, DrmYieldReason, HalAck, HalConn, HalServer, InputPhase,
+    InputServer, MzdFlags, MzdInputEvent, RadioBand, RotaryId, ShutdownReason, StateShmWriter,
+    StateSnapshot, DISPLAY_SHM_FILE, DISPLAY_SHM_PIXEL_COUNT, DISPLAY_SHM_WIDTH,
 };
 use std::process::Command;
 use std::sync::atomic::AtomicUsize;
@@ -20,6 +20,77 @@ fn temp_dir(name: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+fn ok_ack() -> HalAck {
+    HalAck {
+        status: AckStatus::Ok,
+        detail: String::new(),
+        persisted: false,
+    }
+}
+
+fn accept_guest_sockets(inp_srv: &mut InputServer, hal_srv: &HalServer) -> HalConn {
+    while inp_srv.accept_ready() == 0 {
+        thread::sleep(Duration::from_millis(2));
+    }
+    loop {
+        if let Some(c) = hal_srv.accept_nonblocking().unwrap() {
+            return c;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn ack_startup_commands(hal_conn: &mut HalConn, count: usize) -> Vec<HalCommand> {
+    let mut cmds = Vec::with_capacity(count);
+    while cmds.len() < count {
+        if let Some(HalFrame::Command { id, want_ack, cmd }) = hal_conn.try_recv().unwrap() {
+            cmds.push(cmd);
+            if want_ack {
+                hal_conn.send_ack(id, ok_ack()).unwrap();
+            }
+        } else {
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+    cmds
+}
+
+fn wait_for_cmd_matching<F>(
+    hal_conn: &mut HalConn,
+    expected: HalCommand,
+    timeout: Duration,
+    before_ack: F,
+) -> bool
+where
+    F: FnOnce(),
+{
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Some(HalFrame::Command { id, want_ack, cmd }) = hal_conn.try_recv().unwrap() {
+            if cmd == expected {
+                before_ack();
+                if want_ack {
+                    hal_conn.send_ack(id, ok_ack()).unwrap();
+                }
+                return true;
+            }
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    false
+}
+
+fn recv_more_cmds(hal_conn: &mut HalConn, cmds: &mut Vec<HalCommand>, target: usize) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && cmds.len() < target {
+        if let Some(HalFrame::Command { cmd, .. }) = hal_conn.try_recv().unwrap() {
+            cmds.push(cmd);
+        } else {
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
 }
 
 #[test]
@@ -41,51 +112,13 @@ fn rust_starter_e2e_against_mock_mzdd() {
     let hal_srv = HalServer::bind(&hal_path).unwrap();
 
     let srv_handle = thread::spawn(move || {
-        while inp_srv.accept_ready() == 0 {
-            thread::sleep(Duration::from_millis(2));
-        }
-        let mut hal_conn = loop {
-            if let Some(c) = hal_srv.accept_nonblocking().unwrap() {
-                break c;
-            }
-            thread::sleep(Duration::from_millis(2));
-        };
-
-        let mut cmds = Vec::new();
-        // Expect startup sequence: SetBrightness, SetVolume, GuestReady
-        while cmds.len() < 3 {
-            if let Some(HalFrame::Command { id, want_ack, cmd }) = hal_conn.try_recv().unwrap() {
-                cmds.push(cmd);
-                if want_ack {
-                    hal_conn
-                        .send_ack(
-                            id,
-                            HalAck {
-                                status: AckStatus::Ok,
-                                detail: String::new(),
-                                persisted: false,
-                            },
-                        )
-                        .unwrap();
-                }
-            } else {
-                thread::sleep(Duration::from_millis(2));
-            }
-        }
+        let mut hal_conn = accept_guest_sockets(&mut inp_srv, &hal_srv);
+        let mut cmds = ack_startup_commands(&mut hal_conn, 3);
 
         // Broadcast commander rotary (brightens display outside Reverse) + touch events.
         inp_srv.broadcast(&MzdInputEvent::rotary(100, RotaryId::Commander, 2, 1));
         inp_srv.broadcast(&MzdInputEvent::touch(110, 0, InputPhase::Down, 400, 240, 2));
-
-        // Receive SetBrightness command triggered by the commander rotary event.
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline && cmds.len() < 4 {
-            if let Some(HalFrame::Command { cmd, .. }) = hal_conn.try_recv().unwrap() {
-                cmds.push(cmd);
-            } else {
-                thread::sleep(Duration::from_millis(2));
-            }
-        }
+        recv_more_cmds(&mut hal_conn, &mut cmds, 4);
 
         // Flip Reverse in state.shm, then request ACC-OFF shutdown and verify PowerdownReady.
         let mut rev_snap = initial;
@@ -97,15 +130,7 @@ fn rust_starter_e2e_against_mock_mzdd() {
                 deadline_ms: 250,
             })
             .unwrap();
-
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline && cmds.len() < 5 {
-            if let Some(HalFrame::Command { cmd, .. }) = hal_conn.try_recv().unwrap() {
-                cmds.push(cmd);
-            } else {
-                thread::sleep(Duration::from_millis(2));
-            }
-        }
+        recv_more_cmds(&mut hal_conn, &mut cmds, 5);
         cmds
     });
 
@@ -130,7 +155,6 @@ fn rust_starter_e2e_against_mock_mzdd() {
 
 #[test]
 fn rust_starter_renders_visual_dashboard_into_display_shm() {
-    use mzd_protocol::{DisplayShmHost, DISPLAY_SHM_FILE};
     let dir = temp_dir("rust-disp");
     let shm_path = endpoint_path(&dir, STATE_SHM_FILE);
     let inp_path = endpoint_path(&dir, INPUT_SOCK_FILE);
@@ -151,35 +175,8 @@ fn rust_starter_renders_visual_dashboard_into_display_shm() {
     let hal_srv = HalServer::bind(&hal_path).unwrap();
 
     let srv_handle = thread::spawn(move || {
-        while inp_srv.accept_ready() == 0 {
-            thread::sleep(Duration::from_millis(2));
-        }
-        let mut hal_conn = loop {
-            if let Some(c) = hal_srv.accept_nonblocking().unwrap() {
-                break c;
-            }
-            thread::sleep(Duration::from_millis(2));
-        };
-        let mut acked = 0usize;
-        while acked < 3 {
-            if let Some(HalFrame::Command { id, want_ack, .. }) = hal_conn.try_recv().unwrap() {
-                if want_ack {
-                    hal_conn
-                        .send_ack(
-                            id,
-                            HalAck {
-                                status: AckStatus::Ok,
-                                detail: String::new(),
-                                persisted: false,
-                            },
-                        )
-                        .unwrap();
-                }
-                acked += 1;
-            } else {
-                thread::sleep(Duration::from_millis(2));
-            }
-        }
+        let mut hal_conn = accept_guest_sockets(&mut inp_srv, &hal_srv);
+        let _ = ack_startup_commands(&mut hal_conn, 3);
         hal_conn
             .send_event(HalEvent::Tuner {
                 band: RadioBand::Fm,
@@ -230,9 +227,16 @@ fn rust_starter_renders_visual_dashboard_into_display_shm() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+fn wait_display_seq_gt(ro_disp: &DisplayShmHost, min_exclusive: u32) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while ro_disp.current_seq() <= min_exclusive && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    ro_disp.current_seq() > min_exclusive
+}
+
 #[test]
 fn rust_starter_yields_and_reclaims_mzd_display_master_across_reverse_failover() {
-    use mzd_protocol::{DisplayShmHost, DISPLAY_SHM_FILE};
     let dir = temp_dir("rust-drm-yield");
     let shm_path = endpoint_path(&dir, STATE_SHM_FILE);
     let inp_path = endpoint_path(&dir, INPUT_SOCK_FILE);
@@ -255,48 +259,14 @@ fn rust_starter_yields_and_reclaims_mzd_display_master_across_reverse_failover()
     let disp_path_srv = disp_path.clone();
     let srv_handle = thread::spawn(move || {
         let ro_disp = DisplayShmHost::open_readonly(&disp_path_srv).unwrap();
-        while inp_srv.accept_ready() == 0 {
-            thread::sleep(Duration::from_millis(2));
-        }
-        let mut hal_conn = loop {
-            if let Some(c) = hal_srv.accept_nonblocking().unwrap() {
-                break c;
-            }
-            thread::sleep(Duration::from_millis(2));
-        };
-
-        // 1. Ack startup sequence (SetBrightness, SetVolume, GuestReady).
-        let mut acked = 0usize;
-        while acked < 3 {
-            if let Some(HalFrame::Command { id, want_ack, .. }) = hal_conn.try_recv().unwrap() {
-                if want_ack {
-                    hal_conn
-                        .send_ack(
-                            id,
-                            HalAck {
-                                status: AckStatus::Ok,
-                                detail: String::new(),
-                                persisted: false,
-                            },
-                        )
-                        .unwrap();
-                }
-                acked += 1;
-            } else {
-                thread::sleep(Duration::from_millis(2));
-            }
-        }
-        // Wait for Frame 0 to be published before triggering Reverse.
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while ro_disp.current_seq() < 2 && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(2));
-        }
+        let mut hal_conn = accept_guest_sockets(&mut inp_srv, &hal_srv);
+        let _ = ack_startup_commands(&mut hal_conn, 3);
         assert!(
-            ro_disp.current_seq() >= 2,
+            wait_display_seq_gt(&ro_disp, 1),
             "Frame 0 must present before Reverse"
         );
 
-        // 2. Engage Reverse -> emit EvtYieldDrmMaster and wait for CmdDrmYielded.
+        // Engage Reverse -> emit EvtYieldDrmMaster and wait for CmdDrmYielded.
         let mut rev_snap = initial;
         rev_snap.flags |= MzdFlags::REVERSE_ACTIVE;
         shm_writer.publish(&rev_snap);
@@ -306,41 +276,21 @@ fn rust_starter_yields_and_reclaims_mzd_display_master_across_reverse_failover()
                 deadline_ms: 150,
             })
             .unwrap();
-
-        let mut saw_yielded = false;
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline {
-            if let Some(HalFrame::Command {
-                id,
-                want_ack,
-                cmd: HalCommand::DrmYielded,
-            }) = hal_conn.try_recv().unwrap()
-            {
+        let saw_yielded = wait_for_cmd_matching(
+            &mut hal_conn,
+            HalCommand::DrmYielded,
+            Duration::from_secs(2),
+            || {
                 rev_snap.flags |= MzdFlags::DRM_FAILOVER;
                 shm_writer.publish(&rev_snap);
-                if want_ack {
-                    hal_conn
-                        .send_ack(
-                            id,
-                            HalAck {
-                                status: AckStatus::Ok,
-                                detail: String::new(),
-                                persisted: false,
-                            },
-                        )
-                        .unwrap();
-                }
-                saw_yielded = true;
-                break;
-            }
-            thread::sleep(Duration::from_millis(2));
-        }
+            },
+        );
         assert!(
             saw_yielded,
             "hello-cmu must send CmdDrmYielded after EvtYieldDrmMaster"
         );
 
-        // 3. While mzdd owns DRM failover, hello-cmu MUST NOT present frames to Display.
+        // While mzdd owns DRM failover, hello-cmu MUST NOT present frames to Display.
         thread::sleep(Duration::from_millis(20));
         let seq_frozen = ro_disp.current_seq();
         thread::sleep(Duration::from_millis(60));
@@ -350,49 +300,23 @@ fn rust_starter_yields_and_reclaims_mzd_display_master_across_reverse_failover()
             "hello-cmu must not write frames while DRM master is dropped"
         );
 
-        // 4. Disengage Reverse & clear DRM_FAILOVER -> expect CmdClaimDrmMaster and live repaint!
+        // Disengage Reverse & clear DRM_FAILOVER -> expect CmdClaimDrmMaster and live repaint.
         shm_writer.publish(&initial);
-        let mut saw_claim = false;
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline {
-            if let Some(HalFrame::Command {
-                id,
-                want_ack,
-                cmd: HalCommand::ClaimDrmMaster,
-            }) = hal_conn.try_recv().unwrap()
-            {
-                if want_ack {
-                    hal_conn
-                        .send_ack(
-                            id,
-                            HalAck {
-                                status: AckStatus::Ok,
-                                detail: String::new(),
-                                persisted: false,
-                            },
-                        )
-                        .unwrap();
-                }
-                saw_claim = true;
-                break;
-            }
-            thread::sleep(Duration::from_millis(2));
-        }
+        let saw_claim = wait_for_cmd_matching(
+            &mut hal_conn,
+            HalCommand::ClaimDrmMaster,
+            Duration::from_secs(2),
+            || {},
+        );
         assert!(
             saw_claim,
             "hello-cmu must send CmdClaimDrmMaster after failover ends"
         );
-
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while ro_disp.current_seq() <= seq_frozen && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(5));
-        }
         assert!(
-            ro_disp.current_seq() > seq_frozen,
+            wait_display_seq_gt(&ro_disp, seq_frozen),
             "hello-cmu must resume presenting frames after reclaim_master()"
         );
 
-        // 5. Clean ACC-OFF shutdown.
         hal_conn
             .send_event(HalEvent::ShutdownRequested {
                 reason: ShutdownReason::AccOff,
@@ -410,14 +334,10 @@ fn rust_starter_yields_and_reclaims_mzd_display_master_across_reverse_failover()
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[test]
-fn c11_starter_compiles_strict_and_passes_e2e_against_mock_mzdd() {
-    let dir = temp_dir("c11");
+fn compile_c11_starter(bin_path: &Path) {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let include_dir = manifest_dir.join("../../include");
     let c_src = manifest_dir.join("c/hello_cmu.c");
-    let bin_path = dir.join("hello_cmu_c");
-
     let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
     let compile = Command::new(&cc)
         .args([
@@ -440,8 +360,50 @@ fn c11_starter_compiles_strict_and_passes_e2e_against_mock_mzdd() {
         String::from_utf8_lossy(&compile.stdout),
         String::from_utf8_lossy(&compile.stderr)
     );
+}
 
-    use mzd_protocol::{DisplayShmHost, DISPLAY_SHM_FILE};
+fn assert_c11_bad_shm_exits_cleanly(bin_path: &Path, valid_dir: &Path) {
+    // Regression [P1-1]: 0-byte state.shm and symlink state.shm must exit cleanly (code 1), never SIGBUS.
+    let bad_dir = temp_dir("c11-bad-shm");
+    std::fs::File::create(endpoint_path(&bad_dir, STATE_SHM_FILE)).unwrap();
+    let bad_run = Command::new(bin_path)
+        .env("MZD_RUN_DIR", &bad_dir)
+        .output()
+        .expect("failed to execute hello_cmu_c against 0-byte state.shm");
+    assert_eq!(
+        bad_run.status.code(),
+        Some(1),
+        "0-byte state.shm must exit(1) without SIGBUS: status={:?} stderr={}",
+        bad_run.status,
+        String::from_utf8_lossy(&bad_run.stderr)
+    );
+    let _ = std::fs::remove_dir_all(&bad_dir);
+
+    let sym_dir = temp_dir("c11-sym-shm");
+    std::os::unix::fs::symlink(
+        endpoint_path(valid_dir, STATE_SHM_FILE),
+        endpoint_path(&sym_dir, STATE_SHM_FILE),
+    )
+    .unwrap();
+    let sym_run = Command::new(bin_path)
+        .env("MZD_RUN_DIR", &sym_dir)
+        .output()
+        .expect("failed to execute hello_cmu_c against symlink state.shm");
+    assert_eq!(
+        sym_run.status.code(),
+        Some(1),
+        "symlink state.shm must be rejected via O_NOFOLLOW: status={:?}",
+        sym_run.status
+    );
+    let _ = std::fs::remove_dir_all(&sym_dir);
+}
+
+#[test]
+fn c11_starter_compiles_strict_and_passes_e2e_against_mock_mzdd() {
+    let dir = temp_dir("c11");
+    let bin_path = dir.join("hello_cmu_c");
+    compile_c11_starter(&bin_path);
+
     let shm_path = endpoint_path(&dir, STATE_SHM_FILE);
     let inp_path = endpoint_path(&dir, INPUT_SOCK_FILE);
     let hal_path = endpoint_path(&dir, HAL_SOCK_FILE);
@@ -460,40 +422,11 @@ fn c11_starter_compiles_strict_and_passes_e2e_against_mock_mzdd() {
     let hal_srv = HalServer::bind(&hal_path).unwrap();
 
     let srv_handle = thread::spawn(move || {
-        while inp_srv.accept_ready() == 0 {
-            thread::sleep(Duration::from_millis(2));
-        }
-        let mut hal_conn = loop {
-            if let Some(c) = hal_srv.accept_nonblocking().unwrap() {
-                break c;
-            }
-            thread::sleep(Duration::from_millis(2));
-        };
-
-        let mut cmds = Vec::new();
-        while cmds.len() < 3 {
-            if let Some(HalFrame::Command { id, want_ack, cmd }) = hal_conn.try_recv().unwrap() {
-                cmds.push(cmd);
-                if want_ack {
-                    hal_conn
-                        .send_ack(
-                            id,
-                            HalAck {
-                                status: AckStatus::Ok,
-                                detail: String::new(),
-                                persisted: false,
-                            },
-                        )
-                        .unwrap();
-                }
-            } else {
-                thread::sleep(Duration::from_millis(2));
-            }
-        }
+        let mut hal_conn = accept_guest_sockets(&mut inp_srv, &hal_srv);
+        let mut cmds = ack_startup_commands(&mut hal_conn, 3);
 
         inp_srv.broadcast(&MzdInputEvent::rotary(200, RotaryId::Commander, 1, 1));
         inp_srv.broadcast(&MzdInputEvent::button(210, CarKey::Home, true, 2));
-        // Give the C11 Guest a moment to consume input events before requesting shutdown.
         thread::sleep(Duration::from_millis(20));
 
         hal_conn
@@ -502,15 +435,7 @@ fn c11_starter_compiles_strict_and_passes_e2e_against_mock_mzdd() {
                 deadline_ms: 250,
             })
             .unwrap();
-
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline && cmds.len() < 4 {
-            if let Some(HalFrame::Command { cmd, .. }) = hal_conn.try_recv().unwrap() {
-                cmds.push(cmd);
-            } else {
-                thread::sleep(Duration::from_millis(2));
-            }
-        }
+        recv_more_cmds(&mut hal_conn, &mut cmds, 4);
         cmds
     });
 
@@ -557,39 +482,6 @@ fn c11_starter_compiles_strict_and_passes_e2e_against_mock_mzdd() {
         "C11 template must never render legacy red muted color 0x9C3636"
     );
 
-    // Regression [P1-1]: 0-byte state.shm and symlink state.shm must exit cleanly (code 1), never SIGBUS.
-    let bad_dir = temp_dir("c11-bad-shm");
-    std::fs::File::create(endpoint_path(&bad_dir, STATE_SHM_FILE)).unwrap();
-    let bad_run = Command::new(&bin_path)
-        .env("MZD_RUN_DIR", &bad_dir)
-        .output()
-        .expect("failed to execute hello_cmu_c against 0-byte state.shm");
-    assert_eq!(
-        bad_run.status.code(),
-        Some(1),
-        "0-byte state.shm must exit(1) without SIGBUS: status={:?} stderr={}",
-        bad_run.status,
-        String::from_utf8_lossy(&bad_run.stderr)
-    );
-    let _ = std::fs::remove_dir_all(&bad_dir);
-
-    let sym_dir = temp_dir("c11-sym-shm");
-    std::os::unix::fs::symlink(
-        endpoint_path(&dir, STATE_SHM_FILE),
-        endpoint_path(&sym_dir, STATE_SHM_FILE),
-    )
-    .unwrap();
-    let sym_run = Command::new(&bin_path)
-        .env("MZD_RUN_DIR", &sym_dir)
-        .output()
-        .expect("failed to execute hello_cmu_c against symlink state.shm");
-    assert_eq!(
-        sym_run.status.code(),
-        Some(1),
-        "symlink state.shm must be rejected via O_NOFOLLOW: status={:?}",
-        sym_run.status
-    );
-    let _ = std::fs::remove_dir_all(&sym_dir);
-
+    assert_c11_bad_shm_exits_cleanly(&bin_path, &dir);
     let _ = std::fs::remove_dir_all(&dir);
 }

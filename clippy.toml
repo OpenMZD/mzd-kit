@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Workspace-wide structural complexity thresholds enforced by CI (`clippy -D warnings`).
+too-many-lines-threshold = 120
+cognitive-complexity-threshold = 25
+max-struct-bools = 4
+max-fn-params-bools = 3
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true

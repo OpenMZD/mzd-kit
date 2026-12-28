@@ -17,6 +17,7 @@
 
 #![forbid(unsafe_code)]
 
+use crate::mbr::{ceil_div_u128, decode_mbr_entry, encode_mbr_entry, validate_part_bounds};
 use crate::{
     compute_slot_budget, parse_factory_mbr_sector, required_relfs_p1_bytes, target_relfs_p1_bytes,
     DiskGeometry, FactoryMbrLayout, LayoutError, MbrPartition, ShrinkPolicy, SlotBudget,
@@ -75,14 +76,6 @@ pub struct TwoStageRevertPlan {
     pub reclaimed_p4_sectors: u64,
 }
 
-fn ceil_div_u128(n: u128, d: u128) -> u128 {
-    if n == 0 {
-        0
-    } else {
-        (n - 1) / d + 1
-    }
-}
-
 fn align_up(val: u64, align: u64) -> Result<u64, LayoutError> {
     let rem = val % align;
     if rem == 0 {
@@ -97,59 +90,48 @@ fn align_down(val: u64, align: u64) -> u64 {
     val - (val % align)
 }
 
-fn validate_part_bounds(p: &MbrPartition, total_sectors: u64) -> Result<(), LayoutError> {
-    if p.start_sector == 0 {
-        return Err(LayoutError::InvalidFactoryLayout(
-            "partition overlaps MBR sector 0",
-        ));
-    }
-    if p.sector_count == 0 {
-        return Err(LayoutError::InvalidFactoryLayout(
-            "partition has zero sector_count",
-        ));
-    }
-    let end = p.end_sector()?;
-    if end > total_sectors {
-        return Err(LayoutError::InvalidFactoryLayout(
-            "partition exceeds disk total_sectors",
-        ));
-    }
-    Ok(())
-}
+/// Apply the generous Stock update cushion (`relfs_target_cushion_mib`) when space allows,
+/// clamping gracefully toward `relfs_safety_margin_mib` only if needed to preserve `16 MiB` p3
+/// AND `p4 >= min_p3_mib` satisfying `compute_slot_budget`.
+fn choose_aligned_p3_start(
+    factory: &FactoryMbrLayout,
+    used_p1_bytes: u64,
+    policy: &ShrinkPolicy,
+    align: u64,
+    min_p3_start: u64,
+    p4_end_sector: u64,
+) -> Result<u64, LayoutError> {
+    let target_p1_bytes = target_relfs_p1_bytes(used_p1_bytes, policy)?;
+    let target_p1_sectors = u64::try_from(ceil_div_u128(
+        u128::from(target_p1_bytes),
+        u128::from(factory.disk.sector_size),
+    ))
+    .map_err(|_| LayoutError::ArithmeticOverflow("two_stage target_p1_sectors"))?;
+    let target_p1_end = factory.p1.start_sector.saturating_add(target_p1_sectors);
+    let target_p3_start =
+        align_up(target_p1_end.min(p4_end_sector), align).unwrap_or(p4_end_sector);
 
-fn decode_mbr_entry(raw: &[u8], index: u8) -> Option<MbrPartition> {
-    let partition_type = raw[4];
-    let start_sector = u64::from(u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]));
-    let sector_count = u64::from(u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]));
-    if partition_type == 0 && start_sector == 0 && sector_count == 0 {
-        return None;
+    let min_p4_sectors_needed = policy
+        .min_p3_mib
+        .checked_mul(MIB / factory.disk.sector_size)
+        .ok_or(LayoutError::ArithmeticOverflow("two_stage min_p4_sectors"))?;
+    let max_p3_start_raw = p4_end_sector
+        .saturating_sub(min_p4_sectors_needed)
+        .saturating_sub(STAGE2_P3_SECTORS);
+    let mut max_p3_start = align_down(max_p3_start_raw, align).max(min_p3_start);
+    while max_p3_start > min_p3_start {
+        let cand_p4_start = max_p3_start.saturating_add(STAGE2_P3_SECTORS);
+        if cand_p4_start < p4_end_sector {
+            let cand_p4_mib = ((p4_end_sector - cand_p4_start) * factory.disk.sector_size) / MIB;
+            if cand_p4_mib >= policy.min_p3_mib && compute_slot_budget(cand_p4_mib, policy).is_ok()
+            {
+                break;
+            }
+        }
+        max_p3_start = max_p3_start.saturating_sub(align).max(min_p3_start);
     }
-    Some(MbrPartition {
-        index,
-        start_sector,
-        sector_count,
-        partition_type,
-        bootable: raw[0] == 0x80,
-    })
-}
 
-fn encode_mbr_entry(part: &MbrPartition) -> Result<[u8; MBR_ENTRY_SIZE], LayoutError> {
-    let start_lba = u32::try_from(part.start_sector)
-        .map_err(|_| LayoutError::ArithmeticOverflow("two_stage mbr start_lba u32"))?;
-    let count_lba = u32::try_from(part.sector_count)
-        .map_err(|_| LayoutError::ArithmeticOverflow("two_stage mbr sector_count u32"))?;
-    let mut out = [0u8; MBR_ENTRY_SIZE];
-    out[0] = if part.bootable { 0x80 } else { 0x00 };
-    out[1] = 0xFE;
-    out[2] = 0xFF;
-    out[3] = 0xFF;
-    out[4] = part.partition_type;
-    out[5] = 0xFE;
-    out[6] = 0xFF;
-    out[7] = 0xFF;
-    out[8..12].copy_from_slice(&start_lba.to_le_bytes());
-    out[12..16].copy_from_slice(&count_lba.to_le_bytes());
-    Ok(out)
+    Ok(target_p3_start.clamp(min_p3_start, max_p3_start))
 }
 
 /// Plan a fail-closed 4-partition two-stage MBR install:
@@ -195,10 +177,8 @@ pub fn plan_two_stage_install(
 
     let min_p3_start = align_up(min_p1_end, align)?;
     let p4_end_sector = align_down(orig_p1_end, align);
-
     let required_p1_mib = ceil_div_u128(u128::from(required_p1_bytes), u128::from(MIB)) as u64;
     let available_p1_mib = orig_p1_bytes / MIB;
-
     let min_p4_start = min_p3_start
         .checked_add(STAGE2_P3_SECTORS)
         .ok_or(LayoutError::ArithmeticOverflow("two_stage min_p4_start"))?;
@@ -212,8 +192,7 @@ pub fn plan_two_stage_install(
         });
     }
 
-    let max_p4_sectors = p4_end_sector - min_p4_start;
-    let max_p4_mib = (max_p4_sectors * factory.disk.sector_size) / MIB;
+    let max_p4_mib = ((p4_end_sector - min_p4_start) * factory.disk.sector_size) / MIB;
     if max_p4_mib < policy.min_p3_mib {
         return Err(LayoutError::InsufficientSpace {
             required_p1_mib,
@@ -223,40 +202,14 @@ pub fn plan_two_stage_install(
         });
     }
 
-    // Apply the generous Stock update cushion (`relfs_target_cushion_mib`) when space allows,
-    // clamping gracefully toward `relfs_safety_margin_mib` only if needed to preserve `16 MiB` p3
-    // AND `p4 >= min_p3_mib` satisfying `compute_slot_budget`.
-    let target_p1_bytes = target_relfs_p1_bytes(used_p1_bytes, policy)?;
-    let target_p1_sectors = u64::try_from(ceil_div_u128(
-        u128::from(target_p1_bytes),
-        u128::from(factory.disk.sector_size),
-    ))
-    .map_err(|_| LayoutError::ArithmeticOverflow("two_stage target_p1_sectors"))?;
-    let target_p1_end = factory.p1.start_sector.saturating_add(target_p1_sectors);
-    let target_p3_start =
-        align_up(target_p1_end.min(p4_end_sector), align).unwrap_or(p4_end_sector);
-
-    let min_p4_sectors_needed = policy
-        .min_p3_mib
-        .checked_mul(MIB / factory.disk.sector_size)
-        .ok_or(LayoutError::ArithmeticOverflow("two_stage min_p4_sectors"))?;
-    let max_p3_start_raw = p4_end_sector
-        .saturating_sub(min_p4_sectors_needed)
-        .saturating_sub(STAGE2_P3_SECTORS);
-    let mut max_p3_start = align_down(max_p3_start_raw, align).max(min_p3_start);
-    while max_p3_start > min_p3_start {
-        let cand_p4_start = max_p3_start.saturating_add(STAGE2_P3_SECTORS);
-        if cand_p4_start < p4_end_sector {
-            let cand_p4_mib = ((p4_end_sector - cand_p4_start) * factory.disk.sector_size) / MIB;
-            if cand_p4_mib >= policy.min_p3_mib && compute_slot_budget(cand_p4_mib, policy).is_ok()
-            {
-                break;
-            }
-        }
-        max_p3_start = max_p3_start.saturating_sub(align).max(min_p3_start);
-    }
-
-    let p3_start_sector = target_p3_start.clamp(min_p3_start, max_p3_start);
+    let p3_start_sector = choose_aligned_p3_start(
+        factory,
+        used_p1_bytes,
+        policy,
+        align,
+        min_p3_start,
+        p4_end_sector,
+    )?;
     let p4_start_sector = p3_start_sector
         .checked_add(STAGE2_P3_SECTORS)
         .ok_or(LayoutError::ArithmeticOverflow("two_stage p4_start"))?;
@@ -272,27 +225,24 @@ pub fn plan_two_stage_install(
         partition_type: factory.p1.partition_type,
         bootable: factory.p1.bootable,
     };
-    let new_p3 = MbrPartition {
-        index: 3,
-        start_sector: p3_start_sector,
-        sector_count: STAGE2_P3_SECTORS,
-        partition_type: MBR_TYPE_LINUX,
-        bootable: false,
-    };
-    let new_p4 = MbrPartition {
-        index: 4,
-        start_sector: p4_start_sector,
-        sector_count: p4_sectors,
-        partition_type: MBR_TYPE_LINUX,
-        bootable: false,
-    };
-
     let installed = TwoStageMbrLayout {
         disk: factory.disk,
         p1: new_p1,
         p2: factory.p2, // INV-02: byte-identical preserved!
-        p3: new_p3,
-        p4: new_p4,
+        p3: MbrPartition {
+            index: 3,
+            start_sector: p3_start_sector,
+            sector_count: STAGE2_P3_SECTORS,
+            partition_type: MBR_TYPE_LINUX,
+            bootable: false,
+        },
+        p4: MbrPartition {
+            index: 4,
+            start_sector: p4_start_sector,
+            sector_count: p4_sectors,
+            partition_type: MBR_TYPE_LINUX,
+            bootable: false,
+        },
     };
 
     let slot_budget = compute_slot_budget(p4_mib, policy)?;

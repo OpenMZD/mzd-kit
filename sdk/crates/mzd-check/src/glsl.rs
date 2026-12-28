@@ -135,10 +135,7 @@ fn check_smoothstep_line(line: &str, label: &str, ln: usize, violations: &mut Ve
     }
 }
 
-/// Validate a single GLSL ES 1.00 shader source body.
-pub fn check_glsl_shader(label: &str, raw_src: &str) -> GlslCheckReport {
-    let clean = strip_glsl_comments(raw_src);
-    let mut violations = Vec::new();
+fn classify_glsl_source(clean: &str) -> Option<bool> {
     let is_vert = clean.contains("gl_Position");
     let has_version = clean.lines().any(|l| l.trim().starts_with("#version"));
     let has_main = clean.contains("void main");
@@ -157,13 +154,10 @@ pub fn check_glsl_shader(label: &str, raw_src: &str) -> GlslCheckReport {
                 || clean.contains("attribute ")
                 || clean.contains("layout(")
                 || clean.contains("layout (")));
-    if !looks_like_shader {
-        return GlslCheckReport {
-            shaders_checked: 0,
-            violations,
-        };
-    }
+    looks_like_shader.then_some(is_frag)
+}
 
+fn check_glsl_headers(label: &str, clean: &str, is_frag: bool, violations: &mut Vec<String>) {
     if clean.contains("samplerExternalOES") {
         let has_ext = clean.lines().any(|l| {
             let t = l.trim();
@@ -189,6 +183,59 @@ pub fn check_glsl_shader(label: &str, raw_src: &str) -> GlslCheckReport {
             ));
         }
     }
+}
+
+fn check_glsl_line_rules(line: &str, label: &str, ln: usize, violations: &mut Vec<String>) {
+    if let Some(rest) = line.strip_prefix("#version") {
+        let ver = rest.trim();
+        if ver != "100" {
+            violations.push(format!(
+                "{label}:{ln}: non-GLSL-ES-1.00 `#version {ver}` (GC2000 requires `#version 100` or omitted)"
+            ));
+        }
+    }
+    if line.contains("OES_standard_derivatives") {
+        violations.push(format!(
+            "{label}:{ln}: forbidden OES_standard_derivatives (unsupported on Vivante GC2000)"
+        ));
+    }
+    for deriv in ["fwidth", "dFdx", "dFdy"] {
+        if contains_ident_call(line, deriv) {
+            violations.push(format!(
+                "{label}:{ln}: forbidden derivative builtin `{deriv}()` (unsupported on GC2000)"
+            ));
+        }
+    }
+    if contains_ident_call(line, "layout") {
+        violations.push(format!(
+            "{label}:{ln}: forbidden GLSL ES 3.00 `layout(...)` qualifier (Vivante GC2000 requires GLSL ES 1.00)"
+        ));
+    }
+    if contains_ident_call(line, "texture") {
+        violations.push(format!(
+            "{label}:{ln}: forbidden GLSL ES 3.00 `texture()` builtin (use GLSL ES 1.00 `texture2D()`/`textureCube()`)"
+        ));
+    }
+    if contains_ident_call(line, "pow") {
+        violations.push(format!(
+            "{label}:{ln}: forbidden `pow()` in GLSL ES 1.00 (UB for x<=0 on GC2000; use x*x or exp)"
+        ));
+    }
+    check_smoothstep_line(line, label, ln, violations);
+}
+
+/// Validate a single GLSL ES 1.00 shader source body.
+pub fn check_glsl_shader(label: &str, raw_src: &str) -> GlslCheckReport {
+    let clean = strip_glsl_comments(raw_src);
+    let mut violations = Vec::new();
+    let Some(is_frag) = classify_glsl_source(&clean) else {
+        return GlslCheckReport {
+            shaders_checked: 0,
+            violations,
+        };
+    };
+
+    check_glsl_headers(label, &clean, is_frag, &mut violations);
 
     let mut varyings = 0usize;
     let mut samplers = 0usize;
@@ -200,42 +247,7 @@ pub fn check_glsl_shader(label: &str, raw_src: &str) -> GlslCheckReport {
         if line.is_empty() {
             continue;
         }
-        if let Some(rest) = line.strip_prefix("#version") {
-            let ver = rest.trim();
-            if ver != "100" {
-                violations.push(format!(
-                    "{label}:{ln}: non-GLSL-ES-1.00 `#version {ver}` (GC2000 requires `#version 100` or omitted)"
-                ));
-            }
-        }
-        if line.contains("OES_standard_derivatives") {
-            violations.push(format!(
-                "{label}:{ln}: forbidden OES_standard_derivatives (unsupported on Vivante GC2000)"
-            ));
-        }
-        for deriv in ["fwidth", "dFdx", "dFdy"] {
-            if contains_ident_call(line, deriv) {
-                violations.push(format!(
-                    "{label}:{ln}: forbidden derivative builtin `{deriv}()` (unsupported on GC2000)"
-                ));
-            }
-        }
-        if contains_ident_call(line, "layout") {
-            violations.push(format!(
-                "{label}:{ln}: forbidden GLSL ES 3.00 `layout(...)` qualifier (Vivante GC2000 requires GLSL ES 1.00)"
-            ));
-        }
-        if contains_ident_call(line, "texture") {
-            violations.push(format!(
-                "{label}:{ln}: forbidden GLSL ES 3.00 `texture()` builtin (use GLSL ES 1.00 `texture2D()`/`textureCube()`)"
-            ));
-        }
-        if contains_ident_call(line, "pow") {
-            violations.push(format!(
-                "{label}:{ln}: forbidden `pow()` in GLSL ES 1.00 (UB for x<=0 on GC2000; use x*x or exp)"
-            ));
-        }
-        check_smoothstep_line(line, label, ln, &mut violations);
+        check_glsl_line_rules(line, label, ln, &mut violations);
 
         if line.starts_with("varying ") {
             varyings += 1;

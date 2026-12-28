@@ -298,18 +298,17 @@ fn stock_linux_3_0_35_128kib_stack_safety() {
 }
 
 #[test]
-fn phase2b_6layer_preflight_bootloader_allowlist_and_clean_canvas() {
+fn phase2b_bootloader_allowlist_and_boot1_canvas_checks() {
     use option_a2_ffx00::preflight::{
         Boot1CanvasState, DEFAULT_GREENLIGHT_BOOT1_MAGICS, verify_boot1_clean_canvas,
-        verify_bootloader_allowlist, verify_clean_canvas,
+        verify_bootloader_allowlist,
     };
 
-    let dir = TempDir::new("phase2b-preflight");
+    let dir = TempDir::new("phase2b-preflight-l1");
     let mtd0 = dir.path().join("ro-mtd0.bin");
     let mtd1_ok = dir.path().join("ro-mtd1-ff.bin");
     let mtd1_bad = dir.path().join("ro-mtd1-00.bin");
     let mtd2 = dir.path().join("ro-mtd2.bin");
-    let ffx = dir.path().join("mock-ffx00.bin");
     let boot1_zero = dir.path().join("boot1-zero.bin");
     let boot1_ff = dir.path().join("boot1-ff.bin");
     let boot1_gl = dir.path().join("boot1-glb1.bin");
@@ -351,9 +350,7 @@ fn phase2b_6layer_preflight_bootloader_allowlist_and_clean_canvas() {
         Err(OptionA2Error::SafetyInterlock(_))
     ));
 
-    // Layer 2 boot1 + ffx00 clean-canvas tests
-    let (mut factory_img, _) = make_synthetic_factory_ffx00();
-    fs::write(&ffx, &factory_img).unwrap();
+    // Layer 2 boot1 clean-canvas tests
     fs::write(&boot1_zero, vec![0x00u8; 1_048_576]).unwrap();
     fs::write(&boot1_ff, vec![0xffu8; 524_288]).unwrap();
     let mut gl_b1 = vec![0x00u8; 1_048_576];
@@ -385,6 +382,32 @@ fn phase2b_6layer_preflight_bootloader_allowlist_and_clean_canvas() {
     assert!(
         verify_boot1_clean_canvas(&boot1_small, false, DEFAULT_GREENLIGHT_BOOT1_MAGICS).is_err()
     );
+}
+
+#[test]
+fn phase2b_clean_canvas_and_preflight_cli_end_to_end() {
+    use option_a2_ffx00::preflight::{
+        Boot1CanvasState, DEFAULT_GREENLIGHT_BOOT1_MAGICS, verify_clean_canvas,
+    };
+
+    let dir = TempDir::new("phase2b-preflight-cli");
+    let mtd0 = dir.path().join("ro-mtd0.bin");
+    let mtd1_ok = dir.path().join("ro-mtd1-ff.bin");
+    let mtd2 = dir.path().join("ro-mtd2.bin");
+    let ffx = dir.path().join("mock-ffx00.bin");
+    let boot1_zero = dir.path().join("boot1-zero.bin");
+
+    let m0_bytes = vec![0x11u8; 65_536];
+    let m2_bytes = vec![0x22u8; 131_072];
+    let m0_sha = Sha256::hash_bytes(&m0_bytes);
+    let m2_sha = Sha256::hash_bytes(&m2_bytes);
+    fs::write(&mtd0, &m0_bytes).unwrap();
+    fs::write(&mtd1_ok, vec![0xffu8; 65_536]).unwrap();
+    fs::write(&mtd2, &m2_bytes).unwrap();
+
+    let (mut factory_img, _) = make_synthetic_factory_ffx00();
+    fs::write(&ffx, &factory_img).unwrap();
+    fs::write(&boot1_zero, vec![0x00u8; 1_048_576]).unwrap();
 
     // Clean factory ffx00 + blank boot1 passes Layer 2
     let cc = verify_clean_canvas(
@@ -441,8 +464,7 @@ fn phase2b_6layer_preflight_bootloader_allowlist_and_clean_canvas() {
     ));
 }
 
-#[test]
-fn phase2b_pid1_flash_helper_uninstall_and_backup_stock_round_trip() {
+fn assert_pid1_action_env_and_uninstall_round_trip() {
     use option_a2_ffx00::pid1_helper::{FlashHelperConfig, parse_action_env, should_auto_run_pid1};
 
     assert!(!should_auto_run_pid1(Some("option-a2-ffx00")));
@@ -480,7 +502,6 @@ fn phase2b_pid1_flash_helper_uninstall_and_backup_stock_round_trip() {
         mzd_boot_layout::mzd1::build_synthetic_mzd1_image(1, 0, 0, 1, &vec![0xaau8; 76 * 1024]);
     fs::write(&s1_path, &s1).unwrap();
 
-    // Seed initial Stage 1 install via install_stage1_toob
     let auth = WriteSafetyAuth {
         allow_regular_file: true,
         ..WriteSafetyAuth::default()
@@ -498,7 +519,6 @@ fn phase2b_pid1_flash_helper_uninstall_and_backup_stock_round_trip() {
     )
     .expect("seed Stage 1 MZD1");
 
-    // 1. Execute Uninstall via `flash-helper-exec` CLI -> byte-identical 22.9 MiB factory image!
     let bin = env!("CARGO_BIN_EXE_option-a2-ffx00");
     fs::write(
         &env_uninstall,
@@ -536,8 +556,20 @@ fn phase2b_pid1_flash_helper_uninstall_and_backup_stock_round_trip() {
         restored_sha, factory_full_sha,
         "flash-helper uninstall must restore byte-exact 22.9 MiB factory image (cmp=0)!"
     );
+}
 
-    // 2. [P1-2] Verify `backup-stock --out <SYMLINK>` fails closed and does NOT clobber target!
+fn assert_backup_stock_symlink_guard_and_flashfx_module_resolvers() {
+    use option_a2_ffx00::pid1_helper::{FLASHFX_MODULE_REL_PATHS, resolve_flashfx_module_paths};
+
+    let dir = TempDir::new("pid1-backup-flashfx");
+    let ffx = dir.path().join("mock-ffx00.bin");
+    let factory_s0_path = dir.path().join("factory-sector0.bin");
+    let (factory_img, factory_s0) = make_synthetic_factory_ffx00();
+    fs::write(&ffx, &factory_img).unwrap();
+    fs::write(&factory_s0_path, factory_s0).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_option-a2-ffx00");
+    // [P1-2] Verify `backup-stock --out <SYMLINK>` fails closed and does NOT clobber target!
     let sentinel = dir.path().join("sentinel.bin");
     fs::write(&sentinel, b"DO-NOT-CLOBBER").unwrap();
     let sym_out = dir.path().join("symlink-backup.bin");
@@ -581,8 +613,7 @@ fn phase2b_pid1_flash_helper_uninstall_and_backup_stock_round_trip() {
     );
     assert!(String::from_utf8_lossy(&bkp_ok.stdout).contains("BACKUP_STOCK_OK: bytes=3985408"));
 
-    // 4. [P2-1] Verify resolve_flashfx_module_paths fallback for -localversion & directory scan!
-    use option_a2_ffx00::pid1_helper::{FLASHFX_MODULE_REL_PATHS, resolve_flashfx_module_paths};
+    // [P2-1] Verify resolve_flashfx_module_paths fallback for -localversion & directory scan!
     let mods_root = dir.path().join("lib-modules");
     for rel in FLASHFX_MODULE_REL_PATHS {
         let p = mods_root.join("3.0.35").join(rel);
@@ -608,18 +639,20 @@ fn phase2b_pid1_flash_helper_uninstall_and_backup_stock_round_trip() {
 }
 
 #[test]
-fn phase2b_vip_keepalive_wire_protocol_spidev_guard_and_module_resolvers() {
-    use option_a2_ffx00::pid1_helper::{
-        FlashHelperConfig, RELFS_MODULE_REL_PATHS, SPIDEV_MODULE_REL_PATH, VIP_FRAME_ACK,
-        VIP_FRAME_IDLE, VIP_FRAME_NACK, VIP_MSG_HB_REQ, VIP_MSG_HB_RESP, VIP_MSG_MAP_NORMAL_MODE,
-        VIP_MSG_MAP_POWERDOWN_READY, VIP_MSG_POWER_HOLD, VIP_MSG_SPI_COMM_READY, VIP_MSG_SYS_HELLO,
-        VIP_SPI_DEV, VipLinkMini, VipRxFrame, decode_vip_rx, encode_vip_frame,
-        requires_vip_keepalive, resolve_relfs_module_paths, resolve_spidev_module_path,
-        validate_vip_spi_dev,
-    };
-    use std::path::PathBuf;
+fn phase2b_pid1_flash_helper_uninstall_and_backup_stock_round_trip() {
+    assert_pid1_action_env_and_uninstall_round_trip();
+    assert_backup_stock_symlink_guard_and_flashfx_module_resolvers();
+}
 
-    // 1. Strict SPI-NOR guard: ONLY /dev/spidev1.0 is permitted!
+#[test]
+fn phase2b_vip_spidev_guard_and_wire_vectors() {
+    use option_a2_ffx00::pid1_helper::{
+        VIP_FRAME_ACK, VIP_FRAME_IDLE, VIP_FRAME_NACK, VIP_MSG_HB_RESP, VIP_MSG_MAP_NORMAL_MODE,
+        VIP_MSG_MAP_POWERDOWN_READY, VIP_MSG_POWER_HOLD, VIP_MSG_SPI_COMM_READY, VIP_MSG_SYS_HELLO,
+        VIP_SPI_DEV, VipRxFrame, decode_vip_rx, encode_vip_frame, validate_vip_spi_dev,
+    };
+
+    // Strict SPI-NOR guard: ONLY /dev/spidev1.0 is permitted!
     assert!(validate_vip_spi_dev(VIP_SPI_DEV).is_ok());
     for forbidden in ["/dev/spidev0.0", "/dev/spidev0.1", "/dev/spidev3.0", ""] {
         assert!(
@@ -631,7 +664,7 @@ fn phase2b_vip_keepalive_wire_protocol_spidev_guard_and_module_resolvers() {
         );
     }
 
-    // 2. Exact 20-byte Renesas VIP wire vectors (verified against vip.rs & live 2.6h soak)
+    // Exact 20-byte Renesas VIP wire vectors (verified against vip.rs & live 2.6h soak)
     let hb = encode_vip_frame(VIP_MSG_HB_RESP, &[]);
     assert_eq!((hb[0], hb[1], hb[2], hb[19]), (0x30, 0x00, 0x00, 0x30));
     let pwr = encode_vip_frame(VIP_MSG_POWER_HOLD, b"1");
@@ -662,11 +695,28 @@ fn phase2b_vip_keepalive_wire_protocol_spidev_guard_and_module_resolvers() {
     assert_eq!(decode_vip_rx(&VIP_FRAME_IDLE), VipRxFrame::Idle);
     assert_eq!(decode_vip_rx(&VIP_FRAME_ACK), VipRxFrame::Ack);
     assert_eq!(decode_vip_rx(&VIP_FRAME_NACK), VipRxFrame::Nack);
+}
 
-    // 3. Stop-and-wait handshake, reactive HB_REQ / SYS_HELLO, and BadChecksum -> NACK
+#[test]
+fn phase2b_vip_link_handshake_reactive_hb_and_cs_change_fallback() {
+    use option_a2_ffx00::pid1_helper::{
+        VIP_FRAME_ACK, VIP_FRAME_IDLE, VIP_FRAME_NACK, VIP_MSG_HB_REQ, VIP_MSG_HB_RESP,
+        VIP_MSG_MAP_NORMAL_MODE, VIP_MSG_MAP_POWERDOWN_READY, VIP_MSG_POWER_HOLD,
+        VIP_MSG_SPI_COMM_READY, VIP_MSG_SYS_HELLO, VipLinkMini, VipRxFrame, encode_vip_frame,
+    };
+
+    let hb = encode_vip_frame(VIP_MSG_HB_RESP, &[]);
+    let expected_startup = [
+        hb,
+        encode_vip_frame(VIP_MSG_POWER_HOLD, b"1"),
+        encode_vip_frame(VIP_MSG_MAP_NORMAL_MODE, b"1"),
+        encode_vip_frame(VIP_MSG_MAP_POWERDOWN_READY, b"0"),
+        encode_vip_frame(VIP_MSG_SYS_HELLO, &[]),
+        encode_vip_frame(VIP_MSG_SPI_COMM_READY, &[]),
+    ];
+
     let mut link = VipLinkMini::new();
     link.enqueue_startup_handshake();
-    let expected_startup = [hb, pwr, norm, pd, hello, ready];
     for exp in expected_startup {
         let (tx, sd) = link.next_tx_frame();
         assert_eq!(tx, exp);
@@ -710,7 +760,7 @@ fn phase2b_vip_keepalive_wire_protocol_spidev_guard_and_module_resolvers() {
     assert_eq!(tx_nack, VIP_FRAME_NACK);
     assert!(!sd_nack);
 
-    // 4. Adaptive Stock 3.0.35 cs_change 0 -> 1 fallback after 12 unanswered transfers
+    // Adaptive Stock 3.0.35 cs_change 0 -> 1 fallback after 12 unanswered transfers
     let mut dead_link = VipLinkMini::new();
     dead_link.enqueue_startup_handshake();
     assert_eq!(dead_link.cs_change, 0);
@@ -722,8 +772,15 @@ fn phase2b_vip_keepalive_wire_protocol_spidev_guard_and_module_resolvers() {
     let (tx_rehandshake, sd_re) = dead_link.next_tx_frame();
     assert_eq!(tx_rehandshake, hb);
     assert!(sd_re);
+}
 
-    // 5. requires_vip_keepalive policy
+#[test]
+fn phase2b_vip_keepalive_policy_and_relfs_spidev_resolvers() {
+    use option_a2_ffx00::pid1_helper::{
+        FlashHelperConfig, RELFS_MODULE_REL_PATHS, SPIDEV_MODULE_REL_PATH, requires_vip_keepalive,
+        resolve_relfs_module_paths, resolve_spidev_module_path,
+    };
+
     assert!(requires_vip_keepalive(&FlashHelperConfig::Stage2Menu {
         initial_screen: option_a2_ffx00::stage2_menu::Stage2InitialScreen::Menu,
         factory_sector0_path: None,
@@ -751,7 +808,7 @@ fn phase2b_vip_keepalive_wire_protocol_spidev_guard_and_module_resolvers() {
         expected_stock_sha256: None,
     }));
 
-    // 6. relfs & spidev.ko module resolvers (including -localversion fallback & symlink refusal!)
+    // relfs & spidev.ko module resolvers (including -localversion fallback & symlink refusal!)
     let dir = TempDir::new("pid1-vip-resolvers");
     let mods_root = dir.path().join("initrd-mods");
     for rel in RELFS_MODULE_REL_PATHS {
@@ -786,19 +843,259 @@ fn phase2b_vip_keepalive_wire_protocol_spidev_guard_and_module_resolvers() {
     assert_eq!(resolve_spidev_module_path(&bad_rootfs, "3.0.35"), None);
 }
 
-#[test]
-fn phase1_mzf1_anchor_roundtrip_os_overwrite_and_zero_byte_diff_scrub() {
+fn verify_mzf1_fallback_and_corruption(
+    dir: &Path,
+    factory_s0: &[u8; SECTOR_SIZE],
+    factory_stock_sha: option_a2_ffx00::sha256::Digest,
+    stock_fallback_path: &Path,
+    fill_byte: u8,
+) {
     use option_a2_ffx00::mzf1::{
         FactorySector0Source, MZF1_RECORD_LEN, MZF1_SLOT_A_OFFSET, MZF1_SLOT_B_OFFSET, Mzf1Anchor,
-        Mzf1AnchorOutcome, read_mzf1_anchor, resolve_factory_sector0_with_fallback,
-        validate_boot1_target_path,
+        read_mzf1_anchor, resolve_factory_sector0_with_fallback,
     };
+
+    // Even if boot1 is completely wiped (all zeros), fallback to stock TOOB STILL resolves factory Sector 0!
+    let wiped_b1 = dir.join("wiped-boot1.bin");
+    fs::write(&wiped_b1, vec![0u8; 512 * 1024]).unwrap();
+    let fb = resolve_factory_sector0_with_fallback(Some(&wiped_b1), Some(stock_fallback_path))
+        .expect("fallback to stock TOOB when boot1 wiped");
+    assert_eq!(fb.source, FactorySector0Source::StockToobFallback);
+    assert_eq!(fb.factory_sector0, *factory_s0);
+
+    // MZF1 codec rejects bit flips & disagreed A/B slots fail-closed!
+    let enc = Mzf1Anchor::new(*factory_s0, factory_stock_sha, fill_byte)
+        .unwrap()
+        .encode();
+    assert_eq!(enc.len(), MZF1_RECORD_LEN);
+    let mut bad = enc;
+    bad[MZF1_RECORD_LEN - 1] ^= 0x80;
+    assert!(matches!(
+        Mzf1Anchor::decode(&bad),
+        Err(OptionA2Error::IntegrityMismatch(_))
+    ));
+
+    let mut raw_ab = vec![fill_byte; 512 * 1024];
+    let enc_00 = Mzf1Anchor::new(*factory_s0, factory_stock_sha, 0x00)
+        .unwrap()
+        .encode();
+    let enc_ff = Mzf1Anchor::new(*factory_s0, factory_stock_sha, 0xff)
+        .unwrap()
+        .encode();
+    raw_ab[MZF1_SLOT_A_OFFSET as usize..MZF1_SLOT_A_OFFSET as usize + MZF1_RECORD_LEN]
+        .copy_from_slice(&enc_00);
+    raw_ab[MZF1_SLOT_B_OFFSET as usize..MZF1_SLOT_B_OFFSET as usize + MZF1_RECORD_LEN]
+        .copy_from_slice(&enc_ff);
+    let disagree_b1 = dir.join("disagree-boot1.bin");
+    fs::write(&disagree_b1, raw_ab).unwrap();
+    assert!(matches!(
+        read_mzf1_anchor(&disagree_b1),
+        Err(OptionA2Error::IntegrityMismatch(_))
+    ));
+}
+
+struct Mzf1RoundtripFixture {
+    ffx_path: PathBuf,
+    boot1_path: PathBuf,
+    factory_s0_path: PathBuf,
+    stock_fallback_path: PathBuf,
+    factory_img: Vec<u8>,
+    factory_s0: [u8; SECTOR_SIZE],
+    boot1_init: Vec<u8>,
+    factory_stock_sha: option_a2_ffx00::sha256::Digest,
+}
+
+fn seed_and_upgrade_mzf1_fixture(dir: &Path, fill_byte: u8) -> Mzf1RoundtripFixture {
+    use option_a2_ffx00::extract_stock_toob_image;
+    use option_a2_ffx00::mzf1::{MZF1_SLOT_A_OFFSET, Mzf1AnchorOutcome, read_mzf1_anchor};
     use option_a2_ffx00::preflight::{
         Boot1CanvasState, DEFAULT_GREENLIGHT_BOOT1_MAGICS, verify_boot1_clean_canvas,
     };
+
+    let ffx_path = dir.join("mock-ffx00.bin");
+    let boot1_path = dir.join("mock-boot1.bin");
+    let factory_s0_path = dir.join("factory-sector0.bin");
+    let stock_fallback_path = dir.join("ffx00-stock.bin");
+    let s1_a_path = dir.join("stage1-v1.bin");
+    let s1_b_path = dir.join("stage1-v2.bin");
+
+    let (factory_img, factory_s0) = make_synthetic_factory_ffx00();
+    let factory_stock_sha = Sha256::hash_bytes(&factory_img[512..(7789 * 512)]);
+    fs::write(&ffx_path, &factory_img).unwrap();
+    fs::write(&factory_s0_path, factory_s0).unwrap();
+    let (stock_bytes, _) = extract_stock_toob_image(&ffx_path, &factory_s0_path).unwrap();
+    fs::write(&stock_fallback_path, &stock_bytes).unwrap();
+
+    let boot1_init = vec![fill_byte; 1024 * 1024];
+    fs::write(&boot1_path, &boot1_init).unwrap();
+
+    let s1_a =
+        mzd_boot_layout::mzd1::build_synthetic_mzd1_image(1, 0, 0, 1, &vec![0x11u8; 76 * 1024]);
+    let s1_b =
+        mzd_boot_layout::mzd1::build_synthetic_mzd1_image(1, 0, 1, 1, &vec![0x22u8; 76 * 1024]);
+    fs::write(&s1_a_path, &s1_a).unwrap();
+    fs::write(&s1_b_path, &s1_b).unwrap();
+
+    let auth = WriteSafetyAuth {
+        allow_regular_file: true,
+        ..WriteSafetyAuth::default()
+    };
+
+    // Fresh install Stage 1 v1 -> writes mirrored A/B MZF1 anchor with exact fill_byte!
+    let rep_a = install_stage1_toob(
+        &ffx_path,
+        &s1_a_path,
+        &factory_s0,
+        &Stage1InstallOptions {
+            expected_stock_sha256: Some(factory_stock_sha),
+            boot1_path: Some(boot1_path.clone()),
+            dry_run: false,
+            auth,
+            ..Stage1InstallOptions::default()
+        },
+    )
+    .expect("fresh Stage 1 install with MZF1");
+    assert_eq!(
+        rep_a.mzf1_outcome,
+        Some(Mzf1AnchorOutcome::WrittenFresh {
+            boot1_factory_fill: fill_byte
+        })
+    );
+    let loaded = read_mzf1_anchor(&boot1_path).unwrap().unwrap();
+    assert!(loaded.slot_a_valid && loaded.slot_b_valid);
+    assert_eq!(loaded.anchor.boot1_factory_fill, fill_byte);
+    assert_eq!(loaded.anchor.factory_sector0, factory_s0);
+    assert_eq!(loaded.anchor.stock_protected_sha256, factory_stock_sha);
+
+    let (_sz, st) =
+        verify_boot1_clean_canvas(&boot1_path, true, DEFAULT_GREENLIGHT_BOOT1_MAGICS).unwrap();
+    assert_eq!(st, Boot1CanvasState::ExistingGreenlight(*b"MZF1"));
+
+    // Write MZB1 at sectors 1/5 and corrupt MZF1 Slot A -> upgrade self-heals Slot A!
+    mzd_boot_layout::mzb1_io::write_mzb1_atomic_to_boot1(
+        &boot1_path,
+        &mzd_boot_layout::mzb1::Mzb1ControlBlock::default(),
+        true,
+    )
+    .unwrap();
+    {
+        let mut raw = fs::read(&boot1_path).unwrap();
+        raw[MZF1_SLOT_A_OFFSET as usize + 100] ^= 0x55;
+        fs::write(&boot1_path, raw).unwrap();
+    }
+    let torn = read_mzf1_anchor(&boot1_path).unwrap().unwrap();
+    assert!(!torn.slot_a_valid && torn.slot_b_valid);
+
+    let rep_b = install_stage1_toob(
+        &ffx_path,
+        &s1_b_path,
+        &factory_s0,
+        &Stage1InstallOptions {
+            expected_stock_sha256: Some(factory_stock_sha),
+            boot1_path: Some(boot1_path.clone()),
+            allow_upgrade_from_option_a2: true,
+            dry_run: false,
+            auth,
+            ..Stage1InstallOptions::default()
+        },
+    )
+    .expect("Stage 1 v1 -> v2 upgrade");
+    assert_eq!(
+        rep_b.mzf1_outcome,
+        Some(Mzf1AnchorOutcome::Preserved {
+            boot1_factory_fill: fill_byte,
+            healed_slot: true,
+        })
+    );
+    let healed = read_mzf1_anchor(&boot1_path).unwrap().unwrap();
+    assert!(healed.slot_a_valid && healed.slot_b_valid);
+    assert_eq!(healed.anchor.boot1_factory_fill, fill_byte);
+
+    Mzf1RoundtripFixture {
+        ffx_path,
+        boot1_path,
+        factory_s0_path,
+        stock_fallback_path,
+        factory_img,
+        factory_s0,
+        boot1_init,
+        factory_stock_sha,
+    }
+}
+
+fn verify_mzf1_roundtrip_for_fill(fill_byte: u8) {
+    use option_a2_ffx00::mzf1::{FactorySector0Source, resolve_factory_sector0_with_fallback};
     use option_a2_ffx00::{extract_stock_toob_image, revert_to_factory_from_bytes};
 
-    // 1. Forbidden boot1 paths MUST fail closed!
+    let dir = TempDir::new(&format!("mzf1-roundtrip-{fill_byte:02x}"));
+    let Mzf1RoundtripFixture {
+        ffx_path,
+        boot1_path,
+        factory_s0_path,
+        stock_fallback_path,
+        factory_img,
+        factory_s0,
+        boot1_init,
+        factory_stock_sha,
+    } = seed_and_upgrade_mzf1_fixture(dir.path(), fill_byte);
+    let factory_ffx_sha = Sha256::hash_bytes(&factory_img);
+    let factory_boot1_sha = Sha256::hash_bytes(&boot1_init);
+    let auth = WriteSafetyAuth {
+        allow_regular_file: true,
+        ..WriteSafetyAuth::default()
+    };
+
+    // Resolve factory Sector 0 purely from MZF1 (Zero-USB!) and execute full 0-byte-diff revert!
+    let resolved =
+        resolve_factory_sector0_with_fallback(Some(&boot1_path), Some(&stock_fallback_path))
+            .expect("resolve factory sector 0 from MZF1");
+    assert_eq!(
+        resolved.source,
+        FactorySector0Source::Boot1Mzf1 {
+            boot1_factory_fill: fill_byte
+        }
+    );
+    let rev = revert_to_factory_from_bytes(
+        &ffx_path,
+        &resolved.factory_sector0,
+        &RevertOptions {
+            expected_stock_sha256: resolved.stock_protected_sha256,
+            restore_erased_fill: true,
+            boot1_path: Some(boot1_path.clone()),
+            scrub_boot1: true,
+            dry_run: false,
+            auth,
+        },
+    )
+    .expect("Zero-USB 0-byte-diff revert across ffx00 + boot1");
+    assert_eq!(
+        rev.full_image_sha256, factory_ffx_sha,
+        "ffx00 MUST be 0-bytes-different from factory!"
+    );
+    let scrub = rev.boot1_scrub.expect("boot1 scrub report");
+    assert_eq!(scrub.fill_byte, fill_byte);
+    assert_eq!(
+        scrub.full_boot1_sha256, factory_boot1_sha,
+        "boot1 MUST be 0-bytes-different from factory fill 0x{fill_byte:02x}!"
+    );
+    assert_eq!(fs::read(&ffx_path).unwrap(), factory_img);
+    assert_eq!(fs::read(&boot1_path).unwrap(), boot1_init);
+
+    let (stock_again, _) = extract_stock_toob_image(&ffx_path, &factory_s0_path).unwrap();
+    assert_eq!(&stock_again[..512], &factory_s0);
+    verify_mzf1_fallback_and_corruption(
+        dir.path(),
+        &factory_s0,
+        factory_stock_sha,
+        &stock_fallback_path,
+        fill_byte,
+    );
+}
+
+#[test]
+fn phase1_mzf1_anchor_roundtrip_os_overwrite_and_zero_byte_diff_scrub() {
+    use option_a2_ffx00::mzf1::validate_boot1_target_path;
+
     for bad in [
         "/dev/mmcblk0",
         "/dev/mmcblk0p1",
@@ -827,198 +1124,13 @@ fn phase1_mzf1_anchor_roundtrip_os_overwrite_and_zero_byte_diff_scrub() {
     }
     assert!(validate_boot1_target_path(Path::new("/dev/mmcblk0boot1"), false).is_ok());
 
-    // 2. Full 0-byte-diff round-trip for BOTH 0x00 (MMC04G) and 0xFF blank factory boot1 fills:
-    //    Pristine factory -> Install Stage 1 v1 -> Simulate MZB1 + corrupt Slot A ->
-    //    Upgrade Stage 1 v2 (MZF1 preserved untouched & Slot A self-healed!) ->
-    //    Zero-USB Uninstall (--restore-erased-fill --scrub-boot1) -> 0 bytes differ on BOTH chips!
     for fill_byte in [0x00u8, 0xffu8] {
-        let dir = TempDir::new(&format!("mzf1-roundtrip-{fill_byte:02x}"));
-        let ffx_path = dir.path().join("mock-ffx00.bin");
-        let boot1_path = dir.path().join("mock-boot1.bin");
-        let factory_s0_path = dir.path().join("factory-sector0.bin");
-        let stock_fallback_path = dir.path().join("ffx00-stock.bin");
-        let s1_a_path = dir.path().join("stage1-v1.bin");
-        let s1_b_path = dir.path().join("stage1-v2.bin");
-
-        let (factory_img, factory_s0) = make_synthetic_factory_ffx00();
-        let factory_ffx_sha = Sha256::hash_bytes(&factory_img);
-        let factory_stock_sha = Sha256::hash_bytes(&factory_img[512..(7789 * 512)]);
-        fs::write(&ffx_path, &factory_img).unwrap();
-        fs::write(&factory_s0_path, factory_s0).unwrap();
-        let (stock_bytes, _) = extract_stock_toob_image(&ffx_path, &factory_s0_path).unwrap();
-        fs::write(&stock_fallback_path, &stock_bytes).unwrap();
-
-        let boot1_init = vec![fill_byte; 1024 * 1024]; // 1 MiB mock mmcblk0boot1
-        let factory_boot1_sha = Sha256::hash_bytes(&boot1_init);
-        fs::write(&boot1_path, &boot1_init).unwrap();
-
-        let s1_a =
-            mzd_boot_layout::mzd1::build_synthetic_mzd1_image(1, 0, 0, 1, &vec![0x11u8; 76 * 1024]);
-        let s1_b =
-            mzd_boot_layout::mzd1::build_synthetic_mzd1_image(1, 0, 1, 1, &vec![0x22u8; 76 * 1024]);
-        fs::write(&s1_a_path, &s1_a).unwrap();
-        fs::write(&s1_b_path, &s1_b).unwrap();
-
-        let auth = WriteSafetyAuth {
-            allow_regular_file: true,
-            ..WriteSafetyAuth::default()
-        };
-
-        // 2a. Fresh install Stage 1 v1 -> writes mirrored A/B MZF1 anchor with exact fill_byte!
-        let rep_a = install_stage1_toob(
-            &ffx_path,
-            &s1_a_path,
-            &factory_s0,
-            &Stage1InstallOptions {
-                expected_stock_sha256: Some(factory_stock_sha),
-                boot1_path: Some(boot1_path.clone()),
-                dry_run: false,
-                auth,
-                ..Stage1InstallOptions::default()
-            },
-        )
-        .expect("fresh Stage 1 install with MZF1");
-        assert_eq!(
-            rep_a.mzf1_outcome,
-            Some(Mzf1AnchorOutcome::WrittenFresh {
-                boot1_factory_fill: fill_byte
-            })
-        );
-        let loaded = read_mzf1_anchor(&boot1_path).unwrap().unwrap();
-        assert!(loaded.slot_a_valid && loaded.slot_b_valid);
-        assert_eq!(loaded.anchor.boot1_factory_fill, fill_byte);
-        assert_eq!(loaded.anchor.factory_sector0, factory_s0);
-        assert_eq!(loaded.anchor.stock_protected_sha256, factory_stock_sha);
-
-        // Preflight recognizes MZF1-only boot1 on --allow-upgrade!
-        let (_sz, st) =
-            verify_boot1_clean_canvas(&boot1_path, true, DEFAULT_GREENLIGHT_BOOT1_MAGICS).unwrap();
-        assert_eq!(st, Boot1CanvasState::ExistingGreenlight(*b"MZF1"));
-
-        // 2b. Write MZB1 at sectors 1/5 (0x200 / 0xA00) and corrupt MZF1 Slot A to prove
-        //     ZERO overlap with MZF1 (0x400 / 0xC00) and Stage 1 upgrade self-heals Slot A!
-        mzd_boot_layout::mzb1_io::write_mzb1_atomic_to_boot1(
-            &boot1_path,
-            &mzd_boot_layout::mzb1::Mzb1ControlBlock::default(),
-            true,
-        )
-        .unwrap();
-        {
-            let mut raw = fs::read(&boot1_path).unwrap();
-            raw[MZF1_SLOT_A_OFFSET as usize + 100] ^= 0x55;
-            fs::write(&boot1_path, raw).unwrap();
-        }
-        let torn = read_mzf1_anchor(&boot1_path).unwrap().unwrap();
-        assert!(!torn.slot_a_valid && torn.slot_b_valid);
-
-        // 2c. Upgrade Stage 1 v1 -> v2: preserves MZF1 untouched & heals torn Slot A!
-        let rep_b = install_stage1_toob(
-            &ffx_path,
-            &s1_b_path,
-            &factory_s0,
-            &Stage1InstallOptions {
-                expected_stock_sha256: Some(factory_stock_sha),
-                boot1_path: Some(boot1_path.clone()),
-                allow_upgrade_from_option_a2: true,
-                dry_run: false,
-                auth,
-                ..Stage1InstallOptions::default()
-            },
-        )
-        .expect("Stage 1 v1 -> v2 upgrade");
-        assert_eq!(
-            rep_b.mzf1_outcome,
-            Some(Mzf1AnchorOutcome::Preserved {
-                boot1_factory_fill: fill_byte,
-                healed_slot: true,
-            })
-        );
-        let healed = read_mzf1_anchor(&boot1_path).unwrap().unwrap();
-        assert!(healed.slot_a_valid && healed.slot_b_valid);
-        assert_eq!(healed.anchor.boot1_factory_fill, fill_byte);
-
-        // 2d. Resolve factory Sector 0 purely from MZF1 (Zero-USB!) and execute full 0-byte-diff revert!
-        let resolved =
-            resolve_factory_sector0_with_fallback(Some(&boot1_path), Some(&stock_fallback_path))
-                .expect("resolve factory sector 0 from MZF1");
-        assert_eq!(
-            resolved.source,
-            FactorySector0Source::Boot1Mzf1 {
-                boot1_factory_fill: fill_byte
-            }
-        );
-
-        let rev = revert_to_factory_from_bytes(
-            &ffx_path,
-            &resolved.factory_sector0,
-            &RevertOptions {
-                expected_stock_sha256: resolved.stock_protected_sha256,
-                restore_erased_fill: true,
-                boot1_path: Some(boot1_path.clone()),
-                scrub_boot1: true,
-                dry_run: false,
-                auth,
-            },
-        )
-        .expect("Zero-USB 0-byte-diff revert across ffx00 + boot1");
-        assert_eq!(
-            rev.full_image_sha256, factory_ffx_sha,
-            "ffx00 MUST be 0-bytes-different from factory!"
-        );
-        let scrub = rev.boot1_scrub.expect("boot1 scrub report");
-        assert_eq!(scrub.fill_byte, fill_byte);
-        assert_eq!(
-            scrub.full_boot1_sha256, factory_boot1_sha,
-            "boot1 MUST be 0-bytes-different from factory fill 0x{fill_byte:02x}!"
-        );
-        assert_eq!(fs::read(&ffx_path).unwrap(), factory_img);
-        assert_eq!(fs::read(&boot1_path).unwrap(), boot1_init);
-
-        // 2e. Even if boot1 is completely wiped (all zeros), fallback to stock TOOB STILL resolves factory Sector 0!
-        let wiped_b1 = dir.path().join("wiped-boot1.bin");
-        fs::write(&wiped_b1, vec![0u8; 512 * 1024]).unwrap();
-        let fb = resolve_factory_sector0_with_fallback(Some(&wiped_b1), Some(&stock_fallback_path))
-            .expect("fallback to stock TOOB when boot1 wiped");
-        assert_eq!(fb.source, FactorySector0Source::StockToobFallback);
-        assert_eq!(fb.factory_sector0, factory_s0);
-
-        // 2f. MZF1 codec rejects bit flips & disagreed A/B slots fail-closed!
-        let enc = Mzf1Anchor::new(factory_s0, factory_stock_sha, fill_byte)
-            .unwrap()
-            .encode();
-        assert_eq!(enc.len(), MZF1_RECORD_LEN);
-        let mut bad = enc;
-        bad[MZF1_RECORD_LEN - 1] ^= 0x80;
-        assert!(matches!(
-            Mzf1Anchor::decode(&bad),
-            Err(OptionA2Error::IntegrityMismatch(_))
-        ));
-
-        // Verify clean reinstall after uninstall works again (0 bytes leftover)!
-        let (stock_again, _) = extract_stock_toob_image(&ffx_path, &factory_s0_path).unwrap();
-        assert_eq!(&stock_again[..512], &factory_s0);
-        let mut raw_ab = vec![fill_byte; 512 * 1024];
-        let enc_00 = Mzf1Anchor::new(factory_s0, factory_stock_sha, 0x00)
-            .unwrap()
-            .encode();
-        let enc_ff = Mzf1Anchor::new(factory_s0, factory_stock_sha, 0xff)
-            .unwrap()
-            .encode();
-        raw_ab[MZF1_SLOT_A_OFFSET as usize..MZF1_SLOT_A_OFFSET as usize + MZF1_RECORD_LEN]
-            .copy_from_slice(&enc_00);
-        raw_ab[MZF1_SLOT_B_OFFSET as usize..MZF1_SLOT_B_OFFSET as usize + MZF1_RECORD_LEN]
-            .copy_from_slice(&enc_ff);
-        let disagree_b1 = dir.path().join("disagree-boot1.bin");
-        fs::write(&disagree_b1, raw_ab).unwrap();
-        assert!(matches!(
-            read_mzf1_anchor(&disagree_b1),
-            Err(OptionA2Error::IntegrityMismatch(_))
-        ));
+        verify_mzf1_roundtrip_for_fill(fill_byte);
     }
 }
 
 #[test]
-fn pid1_path_a_action_env_ext4_modules_and_elf_interp_parser() {
+fn pid1_path_a_action_env_ext4_mmc_and_elf_interp_parser() {
     use option_a2_ffx00::pid1_helper::{
         FlashHelperConfig, parse_action_env, parse_elf_pt_interp, requires_vip_keepalive,
         resolve_ext4_module_paths,
@@ -1038,11 +1150,10 @@ fn pid1_path_a_action_env_ext4_modules_and_elf_interp_parser() {
             ..
         } if d == "/dev/sdb1"
     ));
-    // Non-removable scratch_dev MUST be rejected fail-closed!
     assert!(parse_action_env(&raw_uninstall.replace("/dev/sdb1", "/dev/mmcblk0p2")).is_err());
 
-    // P0-3: Verify Stock 3.0.35 ext4 module resolution order (`mbcache -> jbd2 -> ext4`)
-    let tmp = TempDir::new("ext4-mods");
+    // Stock 3.0.35 ext4 & eMMC module resolution order
+    let tmp = TempDir::new("ext4-mmc-mods");
     let base = tmp.path().join("lib/modules/3.0.35");
     fs::create_dir_all(base.join("kernel/fs/jbd2")).unwrap();
     fs::create_dir_all(base.join("kernel/fs/ext4")).unwrap();
@@ -1055,15 +1166,34 @@ fn pid1_path_a_action_env_ext4_modules_and_elf_interp_parser() {
     assert!(mods[1].ends_with("kernel/fs/jbd2/jbd2.ko"));
     assert!(mods[2].ends_with("kernel/fs/ext4/ext4.ko"));
 
+    fs::create_dir_all(base.join("kernel/drivers/mmc/core")).unwrap();
+    fs::create_dir_all(base.join("kernel/drivers/mmc/host")).unwrap();
+    fs::create_dir_all(base.join("kernel/drivers/mmc/card")).unwrap();
+    fs::write(base.join("kernel/drivers/mmc/core/mmc_core.ko"), b"ko").unwrap();
+    fs::write(base.join("kernel/drivers/mmc/host/sdhci.ko"), b"ko").unwrap();
+    fs::write(
+        base.join("kernel/drivers/mmc/host/sdhci-platform.ko"),
+        b"ko",
+    )
+    .unwrap();
+    fs::write(base.join("kernel/drivers/mmc/card/mmc_block.ko"), b"ko").unwrap();
+    let mmc_mods =
+        option_a2_ffx00::pid1_helper::resolve_mmc_module_paths(tmp.path(), "3.0.35-mazda");
+    assert_eq!(mmc_mods.len(), 4);
+    assert!(mmc_mods[0].ends_with("kernel/drivers/mmc/core/mmc_core.ko"));
+    assert!(mmc_mods[1].ends_with("kernel/drivers/mmc/host/sdhci.ko"));
+    assert!(mmc_mods[2].ends_with("kernel/drivers/mmc/host/sdhci-platform.ko"));
+    assert!(mmc_mods[3].ends_with("kernel/drivers/mmc/card/mmc_block.ko"));
+    assert!(option_a2_ffx00::pid1_helper::needs_mmc_modules(&cfg_u));
+
     // Verify 32-bit LE ELF PT_INTERP parser (dynamic vs static ELF)
     let mut elf = vec![0u8; 256];
     elf[0..4].copy_from_slice(b"\x7fELF");
-    elf[4] = 1; // ELFCLASS32
-    elf[5] = 1; // ELFDATA2LSB
-    elf[28..32].copy_from_slice(&52u32.to_le_bytes()); // e_phoff
-    elf[42..44].copy_from_slice(&32u16.to_le_bytes()); // e_phentsize
-    elf[44..46].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
-    // Program header 0: PT_INTERP (3), offset=128, filesz=24
+    elf[4] = 1;
+    elf[5] = 1;
+    elf[28..32].copy_from_slice(&52u32.to_le_bytes());
+    elf[42..44].copy_from_slice(&32u16.to_le_bytes());
+    elf[44..46].copy_from_slice(&1u16.to_le_bytes());
     let interp = b"/lib/ld-linux-armhf.so.3\0";
     elf[52..56].copy_from_slice(&3u32.to_le_bytes());
     elf[56..60].copy_from_slice(&128u32.to_le_bytes());
@@ -1073,10 +1203,14 @@ fn pid1_path_a_action_env_ext4_modules_and_elf_interp_parser() {
         parse_elf_pt_interp(&elf).as_deref(),
         Some("/lib/ld-linux-armhf.so.3")
     );
-    elf[52..56].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD (static)
+    elf[52..56].copy_from_slice(&1u32.to_le_bytes());
     assert_eq!(parse_elf_pt_interp(&elf), None);
+}
 
-    // Verify Stock 3.0.35 modules.dep chain resolution (dependencies before target, traversal rejected)
+#[test]
+fn pid1_modules_dep_chain_symlink_root_and_mkfs_ext4_guards() {
+    let tmp = TempDir::new("dep-chain-root");
+    let base = tmp.path().join("lib/modules/3.0.35");
     fs::create_dir_all(base.join("kernel/drivers/usb/storage")).unwrap();
     fs::create_dir_all(base.join("kernel/drivers/scsi")).unwrap();
     fs::write(base.join("kernel/drivers/scsi/scsi_wait_scan.ko"), b"ko").unwrap();
@@ -1107,8 +1241,6 @@ fn pid1_path_a_action_env_ext4_modules_and_elf_interp_parser() {
         .is_empty()
     );
 
-    // P1-5: Verify bounded multi-hop symlink resolution under RO /newroot (direct, absolute,
-    // relative, multi-hop, symlink loop rejected, and `..` escape rejected!)
     #[cfg(unix)]
     {
         use option_a2_ffx00::pid1_helper::resolve_under_root;
@@ -1119,35 +1251,27 @@ fn pid1_path_a_action_env_ext4_modules_and_elf_interp_parser() {
         fs::create_dir_all(rt.path().join("lib")).unwrap();
         let real_mkfs = rt.path().join("sbin/mke2fs.e2fsprogs");
         fs::write(&real_mkfs, b"elf").unwrap();
-        // Absolute Yocto update-alternatives symlink + multi-hop relative chain
         symlink("/sbin/mke2fs.e2fsprogs", rt.path().join("sbin/mke2fs")).unwrap();
         symlink("mke2fs", rt.path().join("sbin/mkfs.ext4")).unwrap();
-        // Direct file
         assert_eq!(
             resolve_under_root(rt.path(), "/sbin/mke2fs.e2fsprogs"),
             Some(real_mkfs.clone())
         );
-        // Single absolute symlink resolved inside root (not host /sbin!)
         assert_eq!(
             resolve_under_root(rt.path(), "/sbin/mke2fs"),
             Some(real_mkfs.clone())
         );
-        // Multi-hop relative -> absolute symlink
         assert_eq!(
             resolve_under_root(rt.path(), "/sbin/mkfs.ext4"),
             Some(real_mkfs)
         );
-        // Symlink loop MUST return None (bounded max 8 hops)
         symlink("/lib/loop_b", rt.path().join("lib/loop_a")).unwrap();
         symlink("/lib/loop_a", rt.path().join("lib/loop_b")).unwrap();
         assert_eq!(resolve_under_root(rt.path(), "/lib/loop_a"), None);
-        // `..` traversal escaping above root MUST return None
         symlink("../../etc/passwd", rt.path().join("lib/escape")).unwrap();
         assert_eq!(resolve_under_root(rt.path(), "/lib/escape"), None);
     }
 
-    // Stock 3.0.35 CONFIG_LBDAF=n compatibility: mkfs.ext4 MUST pass `-t ext4 -O ^huge_file`
-    // and strictly refuse any target outside `/dev/mmcblk0p3`.
     let ext4_args = option_a2_ffx00::pid1_helper::build_mkfs_ext4_args("/dev/mmcblk0p3")
         .expect("build_mkfs_ext4_args for p3");
     assert_eq!(
@@ -1166,31 +1290,10 @@ fn pid1_path_a_action_env_ext4_modules_and_elf_interp_parser() {
     assert!(option_a2_ffx00::pid1_helper::build_mkfs_ext4_args("/dev/mmcblk0p1").is_err());
     assert!(option_a2_ffx00::pid1_helper::build_mkfs_ext4_args("/dev/mmcblk0p2").is_err());
     assert!(option_a2_ffx00::pid1_helper::build_mkfs_ext4_args("/dev/mmcblk0").is_err());
+}
 
-    // Stock 3.0.35 eMMC 4-module dependency stack (`mmc_core -> sdhci -> sdhci-platform -> mmc_block`)
-    fs::create_dir_all(base.join("kernel/drivers/mmc/core")).unwrap();
-    fs::create_dir_all(base.join("kernel/drivers/mmc/host")).unwrap();
-    fs::create_dir_all(base.join("kernel/drivers/mmc/card")).unwrap();
-    fs::write(base.join("kernel/drivers/mmc/core/mmc_core.ko"), b"ko").unwrap();
-    fs::write(base.join("kernel/drivers/mmc/host/sdhci.ko"), b"ko").unwrap();
-    fs::write(
-        base.join("kernel/drivers/mmc/host/sdhci-platform.ko"),
-        b"ko",
-    )
-    .unwrap();
-    fs::write(base.join("kernel/drivers/mmc/card/mmc_block.ko"), b"ko").unwrap();
-    let mmc_mods =
-        option_a2_ffx00::pid1_helper::resolve_mmc_module_paths(tmp.path(), "3.0.35-mazda");
-    assert_eq!(mmc_mods.len(), 4);
-    assert!(mmc_mods[0].ends_with("kernel/drivers/mmc/core/mmc_core.ko"));
-    assert!(mmc_mods[1].ends_with("kernel/drivers/mmc/host/sdhci.ko"));
-    assert!(mmc_mods[2].ends_with("kernel/drivers/mmc/host/sdhci-platform.ko"));
-    assert!(mmc_mods[3].ends_with("kernel/drivers/mmc/card/mmc_block.ko"));
-    assert!(option_a2_ffx00::pid1_helper::needs_mmc_modules(&cfg_u));
-
-    // Stock 3.0.35 pre-exported named sysfs GPIO aliases with spaces (`Watchdog Disable`,
-    // `Watchdog Interrupt`, `LVDS Powerdown`, `DO_HOST1_PWR`, `DO_OTG_PWR`) are single-sourced
-    // from `mzd-boot-menu::hw_linux` (zero duplicated resolver in `pid1_helper`)!
+#[test]
+fn pid1_gpio_aliases_cpufreq_and_lvds_wake_passes() {
     let gpio_root = TempDir::new("sys-gpio-named");
     let wdi_named = gpio_root.path().join("Watchdog Interrupt");
     fs::create_dir_all(&wdi_named).unwrap();
@@ -1201,8 +1304,6 @@ fn pid1_path_a_action_env_ext4_modules_and_elf_interp_parser() {
         option_a2_ffx00::pid1_helper::HW_WDI_GPIO,
     );
     assert_eq!(resolved_wdi.as_deref(), Some(wdi_named.as_path()));
-    // Unexported gpio148 returns None until exported; primary Stock 3.0.35 alias is
-    // "LVDS Powerdown" (with a space), single-sourced from mzd-boot-menu.
     assert_eq!(
         option_a2_ffx00::pid1_helper::LVDS_PWRDWN_ALIAS,
         "LVDS Powerdown"
@@ -1220,7 +1321,6 @@ fn pid1_path_a_action_env_ext4_modules_and_elf_interp_parser() {
         None
     );
 
-    // 37-byte write-only LVDS wake sequence checksum parity (4500 = 0x1194 -> 0x87+0x94+0x11 = 0x2c)
     let bright = option_a2_ffx00::pid1_helper::encode_lvds_brightness_cmd(
         option_a2_ffx00::pid1_helper::LVDS_BRIGHTNESS_WAKE_SAFE,
     );
@@ -1238,9 +1338,6 @@ fn pid1_path_a_action_env_ext4_modules_and_elf_interp_parser() {
             + bright.len(),
         37
     );
-
-    // Wave 5/6: two-pass MAX9259/MAX9260 HDCP-off wake timing (100 ms GMSL settle + Pass 1 +
-    // 150 ms + Pass 2; single-sourced from mzd_boot_menu::hw_linux::LVDS_GMSL_SETTLE_MS).
     assert_eq!(option_a2_ffx00::pid1_helper::LVDS_GMSL_SETTLE_MS, 100);
     assert_eq!(
         option_a2_ffx00::pid1_helper::LVDS_GMSL_SETTLE_MS,
@@ -1250,86 +1347,6 @@ fn pid1_path_a_action_env_ext4_modules_and_elf_interp_parser() {
     assert_eq!(option_a2_ffx00::pid1_helper::LVDS_WAKE_RETRY_DELAY_MS, 150);
     assert_eq!(option_a2_ffx00::pid1_helper::LVDS_PWRDWN_RESET_PULSE_MS, 30);
     assert_eq!(option_a2_ffx00::pid1_helper::LVDS_WAKE_PASSES, 2);
-
-    // Wave 6 cpufreq governor support check (exact token matching)
-    assert!(option_a2_ffx00::pid1_helper::cpufreq_governor_supported(
-        "interactive conservative ondemand userspace performance\n",
-        "performance"
-    ));
-    assert!(!option_a2_ffx00::pid1_helper::cpufreq_governor_supported(
-        "interactive userspace\n",
-        "performance"
-    ));
-    assert!(!option_a2_ffx00::pid1_helper::cpufreq_governor_supported(
-        "performance2\n",
-        "performance"
-    ));
-    assert!(!option_a2_ffx00::pid1_helper::cpufreq_governor_supported(
-        "",
-        "performance"
-    ));
-
-    // Wave 15B cpufreq helper: `performance` preferred; Stock 3.0.35 `userspace` sets max kHz!
-    {
-        let dir_perf = TempDir::new("cpufreq-perf");
-        fs::write(
-            dir_perf.path().join("scaling_available_governors"),
-            "ondemand userspace performance\n",
-        )
-        .unwrap();
-        let st = option_a2_ffx00::pid1_helper::configure_cpufreq_at(dir_perf.path());
-        assert_eq!(st, "performance");
-        assert_eq!(
-            fs::read_to_string(dir_perf.path().join("scaling_governor")).unwrap(),
-            "performance\n"
-        );
-
-        let dir_user = TempDir::new("cpufreq-stock-userspace");
-        fs::write(
-            dir_user.path().join("scaling_available_governors"),
-            "userspace\n",
-        )
-        .unwrap();
-        fs::write(dir_user.path().join("scaling_governor"), "userspace\n").unwrap();
-        fs::write(dir_user.path().join("scaling_max_freq"), "996000\n").unwrap();
-        let st = option_a2_ffx00::pid1_helper::configure_cpufreq_at(dir_user.path());
-        assert_eq!(st, "userspace (setspeed=996000 kHz)");
-        assert_eq!(
-            fs::read_to_string(dir_user.path().join("scaling_setspeed")).unwrap(),
-            "996000\n"
-        );
-
-        // Fallback to `cpuinfo_max_freq` when `scaling_max_freq` is absent, and select `userspace`
-        // governor when currently on another governor.
-        let dir_fb = TempDir::new("cpufreq-userspace-cpuinfo-fb");
-        fs::write(
-            dir_fb.path().join("scaling_available_governors"),
-            "interactive userspace\n",
-        )
-        .unwrap();
-        fs::write(dir_fb.path().join("scaling_governor"), "interactive\n").unwrap();
-        fs::write(dir_fb.path().join("cpuinfo_max_freq"), "792000\n").unwrap();
-        let st = option_a2_ffx00::pid1_helper::configure_cpufreq_at(dir_fb.path());
-        assert_eq!(st, "userspace (setspeed=792000 kHz)");
-        assert_eq!(
-            fs::read_to_string(dir_fb.path().join("scaling_governor")).unwrap(),
-            "userspace\n"
-        );
-        assert_eq!(
-            fs::read_to_string(dir_fb.path().join("scaling_setspeed")).unwrap(),
-            "792000\n"
-        );
-
-        // Neither `performance` nor `userspace` supported -> loud diagnostic without overwriting.
-        let dir_none = TempDir::new("cpufreq-unsupported");
-        fs::write(
-            dir_none.path().join("scaling_available_governors"),
-            "conservative\n",
-        )
-        .unwrap();
-        let st = option_a2_ffx00::pid1_helper::configure_cpufreq_at(dir_none.path());
-        assert_eq!(st, "none (unsupported; available=conservative)");
-    }
 
     let mut sent_frames: Vec<Vec<u8>> = Vec::new();
     let mut sleeps: Vec<u64> = Vec::new();
@@ -1360,7 +1377,6 @@ fn pid1_path_a_action_env_ext4_modules_and_elf_interp_parser() {
         vec![100, 10, 10, 10, 10, 10, 150, 10, 10, 10, 10, 10]
     );
 
-    // Fail-fast on write error (aborts before Pass 2 150 ms sleep).
     let mut err_sleeps: Vec<u64> = Vec::new();
     let mut writes = 0usize;
     let failed = option_a2_ffx00::pid1_helper::run_lvds_wake_passes(
@@ -1374,30 +1390,109 @@ fn pid1_path_a_action_env_ext4_modules_and_elf_interp_parser() {
     assert!(!failed);
     assert_eq!(writes, 2);
     assert_eq!(err_sleeps, vec![100, 10]);
+}
 
-    // Wave 5b P0: sync_scratch_media_device succeeds on regular file & fails closed on symlink/missing!
-    {
-        let sync_dir = TempDir::new("pid1-scratch-sync");
-        let scratch_file = sync_dir.path().join("mock-usb-blk.img");
-        fs::write(&scratch_file, b"USB-SCRATCH-SYNC-TEST").unwrap();
-        assert!(
-            option_a2_ffx00::pid1_helper::sync_scratch_media_device(Some(&scratch_file)).is_ok()
-        );
+#[test]
+fn pid1_cpufreq_governor_and_scratch_sync_device_guards() {
+    assert!(option_a2_ffx00::pid1_helper::cpufreq_governor_supported(
+        "interactive conservative ondemand userspace performance\n",
+        "performance"
+    ));
+    assert!(!option_a2_ffx00::pid1_helper::cpufreq_governor_supported(
+        "interactive userspace\n",
+        "performance"
+    ));
+    assert!(!option_a2_ffx00::pid1_helper::cpufreq_governor_supported(
+        "performance2\n",
+        "performance"
+    ));
+    assert!(!option_a2_ffx00::pid1_helper::cpufreq_governor_supported(
+        "",
+        "performance"
+    ));
 
-        let sym_dev = sync_dir.path().join("mock-usb-symlink");
-        std::os::unix::fs::symlink(&scratch_file, &sym_dev).unwrap();
-        assert!(
-            option_a2_ffx00::pid1_helper::sync_scratch_media_device(Some(&sym_dev)).is_err(),
-            "sync_scratch_media_device must reject symlinked device path fail-closed"
-        );
-        assert!(
-            option_a2_ffx00::pid1_helper::sync_scratch_media_device(Some(
-                &sync_dir.path().join("does-not-exist-dev")
-            ))
-            .is_err(),
-            "sync_scratch_media_device must fail closed on missing device path"
-        );
-    }
+    let dir_perf = TempDir::new("cpufreq-perf");
+    fs::write(
+        dir_perf.path().join("scaling_available_governors"),
+        "ondemand userspace performance\n",
+    )
+    .unwrap();
+    assert_eq!(
+        option_a2_ffx00::pid1_helper::configure_cpufreq_at(dir_perf.path()),
+        "performance"
+    );
+    assert_eq!(
+        fs::read_to_string(dir_perf.path().join("scaling_governor")).unwrap(),
+        "performance\n"
+    );
+
+    let dir_user = TempDir::new("cpufreq-stock-userspace");
+    fs::write(
+        dir_user.path().join("scaling_available_governors"),
+        "userspace\n",
+    )
+    .unwrap();
+    fs::write(dir_user.path().join("scaling_governor"), "userspace\n").unwrap();
+    fs::write(dir_user.path().join("scaling_max_freq"), "996000\n").unwrap();
+    assert_eq!(
+        option_a2_ffx00::pid1_helper::configure_cpufreq_at(dir_user.path()),
+        "userspace (setspeed=996000 kHz)"
+    );
+    assert_eq!(
+        fs::read_to_string(dir_user.path().join("scaling_setspeed")).unwrap(),
+        "996000\n"
+    );
+
+    let dir_fb = TempDir::new("cpufreq-userspace-cpuinfo-fb");
+    fs::write(
+        dir_fb.path().join("scaling_available_governors"),
+        "interactive userspace\n",
+    )
+    .unwrap();
+    fs::write(dir_fb.path().join("scaling_governor"), "interactive\n").unwrap();
+    fs::write(dir_fb.path().join("cpuinfo_max_freq"), "792000\n").unwrap();
+    assert_eq!(
+        option_a2_ffx00::pid1_helper::configure_cpufreq_at(dir_fb.path()),
+        "userspace (setspeed=792000 kHz)"
+    );
+    assert_eq!(
+        fs::read_to_string(dir_fb.path().join("scaling_governor")).unwrap(),
+        "userspace\n"
+    );
+    assert_eq!(
+        fs::read_to_string(dir_fb.path().join("scaling_setspeed")).unwrap(),
+        "792000\n"
+    );
+
+    let dir_none = TempDir::new("cpufreq-unsupported");
+    fs::write(
+        dir_none.path().join("scaling_available_governors"),
+        "conservative\n",
+    )
+    .unwrap();
+    assert_eq!(
+        option_a2_ffx00::pid1_helper::configure_cpufreq_at(dir_none.path()),
+        "none (unsupported; available=conservative)"
+    );
+
+    let sync_dir = TempDir::new("pid1-scratch-sync");
+    let scratch_file = sync_dir.path().join("mock-usb-blk.img");
+    fs::write(&scratch_file, b"USB-SCRATCH-SYNC-TEST").unwrap();
+    assert!(option_a2_ffx00::pid1_helper::sync_scratch_media_device(Some(&scratch_file)).is_ok());
+
+    let sym_dev = sync_dir.path().join("mock-usb-symlink");
+    std::os::unix::fs::symlink(&scratch_file, &sym_dev).unwrap();
+    assert!(
+        option_a2_ffx00::pid1_helper::sync_scratch_media_device(Some(&sym_dev)).is_err(),
+        "sync_scratch_media_device must reject symlinked device path fail-closed"
+    );
+    assert!(
+        option_a2_ffx00::pid1_helper::sync_scratch_media_device(Some(
+            &sync_dir.path().join("does-not-exist-dev")
+        ))
+        .is_err(),
+        "sync_scratch_media_device must fail closed on missing device path"
+    );
 }
 
 #[test]
@@ -1439,9 +1534,37 @@ fn relfs_fastpath_uses_4k_blocks_trans_5020_and_forbids_ignoresync_or_trans_zero
     assert!(validate_relfs_mount_opts("noatime,trans=0").is_err());
 
     // Source-level negative guard: PID-1 helper and CLI must never pass `ignoresync` or `trans=0`.
-    let pid1_src = include_str!("../src/pid1_helper.rs");
-    let main_src = include_str!("../src/main.rs");
-    for (name, src) in [("pid1_helper.rs", pid1_src), ("main.rs", main_src)] {
+    let read_rs_tree = |rel_stem: &str| -> String {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let single = base.join(format!("{rel_stem}.rs"));
+        let dir = base.join(rel_stem);
+        let mut combined = String::new();
+        if single.is_file() {
+            combined.push_str(&fs::read_to_string(&single).unwrap());
+        }
+        if dir.is_dir() {
+            let mut stack = vec![dir];
+            while let Some(d) = stack.pop() {
+                for ent in fs::read_dir(&d).unwrap() {
+                    let p = ent.unwrap().path();
+                    if p.is_dir() {
+                        stack.push(p);
+                    } else if p.extension().is_some_and(|e| e == "rs") {
+                        combined.push_str(&fs::read_to_string(&p).unwrap());
+                    }
+                }
+            }
+        }
+        assert!(
+            !combined.is_empty(),
+            "expected non-empty Rust source tree for {rel_stem}"
+        );
+        combined
+    };
+    let pid1_src = read_rs_tree("pid1_helper");
+    let mut cli_src = read_rs_tree("main");
+    cli_src.push_str(&read_rs_tree("cli"));
+    for (name, src) in [("pid1_helper", pid1_src), ("main+cli", cli_src)] {
         assert!(
             !src.to_ascii_lowercase().contains("ignoresync"),
             "{name} must never reference forbidden relfs `ignoresync` option"

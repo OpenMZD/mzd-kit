@@ -12,8 +12,9 @@
 //!   compared byte-for-byte with `HalFrame::encode()` and decoded identically via `HalFrame::decode()`.
 
 use mzd_protocol::{
-    tlv_tags, AckStatus, AudioEqDescriptor, AudioEqParam, AudioStream, BluetoothDevice,
-    BodyLightingWipersEvent, CamShmHeader, CameraSignalState, CapabilitySupport, DisplayShmHeader,
+    hud_brightness_pct_to_step, hud_brightness_step_to_pct, tlv_tags, AckStatus, AudioEqDescriptor,
+    AudioEqParam, AudioStream, BluetoothDevice, BodyLightingWipersEvent, BtPairingEndReason,
+    CamShmHeader, CameraSignalState, CapabilitySupport, DisplayPowerMode, DisplayShmHeader,
     DisplayShmHost, DmabufPresent, DmabufRegV1, DmabufRegV2, DmabufRelease, DmabufStop,
     DrmYieldReason, EnergyEconomyEvent, GnssFixObservation, GnssFixQuality, GuestStorageBacking,
     GuestStorageInfo, HalAck, HalCommand, HalEvent, HalFlags, HalFrame, HalHello, HalOpcode,
@@ -32,34 +33,35 @@ use mzd_protocol::{
     BODY_VALID_DOORS, BODY_VALID_FBCM, BODY_VALID_LIGHTS_WIPERS, BODY_VALID_STOP_HAZARD,
     BOOT_PROMPT_YIELD_TIMEOUT_MS, BRIGHTNESS_STEP_MAX, BRIGHTNESS_STEP_MIN, BSM_RCTA_BSM_BUZZER,
     BSM_RCTA_BSM_OFF, BSM_RCTA_BUZZER, BSM_RCTA_LEFT, BSM_RCTA_OFF, BSM_RCTA_RIGHT,
-    BT_FLAG_DISCOVERABLE, BT_FLAG_PAIRABLE, BT_FLAG_READY, CAM_PIXFMT_RGB565_PINGPONG,
-    CAM_SHM_HEADER_SIZE, CAM_SHM_MAGIC, CAM_SHM_PROVIDER_MZD_CAM, CAM_SHM_SIGNAL_LOCKED,
-    CAM_SHM_SIGNAL_UNKNOWN, CAM_SHM_SIGNAL_WARMING, CAM_SHM_SLOT0_OFFSET,
-    CAM_SHM_SLOT_STRIDE_BYTES, CAM_SHM_TOTAL_BYTES, CRASH_LOOP_BANNER_THRESHOLD,
-    CRITICAL_BATTERY_MV, DCDC_FLAG_CAPA_DCHRG, DCDC_FLAG_CTL_START, DCDC_FLAG_DIR_CNNCT_RLY,
-    DCDC_FLAG_FORCED_TERM, DCDC_FLAG_RSTRT_SWTCH, DISPLAY_PIXFMT_RGBA8888, DISPLAY_PIXFMT_XRGB8888,
-    DISPLAY_SHM_HEADER_SIZE, DISPLAY_SHM_HEIGHT, DISPLAY_SHM_MAGIC, DISPLAY_SHM_PIXEL_COUNT,
-    DISPLAY_SHM_SLOT0_OFFSET, DISPLAY_SHM_SLOT_STRIDE_BYTES, DISPLAY_SHM_STRIDE_BYTES,
-    DISPLAY_SHM_TOTAL_BYTES, DISPLAY_SHM_VERSION, DISPLAY_SHM_WIDTH, DOOR_AJAR_DRIVER,
-    DOOR_AJAR_PASSENGER, DOOR_AJAR_REAR_LEFT, DOOR_AJAR_REAR_RIGHT, DRM_YIELD_TIMEOUT_MS,
-    DSC_ACTIVE_ABS, DSC_ACTIVE_BRAKE_ASSIST, DSC_ACTIVE_BRAKE_LAMP_REQ, DSC_ACTIVE_DSC,
-    DSC_ACTIVE_TCS, DYNAMICS_INVALID_I16, DYNAMICS_VALID_BRAKE_PRESSURE, DYNAMICS_VALID_LAT_ACCEL,
-    DYNAMICS_VALID_LONG_ACCEL, DYNAMICS_VALID_YAW, EEM_VALID_CLUSTER_AVG, EEM_VALID_CYL_DEACT,
-    EEM_VALID_DCDC, EEM_VALID_EQUIP_FLAGS, EEM_VALID_FUEL_EQUIP, EEM_VALID_IELOOP_BARS,
-    EEM_VALID_IELOOP_FLOW, EEM_VALID_IELOOP_TOTALS, EEM_VALID_IELOOP_WARN,
+    BT_BOND_FLAG_CONNECTED, BT_BOND_FLAG_REPAIRED, BT_FLAG_DISCOVERABLE, BT_FLAG_PAIRABLE,
+    BT_FLAG_READY, CAM_PIXFMT_RGB565_PINGPONG, CAM_SHM_HEADER_SIZE, CAM_SHM_MAGIC,
+    CAM_SHM_PROVIDER_MZD_CAM, CAM_SHM_SIGNAL_LOCKED, CAM_SHM_SIGNAL_UNKNOWN,
+    CAM_SHM_SIGNAL_WARMING, CAM_SHM_SLOT0_OFFSET, CAM_SHM_SLOT_STRIDE_BYTES, CAM_SHM_TOTAL_BYTES,
+    CRASH_LOOP_BANNER_THRESHOLD, CRITICAL_BATTERY_MV, DCDC_FLAG_CAPA_DCHRG, DCDC_FLAG_CTL_START,
+    DCDC_FLAG_DIR_CNNCT_RLY, DCDC_FLAG_FORCED_TERM, DCDC_FLAG_RSTRT_SWTCH, DISPLAY_PIXFMT_RGBA8888,
+    DISPLAY_PIXFMT_XRGB8888, DISPLAY_SHM_HEADER_SIZE, DISPLAY_SHM_HEIGHT, DISPLAY_SHM_MAGIC,
+    DISPLAY_SHM_PIXEL_COUNT, DISPLAY_SHM_SLOT0_OFFSET, DISPLAY_SHM_SLOT_STRIDE_BYTES,
+    DISPLAY_SHM_STRIDE_BYTES, DISPLAY_SHM_TOTAL_BYTES, DISPLAY_SHM_VERSION, DISPLAY_SHM_WIDTH,
+    DOOR_AJAR_DRIVER, DOOR_AJAR_PASSENGER, DOOR_AJAR_REAR_LEFT, DOOR_AJAR_REAR_RIGHT,
+    DRM_YIELD_TIMEOUT_MS, DSC_ACTIVE_ABS, DSC_ACTIVE_BRAKE_ASSIST, DSC_ACTIVE_BRAKE_LAMP_REQ,
+    DSC_ACTIVE_DSC, DSC_ACTIVE_TCS, DYNAMICS_INVALID_I16, DYNAMICS_VALID_BRAKE_PRESSURE,
+    DYNAMICS_VALID_LAT_ACCEL, DYNAMICS_VALID_LONG_ACCEL, DYNAMICS_VALID_YAW, EEM_VALID_CLUSTER_AVG,
+    EEM_VALID_CYL_DEACT, EEM_VALID_DCDC, EEM_VALID_EQUIP_FLAGS, EEM_VALID_FUEL_EQUIP,
+    EEM_VALID_IELOOP_BARS, EEM_VALID_IELOOP_FLOW, EEM_VALID_IELOOP_TOTALS, EEM_VALID_IELOOP_WARN,
     EEM_VALID_ISTOP_READINESS, EEM_VALID_ISTOP_STATE, EEM_VALID_OIL_DETERIOR, EEM_VALID_PULSES,
     EEM_VALID_REGEN_EQUIP, EEM_VALID_UNITS, ESCAPE_HATCH_HOLD_MS, EXT_LAMP_FRONT_FOG,
     EXT_LAMP_HEADLIGHT_FAULT, EXT_LAMP_HIGH_BEAM, EXT_LAMP_PARK, EXT_LAMP_REAR_FOG, EXT_LAMP_STOP,
     FM_EU_MAX_KHZ, FM_EU_MIN_KHZ, FM_EU_STEP_KHZ, FM_JP_MAX_KHZ, FM_JP_MIN_KHZ, FM_JP_STEP_KHZ,
     FM_NA_MAX_KHZ, FM_NA_MIN_KHZ, FM_NA_STEP_KHZ, FOURCC_NV12, FOURCC_RG16, FOURCC_YU12,
     GNSS_VALID_ALT, GNSS_VALID_GEOID, GNSS_VALID_HDOP, GNSS_VALID_HEADING, GNSS_VALID_POS,
-    GNSS_VALID_SPEED, GNSS_VALID_UTC, GUEST_CAP_BOOT_UI, GUEST_CAP_EXTENDED_TELEMETRY,
-    GUEST_CAP_REVERSE_RENDER, GUEST_QUIESCE_BUDGET_MS, HUD_OWNER_NONE, HUD_TYPE_COLOR_COMBINER,
-    HUD_TYPE_J78_WINDSHIELD, HUD_TYPE_MONO_COMBINER, HUD_TYPE_NONE, HUD_VALID_ACTIVE,
-    HUD_VALID_EQUIPPED, HUD_VALID_OWNER, HUD_VALID_TSR, HUD_VALID_TYPE, INPUT_FLAG_REPEAT,
-    INPUT_FLAG_REVERSE_ACTIVE, INPUT_FLAG_SIM, INPUT_FLAG_STEALTH_DARK, INPUT_FLAG_WAKE_CONSUMED,
-    ISTOP_FLAG_DENY_AC, ISTOP_FLAG_DENY_BATT, ISTOP_FLAG_DENY_BRAKE, ISTOP_FLAG_DENY_DPF,
-    ISTOP_FLAG_DENY_KEY_CABIN, ISTOP_FLAG_DENY_NRANGE, ISTOP_FLAG_DENY_STEER,
+    GNSS_VALID_SPEED, GNSS_VALID_UTC, GUEST_CAP_BOOT_UI, GUEST_CAP_BT_PAIRING_EVENTS,
+    GUEST_CAP_EXTENDED_TELEMETRY, GUEST_CAP_REVERSE_RENDER, GUEST_QUIESCE_BUDGET_MS,
+    HUD_BRIGHTNESS_STEP_MAX, HUD_BRIGHTNESS_STEP_MIN, HUD_BRIGHTNESS_WIRE_MAX, HUD_OWNER_NONE,
+    HUD_TYPE_COLOR_COMBINER, HUD_TYPE_J78_WINDSHIELD, HUD_TYPE_MONO_COMBINER, HUD_TYPE_NONE,
+    HUD_VALID_ACTIVE, HUD_VALID_EQUIPPED, HUD_VALID_OWNER, HUD_VALID_TSR, HUD_VALID_TYPE,
+    INPUT_FLAG_REPEAT, INPUT_FLAG_REVERSE_ACTIVE, INPUT_FLAG_SIM, INPUT_FLAG_STEALTH_DARK,
+    INPUT_FLAG_WAKE_CONSUMED, ISTOP_FLAG_DENY_AC, ISTOP_FLAG_DENY_BATT, ISTOP_FLAG_DENY_BRAKE,
+    ISTOP_FLAG_DENY_DPF, ISTOP_FLAG_DENY_KEY_CABIN, ISTOP_FLAG_DENY_NRANGE, ISTOP_FLAG_DENY_STEER,
     ISTOP_FLAG_HEC_AVG_RESET, ISTOP_FLAG_LAMP_AMBER, ISTOP_FLAG_LAMP_GREEN, ISTOP_FLAG_PT_READY,
     ISTOP_FLAG_READY, KEYLESS_START_KEY_UNSEEN, KEYLESS_VALID_DSM_MEMORY, KEYLESS_VALID_START_KEY,
     KEYLESS_VALID_STATUS, KEY_FLAG_BATTERY_LOW, KEY_FLAG_BUZZER, KEY_FLAG_GREEN,
@@ -78,15 +80,15 @@ use mzd_protocol::{
     MZD_STATE_VERSION, NAV_SILENCE_HOLD_MS, OCCUPANT_AIRBAG_WARN, OCCUPANT_BUCKLE_DRIVER,
     OCCUPANT_BUCKLE_PASSENGER, OCCUPANT_CRASH_FUEL_CUTOFF, OCCUPANT_DEPLOY_FRONT,
     OCCUPANT_DEPLOY_REAR, PARKING_STATUS_ACTIVE, PARKING_STATUS_DISP_REQ, PARKING_STATUS_ERROR,
-    PARKING_VALID_SONAR_0114, PARKING_VALID_VIEW_0102, PRESENT_FLAG_CAM_SIGNAL,
-    PRESENT_FLAG_RIGHT_EDGE_LUMA, PROMPT_MIN_VOLUME, PROTOCOL_VERSION, PT_VALID_ACCEL_PEDAL,
-    PT_VALID_AMBIENT_TEMP, PT_VALID_BARO_KPA, PT_VALID_CAN_BATTERY_MV, PT_VALID_COOLANT_TEMP,
-    PT_VALID_EPAS_POWER, PT_VALID_FUEL_LEVEL, PT_VALID_ODOMETER_KM, PT_VALID_PCM_SPEED,
-    PT_VALID_RPM, PT_VALID_STEERING_TORQUE, SAFETY_VALID_BSM, SAFETY_VALID_CCM, SAFETY_VALID_DSC,
-    SAFETY_VALID_RCM, SAFETY_VALID_SCBS, SAFETY_VALID_SMARTBRAKE, SAFETY_VALID_TPMS,
-    STICKY_LATCH_MS, TIME_FLAG_HAS_DST_OFFSET, TIME_FLAG_HAS_UNCERTAINTY, TIME_FLAG_HAS_UTC_OFFSET,
-    TIME_FLAG_VALID, TLV_HDR_LEN, TURN_HAZARD_ESS, TURN_HAZARD_HAZARD, TURN_HAZARD_LEFT,
-    TURN_HAZARD_RIGHT, UNCALIBRATED_POWER_HOLD_MS, USB_BUNDLE_FLAG_CAN_INSTALL,
+    PARKING_VALID_SONAR_0114, PARKING_VALID_VIEW_0102, POWER_FLAG_HAS_DISPLAY_MODE,
+    PRESENT_FLAG_CAM_SIGNAL, PRESENT_FLAG_RIGHT_EDGE_LUMA, PROMPT_MIN_VOLUME, PROTOCOL_VERSION,
+    PT_VALID_ACCEL_PEDAL, PT_VALID_AMBIENT_TEMP, PT_VALID_BARO_KPA, PT_VALID_CAN_BATTERY_MV,
+    PT_VALID_COOLANT_TEMP, PT_VALID_EPAS_POWER, PT_VALID_FUEL_LEVEL, PT_VALID_ODOMETER_KM,
+    PT_VALID_PCM_SPEED, PT_VALID_RPM, PT_VALID_STEERING_TORQUE, SAFETY_VALID_BSM, SAFETY_VALID_CCM,
+    SAFETY_VALID_DSC, SAFETY_VALID_RCM, SAFETY_VALID_SCBS, SAFETY_VALID_SMARTBRAKE,
+    SAFETY_VALID_TPMS, STICKY_LATCH_MS, TIME_FLAG_HAS_DST_OFFSET, TIME_FLAG_HAS_UNCERTAINTY,
+    TIME_FLAG_HAS_UTC_OFFSET, TIME_FLAG_VALID, TLV_HDR_LEN, TURN_HAZARD_ESS, TURN_HAZARD_HAZARD,
+    TURN_HAZARD_LEFT, TURN_HAZARD_RIGHT, UNCALIBRATED_POWER_HOLD_MS, USB_BUNDLE_FLAG_CAN_INSTALL,
     USB_BUNDLE_FLAG_HAS_INITRAMFS, USB_BUNDLE_FLAG_PRESENT, VEHICLE_CLOCK_FLAG_HAS_GRT,
     VEHICLE_CLOCK_FLAG_HAS_IG_TIMER, VEHICLE_CLOCK_FLAG_HAS_POWER_MODE, VEHICLE_CLOCK_GRT_SNA,
     VEHICLE_CLOCK_IG_TIMER_SNA, VEHICLE_CLOCK_POWER_MODE_SNA, VEH_CAP_BLK_BF01, VEH_CAP_BLK_BF02,
@@ -96,14 +98,15 @@ use mzd_protocol::{
     VEH_CAP_FEAT_AA_OEM, VEH_CAP_FEAT_AUTO_LIGHT_OFF, VEH_CAP_FEAT_BISG, VEH_CAP_FEAT_BOSE,
     VEH_CAP_FEAT_BSM, VEH_CAP_FEAT_CARPLAY_OEM, VEH_CAP_FEAT_DRIVER_ID_UI, VEH_CAP_FEAT_FSC_LKA,
     VEH_CAP_FEAT_HUD_ACTIVE, VEH_CAP_FEAT_IELOOP, VEH_CAP_FEAT_LHD, VEH_CAP_FEAT_MRCC_PCS,
-    VEH_CAP_FEAT_PSM, VEH_CAP_FEAT_REAR_WIDE_VIEW, VEH_CAP_FEAT_TOP_VIEW, VIP_POWER_CUT_CEILING_MS,
-    WARN_ACTIVE_BONNET, WARN_AFTER_RUN_COOL, WARN_AWD_4X4, WARN_BATTERY_CHARGING, WARN_BMS,
-    WARN_BRAKE_SW_FAIL, WARN_COOLANT_TEMP_HIGH, WARN_DPF, WARN_EPB_MALFUNCTION, WARN_EPB_RED,
-    WARN_ETC, WARN_EVP_MALFUNCTION, WARN_FREEZE_ICE, WARN_FUEL_CAP_OFF, WARN_FUEL_FILTER,
-    WARN_GLOBAL_CONFIG, WARN_GLOWPLUG, WARN_LOW_FUEL, WARN_MIL, WARN_OIL_DETERIORATE,
-    WARN_OIL_LEVEL, WARN_OIL_LEVEL_PT, WARN_OIL_PRESSURE, WARN_OIL_PSOL, WARN_OVER_REV,
-    WARN_REGEN_BRK_FAIL, WARN_RUNFLAT, WARN_SEDIMENT, WARN_SRC_0102, WARN_SRC_0106, WARN_SRC_0143,
-    WARN_SRC_0157, WARN_SRC_0158, WARN_TPMS, WDI_PERIOD_MS,
+    VEH_CAP_FEAT_PSM, VEH_CAP_FEAT_REAR_WIDE_VIEW, VEH_CAP_FEAT_TOP_VIEW,
+    VEH_SETTING_DESC_FLAG_HAS_BOUNDS, VIP_POWER_CUT_CEILING_MS, WARN_ACTIVE_BONNET,
+    WARN_AFTER_RUN_COOL, WARN_AWD_4X4, WARN_BATTERY_CHARGING, WARN_BMS, WARN_BRAKE_SW_FAIL,
+    WARN_COOLANT_TEMP_HIGH, WARN_DPF, WARN_EPB_MALFUNCTION, WARN_EPB_RED, WARN_ETC,
+    WARN_EVP_MALFUNCTION, WARN_FREEZE_ICE, WARN_FUEL_CAP_OFF, WARN_FUEL_FILTER, WARN_GLOBAL_CONFIG,
+    WARN_GLOWPLUG, WARN_LOW_FUEL, WARN_MIL, WARN_OIL_DETERIORATE, WARN_OIL_LEVEL,
+    WARN_OIL_LEVEL_PT, WARN_OIL_PRESSURE, WARN_OIL_PSOL, WARN_OVER_REV, WARN_REGEN_BRK_FAIL,
+    WARN_RUNFLAT, WARN_SEDIMENT, WARN_SRC_0102, WARN_SRC_0106, WARN_SRC_0143, WARN_SRC_0157,
+    WARN_SRC_0158, WARN_TPMS, WDI_PERIOD_MS,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
@@ -374,6 +377,9 @@ static void emit_constants_and_layouts(void) {
     ADD_U64("MZD_STICKY_LATCH_MS", MZD_STICKY_LATCH_MS);
     ADD_U64("MZD_BRIGHTNESS_STEP_MIN_U8", (uint8_t)(int8_t)MZD_BRIGHTNESS_STEP_MIN);
     ADD_U64("MZD_BRIGHTNESS_STEP_MAX_U8", (uint8_t)(int8_t)MZD_BRIGHTNESS_STEP_MAX);
+    ADD_U64("MZD_HUD_BRIGHTNESS_STEP_MIN_U8", (uint8_t)(int8_t)MZD_HUD_BRIGHTNESS_STEP_MIN);
+    ADD_U64("MZD_HUD_BRIGHTNESS_STEP_MAX_U8", (uint8_t)(int8_t)MZD_HUD_BRIGHTNESS_STEP_MAX);
+    ADD_U64("MZD_HUD_BRIGHTNESS_WIRE_MAX", MZD_HUD_BRIGHTNESS_WIRE_MAX);
     ADD_U64("MZD_EQ_BASS_MIN_U8", (uint8_t)(int8_t)MZD_EQ_BASS_MIN);
     ADD_U64("MZD_EQ_BASS_MAX_U8", (uint8_t)(int8_t)MZD_EQ_BASS_MAX);
     ADD_U64("MZD_EQ_TREBLE_MIN_U8", (uint8_t)(int8_t)MZD_EQ_TREBLE_MIN);
@@ -433,12 +439,24 @@ static void emit_constants_and_layouts(void) {
     ADD_U64("MZD_FLAG_POWER_HOLD_ACTIVE", MZD_FLAG_POWER_HOLD_ACTIVE);
     ADD_U64("MZD_FLAG_BATTERY_FRESH", MZD_FLAG_BATTERY_FRESH);
     ADD_U64("MZD_FLAG_LIVE_USB", MZD_FLAG_LIVE_USB);
+    ADD_U64("MZD_FLAG_HAS_DISPLAY_POWER_MODE", MZD_FLAG_HAS_DISPLAY_POWER_MODE);
     ADD_U64("MZD_POWER_PHASE_RUNNING", MZD_POWER_PHASE_RUNNING);
     ADD_U64("MZD_POWER_PHASE_PREWAKE", MZD_POWER_PHASE_PREWAKE);
     ADD_U64("MZD_POWER_PHASE_ACC_OFF_DEBOUNCE", MZD_POWER_PHASE_ACC_OFF_DEBOUNCE);
     ADD_U64("MZD_POWER_PHASE_POWER_HOLD", MZD_POWER_PHASE_POWER_HOLD);
     ADD_U64("MZD_POWER_PHASE_QUIESCING", MZD_POWER_PHASE_QUIESCING);
     ADD_U64("MZD_POWER_PHASE_POWERING_DOWN", MZD_POWER_PHASE_POWERING_DOWN);
+    ADD_U64("MZD_DISPLAY_POWER_AWAKE", MZD_DISPLAY_POWER_AWAKE);
+    ADD_U64("MZD_DISPLAY_POWER_STEALTH_DARK", MZD_DISPLAY_POWER_STEALTH_DARK);
+    ADD_U64("MZD_DISPLAY_POWER_QUIESCING", MZD_DISPLAY_POWER_QUIESCING);
+    ADD_U64("MZD_POWER_FLAG_HAS_DISPLAY_MODE", MZD_POWER_FLAG_HAS_DISPLAY_MODE);
+    ADD_U64("MZD_VEH_SETTING_DESC_FLAG_HAS_BOUNDS", MZD_VEH_SETTING_DESC_FLAG_HAS_BOUNDS);
+    ADD_U64("MZD_BT_BOND_FLAG_CONNECTED", MZD_BT_BOND_FLAG_CONNECTED);
+    ADD_U64("MZD_BT_BOND_FLAG_REPAIRED", MZD_BT_BOND_FLAG_REPAIRED);
+    ADD_U64("MZD_BT_PAIR_END_BONDED", MZD_BT_PAIR_END_BONDED);
+    ADD_U64("MZD_BT_PAIR_END_CANCELLED", MZD_BT_PAIR_END_CANCELLED);
+    ADD_U64("MZD_BT_PAIR_END_TIMED_OUT", MZD_BT_PAIR_END_TIMED_OUT);
+    ADD_U64("MZD_BT_PAIR_END_FAULT", MZD_BT_PAIR_END_FAULT);
 
     /* input.sock constants */
     ADD_U64("MZD_INPUT_KIND_ROTARY", MZD_INPUT_KIND_ROTARY);
@@ -527,6 +545,8 @@ static void emit_constants_and_layouts(void) {
     ADD_U64("MZD_OP_EVT_HUD_STATUS", MZD_OP_EVT_HUD_STATUS);
     ADD_U64("MZD_OP_EVT_MAINTENANCE", MZD_OP_EVT_MAINTENANCE);
     ADD_U64("MZD_OP_EVT_VEHICLE_WARNINGS", MZD_OP_EVT_VEHICLE_WARNINGS);
+    ADD_U64("MZD_OP_EVT_BT_DEVICE_BONDED", MZD_OP_EVT_BT_DEVICE_BONDED);
+    ADD_U64("MZD_OP_EVT_BT_PAIRING_ENDED", MZD_OP_EVT_BT_PAIRING_ENDED);
     ADD_U64("MZD_OP_EVT_VEHICLE_CLOCK", MZD_OP_EVT_VEHICLE_CLOCK);
     ADD_U64("MZD_OP_ACK", MZD_OP_ACK);
 
@@ -644,6 +664,7 @@ static void emit_constants_and_layouts(void) {
     ADD_U64("MZD_GUEST_CAP_REVERSE_RENDER", MZD_GUEST_CAP_REVERSE_RENDER);
     ADD_U64("MZD_GUEST_CAP_BOOT_UI", MZD_GUEST_CAP_BOOT_UI);
     ADD_U64("MZD_GUEST_CAP_EXTENDED_TELEMETRY", MZD_GUEST_CAP_EXTENDED_TELEMETRY);
+    ADD_U64("MZD_GUEST_CAP_BT_PAIRING_EVENTS", MZD_GUEST_CAP_BT_PAIRING_EVENTS);
     ADD_U64("MZD_KEYLESS_VALID_STATUS", MZD_KEYLESS_VALID_STATUS);
     ADD_U64("MZD_KEYLESS_VALID_START_KEY", MZD_KEYLESS_VALID_START_KEY);
     ADD_U64("MZD_KEYLESS_VALID_DSM_MEMORY", MZD_KEYLESS_VALID_DSM_MEMORY);
@@ -960,6 +981,7 @@ static void emit_constants_and_layouts(void) {
     ADD_U64("off_state_volume", offsetof(struct mzd_state_shm, volume));
     ADD_U64("off_state_boot_phase", offsetof(struct mzd_state_shm, boot_phase));
     ADD_U64("off_state_power_phase", offsetof(struct mzd_state_shm, power_phase));
+    ADD_U64("off_state_display_power_mode", offsetof(struct mzd_state_shm, display_power_mode));
     ADD_U64("off_state_reserved", offsetof(struct mzd_state_shm, _reserved));
 
     ADD_U64("sizeof_input_event", sizeof(struct mzd_input_event));
@@ -984,6 +1006,8 @@ static void emit_constants_and_layouts(void) {
     ADD_U64("off_cam_slot_stride", offsetof(struct mzd_cam_shm_hdr, slot_stride_bytes));
 
     ADD_U64("sizeof_evt_hello", sizeof(struct mzd_evt_hello));
+    ADD_U64("sizeof_evt_bt_device_bonded", sizeof(struct mzd_evt_bt_device_bonded));
+    ADD_U64("sizeof_evt_bt_pairing_ended", sizeof(struct mzd_evt_bt_pairing_ended));
     ADD_U64("sizeof_evt_volume_ui", sizeof(struct mzd_evt_volume_ui));
     ADD_U64("sizeof_evt_yield_drm", sizeof(struct mzd_evt_yield_drm));
     ADD_U64("sizeof_evt_flight_recorder", sizeof(struct mzd_evt_flight_recorder));
@@ -1076,7 +1100,7 @@ static void emit_raw_structs(const char *live_shm_path, const char *live_disp_pa
     shm.flags = MZD_FLAG_REVERSE_ACTIVE | MZD_FLAG_ACC_ON | MZD_FLAG_BOSE_AMP
               | MZD_FLAG_HAL_READY | MZD_FLAG_GUEST_READY | MZD_FLAG_BT_PAIRING_ACTIVE
               | MZD_FLAG_CRASH_RECOVERY | MZD_FLAG_POWER_HOLD_ACTIVE | MZD_FLAG_BATTERY_FRESH
-              | MZD_FLAG_LIVE_USB;
+              | MZD_FLAG_LIVE_USB | MZD_FLAG_HAS_DISPLAY_POWER_MODE;
     shm.mono_ms = UINT64_C(0x0102030405060708);
     shm.battery_mv = 14125u;
     shm.speed_kph_x10 = 645u;
@@ -1091,6 +1115,7 @@ static void emit_raw_structs(const char *live_shm_path, const char *live_disp_pa
     shm.camera_sig_state = MZD_CAM_SIG_LOCKED;
     shm.boot_phase = MZD_BOOT_NORMAL_MODE;
     shm.power_phase = MZD_POWER_PHASE_POWER_HOLD;
+    shm.display_power_mode = MZD_DISPLAY_POWER_QUIESCING;
 
     struct mzd_state_shm copy;
     memset(&copy, 0xAA, sizeof(copy));
@@ -1267,10 +1292,27 @@ static void emit_hal_events(void) {
     vsh.support = MZD_CAP_VERIFIED;
     vsh.value_kind = MZD_SETTING_KIND_BOOL;
     vsh.live_tx = 1u;
+    vsh.flags = MZD_VEH_SETTING_DESC_FLAG_HAS_BOUNDS;
     vsh.key_id = MZD_VEH_SETTING_WALK_AWAY_LOCK;
+    vsh.min_val = (int8_t)0;
+    vsh.max_val = (int8_t)1;
     buf_append(vsbuf, sizeof(vsbuf), &vpos, &vsh, sizeof(vsh));
     const char *wal_key = "walk_away_lock";
     buf_append(vsbuf, sizeof(vsbuf), &vpos, wal_key, strlen(wal_key));
+    buf_push_tlv(p, sizeof(p), &pos, MZD_TLV_VEH_SETTING_DESC, vsbuf, vpos);
+
+    vpos = 0u;
+    memset(&vsh, 0, sizeof(vsh));
+    vsh.support = MZD_CAP_VERIFIED;
+    vsh.value_kind = MZD_SETTING_KIND_INT;
+    vsh.live_tx = 1u;
+    vsh.flags = MZD_VEH_SETTING_DESC_FLAG_HAS_BOUNDS;
+    vsh.key_id = MZD_VEH_SETTING_DOOR_LOCK_MODE;
+    vsh.min_val = (int8_t)0;
+    vsh.max_val = (int8_t)4;
+    buf_append(vsbuf, sizeof(vsbuf), &vpos, &vsh, sizeof(vsh));
+    const char *dlm_key = "door_lock_mode";
+    buf_append(vsbuf, sizeof(vsbuf), &vpos, dlm_key, strlen(dlm_key));
     buf_push_tlv(p, sizeof(p), &pos, MZD_TLV_VEH_SETTING_DESC, vsbuf, vpos);
     emit_hal_frame("evt_hello", MZD_OP_EVT_HELLO, MZD_HAL_FLAG_EVENT, 0u, 0u, p, pos);
 
@@ -1316,9 +1358,11 @@ static void emit_hal_events(void) {
     struct mzd_evt_power pwr;
     memset(&pwr, 0, sizeof(pwr));
     pwr.ignition = MZD_IGN_RUN;
-    pwr.flags = (1u << 0) | (1u << 3) | (1u << 4) | (1u << 5); /* acc_on | quiescing | power_hold | battery_fresh */
+    pwr.flags = (1u << 0) | (1u << 3) | (1u << 4) | (1u << 5)
+              | MZD_POWER_FLAG_HAS_DISPLAY_MODE;
     pwr.battery_mv = 13950u;
     pwr.power_phase = MZD_POWER_PHASE_QUIESCING;
+    pwr.display_power_mode = MZD_DISPLAY_POWER_QUIESCING;
     emit_hal_frame("evt_power", MZD_OP_EVT_POWER, MZD_HAL_FLAG_EVENT, 0u, 0u,
                    (const uint8_t *)&pwr, sizeof(pwr));
 
@@ -1766,6 +1810,24 @@ static void emit_hal_events(void) {
     emit_hal_frame("evt_vehicle_warnings", MZD_OP_EVT_VEHICLE_WARNINGS, MZD_HAL_FLAG_EVENT, 0u, 0u,
                    (const uint8_t *)&vw, sizeof(vw));
 
+    /* 0x0023 EvtBtDeviceBonded (4 B + BT_ADDRESS + BT_NAME TLVs) */
+    pos = 0u;
+    struct mzd_evt_bt_device_bonded btb;
+    memset(&btb, 0, sizeof(btb));
+    btb.flags = (uint8_t)(MZD_BT_BOND_FLAG_CONNECTED | MZD_BT_BOND_FLAG_REPAIRED);
+    buf_append(p, sizeof(p), &pos, &btb, sizeof(btb));
+    buf_push_tlv_str(p, sizeof(p), &pos, MZD_TLV_BT_ADDRESS, "AA:BB:CC:DD:EE:FF");
+    buf_push_tlv_str(p, sizeof(p), &pos, MZD_TLV_BT_NAME, "DriverPhone");
+    emit_hal_frame("evt_bt_device_bonded", MZD_OP_EVT_BT_DEVICE_BONDED, MZD_HAL_FLAG_EVENT, 0u, 0u,
+                   p, pos);
+
+    /* 0x0024 EvtBtPairingEnded (4 B fixed) */
+    struct mzd_evt_bt_pairing_ended btpe;
+    memset(&btpe, 0, sizeof(btpe));
+    btpe.reason = MZD_BT_PAIR_END_BONDED;
+    emit_hal_frame("evt_bt_pairing_ended", MZD_OP_EVT_BT_PAIRING_ENDED, MZD_HAL_FLAG_EVENT, 0u, 0u,
+                   (const uint8_t *)&btpe, sizeof(btpe));
+
     /* 0x0025 EvtVehicleClock (16 B fixed C-ABI) */
     struct mzd_evt_vehicle_clock vc;
     memset(&vc, 0, sizeof(vc));
@@ -1778,6 +1840,66 @@ static void emit_hal_events(void) {
     vc.power_mode_raw = 7u;
     emit_hal_frame("evt_vehicle_clock", MZD_OP_EVT_VEHICLE_CLOCK, MZD_HAL_FLAG_EVENT, 0u, 0u,
                    (const uint8_t *)&vc, sizeof(vc));
+
+    /* Canonical ADD HUD brightness C11 inline helper golden table */
+    uint8_t hud_tbl[101 + 41];
+    for (unsigned pct = 0u; pct <= 100u; ++pct) {
+        hud_tbl[pct] = (uint8_t)(int8_t)mzd_hud_brightness_pct_to_step((uint8_t)pct);
+    }
+    for (int step = MZD_HUD_BRIGHTNESS_STEP_MIN; step <= MZD_HUD_BRIGHTNESS_STEP_MAX; ++step) {
+        hud_tbl[101u + (unsigned)(step - MZD_HUD_BRIGHTNESS_STEP_MIN)] =
+            mzd_hud_brightness_step_to_pct(step);
+    }
+    emit_record("hud_brightness_helpers", hud_tbl, sizeof(hud_tbl));
+
+    /* DisplayPowerMode C11 inline helper vectors (authoritative, legacy fallback, invalid byte) */
+    uint8_t dpm_tbl[12];
+    struct mzd_state_shm ds;
+    memset(&ds, 0, sizeof(ds));
+    ds.flags = MZD_FLAG_HAS_DISPLAY_POWER_MODE;
+    ds.power_phase = MZD_POWER_PHASE_ACC_OFF_DEBOUNCE;
+    ds.display_power_mode = MZD_DISPLAY_POWER_AWAKE;
+    dpm_tbl[0] = mzd_state_shm_display_power_mode(&ds);
+    ds.display_power_mode = MZD_DISPLAY_POWER_STEALTH_DARK;
+    dpm_tbl[1] = mzd_state_shm_display_power_mode(&ds);
+    ds.flags = MZD_FLAG_STEALTH_DARK | MZD_FLAG_QUIESCING; /* legacy: quiescing beats stealth */
+    ds.power_phase = MZD_POWER_PHASE_PREWAKE;
+    ds.display_power_mode = 0u;
+    dpm_tbl[2] = mzd_state_shm_display_power_mode(&ds);
+    ds.flags = MZD_FLAG_STEALTH_DARK; /* legacy prewake */
+    ds.power_phase = MZD_POWER_PHASE_PREWAKE;
+    dpm_tbl[3] = mzd_state_shm_display_power_mode(&ds);
+    ds.flags = 0u; /* legacy crank ride-through */
+    ds.power_phase = MZD_POWER_PHASE_ACC_OFF_DEBOUNCE;
+    dpm_tbl[4] = mzd_state_shm_display_power_mode(&ds);
+    ds.flags = MZD_FLAG_HAS_DISPLAY_POWER_MODE | MZD_FLAG_QUIESCING; /* invalid auth byte -> fallback */
+    ds.power_phase = MZD_POWER_PHASE_QUIESCING;
+    ds.display_power_mode = 99u;
+    dpm_tbl[5] = mzd_state_shm_display_power_mode(&ds);
+
+    struct mzd_evt_power ep;
+    memset(&ep, 0, sizeof(ep));
+    ep.flags = MZD_POWER_FLAG_HAS_DISPLAY_MODE;
+    ep.power_phase = MZD_POWER_PHASE_ACC_OFF_DEBOUNCE;
+    ep.display_power_mode = MZD_DISPLAY_POWER_AWAKE;
+    dpm_tbl[6] = mzd_evt_power_display_power_mode(&ep);
+    ep.display_power_mode = MZD_DISPLAY_POWER_QUIESCING;
+    dpm_tbl[7] = mzd_evt_power_display_power_mode(&ep);
+    ep.flags = (uint8_t)((1u << 2) | (1u << 3)); /* legacy stealth + quiescing -> quiescing */
+    ep.power_phase = MZD_POWER_PHASE_PREWAKE;
+    ep.display_power_mode = 0u;
+    dpm_tbl[8] = mzd_evt_power_display_power_mode(&ep);
+    ep.flags = (uint8_t)(1u << 2); /* legacy stealth */
+    ep.power_phase = MZD_POWER_PHASE_PREWAKE;
+    dpm_tbl[9] = mzd_evt_power_display_power_mode(&ep);
+    ep.flags = 0u; /* legacy power_hold phase */
+    ep.power_phase = MZD_POWER_PHASE_POWER_HOLD;
+    dpm_tbl[10] = mzd_evt_power_display_power_mode(&ep);
+    ep.flags = (uint8_t)(MZD_POWER_FLAG_HAS_DISPLAY_MODE | (1u << 2)); /* invalid auth byte -> stealth */
+    ep.power_phase = MZD_POWER_PHASE_PREWAKE;
+    ep.display_power_mode = 77u;
+    dpm_tbl[11] = mzd_evt_power_display_power_mode(&ep);
+    emit_record("display_power_mode_helpers", dpm_tbl, sizeof(dpm_tbl));
 
     /* 0x00FF Ack (PERSISTED + DETAIL_TEXT TLV) */
     pos = 0u;
@@ -1919,7 +2041,8 @@ static void emit_hal_commands(void) {
                    (const uint8_t *)&gr_boot, sizeof(gr_boot));
 
     struct mzd_cmd_guest_ready gr_ext = {
-        MZD_GUEST_CAP_REVERSE_RENDER | MZD_GUEST_CAP_BOOT_UI | MZD_GUEST_CAP_EXTENDED_TELEMETRY
+        MZD_GUEST_CAP_REVERSE_RENDER | MZD_GUEST_CAP_BOOT_UI
+        | MZD_GUEST_CAP_EXTENDED_TELEMETRY | MZD_GUEST_CAP_BT_PAIRING_EVENTS
     };
     emit_hal_frame("cmd_guest_ready_ext_telemetry", MZD_OP_CMD_GUEST_READY, cack, 0u, 50u,
                    (const uint8_t *)&gr_ext, sizeof(gr_ext));
@@ -2260,10 +2383,17 @@ int main() {
     mzd_evt_hud_status hs{};
     mzd_evt_maintenance maint{};
     mzd_evt_vehicle_warnings vw{};
+    mzd_evt_bt_device_bonded btb{};
+    mzd_evt_bt_pairing_ended btpe{};
+    mzd_evt_power ep{};
+    ep.flags = MZD_POWER_FLAG_HAS_DISPLAY_MODE;
+    ep.display_power_mode = MZD_DISPLAY_POWER_STEALTH_DARK;
+    s.flags = MZD_FLAG_HAS_DISPLAY_POWER_MODE;
+    s.display_power_mode = MZD_DISPLAY_POWER_QUIESCING;
     mzd_evt_vehicle_clock vc{};
     mzd_cmd_maintenance_action ma{};
     mzd_cmd_usb_update cu{MZD_USB_UPDATE_TRY};
-    mzd_cmd_guest_ready g{MZD_GUEST_CAP_REVERSE_RENDER | MZD_GUEST_CAP_BOOT_UI | MZD_GUEST_CAP_EXTENDED_TELEMETRY};
+    mzd_cmd_guest_ready g{MZD_GUEST_CAP_REVERSE_RENDER | MZD_GUEST_CAP_BOOT_UI | MZD_GUEST_CAP_EXTENDED_TELEMETRY | MZD_GUEST_CAP_BT_PAIRING_EVENTS};
     return (sizeof(s) == 64 && sizeof(c) == 64 && sizeof(d) == 64 &&
             sizeof(h) == 40 && sizeof(v) == 8 && sizeof(y) == 4 &&
             sizeof(f) == 12 && sizeof(t) == 32 && sizeof(u) == 16 &&
@@ -2271,7 +2401,11 @@ int main() {
             sizeof(kd) == 20 && sizeof(blw) == 24 && sizeof(sad) == 32 &&
             sizeof(ps) == 16 && sizeof(vd) == 24 && sizeof(eem) == 48 &&
             sizeof(hs) == 12 && sizeof(maint) == 24 && sizeof(vw) == 24 &&
-            sizeof(vc) == 16 && sizeof(ma) == 8 && sizeof(cu) == 1 && cu.mode == 1u && g.caps == 7u) ? 0 : 1;
+            sizeof(btb) == 4 && sizeof(btpe) == 4 && sizeof(ep) == 8 &&
+            sizeof(vc) == 16 && sizeof(ma) == 8 && sizeof(cu) == 1 && cu.mode == 1u && g.caps == 15u &&
+            mzd_hud_brightness_pct_to_step(50u) == 0 && mzd_hud_brightness_step_to_pct(0) == 50u &&
+            mzd_state_shm_display_power_mode(&s) == MZD_DISPLAY_POWER_QUIESCING &&
+            mzd_evt_power_display_power_mode(&ep) == MZD_DISPLAY_POWER_STEALTH_DARK) ? 0 : 1;
 }
 "#;
 
@@ -2402,1491 +2536,1468 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
     let mut records = parse_binary_records(&run.stdout);
 
     // 5. Assert every constant, opcode, flag, TLV tag, enum, size, alignment, and offset.
+    assert_golden_constants(&mut records);
+    // 6. Assert raw struct byte-for-byte parity (state.shm, live seqlock, input.sock, camera.shm, DMABUF).
+    assert_state_shm_and_input_parity(&mut records, &expected_live_shm);
+    assert_cam_and_display_shm_parity(&mut records, &live_disp_host);
+    assert_dmabuf_struct_parity(&mut records);
+    // 7. Assert byte-for-byte parity across ALL HAL Event/Ack wire frames and inline helpers.
+    assert_hello_frame_parity(&mut records);
+    assert_event_frames_core_a(&mut records);
+    assert_event_frames_core_b(&mut records);
+    assert_event_frames_extended_a(&mut records);
+    assert_event_frames_extended_b(&mut records);
+    assert_event_frames_extended_c(&mut records);
+    assert_event_frames_extended_d(&mut records);
+    // 8. Assert byte-for-byte parity across ALL HAL Command wire frames (+ legacy/truncated cases).
+    assert_command_frames_part1(&mut records);
+    assert_command_frames_part2(&mut records);
+    assert_command_frames_part3(&mut records);
+    assert_command_frames_part4(&mut records);
+    assert_command_frames_part5(&mut records);
+    assert_command_frames_part6(&mut records);
+    assert_legacy_and_truncated_commands(&mut records);
+}
+
+const EXPECTED_CONSTANTS: &[(&str, u64)] = &[
+    ("MZD_PROTOCOL_VERSION", PROTOCOL_VERSION as u64),
+    ("MZD_MAX_HAL_PAYLOAD_BYTES", MAX_HAL_PAYLOAD_BYTES as u64),
+    ("MZD_MAX_VPU_FRAME_BYTES", MAX_VPU_FRAME_BYTES as u64),
+    ("MZD_MAX_DMABUF_FDS", MAX_DMABUF_FDS as u64),
+    ("MZD_MIN_PLAUSIBLE_BATT_MV", MIN_PLAUSIBLE_BATTERY_MV as u64),
+    ("MZD_MAX_PLAUSIBLE_BATT_MV", MAX_PLAUSIBLE_BATTERY_MV as u64),
+    ("MZD_MIN_SAFE_BATTERY_MV", MIN_SAFE_BATTERY_MV as u64),
+    ("MZD_CRITICAL_BATTERY_MV", CRITICAL_BATTERY_MV as u64),
+    ("MZD_LOW_BATTERY_CUTOFF_MV", LOW_BATTERY_CUTOFF_MV as u64),
+    (
+        "MZD_LOW_BATTERY_HYSTERESIS_MV",
+        LOW_BATTERY_HYSTERESIS_MV as u64,
+    ),
+    (
+        "MZD_UNCALIBRATED_POWER_HOLD_MS",
+        UNCALIBRATED_POWER_HOLD_MS as u64,
+    ),
+    ("MZD_BATTERY_FRESH_TTL_MS", BATTERY_FRESH_TTL_MS as u64),
+    ("MZD_ACC_OFF_POWER_CUT_MS", ACC_OFF_POWER_CUT_MS as u64),
+    (
+        "MZD_GUEST_QUIESCE_BUDGET_MS",
+        GUEST_QUIESCE_BUDGET_MS as u64,
+    ),
+    ("MZD_MAX_POWER_HOLD_MS", MAX_POWER_HOLD_MS as u64),
+    (
+        "MZD_VIP_POWER_CUT_CEILING_MS",
+        VIP_POWER_CUT_CEILING_MS as u64,
+    ),
+    ("MZD_WDI_PERIOD_MS", WDI_PERIOD_MS as u64),
+    ("MZD_NAV_SILENCE_HOLD_MS", NAV_SILENCE_HOLD_MS as u64),
+    ("MZD_ESCAPE_HATCH_HOLD_MS", ESCAPE_HATCH_HOLD_MS as u64),
+    ("MZD_DRM_YIELD_TIMEOUT_MS", DRM_YIELD_TIMEOUT_MS as u64),
+    (
+        "MZD_BOOT_PROMPT_YIELD_TIMEOUT_MS",
+        BOOT_PROMPT_YIELD_TIMEOUT_MS as u64,
+    ),
+    (
+        "MZD_CRASH_LOOP_BANNER_THRESHOLD",
+        CRASH_LOOP_BANNER_THRESHOLD as u64,
+    ),
+    ("MZD_AMP_MAX_VOLUME_BOSE", AMP_MAX_VOLUME_BOSE as u64),
+    (
+        "MZD_AMP_MAX_VOLUME_STANDARD",
+        AMP_MAX_VOLUME_STANDARD as u64,
+    ),
+    ("MZD_PROMPT_MIN_VOLUME", PROMPT_MIN_VOLUME as u64),
+    ("MZD_STICKY_LATCH_MS", STICKY_LATCH_MS as u64),
+    (
+        "MZD_BRIGHTNESS_STEP_MIN_U8",
+        BRIGHTNESS_STEP_MIN as u8 as u64,
+    ),
+    (
+        "MZD_BRIGHTNESS_STEP_MAX_U8",
+        BRIGHTNESS_STEP_MAX as u8 as u64,
+    ),
+    (
+        "MZD_HUD_BRIGHTNESS_STEP_MIN_U8",
+        (HUD_BRIGHTNESS_STEP_MIN as i8) as u8 as u64,
+    ),
+    (
+        "MZD_HUD_BRIGHTNESS_STEP_MAX_U8",
+        (HUD_BRIGHTNESS_STEP_MAX as i8) as u8 as u64,
+    ),
+    (
+        "MZD_HUD_BRIGHTNESS_WIRE_MAX",
+        HUD_BRIGHTNESS_WIRE_MAX as u64,
+    ),
+    (
+        "MZD_EQ_BASS_MIN_U8",
+        AudioEqParam::Bass.bounds().0 as u8 as u64,
+    ),
+    (
+        "MZD_EQ_BASS_MAX_U8",
+        AudioEqParam::Bass.bounds().1 as u8 as u64,
+    ),
+    (
+        "MZD_EQ_TREBLE_MIN_U8",
+        AudioEqParam::Treble.bounds().0 as u8 as u64,
+    ),
+    (
+        "MZD_EQ_TREBLE_MAX_U8",
+        AudioEqParam::Treble.bounds().1 as u8 as u64,
+    ),
+    (
+        "MZD_EQ_FADE_MIN_U8",
+        AudioEqParam::Fade.bounds().0 as u8 as u64,
+    ),
+    (
+        "MZD_EQ_FADE_MAX_U8",
+        AudioEqParam::Fade.bounds().1 as u8 as u64,
+    ),
+    (
+        "MZD_EQ_BALANCE_MIN_U8",
+        AudioEqParam::Balance.bounds().0 as u8 as u64,
+    ),
+    (
+        "MZD_EQ_BALANCE_MAX_U8",
+        AudioEqParam::Balance.bounds().1 as u8 as u64,
+    ),
+    (
+        "MZD_EQ_SPEED_VOL_MIN_U8",
+        AudioEqParam::SpeedVolume.bounds().0 as u8 as u64,
+    ),
+    (
+        "MZD_EQ_SPEED_VOL_MAX_U8",
+        AudioEqParam::SpeedVolume.bounds().1 as u8 as u64,
+    ),
+    (
+        "MZD_EQ_CENTERPOINT_MIN_U8",
+        AudioEqParam::Centerpoint.bounds().0 as u8 as u64,
+    ),
+    (
+        "MZD_EQ_CENTERPOINT_MAX_U8",
+        AudioEqParam::Centerpoint.bounds().1 as u8 as u64,
+    ),
+    (
+        "MZD_EQ_AUDIOPILOT_MIN_U8",
+        AudioEqParam::Audiopilot.bounds().0 as u8 as u64,
+    ),
+    (
+        "MZD_EQ_AUDIOPILOT_MAX_U8",
+        AudioEqParam::Audiopilot.bounds().1 as u8 as u64,
+    ),
+    ("MZD_FM_NA_MIN_KHZ", FM_NA_MIN_KHZ as u64),
+    ("MZD_FM_NA_MAX_KHZ", FM_NA_MAX_KHZ as u64),
+    ("MZD_FM_NA_STEP_KHZ", FM_NA_STEP_KHZ as u64),
+    ("MZD_AM_NA_MIN_KHZ", AM_NA_MIN_KHZ as u64),
+    ("MZD_AM_NA_MAX_KHZ", AM_NA_MAX_KHZ as u64),
+    ("MZD_AM_NA_STEP_KHZ", AM_NA_STEP_KHZ as u64),
+    ("MZD_FM_EU_MIN_KHZ", FM_EU_MIN_KHZ as u64),
+    ("MZD_FM_EU_MAX_KHZ", FM_EU_MAX_KHZ as u64),
+    ("MZD_FM_EU_STEP_KHZ", FM_EU_STEP_KHZ as u64),
+    ("MZD_AM_EU_MIN_KHZ", AM_EU_MIN_KHZ as u64),
+    ("MZD_AM_EU_MAX_KHZ", AM_EU_MAX_KHZ as u64),
+    ("MZD_AM_EU_STEP_KHZ", AM_EU_STEP_KHZ as u64),
+    ("MZD_FM_JP_MIN_KHZ", FM_JP_MIN_KHZ as u64),
+    ("MZD_FM_JP_MAX_KHZ", FM_JP_MAX_KHZ as u64),
+    ("MZD_FM_JP_STEP_KHZ", FM_JP_STEP_KHZ as u64),
+    ("MZD_AM_JP_MIN_KHZ", AM_JP_MIN_KHZ as u64),
+    ("MZD_AM_JP_MAX_KHZ", AM_JP_MAX_KHZ as u64),
+    ("MZD_AM_JP_STEP_KHZ", AM_JP_STEP_KHZ as u64),
+    (
+        "MZD_STATE_MAGIC_LE",
+        u32::from_le_bytes(MZD_STATE_MAGIC) as u64,
+    ),
+    ("MZD_STATE_VERSION", MZD_STATE_VERSION as u64),
+    ("MZD_STATE_SIZE_BYTES", MZD_STATE_SIZE as u64),
+    ("MZD_FLAG_REVERSE_GPIO", MzdFlags::REVERSE_GPIO as u64),
+    ("MZD_FLAG_REVERSE_VIP", MzdFlags::REVERSE_VIP as u64),
+    ("MZD_FLAG_REVERSE_ACTIVE", MzdFlags::REVERSE_ACTIVE as u64),
+    ("MZD_FLAG_ACC_ON", MzdFlags::ACC_ON as u64),
+    ("MZD_FLAG_STEALTH_DARK", MzdFlags::STEALTH_DARK as u64),
+    ("MZD_FLAG_NIGHT_MODE", MzdFlags::NIGHT_MODE as u64),
+    ("MZD_FLAG_SCREEN_OFF", MzdFlags::SCREEN_OFF as u64),
+    ("MZD_FLAG_MUTED", MzdFlags::MUTED as u64),
+    ("MZD_FLAG_BOSE_AMP", MzdFlags::BOSE_AMP as u64),
+    ("MZD_FLAG_DRM_FAILOVER", MzdFlags::DRM_FAILOVER as u64),
+    ("MZD_FLAG_PREWAKE_ACTIVE", MzdFlags::PREWAKE_ACTIVE as u64),
+    ("MZD_FLAG_QUIESCING", MzdFlags::QUIESCING as u64),
+    ("MZD_FLAG_HAL_READY", MzdFlags::HAL_READY as u64),
+    ("MZD_FLAG_PARKING_BRAKE", MzdFlags::PARKING_BRAKE as u64),
+    ("MZD_FLAG_DUCKED", MzdFlags::DUCKED as u64),
+    ("MZD_FLAG_CAMERA_LOCKED", MzdFlags::CAMERA_LOCKED as u64),
+    ("MZD_FLAG_GUEST_READY", MzdFlags::GUEST_READY as u64),
+    (
+        "MZD_FLAG_BT_PAIRING_ACTIVE",
+        MzdFlags::BT_PAIRING_ACTIVE as u64,
+    ),
+    ("MZD_FLAG_CRASH_RECOVERY", MzdFlags::CRASH_RECOVERY as u64),
+    (
+        "MZD_FLAG_POWER_HOLD_ACTIVE",
+        MzdFlags::POWER_HOLD_ACTIVE as u64,
+    ),
+    ("MZD_FLAG_BATTERY_FRESH", MzdFlags::BATTERY_FRESH as u64),
+    ("MZD_FLAG_LIVE_USB", MzdFlags::LIVE_USB as u64),
+    (
+        "MZD_FLAG_HAS_DISPLAY_POWER_MODE",
+        MzdFlags::HAS_DISPLAY_POWER_MODE as u64,
+    ),
+    ("MZD_POWER_PHASE_RUNNING", PowerPhase::Running as u64),
+    ("MZD_POWER_PHASE_PREWAKE", PowerPhase::PreWake as u64),
+    (
+        "MZD_POWER_PHASE_ACC_OFF_DEBOUNCE",
+        PowerPhase::AccOffDebounce as u64,
+    ),
+    ("MZD_POWER_PHASE_POWER_HOLD", PowerPhase::PowerHold as u64),
+    ("MZD_POWER_PHASE_QUIESCING", PowerPhase::Quiescing as u64),
+    (
+        "MZD_POWER_PHASE_POWERING_DOWN",
+        PowerPhase::PoweringDown as u64,
+    ),
+    ("MZD_DISPLAY_POWER_AWAKE", DisplayPowerMode::Awake as u64),
+    (
+        "MZD_DISPLAY_POWER_STEALTH_DARK",
+        DisplayPowerMode::StealthDark as u64,
+    ),
+    (
+        "MZD_DISPLAY_POWER_QUIESCING",
+        DisplayPowerMode::Quiescing as u64,
+    ),
+    (
+        "MZD_POWER_FLAG_HAS_DISPLAY_MODE",
+        POWER_FLAG_HAS_DISPLAY_MODE as u64,
+    ),
+    (
+        "MZD_VEH_SETTING_DESC_FLAG_HAS_BOUNDS",
+        VEH_SETTING_DESC_FLAG_HAS_BOUNDS as u64,
+    ),
+    ("MZD_BT_BOND_FLAG_CONNECTED", BT_BOND_FLAG_CONNECTED as u64),
+    ("MZD_BT_BOND_FLAG_REPAIRED", BT_BOND_FLAG_REPAIRED as u64),
+    ("MZD_BT_PAIR_END_BONDED", BtPairingEndReason::Bonded as u64),
+    (
+        "MZD_BT_PAIR_END_CANCELLED",
+        BtPairingEndReason::Cancelled as u64,
+    ),
+    (
+        "MZD_BT_PAIR_END_TIMED_OUT",
+        BtPairingEndReason::TimedOut as u64,
+    ),
+    ("MZD_BT_PAIR_END_FAULT", BtPairingEndReason::Fault as u64),
+    ("MZD_INPUT_KIND_ROTARY", InputKind::Rotary as u64),
+    ("MZD_INPUT_KIND_BUTTON", InputKind::Button as u64),
+    ("MZD_INPUT_KIND_TOUCH", InputKind::Touch as u64),
+    ("MZD_ROTARY_COMMANDER", RotaryId::Commander as u64),
+    ("MZD_ROTARY_VOLUME", RotaryId::Volume as u64),
+    ("MZD_KEY_NAV", mzd_protocol::CarKey::Nav as u64),
+    ("MZD_KEY_HOME", mzd_protocol::CarKey::Home as u64),
+    ("MZD_KEY_MUSIC", mzd_protocol::CarKey::Music as u64),
+    ("MZD_KEY_BACK", mzd_protocol::CarKey::Back as u64),
+    ("MZD_KEY_FAVORITES", mzd_protocol::CarKey::Favorites as u64),
+    (
+        "MZD_KEY_COMMANDER_PUSH",
+        mzd_protocol::CarKey::CommanderPush as u64,
+    ),
+    (
+        "MZD_KEY_COMMANDER_UP",
+        mzd_protocol::CarKey::CommanderUp as u64,
+    ),
+    (
+        "MZD_KEY_COMMANDER_DOWN",
+        mzd_protocol::CarKey::CommanderDown as u64,
+    ),
+    (
+        "MZD_KEY_COMMANDER_LEFT",
+        mzd_protocol::CarKey::CommanderLeft as u64,
+    ),
+    (
+        "MZD_KEY_COMMANDER_RIGHT",
+        mzd_protocol::CarKey::CommanderRight as u64,
+    ),
+    ("MZD_KEY_SWC_VOL_UP", mzd_protocol::CarKey::SwcVolUp as u64),
+    (
+        "MZD_KEY_SWC_VOL_DOWN",
+        mzd_protocol::CarKey::SwcVolDown as u64,
+    ),
+    ("MZD_KEY_SWC_MUTE", mzd_protocol::CarKey::SwcMute as u64),
+    (
+        "MZD_KEY_SWC_TRACK_NEXT",
+        mzd_protocol::CarKey::SwcTrackNext as u64,
+    ),
+    (
+        "MZD_KEY_SWC_TRACK_PREV",
+        mzd_protocol::CarKey::SwcTrackPrev as u64,
+    ),
+    ("MZD_KEY_SWC_VOICE", mzd_protocol::CarKey::SwcVoice as u64),
+    (
+        "MZD_KEY_SWC_CALL_ANSWER",
+        mzd_protocol::CarKey::SwcCallAnswer as u64,
+    ),
+    (
+        "MZD_KEY_SWC_CALL_HANGUP",
+        mzd_protocol::CarKey::SwcCallHangup as u64,
+    ),
+    ("MZD_PHASE_UP", InputPhase::Up as u64),
+    ("MZD_PHASE_DOWN", InputPhase::Down as u64),
+    ("MZD_PHASE_MOVE", InputPhase::Move as u64),
+    ("MZD_PHASE_CANCEL", InputPhase::Cancel as u64),
+    ("MZD_INPUT_FLAG_SIM", INPUT_FLAG_SIM as u64),
+    ("MZD_INPUT_FLAG_REPEAT", INPUT_FLAG_REPEAT as u64),
+    (
+        "MZD_INPUT_FLAG_WAKE_CONSUMED",
+        INPUT_FLAG_WAKE_CONSUMED as u64,
+    ),
+    (
+        "MZD_INPUT_FLAG_REVERSE_ACTIVE",
+        INPUT_FLAG_REVERSE_ACTIVE as u64,
+    ),
+    (
+        "MZD_INPUT_FLAG_STEALTH_DARK",
+        INPUT_FLAG_STEALTH_DARK as u64,
+    ),
+    ("MZD_HAL_MAGIC_VER", MZD_HAL_MAGIC_VER as u64),
+    ("MZD_HAL_HDR_SIZE", MZD_HAL_HDR_SIZE as u64),
+    ("MZD_TLV_HDR_SIZE", TLV_HDR_LEN as u64),
+    ("MZD_HAL_FLAG_CMD", HalFlags::CMD as u64),
+    ("MZD_HAL_FLAG_EVENT", HalFlags::EVENT as u64),
+    ("MZD_HAL_FLAG_ACK", HalFlags::ACK as u64),
+    ("MZD_HAL_FLAG_WANT_ACK", HalFlags::WANT_ACK as u64),
+    ("MZD_HAL_FLAG_PERSISTED", HalFlags::PERSISTED as u64),
+    ("MZD_STATUS_OK", AckStatus::Ok as u64),
+    ("MZD_STATUS_UNSUPPORTED", AckStatus::Unsupported as u64),
+    (
+        "MZD_STATUS_DISABLED_BY_POLICY",
+        AckStatus::DisabledByPolicy as u64,
+    ),
+    (
+        "MZD_STATUS_INHIBITED_BY_REVERSE",
+        AckStatus::InhibitedByReverse as u64,
+    ),
+    (
+        "MZD_STATUS_INHIBITED_BY_TBT",
+        AckStatus::InhibitedByTbtOwner as u64,
+    ),
+    (
+        "MZD_STATUS_BLOCKED_BY_INTERLOCK",
+        AckStatus::BlockedByInterlock as u64,
+    ),
+    ("MZD_STATUS_INVALID_VALUE", AckStatus::InvalidValue as u64),
+    ("MZD_STATUS_BAD_REQUEST", AckStatus::BadRequest as u64),
+    ("MZD_STATUS_UNKNOWN_OPCODE", AckStatus::UnknownOpcode as u64),
+    ("MZD_OP_EVT_HELLO", HalOpcode::EvtHello as u64),
+    ("MZD_OP_EVT_REVERSE", HalOpcode::EvtReverse as u64),
+    ("MZD_OP_EVT_CAMERA", HalOpcode::EvtCamera as u64),
+    ("MZD_OP_EVT_AUDIO", HalOpcode::EvtAudio as u64),
+    ("MZD_OP_EVT_DISPLAY", HalOpcode::EvtDisplay as u64),
+    ("MZD_OP_EVT_POWER", HalOpcode::EvtPower as u64),
+    (
+        "MZD_OP_EVT_DOOR_UNLOCK_WAKE",
+        HalOpcode::EvtDoorUnlockWake as u64,
+    ),
+    (
+        "MZD_OP_EVT_SHUTDOWN_REQUESTED",
+        HalOpcode::EvtShutdownRequested as u64,
+    ),
+    (
+        "MZD_OP_EVT_WATCHDOG_HEARTBEAT",
+        HalOpcode::EvtWatchdogHeartbeat as u64,
+    ),
+    ("MZD_OP_EVT_VEHICLE", HalOpcode::EvtVehicle as u64),
+    ("MZD_OP_EVT_TUNER", HalOpcode::EvtTuner as u64),
+    ("MZD_OP_EVT_BLUETOOTH", HalOpcode::EvtBluetooth as u64),
+    (
+        "MZD_OP_EVT_BT_SSP_REQUEST",
+        HalOpcode::EvtBtSspRequest as u64,
+    ),
+    (
+        "MZD_OP_EVT_BT_SSP_CLEARED",
+        HalOpcode::EvtBtSspCleared as u64,
+    ),
+    (
+        "MZD_OP_EVT_VEHICLE_SETTING",
+        HalOpcode::EvtVehicleSetting as u64,
+    ),
+    ("MZD_OP_EVT_LIFECYCLE", HalOpcode::EvtLifecycle as u64),
+    ("MZD_OP_EVT_VOLUME_UI", HalOpcode::EvtVolumeUi as u64),
+    (
+        "MZD_OP_EVT_YIELD_DRM_MASTER",
+        HalOpcode::EvtYieldDrmMaster as u64,
+    ),
+    (
+        "MZD_OP_EVT_FLIGHT_RECORDER",
+        HalOpcode::EvtFlightRecorder as u64,
+    ),
+    (
+        "MZD_OP_EVT_TIME_OBSERVATION",
+        HalOpcode::EvtTimeObservation as u64,
+    ),
+    (
+        "MZD_OP_EVT_USB_BUNDLE_READY",
+        HalOpcode::EvtUsbBundleReady as u64,
+    ),
+    ("MZD_OP_EVT_POWERTRAIN", HalOpcode::EvtPowertrain as u64),
+    ("MZD_OP_EVT_GNSS_FIX", HalOpcode::EvtGnssFix as u64),
+    (
+        "MZD_OP_EVT_VEHICLE_CAPABILITIES",
+        HalOpcode::EvtVehicleCapabilities as u64,
+    ),
+    (
+        "MZD_OP_EVT_KEYLESS_AND_DRIVER",
+        HalOpcode::EvtKeylessAndDriver as u64,
+    ),
+    (
+        "MZD_OP_EVT_BODY_LIGHTING_WIPERS",
+        HalOpcode::EvtBodyLightingWipers as u64,
+    ),
+    (
+        "MZD_OP_EVT_SAFETY_AND_ADAS",
+        HalOpcode::EvtSafetyAndAdas as u64,
+    ),
+    (
+        "MZD_OP_EVT_PARKING_SENSORS",
+        HalOpcode::EvtParkingSensors as u64,
+    ),
+    (
+        "MZD_OP_EVT_VEHICLE_DYNAMICS",
+        HalOpcode::EvtVehicleDynamics as u64,
+    ),
+    (
+        "MZD_OP_EVT_ENERGY_ECONOMY",
+        HalOpcode::EvtEnergyEconomy as u64,
+    ),
+    ("MZD_OP_EVT_HUD_STATUS", HalOpcode::EvtHudStatus as u64),
+    ("MZD_OP_EVT_MAINTENANCE", HalOpcode::EvtMaintenance as u64),
+    (
+        "MZD_OP_EVT_VEHICLE_WARNINGS",
+        HalOpcode::EvtVehicleWarnings as u64,
+    ),
+    (
+        "MZD_OP_EVT_BT_DEVICE_BONDED",
+        HalOpcode::EvtBtDeviceBonded as u64,
+    ),
+    (
+        "MZD_OP_EVT_BT_PAIRING_ENDED",
+        HalOpcode::EvtBtPairingEnded as u64,
+    ),
+    (
+        "MZD_OP_EVT_VEHICLE_CLOCK",
+        HalOpcode::EvtVehicleClock as u64,
+    ),
+    ("MZD_OP_ACK", HalOpcode::Ack as u64),
+    ("MZD_OP_CMD_SET_VOLUME", HalOpcode::CmdSetVolume as u64),
+    (
+        "MZD_OP_CMD_ADJUST_VOLUME",
+        HalOpcode::CmdAdjustVolume as u64,
+    ),
+    ("MZD_OP_CMD_SET_MUTE", HalOpcode::CmdSetMute as u64),
+    (
+        "MZD_OP_CMD_SET_AUDIO_FOCUS",
+        HalOpcode::CmdSetAudioFocus as u64,
+    ),
+    (
+        "MZD_OP_CMD_SET_VOLUME_HOLD",
+        HalOpcode::CmdSetVolumeHudHold as u64,
+    ),
+    ("MZD_OP_CMD_SET_EQ", HalOpcode::CmdSetEq as u64),
+    (
+        "MZD_OP_CMD_SET_BRIGHTNESS",
+        HalOpcode::CmdSetBrightness as u64,
+    ),
+    (
+        "MZD_OP_CMD_SET_BRIGHT_STEP",
+        HalOpcode::CmdSetBrightnessStep as u64,
+    ),
+    (
+        "MZD_OP_CMD_SET_NIGHT_MODE",
+        HalOpcode::CmdSetNightMode as u64,
+    ),
+    (
+        "MZD_OP_CMD_SET_SCREEN_OFF",
+        HalOpcode::CmdSetScreenOff as u64,
+    ),
+    (
+        "MZD_OP_CMD_SET_SCREEN_TIMEOUT",
+        HalOpcode::CmdSetScreenOffTimeout as u64,
+    ),
+    (
+        "MZD_OP_CMD_CLAIM_DRM_MASTER",
+        HalOpcode::CmdClaimDrmMaster as u64,
+    ),
+    (
+        "MZD_OP_CMD_SET_NIGHT_TRIM",
+        HalOpcode::CmdSetNightTrimStep as u64,
+    ),
+    ("MZD_OP_CMD_DRM_YIELDED", HalOpcode::CmdDrmYielded as u64),
+    (
+        "MZD_OP_CMD_SET_BACKLIGHT_SCALE",
+        HalOpcode::CmdSetBacklightScale as u64,
+    ),
+    (
+        "MZD_BACKLIGHT_SCALE_MAX_RAMP_MS",
+        BACKLIGHT_SCALE_MAX_RAMP_MS as u64,
+    ),
+    ("MZD_OP_CMD_TUNE_RADIO", HalOpcode::CmdTuneRadio as u64),
+    ("MZD_OP_CMD_SEEK_RADIO", HalOpcode::CmdSeekRadio as u64),
+    ("MZD_OP_CMD_SET_HUD_NAV", HalOpcode::CmdSetHudNav as u64),
+    (
+        "MZD_OP_CMD_SET_HUD_BRIGHTNESS",
+        HalOpcode::CmdSetHudBrightness as u64,
+    ),
+    ("MZD_OP_CMD_CLEAR_HUD", HalOpcode::CmdClearHud as u64),
+    (
+        "MZD_OP_CMD_SET_VEH_SETTING",
+        HalOpcode::CmdSetVehicleSetting as u64,
+    ),
+    (
+        "MZD_OP_CMD_MAINTENANCE_ACTION",
+        HalOpcode::CmdMaintenanceAction as u64,
+    ),
+    (
+        "MZD_OP_CMD_BT_START_PAIRING",
+        HalOpcode::CmdBtStartPairing as u64,
+    ),
+    (
+        "MZD_OP_CMD_BT_CANCEL_PAIRING",
+        HalOpcode::CmdBtCancelPairing as u64,
+    ),
+    (
+        "MZD_OP_CMD_BT_RESPOND_SSP",
+        HalOpcode::CmdBtRespondSsp as u64,
+    ),
+    ("MZD_OP_CMD_BT_CONNECT", HalOpcode::CmdBtConnect as u64),
+    (
+        "MZD_OP_CMD_BT_DISCONNECT",
+        HalOpcode::CmdBtDisconnect as u64,
+    ),
+    ("MZD_OP_CMD_BT_FORGET", HalOpcode::CmdBtForget as u64),
+    ("MZD_OP_CMD_BT_CLEAR_ALL", HalOpcode::CmdBtClearAll as u64),
+    (
+        "MZD_OP_CMD_SET_RADIO_COEX",
+        HalOpcode::CmdSetRadioCoex as u64,
+    ),
+    ("MZD_OP_CMD_POWER_HOLD", HalOpcode::CmdPowerHold as u64),
+    ("MZD_OP_CMD_GUEST_READY", HalOpcode::CmdGuestReady as u64),
+    (
+        "MZD_OP_CMD_POWERDOWN_READY",
+        HalOpcode::CmdPowerdownReady as u64,
+    ),
+    (
+        "MZD_OP_CMD_GUEST_HEARTBEAT",
+        HalOpcode::CmdGuestHeartbeat as u64,
+    ),
+    (
+        "MZD_OP_CMD_SYNC_GUEST_STORAGE",
+        HalOpcode::CmdSyncGuestStorage as u64,
+    ),
+    ("MZD_OP_CMD_REBOOT_STOCK", HalOpcode::CmdRebootStock as u64),
+    ("MZD_OP_CMD_UNINSTALL", HalOpcode::CmdUninstall as u64),
+    ("MZD_OP_CMD_USB_UPDATE", HalOpcode::CmdUsbUpdate as u64),
+    (
+        "MZD_OP_CMD_DUMP_FLIGHT_REC",
+        HalOpcode::CmdDumpFlightRecorder as u64,
+    ),
+    (
+        "MZD_OP_CMD_ENTER_BOOT_MENU",
+        HalOpcode::CmdEnterBootMenu as u64,
+    ),
+    (
+        "MZD_OP_CMD_CAM_TEST_PATTERN",
+        HalOpcode::CmdCameraTestPattern as u64,
+    ),
+    ("MZD_OP_CMD_SIM_INJECT", HalOpcode::CmdSimInject as u64),
+    ("MZD_TLV_DETAIL_TEXT", tlv_tags::DETAIL_TEXT as u64),
+    ("MZD_TLV_BOARD_ID", tlv_tags::BOARD_ID as u64),
+    (
+        "MZD_TLV_GUEST_STORAGE_PATH",
+        tlv_tags::GUEST_STORAGE_PATH as u64,
+    ),
+    ("MZD_TLV_AUDIO_EQ_DESC", tlv_tags::AUDIO_EQ_DESC as u64),
+    (
+        "MZD_TLV_VEH_SETTING_DESC",
+        tlv_tags::VEH_SETTING_DESC as u64,
+    ),
+    ("MZD_TLV_LAST_WAKE", tlv_tags::LAST_WAKE as u64),
+    ("MZD_TLV_STATION_NAME", tlv_tags::STATION_NAME as u64),
+    ("MZD_TLV_RADIO_TEXT", tlv_tags::RADIO_TEXT as u64),
+    ("MZD_TLV_PTY_TEXT", tlv_tags::PTY_TEXT as u64),
+    ("MZD_TLV_BT_ADAPTER_NAME", tlv_tags::BT_ADAPTER_NAME as u64),
+    ("MZD_TLV_BT_DEVICE", tlv_tags::BT_DEVICE as u64),
+    ("MZD_TLV_BT_FAULT", tlv_tags::BT_FAULT as u64),
+    ("MZD_TLV_BT_ADDRESS", tlv_tags::BT_ADDRESS as u64),
+    ("MZD_TLV_BT_NAME", tlv_tags::BT_NAME as u64),
+    ("MZD_TLV_SETTING_KEY", tlv_tags::SETTING_KEY as u64),
+    ("MZD_TLV_HUD_MANEUVER", tlv_tags::HUD_MANEUVER as u64),
+    ("MZD_TLV_HUD_ROAD", tlv_tags::HUD_ROAD as u64),
+    ("MZD_TLV_EQ_ENTRY", tlv_tags::EQ_ENTRY as u64),
+    ("MZD_TLV_FLIGHT_LOG", tlv_tags::FLIGHT_LOG as u64),
+    ("MZD_TLV_BUNDLE_NAME", tlv_tags::BUNDLE_NAME as u64),
+    ("MZD_TLV_BUNDLE_BOARD", tlv_tags::BUNDLE_BOARD as u64),
+    ("MZD_TLV_BUNDLE_SHA256", tlv_tags::BUNDLE_SHA256 as u64),
+    ("MZD_TLV_BUNDLE_PATH", tlv_tags::BUNDLE_PATH as u64),
+    ("MZD_TLV_BUNDLE_VERSION", tlv_tags::BUNDLE_VERSION as u64),
+    ("MZD_TLV_NMEA_SENTENCE", tlv_tags::NMEA_SENTENCE as u64),
+    ("MZD_VEH_SETTING_CUSTOM", VehicleSettingKey::Custom as u64),
+    (
+        "MZD_VEH_SETTING_WALK_AWAY_LOCK",
+        VehicleSettingKey::WalkAwayLock as u64,
+    ),
+    (
+        "MZD_VEH_SETTING_THREE_BLINK_TURN_SIGNAL",
+        VehicleSettingKey::ThreeBlinkTurnSignal as u64,
+    ),
+    (
+        "MZD_VEH_SETTING_AUTO_HEADLIGHT_SENS",
+        VehicleSettingKey::AutoHeadlightSensitivity as u64,
+    ),
+    (
+        "MZD_VEH_SETTING_HUD_HEIGHT",
+        VehicleSettingKey::HudHeight as u64,
+    ),
+    (
+        "MZD_VEH_SETTING_INTERIOR_LIGHT_TIMEOUT_S",
+        VehicleSettingKey::InteriorLightTimeoutSec as u64,
+    ),
+    (
+        "MZD_VEH_SETTING_AUTO_RELOCK_TIME_S",
+        VehicleSettingKey::AutoRelockTimeSec as u64,
+    ),
+    (
+        "MZD_VEH_SETTING_RAIN_SENSING_WIPERS",
+        VehicleSettingKey::RainSensingWipers as u64,
+    ),
+    (
+        "MZD_VEH_SETTING_DOOR_LOCK_MODE",
+        VehicleSettingKey::DoorLockMode as u64,
+    ),
+    (
+        "MZD_VEH_SETTING_HUD_BRIGHTNESS",
+        VehicleSettingKey::HudBrightness as u64,
+    ),
+    (
+        "MZD_VEH_SETTING_HUD_TILT",
+        VehicleSettingKey::HudTilt as u64,
+    ),
+    (
+        "MZD_VEH_SETTING_INTERIOR_LIGHT_DOOR_OPEN_MIN",
+        VehicleSettingKey::InteriorLightDoorOpenMin as u64,
+    ),
+    (
+        "MZD_VEH_SETTING_HEADLIGHT_OFF_TIMER_S",
+        VehicleSettingKey::HeadlightOffTimerSec as u64,
+    ),
+    (
+        "MZD_VEH_SETTING_KEYLESS_UNLOCK_MODE",
+        VehicleSettingKey::KeylessUnlockMode as u64,
+    ),
+    (
+        "MZD_VEH_SETTING_KEYLESS_BEEP_VOL",
+        VehicleSettingKey::KeylessBeepVolume as u64,
+    ),
+    (
+        "MZD_VEH_SETTING_TURN_SIGNAL_VOL",
+        VehicleSettingKey::TurnSignalVolume as u64,
+    ),
+    (
+        "MZD_VEH_SETTING_HEADLIGHT_ON_WARN_VOL",
+        VehicleSettingKey::HeadlightOnWarningVol as u64,
+    ),
+    (
+        "MZD_VEH_SETTING_BSM_VOL",
+        VehicleSettingKey::BsmVolume as u64,
+    ),
+    (
+        "MZD_VEH_SETTING_BSM_ENABLED",
+        VehicleSettingKey::BsmEnabled as u64,
+    ),
+    (
+        "MZD_VEH_SETTING_FUEL_TRIP_A_SYNC",
+        VehicleSettingKey::FuelTripASync as u64,
+    ),
+    (
+        "MZD_VEH_SETTING_HIGH_BEAM_CONTROL",
+        VehicleSettingKey::HighBeamControl as u64,
+    ),
+    (
+        "MZD_VEH_SETTING_LDWS_ALERT_SOUND",
+        VehicleSettingKey::LdwsAlertSound as u64,
+    ),
+    (
+        "MZD_VEH_SETTING_LDWS_VOL",
+        VehicleSettingKey::LdwsVolume as u64,
+    ),
+    (
+        "MZD_VEH_SETTING_HUD_ACTIVE",
+        VehicleSettingKey::HudActive as u64,
+    ),
+    (
+        "MZD_VEH_SETTING_HUD_AUTO_BRIGHTNESS",
+        VehicleSettingKey::HudAutoBrightness as u64,
+    ),
+    (
+        "MZD_VEH_SETTING_HUD_CALIBRATION",
+        VehicleSettingKey::HudCalibration as u64,
+    ),
+    (
+        "MZD_VEH_SETTING_DISTANCE_UNIT_MILES",
+        VehicleSettingKey::DistanceUnitMiles as u64,
+    ),
+    (
+        "MZD_VEH_SETTING_TEMP_UNIT_FAHRENHEIT",
+        VehicleSettingKey::TempUnitFahrenheit as u64,
+    ),
+    (
+        "MZD_VEH_SETTING_DRL_ENABLED",
+        VehicleSettingKey::DrlEnabled as u64,
+    ),
+    (
+        "MZD_VEH_SETTING_COMING_HOME_LIGHT_S",
+        VehicleSettingKey::ComingHomeLightSec as u64,
+    ),
+    (
+        "MZD_VEH_SETTING_LEAVING_HOME_LIGHT",
+        VehicleSettingKey::LeavingHomeLight as u64,
+    ),
+    (
+        "MZD_VEH_SETTING_AFS_ENABLED",
+        VehicleSettingKey::AfsEnabled as u64,
+    ),
+    ("MZD_REGION_UNKNOWN", VehicleRegion::Unknown as u64),
+    (
+        "MZD_REGION_NORTH_AMERICA",
+        VehicleRegion::NorthAmerica as u64,
+    ),
+    ("MZD_REGION_EUROPE", VehicleRegion::Europe as u64),
+    ("MZD_REGION_JAPAN", VehicleRegion::Japan as u64),
+    (
+        "MZD_GUEST_CAP_REVERSE_RENDER",
+        GUEST_CAP_REVERSE_RENDER as u64,
+    ),
+    ("MZD_GUEST_CAP_BOOT_UI", GUEST_CAP_BOOT_UI as u64),
+    (
+        "MZD_GUEST_CAP_EXTENDED_TELEMETRY",
+        GUEST_CAP_EXTENDED_TELEMETRY as u64,
+    ),
+    (
+        "MZD_GUEST_CAP_BT_PAIRING_EVENTS",
+        GUEST_CAP_BT_PAIRING_EVENTS as u64,
+    ),
+    ("MZD_KEYLESS_VALID_STATUS", KEYLESS_VALID_STATUS as u64),
+    (
+        "MZD_KEYLESS_VALID_START_KEY",
+        KEYLESS_VALID_START_KEY as u64,
+    ),
+    (
+        "MZD_KEYLESS_VALID_DSM_MEMORY",
+        KEYLESS_VALID_DSM_MEMORY as u64,
+    ),
+    ("MZD_KEY_FLAG_GREEN", KEY_FLAG_GREEN as u64),
+    ("MZD_KEY_FLAG_BATTERY_LOW", KEY_FLAG_BATTERY_LOW as u64),
+    ("MZD_KEY_FLAG_NOT_FOUND", KEY_FLAG_NOT_FOUND as u64),
+    ("MZD_KEY_FLAG_POWER_NOT_OFF", KEY_FLAG_POWER_NOT_OFF as u64),
+    ("MZD_KEY_FLAG_BUZZER", KEY_FLAG_BUZZER as u64),
+    ("MZD_KEY_FLAG_SYSTEM_CHECK", KEY_FLAG_SYSTEM_CHECK as u64),
+    (
+        "MZD_KEYLESS_START_KEY_UNSEEN",
+        KEYLESS_START_KEY_UNSEEN as u64,
+    ),
+    ("MZD_BODY_VALID_DOORS", BODY_VALID_DOORS as u64),
+    (
+        "MZD_BODY_VALID_LIGHTS_WIPERS",
+        BODY_VALID_LIGHTS_WIPERS as u64,
+    ),
+    ("MZD_BODY_VALID_STOP_HAZARD", BODY_VALID_STOP_HAZARD as u64),
+    ("MZD_BODY_VALID_FBCM", BODY_VALID_FBCM as u64),
+    ("MZD_DOOR_AJAR_DRIVER", DOOR_AJAR_DRIVER as u64),
+    ("MZD_DOOR_AJAR_PASSENGER", DOOR_AJAR_PASSENGER as u64),
+    ("MZD_DOOR_AJAR_REAR_LEFT", DOOR_AJAR_REAR_LEFT as u64),
+    ("MZD_DOOR_AJAR_REAR_RIGHT", DOOR_AJAR_REAR_RIGHT as u64),
+    ("MZD_TURN_HAZARD_LEFT", TURN_HAZARD_LEFT as u64),
+    ("MZD_TURN_HAZARD_RIGHT", TURN_HAZARD_RIGHT as u64),
+    ("MZD_TURN_HAZARD_HAZARD", TURN_HAZARD_HAZARD as u64),
+    ("MZD_TURN_HAZARD_ESS", TURN_HAZARD_ESS as u64),
+    ("MZD_EXT_LAMP_PARK", EXT_LAMP_PARK as u64),
+    ("MZD_EXT_LAMP_HIGH_BEAM", EXT_LAMP_HIGH_BEAM as u64),
+    ("MZD_EXT_LAMP_FRONT_FOG", EXT_LAMP_FRONT_FOG as u64),
+    ("MZD_EXT_LAMP_REAR_FOG", EXT_LAMP_REAR_FOG as u64),
+    ("MZD_EXT_LAMP_STOP", EXT_LAMP_STOP as u64),
+    (
+        "MZD_EXT_LAMP_HEADLIGHT_FAULT",
+        EXT_LAMP_HEADLIGHT_FAULT as u64,
+    ),
+    ("MZD_SAFETY_VALID_RCM", SAFETY_VALID_RCM as u64),
+    ("MZD_SAFETY_VALID_BSM", SAFETY_VALID_BSM as u64),
+    ("MZD_SAFETY_VALID_TPMS", SAFETY_VALID_TPMS as u64),
+    ("MZD_SAFETY_VALID_DSC", SAFETY_VALID_DSC as u64),
+    ("MZD_SAFETY_VALID_SCBS", SAFETY_VALID_SCBS as u64),
+    (
+        "MZD_SAFETY_VALID_SMARTBRAKE",
+        SAFETY_VALID_SMARTBRAKE as u64,
+    ),
+    ("MZD_SAFETY_VALID_CCM", SAFETY_VALID_CCM as u64),
+    ("MZD_OCCUPANT_BUCKLE_DRIVER", OCCUPANT_BUCKLE_DRIVER as u64),
+    (
+        "MZD_OCCUPANT_BUCKLE_PASSENGER",
+        OCCUPANT_BUCKLE_PASSENGER as u64,
+    ),
+    ("MZD_OCCUPANT_AIRBAG_WARN", OCCUPANT_AIRBAG_WARN as u64),
+    (
+        "MZD_OCCUPANT_CRASH_FUEL_CUTOFF",
+        OCCUPANT_CRASH_FUEL_CUTOFF as u64,
+    ),
+    ("MZD_OCCUPANT_DEPLOY_FRONT", OCCUPANT_DEPLOY_FRONT as u64),
+    ("MZD_OCCUPANT_DEPLOY_REAR", OCCUPANT_DEPLOY_REAR as u64),
+    ("MZD_BSM_RCTA_BSM_BUZZER", BSM_RCTA_BSM_BUZZER as u64),
+    ("MZD_BSM_RCTA_BSM_OFF", BSM_RCTA_BSM_OFF as u64),
+    ("MZD_BSM_RCTA_LEFT", BSM_RCTA_LEFT as u64),
+    ("MZD_BSM_RCTA_RIGHT", BSM_RCTA_RIGHT as u64),
+    ("MZD_BSM_RCTA_BUZZER", BSM_RCTA_BUZZER as u64),
+    ("MZD_BSM_RCTA_OFF", BSM_RCTA_OFF as u64),
+    ("MZD_DSC_ACTIVE_ABS", DSC_ACTIVE_ABS as u64),
+    (
+        "MZD_DSC_ACTIVE_BRAKE_ASSIST",
+        DSC_ACTIVE_BRAKE_ASSIST as u64,
+    ),
+    ("MZD_DSC_ACTIVE_DSC", DSC_ACTIVE_DSC as u64),
+    ("MZD_DSC_ACTIVE_TCS", DSC_ACTIVE_TCS as u64),
+    (
+        "MZD_DSC_ACTIVE_BRAKE_LAMP_REQ",
+        DSC_ACTIVE_BRAKE_LAMP_REQ as u64,
+    ),
+    (
+        "MZD_ADAS_FAULT_SCBS_UNAVAIL",
+        ADAS_FAULT_SCBS_UNAVAIL as u64,
+    ),
+    (
+        "MZD_ADAS_FAULT_SCBS_BLOCKED",
+        ADAS_FAULT_SCBS_BLOCKED as u64,
+    ),
+    (
+        "MZD_ADAS_FAULT_CAM_OVERTEMP",
+        ADAS_FAULT_CAM_OVERTEMP as u64,
+    ),
+    (
+        "MZD_ADAS_FAULT_RADAR_BLOCKED",
+        ADAS_FAULT_RADAR_BLOCKED as u64,
+    ),
+    ("MZD_ADAS_FAULT_DRSS_FAIL", ADAS_FAULT_DRSS_FAIL as u64),
+    ("MZD_ADAS_FAULT_ACC_FAIL", ADAS_FAULT_ACC_FAIL as u64),
+    ("MZD_ADAS_FAULT_PCS_FAIL", ADAS_FAULT_PCS_FAIL as u64),
+    ("MZD_SIM_INJECT_KEYLESS_AND_DRIVER", 19),
+    ("MZD_SIM_INJECT_BODY_LIGHTING_WIPERS", 20),
+    ("MZD_SIM_INJECT_SAFETY_AND_ADAS", 21),
+    ("MZD_SIM_INJECT_VEHICLE_CLOCK", 22),
+    ("MZD_SIM_INJECT_VEHICLE_CAPABILITIES", 23),
+    ("MZD_SIM_INJECT_PARKING_SENSORS", 24),
+    ("MZD_SIM_INJECT_VEHICLE_DYNAMICS", 25),
+    ("MZD_SIM_INJECT_HUD_STATUS", 26),
+    ("MZD_SIM_INJECT_VEHICLE_WARNINGS", 27),
+    ("MZD_HUD_VALID_EQUIPPED", HUD_VALID_EQUIPPED as u64),
+    ("MZD_HUD_VALID_ACTIVE", HUD_VALID_ACTIVE as u64),
+    ("MZD_HUD_VALID_TYPE", HUD_VALID_TYPE as u64),
+    ("MZD_HUD_VALID_TSR", HUD_VALID_TSR as u64),
+    ("MZD_HUD_VALID_OWNER", HUD_VALID_OWNER as u64),
+    ("MZD_HUD_TYPE_NONE", HUD_TYPE_NONE as u64),
+    ("MZD_HUD_TYPE_MONO_COMBINER", HUD_TYPE_MONO_COMBINER as u64),
+    (
+        "MZD_HUD_TYPE_COLOR_COMBINER",
+        HUD_TYPE_COLOR_COMBINER as u64,
+    ),
+    (
+        "MZD_HUD_TYPE_J78_WINDSHIELD",
+        HUD_TYPE_J78_WINDSHIELD as u64,
+    ),
+    ("MZD_HUD_OWNER_NONE", HUD_OWNER_NONE as u64),
+    ("MZD_WARN_SRC_0157", WARN_SRC_0157 as u64),
+    ("MZD_WARN_SRC_0106", WARN_SRC_0106 as u64),
+    ("MZD_WARN_SRC_0143", WARN_SRC_0143 as u64),
+    ("MZD_WARN_SRC_0102", WARN_SRC_0102 as u64),
+    ("MZD_WARN_SRC_0158", WARN_SRC_0158 as u64),
+    ("MZD_WARN_MIL", WARN_MIL),
+    ("MZD_WARN_GLOWPLUG", WARN_GLOWPLUG),
+    ("MZD_WARN_BATTERY_CHARGING", WARN_BATTERY_CHARGING),
+    ("MZD_WARN_FUEL_CAP_OFF", WARN_FUEL_CAP_OFF),
+    ("MZD_WARN_OIL_PRESSURE", WARN_OIL_PRESSURE),
+    ("MZD_WARN_FUEL_FILTER", WARN_FUEL_FILTER),
+    ("MZD_WARN_OIL_DETERIORATE", WARN_OIL_DETERIORATE),
+    ("MZD_WARN_DPF", WARN_DPF),
+    ("MZD_WARN_SEDIMENT", WARN_SEDIMENT),
+    ("MZD_WARN_OIL_LEVEL", WARN_OIL_LEVEL),
+    ("MZD_WARN_ETC", WARN_ETC),
+    ("MZD_WARN_AFTER_RUN_COOL", WARN_AFTER_RUN_COOL),
+    ("MZD_WARN_GLOBAL_CONFIG", WARN_GLOBAL_CONFIG),
+    ("MZD_WARN_OIL_PSOL", WARN_OIL_PSOL),
+    ("MZD_WARN_BRAKE_SW_FAIL", WARN_BRAKE_SW_FAIL),
+    ("MZD_WARN_BMS", WARN_BMS),
+    ("MZD_WARN_REGEN_BRK_FAIL", WARN_REGEN_BRK_FAIL),
+    ("MZD_WARN_COOLANT_TEMP_HIGH", WARN_COOLANT_TEMP_HIGH),
+    ("MZD_WARN_FREEZE_ICE", WARN_FREEZE_ICE),
+    ("MZD_WARN_LOW_FUEL", WARN_LOW_FUEL),
+    ("MZD_WARN_TPMS", WARN_TPMS),
+    ("MZD_WARN_AWD_4X4", WARN_AWD_4X4),
+    ("MZD_WARN_EPB_RED", WARN_EPB_RED),
+    ("MZD_WARN_EPB_MALFUNCTION", WARN_EPB_MALFUNCTION),
+    ("MZD_WARN_ACTIVE_BONNET", WARN_ACTIVE_BONNET),
+    ("MZD_WARN_EVP_MALFUNCTION", WARN_EVP_MALFUNCTION),
+    ("MZD_WARN_RUNFLAT", WARN_RUNFLAT),
+    ("MZD_WARN_OIL_LEVEL_PT", WARN_OIL_LEVEL_PT),
+    ("MZD_WARN_OVER_REV", WARN_OVER_REV),
+    ("MZD_VEH_CAP_BLK_BF01", VEH_CAP_BLK_BF01 as u64),
+    ("MZD_VEH_CAP_BLK_BF02", VEH_CAP_BLK_BF02 as u64),
+    ("MZD_VEH_CAP_BLK_BF03", VEH_CAP_BLK_BF03 as u64),
+    ("MZD_VEH_CAP_BLK_BF04", VEH_CAP_BLK_BF04 as u64),
+    ("MZD_VEH_CAP_BLK_BF05", VEH_CAP_BLK_BF05 as u64),
+    ("MZD_VEH_CAP_BLK_BF06", VEH_CAP_BLK_BF06 as u64),
+    ("MZD_VEH_CAP_BLK_BF07", VEH_CAP_BLK_BF07 as u64),
+    ("MZD_VEH_CAP_BLK_BF08", VEH_CAP_BLK_BF08 as u64),
+    ("MZD_VEH_CAP_BLK_BF09", VEH_CAP_BLK_BF09 as u64),
+    ("MZD_VEH_CAP_BLK_BF10", VEH_CAP_BLK_BF10 as u64),
+    ("MZD_VEH_CAP_BLK_BF11_P1", VEH_CAP_BLK_BF11_P1 as u64),
+    ("MZD_VEH_CAP_BLK_BF11_P2", VEH_CAP_BLK_BF11_P2 as u64),
+    ("MZD_VEH_CAP_BLK_C103", VEH_CAP_BLK_C103 as u64),
+    ("MZD_VEH_CAP_BLK_C104", VEH_CAP_BLK_C104 as u64),
+    ("MZD_VEH_CAP_BLK_HEC_0134", VEH_CAP_BLK_HEC_0134 as u64),
+    ("MZD_VEH_CAP_BLK_WIPER_0101", VEH_CAP_BLK_WIPER_0101 as u64),
+    ("MZD_VEH_CAP_FEAT_BOSE", VEH_CAP_FEAT_BOSE as u64),
+    ("MZD_VEH_CAP_FEAT_BSM", VEH_CAP_FEAT_BSM as u64),
+    ("MZD_VEH_CAP_FEAT_IELOOP", VEH_CAP_FEAT_IELOOP as u64),
+    ("MZD_VEH_CAP_FEAT_BISG", VEH_CAP_FEAT_BISG as u64),
+    (
+        "MZD_VEH_CAP_FEAT_HUD_ACTIVE",
+        VEH_CAP_FEAT_HUD_ACTIVE as u64,
+    ),
+    (
+        "MZD_VEH_CAP_FEAT_DRIVER_ID_UI",
+        VEH_CAP_FEAT_DRIVER_ID_UI as u64,
+    ),
+    ("MZD_VEH_CAP_FEAT_PSM", VEH_CAP_FEAT_PSM as u64),
+    ("MZD_VEH_CAP_FEAT_MRCC_PCS", VEH_CAP_FEAT_MRCC_PCS as u64),
+    ("MZD_VEH_CAP_FEAT_FSC_LKA", VEH_CAP_FEAT_FSC_LKA as u64),
+    (
+        "MZD_VEH_CAP_FEAT_AUTO_LIGHT_OFF",
+        VEH_CAP_FEAT_AUTO_LIGHT_OFF as u64,
+    ),
+    (
+        "MZD_VEH_CAP_FEAT_CARPLAY_OEM",
+        VEH_CAP_FEAT_CARPLAY_OEM as u64,
+    ),
+    ("MZD_VEH_CAP_FEAT_AA_OEM", VEH_CAP_FEAT_AA_OEM as u64),
+    ("MZD_VEH_CAP_FEAT_TOP_VIEW", VEH_CAP_FEAT_TOP_VIEW as u64),
+    (
+        "MZD_VEH_CAP_FEAT_REAR_WIDE_VIEW",
+        VEH_CAP_FEAT_REAR_WIDE_VIEW as u64,
+    ),
+    ("MZD_VEH_CAP_FEAT_LHD", VEH_CAP_FEAT_LHD as u64),
+    (
+        "MZD_PARKING_VALID_SONAR_0114",
+        PARKING_VALID_SONAR_0114 as u64,
+    ),
+    (
+        "MZD_PARKING_VALID_VIEW_0102",
+        PARKING_VALID_VIEW_0102 as u64,
+    ),
+    ("MZD_PARKING_STATUS_ACTIVE", PARKING_STATUS_ACTIVE as u64),
+    ("MZD_PARKING_STATUS_ERROR", PARKING_STATUS_ERROR as u64),
+    (
+        "MZD_PARKING_STATUS_DISP_REQ",
+        PARKING_STATUS_DISP_REQ as u64,
+    ),
+    ("MZD_DYNAMICS_VALID_YAW", DYNAMICS_VALID_YAW as u64),
+    (
+        "MZD_DYNAMICS_VALID_LONG_ACCEL",
+        DYNAMICS_VALID_LONG_ACCEL as u64,
+    ),
+    (
+        "MZD_DYNAMICS_VALID_BRAKE_PRESSURE",
+        DYNAMICS_VALID_BRAKE_PRESSURE as u64,
+    ),
+    (
+        "MZD_DYNAMICS_VALID_LAT_ACCEL",
+        DYNAMICS_VALID_LAT_ACCEL as u64,
+    ),
+    (
+        "MZD_DYNAMICS_INVALID_I16_U16",
+        DYNAMICS_INVALID_I16 as u16 as u64,
+    ),
+    (
+        "MZD_VEHICLE_CLOCK_FLAG_HAS_GRT",
+        VEHICLE_CLOCK_FLAG_HAS_GRT as u64,
+    ),
+    (
+        "MZD_VEHICLE_CLOCK_FLAG_HAS_IG_TIMER",
+        VEHICLE_CLOCK_FLAG_HAS_IG_TIMER as u64,
+    ),
+    (
+        "MZD_VEHICLE_CLOCK_FLAG_HAS_POWER_MODE",
+        VEHICLE_CLOCK_FLAG_HAS_POWER_MODE as u64,
+    ),
+    ("MZD_VEHICLE_CLOCK_GRT_SNA", VEHICLE_CLOCK_GRT_SNA as u64),
+    (
+        "MZD_VEHICLE_CLOCK_IG_TIMER_SNA",
+        VEHICLE_CLOCK_IG_TIMER_SNA as u64,
+    ),
+    (
+        "MZD_VEHICLE_CLOCK_POWER_MODE_SNA",
+        VEHICLE_CLOCK_POWER_MODE_SNA as u64,
+    ),
+    ("MZD_EEM_VALID_PULSES", EEM_VALID_PULSES as u64),
+    ("MZD_EEM_VALID_CLUSTER_AVG", EEM_VALID_CLUSTER_AVG as u64),
+    ("MZD_EEM_VALID_IELOOP_BARS", EEM_VALID_IELOOP_BARS as u64),
+    (
+        "MZD_EEM_VALID_IELOOP_TOTALS",
+        EEM_VALID_IELOOP_TOTALS as u64,
+    ),
+    ("MZD_EEM_VALID_IELOOP_FLOW", EEM_VALID_IELOOP_FLOW as u64),
+    ("MZD_EEM_VALID_IELOOP_WARN", EEM_VALID_IELOOP_WARN as u64),
+    ("MZD_EEM_VALID_ISTOP_STATE", EEM_VALID_ISTOP_STATE as u64),
+    (
+        "MZD_EEM_VALID_ISTOP_READINESS",
+        EEM_VALID_ISTOP_READINESS as u64,
+    ),
+    ("MZD_EEM_VALID_CYL_DEACT", EEM_VALID_CYL_DEACT as u64),
+    ("MZD_EEM_VALID_UNITS", EEM_VALID_UNITS as u64),
+    ("MZD_EEM_VALID_EQUIP_FLAGS", EEM_VALID_EQUIP_FLAGS as u64),
+    ("MZD_EEM_VALID_OIL_DETERIOR", EEM_VALID_OIL_DETERIOR as u64),
+    ("MZD_EEM_VALID_DCDC", EEM_VALID_DCDC as u64),
+    ("MZD_EEM_VALID_REGEN_EQUIP", EEM_VALID_REGEN_EQUIP as u64),
+    ("MZD_EEM_VALID_FUEL_EQUIP", EEM_VALID_FUEL_EQUIP as u64),
+    ("MZD_DCDC_FLAG_FORCED_TERM", DCDC_FLAG_FORCED_TERM as u64),
+    ("MZD_DCDC_FLAG_CTL_START", DCDC_FLAG_CTL_START as u64),
+    (
+        "MZD_DCDC_FLAG_DIR_CNNCT_RLY",
+        DCDC_FLAG_DIR_CNNCT_RLY as u64,
+    ),
+    ("MZD_DCDC_FLAG_RSTRT_SWTCH", DCDC_FLAG_RSTRT_SWTCH as u64),
+    ("MZD_DCDC_FLAG_CAPA_DCHRG", DCDC_FLAG_CAPA_DCHRG as u64),
+    ("MZD_ISTOP_FLAG_READY", ISTOP_FLAG_READY as u64),
+    ("MZD_ISTOP_FLAG_PT_READY", ISTOP_FLAG_PT_READY as u64),
+    ("MZD_ISTOP_FLAG_DENY_BATT", ISTOP_FLAG_DENY_BATT as u64),
+    ("MZD_ISTOP_FLAG_DENY_AC", ISTOP_FLAG_DENY_AC as u64),
+    (
+        "MZD_ISTOP_FLAG_DENY_KEY_CABIN",
+        ISTOP_FLAG_DENY_KEY_CABIN as u64,
+    ),
+    ("MZD_ISTOP_FLAG_DENY_STEER", ISTOP_FLAG_DENY_STEER as u64),
+    ("MZD_ISTOP_FLAG_DENY_BRAKE", ISTOP_FLAG_DENY_BRAKE as u64),
+    ("MZD_ISTOP_FLAG_DENY_DPF", ISTOP_FLAG_DENY_DPF as u64),
+    ("MZD_ISTOP_FLAG_DENY_NRANGE", ISTOP_FLAG_DENY_NRANGE as u64),
+    ("MZD_ISTOP_FLAG_LAMP_GREEN", ISTOP_FLAG_LAMP_GREEN as u64),
+    ("MZD_ISTOP_FLAG_LAMP_AMBER", ISTOP_FLAG_LAMP_AMBER as u64),
+    (
+        "MZD_ISTOP_FLAG_HEC_AVG_RESET",
+        ISTOP_FLAG_HEC_AVG_RESET as u64,
+    ),
+    (
+        "MZD_MAINT_VALID_OIL_DTR_PCT",
+        MAINT_VALID_OIL_DTR_PCT as u64,
+    ),
+    (
+        "MZD_MAINT_VALID_OIL_DTR_WARN",
+        MAINT_VALID_OIL_DTR_WARN as u64,
+    ),
+    (
+        "MZD_MAINT_VALID_OIL_DTR_ACTIVE",
+        MAINT_VALID_OIL_DTR_ACTIVE as u64,
+    ),
+    (
+        "MZD_MAINT_VALID_OIL_DTR_RESET_ECHO",
+        MAINT_VALID_OIL_DTR_RESET_ECHO as u64,
+    ),
+    (
+        "MZD_MAINT_VALID_OIL_LEVEL_MONITOR",
+        MAINT_VALID_OIL_LEVEL_MONITOR as u64,
+    ),
+    (
+        "MZD_MAINT_VALID_OIL_LEVEL_SENS_WARN",
+        MAINT_VALID_OIL_LEVEL_SENS_WARN as u64,
+    ),
+    (
+        "MZD_MAINT_VALID_MAINT_WRENCH",
+        MAINT_VALID_MAINT_WRENCH as u64,
+    ),
+    ("MZD_MAINT_VALID_FUEL_TYPE", MAINT_VALID_FUEL_TYPE as u64),
+    (
+        "MZD_MAINT_VALID_OLS_VARIANT",
+        MAINT_VALID_OLS_VARIANT as u64,
+    ),
+    (
+        "MZD_MAINT_ACTION_POLL_ENGINE_CONF",
+        MAINT_ACTION_POLL_ENGINE_CONF as u64,
+    ),
+    (
+        "MZD_MAINT_ACTION_RESET_OIL_DETERIORATION",
+        MAINT_ACTION_RESET_OIL_DETERIORATION as u64,
+    ),
+    (
+        "MZD_MAINT_ACTION_SET_SCHEDULED_DIST",
+        MAINT_ACTION_SET_SCHEDULED_DIST as u64,
+    ),
+    (
+        "MZD_MAINT_ACTION_SET_SCHEDULED_PERIOD",
+        MAINT_ACTION_SET_SCHEDULED_PERIOD as u64,
+    ),
+    (
+        "MZD_MAINT_ACTION_RESET_SCHEDULED_MAINT",
+        MAINT_ACTION_RESET_SCHEDULED_MAINT as u64,
+    ),
+    (
+        "MZD_MAINT_ACTION_RESET_TIRE_ROTATION",
+        MAINT_ACTION_RESET_TIRE_ROTATION as u64,
+    ),
+    (
+        "MZD_MAINT_ACTION_RESET_OIL_CHANGE",
+        MAINT_ACTION_RESET_OIL_CHANGE as u64,
+    ),
+    (
+        "MZD_MAINT_ACTION_RESET_AVG_FUEL",
+        MAINT_ACTION_RESET_AVG_FUEL as u64,
+    ),
+    (
+        "MZD_MAINT_ACTION_SET_OIL_MONITOR_MODE",
+        MAINT_ACTION_SET_OIL_MONITOR_MODE as u64,
+    ),
+    ("MZD_MAINT_SCHED_DIST_MAX", MAINT_SCHED_DIST_MAX as u64),
+    (
+        "MZD_MAINT_SCHED_PERIOD_INACTIVE",
+        MAINT_SCHED_PERIOD_INACTIVE as u64,
+    ),
+    ("MZD_DRM_YIELD_REVERSE", DrmYieldReason::Reverse as u64),
+    ("MZD_DRM_YIELD_RECOVERY", DrmYieldReason::Recovery as u64),
+    (
+        "MZD_DRM_YIELD_BOOT_PROMPT",
+        DrmYieldReason::BootPrompt as u64,
+    ),
+    ("MZD_BT_FLAG_DISCOVERABLE", BT_FLAG_DISCOVERABLE as u64),
+    ("MZD_BT_FLAG_PAIRABLE", BT_FLAG_PAIRABLE as u64),
+    ("MZD_BT_FLAG_READY", BT_FLAG_READY as u64),
+    (
+        "MZD_USB_BUNDLE_FLAG_PRESENT",
+        USB_BUNDLE_FLAG_PRESENT as u64,
+    ),
+    (
+        "MZD_USB_BUNDLE_FLAG_CAN_INSTALL",
+        USB_BUNDLE_FLAG_CAN_INSTALL as u64,
+    ),
+    (
+        "MZD_USB_BUNDLE_FLAG_HAS_INITRAMFS",
+        USB_BUNDLE_FLAG_HAS_INITRAMFS as u64,
+    ),
+    ("MZD_USB_UPDATE_INSTALL", UsbUpdateMode::Install as u64),
+    ("MZD_USB_UPDATE_TRY", UsbUpdateMode::Try as u64),
+    ("MZD_SIM_INJECT_USB_BUNDLE", 12),
+    (
+        "MZD_VOL_ORIGIN_USER_KNOB",
+        VolumeEventOrigin::UserKnob as u64,
+    ),
+    ("MZD_VOL_ORIGIN_USER_SWC", VolumeEventOrigin::UserSwc as u64),
+    (
+        "MZD_VOL_ORIGIN_USER_MUTE",
+        VolumeEventOrigin::UserMute as u64,
+    ),
+    (
+        "MZD_VOL_ORIGIN_HW_SYNC",
+        VolumeEventOrigin::HardwareSync as u64,
+    ),
+    ("MZD_TIME_SRC_UNKNOWN", TimeSource::Unknown as u64),
+    ("MZD_TIME_SRC_GNSS", TimeSource::Gnss as u64),
+    ("MZD_TIME_SRC_RTC", TimeSource::Rtc as u64),
+    ("MZD_TIME_SRC_VEHICLE_BUS", TimeSource::VehicleBus as u64),
+    ("MZD_TIME_SRC_SIM", TimeSource::Sim as u64),
+    ("MZD_TIME_FLAG_VALID", TIME_FLAG_VALID as u64),
+    (
+        "MZD_TIME_FLAG_HAS_UTC_OFFSET",
+        TIME_FLAG_HAS_UTC_OFFSET as u64,
+    ),
+    (
+        "MZD_TIME_FLAG_HAS_DST_OFFSET",
+        TIME_FLAG_HAS_DST_OFFSET as u64,
+    ),
+    (
+        "MZD_TIME_FLAG_HAS_UNCERTAINTY",
+        TIME_FLAG_HAS_UNCERTAINTY as u64,
+    ),
+    ("MZD_SIM_INJECT_TIME_OBSERVATION", 11),
+    ("MZD_SIM_INJECT_POWERTRAIN", 13),
+    ("MZD_PT_VALID_RPM", PT_VALID_RPM as u64),
+    ("MZD_PT_VALID_PCM_SPEED", PT_VALID_PCM_SPEED as u64),
+    ("MZD_PT_VALID_ACCEL_PEDAL", PT_VALID_ACCEL_PEDAL as u64),
+    ("MZD_PT_VALID_COOLANT_TEMP", PT_VALID_COOLANT_TEMP as u64),
+    ("MZD_PT_VALID_BARO_KPA", PT_VALID_BARO_KPA as u64),
+    ("MZD_PT_VALID_ODOMETER_KM", PT_VALID_ODOMETER_KM as u64),
+    ("MZD_PT_VALID_AMBIENT_TEMP", PT_VALID_AMBIENT_TEMP as u64),
+    (
+        "MZD_PT_VALID_CAN_BATTERY_MV",
+        PT_VALID_CAN_BATTERY_MV as u64,
+    ),
+    ("MZD_PT_VALID_FUEL_LEVEL", PT_VALID_FUEL_LEVEL as u64),
+    (
+        "MZD_PT_VALID_STEERING_TORQUE",
+        PT_VALID_STEERING_TORQUE as u64,
+    ),
+    ("MZD_PT_VALID_EPAS_POWER", PT_VALID_EPAS_POWER as u64),
+    ("MZD_SIM_INJECT_GNSS_FIX", 14),
+    ("MZD_SIM_INJECT_ENERGY_ECONOMY", 15),
+    ("MZD_SIM_INJECT_MAINTENANCE", 16),
+    ("MZD_SIM_INJECT_BT_SSP", 17),
+    ("MZD_SIM_INJECT_BT_DEVICES", 18),
+    ("MZD_GNSS_FIX_INVALID", GnssFixQuality::Invalid as u64),
+    ("MZD_GNSS_FIX_GPS", GnssFixQuality::Gps as u64),
+    ("MZD_GNSS_FIX_DGPS", GnssFixQuality::Dgps as u64),
+    (
+        "MZD_GNSS_FIX_DEAD_RECKONING",
+        GnssFixQuality::DeadReckoning as u64,
+    ),
+    ("MZD_GNSS_VALID_POS", GNSS_VALID_POS as u64),
+    ("MZD_GNSS_VALID_ALT", GNSS_VALID_ALT as u64),
+    ("MZD_GNSS_VALID_GEOID", GNSS_VALID_GEOID as u64),
+    ("MZD_GNSS_VALID_SPEED", GNSS_VALID_SPEED as u64),
+    ("MZD_GNSS_VALID_HEADING", GNSS_VALID_HEADING as u64),
+    ("MZD_GNSS_VALID_HDOP", GNSS_VALID_HDOP as u64),
+    ("MZD_GNSS_VALID_UTC", GNSS_VALID_UTC as u64),
+    (
+        "MZD_GNSS_MAX_NMEA_SENTENCES",
+        MAX_GNSS_NMEA_SENTENCES as u64,
+    ),
+    (
+        "MZD_GNSS_MAX_NMEA_BYTES",
+        MAX_GNSS_NMEA_SENTENCE_BYTES as u64,
+    ),
+    ("MZD_HELLO_CAP_BACKUP_CAMERA", 1 << 0),
+    ("MZD_HELLO_CAP_CARPLAY", 1 << 1),
+    ("MZD_HELLO_CAP_TUNER", 1 << 2),
+    ("MZD_HELLO_CAP_HUD_LIVE_TX", 1 << 3),
+    ("MZD_HELLO_CAP_BOSE_AMP", 1 << 4),
+    ("MZD_HELLO_CAP_HUD", 1 << 5),
+    ("MZD_CAM_SHM_MAGIC", CAM_SHM_MAGIC as u64),
+    ("MZD_CAM_SHM_HEADER_SIZE", CAM_SHM_HEADER_SIZE as u64),
+    (
+        "MZD_CAM_SHM_PROVIDER_MZD_CAM",
+        CAM_SHM_PROVIDER_MZD_CAM as u64,
+    ),
+    (
+        "MZD_CAM_PIXFMT_RGB565_PINGPONG",
+        CAM_PIXFMT_RGB565_PINGPONG as u64,
+    ),
+    ("MZD_CAM_SHM_SIG_UNKNOWN", CAM_SHM_SIGNAL_UNKNOWN as u64),
+    ("MZD_CAM_SHM_SIG_WARMING", CAM_SHM_SIGNAL_WARMING as u64),
+    ("MZD_CAM_SHM_SIG_LOCKED", CAM_SHM_SIGNAL_LOCKED as u64),
+    ("MZD_CAM_SHM_SLOT0_OFFSET", CAM_SHM_SLOT0_OFFSET as u64),
+    (
+        "MZD_CAM_SHM_SLOT_STRIDE_BYTES",
+        CAM_SHM_SLOT_STRIDE_BYTES as u64,
+    ),
+    ("MZD_CAM_SHM_TOTAL_BYTES", CAM_SHM_TOTAL_BYTES as u64),
+    ("MZD_FOURCC_RG16", FOURCC_RG16 as u64),
+    ("MZD_FOURCC_NV12", FOURCC_NV12 as u64),
+    ("MZD_FOURCC_YU12", FOURCC_YU12 as u64),
+    (
+        "MZD_PRESENT_FLAG_RIGHT_EDGE_LUMA",
+        PRESENT_FLAG_RIGHT_EDGE_LUMA as u64,
+    ),
+    (
+        "MZD_PRESENT_FLAG_CAM_SIGNAL",
+        PRESENT_FLAG_CAM_SIGNAL as u64,
+    ),
+    ("MZD_DISPLAY_SHM_MAGIC", DISPLAY_SHM_MAGIC as u64),
+    ("MZD_DISPLAY_SHM_VERSION", DISPLAY_SHM_VERSION as u64),
+    (
+        "MZD_DISPLAY_SHM_HEADER_SIZE",
+        DISPLAY_SHM_HEADER_SIZE as u64,
+    ),
+    ("MZD_DISPLAY_SHM_WIDTH", DISPLAY_SHM_WIDTH as u64),
+    ("MZD_DISPLAY_SHM_HEIGHT", DISPLAY_SHM_HEIGHT as u64),
+    (
+        "MZD_DISPLAY_SHM_STRIDE_BYTES",
+        DISPLAY_SHM_STRIDE_BYTES as u64,
+    ),
+    (
+        "MZD_DISPLAY_PIXFMT_XRGB8888",
+        DISPLAY_PIXFMT_XRGB8888 as u64,
+    ),
+    (
+        "MZD_DISPLAY_PIXFMT_RGBA8888",
+        DISPLAY_PIXFMT_RGBA8888 as u64,
+    ),
+    (
+        "MZD_DISPLAY_SHM_SLOT0_OFFSET",
+        DISPLAY_SHM_SLOT0_OFFSET as u64,
+    ),
+    (
+        "MZD_DISPLAY_SHM_SLOT_STRIDE_BYTES",
+        DISPLAY_SHM_SLOT_STRIDE_BYTES as u64,
+    ),
+    (
+        "MZD_DISPLAY_SHM_TOTAL_BYTES",
+        DISPLAY_SHM_TOTAL_BYTES as u64,
+    ),
+    ("sizeof_state_shm", size_of::<MzdStateShm>() as u64),
+    ("alignof_state_shm", align_of::<MzdStateShm>() as u64),
+    ("off_state_seq", offset_of!(MzdStateShm, seq) as u64),
+    ("off_state_flags", offset_of!(MzdStateShm, flags) as u64),
+    ("off_state_mono_ms", offset_of!(MzdStateShm, mono_ms) as u64),
+    (
+        "off_state_battery_mv",
+        offset_of!(MzdStateShm, battery_mv) as u64,
+    ),
+    (
+        "off_state_steering",
+        offset_of!(MzdStateShm, steering_deg_x10) as u64,
+    ),
+    ("off_state_volume", offset_of!(MzdStateShm, volume) as u64),
+    (
+        "off_state_boot_phase",
+        offset_of!(MzdStateShm, boot_phase) as u64,
+    ),
+    (
+        "off_state_power_phase",
+        offset_of!(MzdStateShm, power_phase) as u64,
+    ),
+    (
+        "off_state_display_power_mode",
+        offset_of!(MzdStateShm, display_power_mode) as u64,
+    ),
+    (
+        "off_state_reserved",
+        offset_of!(MzdStateShm, _reserved) as u64,
+    ),
+    ("sizeof_input_event", size_of::<MzdInputEvent>() as u64),
+    ("off_input_kind", offset_of!(MzdInputEvent, kind) as u64),
+    ("off_input_flags", offset_of!(MzdInputEvent, flags) as u64),
+    ("off_input_x", offset_of!(MzdInputEvent, x) as u64),
+    ("off_input_seq", offset_of!(MzdInputEvent, seq) as u64),
+    ("sizeof_hal_hdr", size_of::<MzdHalHdr>() as u64),
+    ("off_hal_op", offset_of!(MzdHalHdr, op) as u64),
+    ("off_hal_flags", offset_of!(MzdHalHdr, flags) as u64),
+    ("off_hal_status", offset_of!(MzdHalHdr, status) as u64),
+    ("off_hal_id", offset_of!(MzdHalHdr, id) as u64),
+    (
+        "off_hal_payload_len",
+        offset_of!(MzdHalHdr, payload_len) as u64,
+    ),
+    ("sizeof_cam_shm_hdr", size_of::<CamShmHeader>() as u64),
+    (
+        "off_cam_provider_kind",
+        offset_of!(CamShmHeader, provider_kind) as u64,
+    ),
+    ("off_cam_demand", offset_of!(CamShmHeader, demand) as u64),
+    (
+        "off_cam_signal_state",
+        offset_of!(CamShmHeader, camera_signal_state) as u64,
+    ),
+    (
+        "off_cam_active_slot",
+        offset_of!(CamShmHeader, active_slot) as u64,
+    ),
+    (
+        "off_cam_pixel_format",
+        offset_of!(CamShmHeader, pixel_format) as u64,
+    ),
+    (
+        "off_cam_slot_stride",
+        offset_of!(CamShmHeader, slot_stride_bytes) as u64,
+    ),
+    ("sizeof_evt_hello", 40),
+    ("sizeof_evt_bt_device_bonded", 4),
+    ("sizeof_evt_bt_pairing_ended", 4),
+    ("sizeof_evt_volume_ui", 8),
+    ("sizeof_evt_yield_drm", 4),
+    ("sizeof_evt_flight_recorder", 12),
+    ("sizeof_evt_time_observation", 32),
+    ("sizeof_evt_usb_bundle_ready", 16),
+    ("sizeof_evt_powertrain", 32),
+    ("sizeof_evt_gnss_fix", 48),
+    ("sizeof_evt_vehicle_capabilities", 32),
+    ("off_veh_cap_vehicle_type", 8),
+    ("off_veh_cap_tire_mm", 10),
+    ("off_veh_cap_gearbox", 15),
+    ("off_veh_cap_drive_type", 23),
+    ("sizeof_evt_keyless_driver", 20),
+    ("off_keyless_start_key", 4),
+    ("off_keyless_key_flags", 8),
+    ("sizeof_evt_body_lighting_wipers", 24),
+    ("off_body_headlight_mode", 7),
+    ("off_body_oil_pressure_warn", 14),
+    ("sizeof_evt_safety_adas", 32),
+    ("off_safety_tpms_lamp", 13),
+    ("off_safety_adas_fault_flags", 23),
+    ("sizeof_evt_parking_sensors", 16),
+    ("off_parking_zones", 3),
+    ("off_parking_view_sys", 10),
+    ("sizeof_evt_vehicle_dynamics", 24),
+    ("off_dynamics_yaw_x10", 12),
+    ("off_dynamics_brake_kpa", 18),
+    ("off_dynamics_lat_qf", 23),
+    ("sizeof_evt_energy_economy", 48),
+    ("off_eem_istop_flags", 22),
+    ("off_eem_trip_reset_sync_mode", 39),
+    ("off_eem_dcdc_flags", 40),
+    ("off_eem_dcdc_out_u_rq", 41),
+    ("off_eem_dcdc_soc_chrg_over_u_rq", 42),
+    ("off_eem_regen_ctl_stat", 43),
+    ("off_eem_reserved", 44),
+    ("sizeof_evt_hud_status", 12),
+    ("alignof_evt_hud_status", 4),
+    ("off_hud_owner", 7),
+    ("off_hud_tsr_mode", 9),
+    ("sizeof_evt_maintenance", 24),
+    ("off_maint_ols_variant", 12),
+    ("sizeof_evt_vehicle_warnings", 24),
+    ("alignof_evt_vehicle_warnings", 8),
+    ("off_warn_valid_mask", 8),
+    ("off_warn_coolant_raw", 13),
+    ("off_warn_epb_raw", 14),
+    ("sizeof_cmd_maintenance_action", 8),
+    ("off_cmd_maint_distance", 4),
+    ("sizeof_cmd_usb_update", 1),
+    ("sizeof_cmd_night_trim", 4),
+    ("sizeof_cmd_set_backlight_scale", 4),
+    ("off_cmd_backlight_scale_pct", 0),
+    ("off_cmd_backlight_ramp_ms", 2),
+    ("sizeof_cmd_radio_coex", 4),
+    ("sizeof_cmd_guest_ready", 4),
+    ("sizeof_setting_payload", 8),
+    ("sizeof_dmabuf_reg_v1", size_of::<DmabufRegV1>() as u64),
+    ("sizeof_dmabuf_reg_v2", size_of::<DmabufRegV2>() as u64),
+    ("sizeof_dmabuf_present", size_of::<DmabufPresent>() as u64),
+    ("sizeof_dmabuf_stop", size_of::<DmabufStop>() as u64),
+    ("sizeof_dmabuf_release", size_of::<DmabufRelease>() as u64),
+    (
+        "sizeof_display_shm_hdr",
+        size_of::<DisplayShmHeader>() as u64,
+    ),
+    (
+        "alignof_display_shm_hdr",
+        align_of::<DisplayShmHeader>() as u64,
+    ),
+    ("off_display_seq", offset_of!(DisplayShmHeader, seq) as u64),
+    (
+        "off_display_width",
+        offset_of!(DisplayShmHeader, width) as u64,
+    ),
+    (
+        "off_display_height",
+        offset_of!(DisplayShmHeader, height) as u64,
+    ),
+    (
+        "off_display_stride",
+        offset_of!(DisplayShmHeader, stride_bytes) as u64,
+    ),
+    (
+        "off_display_pixfmt",
+        offset_of!(DisplayShmHeader, pixel_format) as u64,
+    ),
+    (
+        "off_display_active_slot",
+        offset_of!(DisplayShmHeader, active_slot) as u64,
+    ),
+    (
+        "off_display_slot_stride",
+        offset_of!(DisplayShmHeader, slot_stride_bytes) as u64,
+    ),
+    (
+        "off_display_reserved",
+        offset_of!(DisplayShmHeader, _reserved) as u64,
+    ),
+];
+
+fn assert_golden_constants(records: &mut HashMap<String, Vec<u8>>) {
     let c = parse_u64_table(&records.remove("constants").expect("constants record"));
-    let expected_constants: &[(&str, u64)] = &[
-        ("MZD_PROTOCOL_VERSION", u64::from(PROTOCOL_VERSION)),
-        ("MZD_MAX_HAL_PAYLOAD_BYTES", MAX_HAL_PAYLOAD_BYTES as u64),
-        ("MZD_MAX_VPU_FRAME_BYTES", MAX_VPU_FRAME_BYTES as u64),
-        ("MZD_MAX_DMABUF_FDS", MAX_DMABUF_FDS as u64),
-        (
-            "MZD_MIN_PLAUSIBLE_BATT_MV",
-            u64::from(MIN_PLAUSIBLE_BATTERY_MV),
-        ),
-        (
-            "MZD_MAX_PLAUSIBLE_BATT_MV",
-            u64::from(MAX_PLAUSIBLE_BATTERY_MV),
-        ),
-        ("MZD_MIN_SAFE_BATTERY_MV", u64::from(MIN_SAFE_BATTERY_MV)),
-        ("MZD_CRITICAL_BATTERY_MV", u64::from(CRITICAL_BATTERY_MV)),
-        (
-            "MZD_LOW_BATTERY_CUTOFF_MV",
-            u64::from(LOW_BATTERY_CUTOFF_MV),
-        ),
-        (
-            "MZD_LOW_BATTERY_HYSTERESIS_MV",
-            u64::from(LOW_BATTERY_HYSTERESIS_MV),
-        ),
-        (
-            "MZD_UNCALIBRATED_POWER_HOLD_MS",
-            u64::from(UNCALIBRATED_POWER_HOLD_MS),
-        ),
-        ("MZD_BATTERY_FRESH_TTL_MS", u64::from(BATTERY_FRESH_TTL_MS)),
-        ("MZD_ACC_OFF_POWER_CUT_MS", u64::from(ACC_OFF_POWER_CUT_MS)),
-        (
-            "MZD_GUEST_QUIESCE_BUDGET_MS",
-            u64::from(GUEST_QUIESCE_BUDGET_MS),
-        ),
-        ("MZD_MAX_POWER_HOLD_MS", u64::from(MAX_POWER_HOLD_MS)),
-        (
-            "MZD_VIP_POWER_CUT_CEILING_MS",
-            u64::from(VIP_POWER_CUT_CEILING_MS),
-        ),
-        ("MZD_WDI_PERIOD_MS", u64::from(WDI_PERIOD_MS)),
-        ("MZD_NAV_SILENCE_HOLD_MS", u64::from(NAV_SILENCE_HOLD_MS)),
-        ("MZD_ESCAPE_HATCH_HOLD_MS", u64::from(ESCAPE_HATCH_HOLD_MS)),
-        ("MZD_DRM_YIELD_TIMEOUT_MS", u64::from(DRM_YIELD_TIMEOUT_MS)),
-        (
-            "MZD_BOOT_PROMPT_YIELD_TIMEOUT_MS",
-            u64::from(BOOT_PROMPT_YIELD_TIMEOUT_MS),
-        ),
-        (
-            "MZD_CRASH_LOOP_BANNER_THRESHOLD",
-            u64::from(CRASH_LOOP_BANNER_THRESHOLD),
-        ),
-        ("MZD_AMP_MAX_VOLUME_BOSE", u64::from(AMP_MAX_VOLUME_BOSE)),
-        (
-            "MZD_AMP_MAX_VOLUME_STANDARD",
-            u64::from(AMP_MAX_VOLUME_STANDARD),
-        ),
-        ("MZD_PROMPT_MIN_VOLUME", u64::from(PROMPT_MIN_VOLUME)),
-        ("MZD_STICKY_LATCH_MS", u64::from(STICKY_LATCH_MS)),
-        (
-            "MZD_BRIGHTNESS_STEP_MIN_U8",
-            u64::from(BRIGHTNESS_STEP_MIN as u8),
-        ),
-        (
-            "MZD_BRIGHTNESS_STEP_MAX_U8",
-            u64::from(BRIGHTNESS_STEP_MAX as u8),
-        ),
-        (
-            "MZD_EQ_BASS_MIN_U8",
-            u64::from(AudioEqParam::Bass.bounds().0 as u8),
-        ),
-        (
-            "MZD_EQ_BASS_MAX_U8",
-            u64::from(AudioEqParam::Bass.bounds().1 as u8),
-        ),
-        (
-            "MZD_EQ_TREBLE_MIN_U8",
-            u64::from(AudioEqParam::Treble.bounds().0 as u8),
-        ),
-        (
-            "MZD_EQ_TREBLE_MAX_U8",
-            u64::from(AudioEqParam::Treble.bounds().1 as u8),
-        ),
-        (
-            "MZD_EQ_FADE_MIN_U8",
-            u64::from(AudioEqParam::Fade.bounds().0 as u8),
-        ),
-        (
-            "MZD_EQ_FADE_MAX_U8",
-            u64::from(AudioEqParam::Fade.bounds().1 as u8),
-        ),
-        (
-            "MZD_EQ_BALANCE_MIN_U8",
-            u64::from(AudioEqParam::Balance.bounds().0 as u8),
-        ),
-        (
-            "MZD_EQ_BALANCE_MAX_U8",
-            u64::from(AudioEqParam::Balance.bounds().1 as u8),
-        ),
-        (
-            "MZD_EQ_SPEED_VOL_MIN_U8",
-            u64::from(AudioEqParam::SpeedVolume.bounds().0 as u8),
-        ),
-        (
-            "MZD_EQ_SPEED_VOL_MAX_U8",
-            u64::from(AudioEqParam::SpeedVolume.bounds().1 as u8),
-        ),
-        (
-            "MZD_EQ_CENTERPOINT_MIN_U8",
-            u64::from(AudioEqParam::Centerpoint.bounds().0 as u8),
-        ),
-        (
-            "MZD_EQ_CENTERPOINT_MAX_U8",
-            u64::from(AudioEqParam::Centerpoint.bounds().1 as u8),
-        ),
-        (
-            "MZD_EQ_AUDIOPILOT_MIN_U8",
-            u64::from(AudioEqParam::Audiopilot.bounds().0 as u8),
-        ),
-        (
-            "MZD_EQ_AUDIOPILOT_MAX_U8",
-            u64::from(AudioEqParam::Audiopilot.bounds().1 as u8),
-        ),
-        ("MZD_FM_NA_MIN_KHZ", u64::from(FM_NA_MIN_KHZ)),
-        ("MZD_FM_NA_MAX_KHZ", u64::from(FM_NA_MAX_KHZ)),
-        ("MZD_FM_NA_STEP_KHZ", u64::from(FM_NA_STEP_KHZ)),
-        ("MZD_AM_NA_MIN_KHZ", u64::from(AM_NA_MIN_KHZ)),
-        ("MZD_AM_NA_MAX_KHZ", u64::from(AM_NA_MAX_KHZ)),
-        ("MZD_AM_NA_STEP_KHZ", u64::from(AM_NA_STEP_KHZ)),
-        ("MZD_FM_EU_MIN_KHZ", u64::from(FM_EU_MIN_KHZ)),
-        ("MZD_FM_EU_MAX_KHZ", u64::from(FM_EU_MAX_KHZ)),
-        ("MZD_FM_EU_STEP_KHZ", u64::from(FM_EU_STEP_KHZ)),
-        ("MZD_AM_EU_MIN_KHZ", u64::from(AM_EU_MIN_KHZ)),
-        ("MZD_AM_EU_MAX_KHZ", u64::from(AM_EU_MAX_KHZ)),
-        ("MZD_AM_EU_STEP_KHZ", u64::from(AM_EU_STEP_KHZ)),
-        ("MZD_FM_JP_MIN_KHZ", u64::from(FM_JP_MIN_KHZ)),
-        ("MZD_FM_JP_MAX_KHZ", u64::from(FM_JP_MAX_KHZ)),
-        ("MZD_FM_JP_STEP_KHZ", u64::from(FM_JP_STEP_KHZ)),
-        ("MZD_AM_JP_MIN_KHZ", u64::from(AM_JP_MIN_KHZ)),
-        ("MZD_AM_JP_MAX_KHZ", u64::from(AM_JP_MAX_KHZ)),
-        ("MZD_AM_JP_STEP_KHZ", u64::from(AM_JP_STEP_KHZ)),
-        (
-            "MZD_STATE_MAGIC_LE",
-            u64::from(u32::from_le_bytes(MZD_STATE_MAGIC)),
-        ),
-        ("MZD_STATE_VERSION", u64::from(MZD_STATE_VERSION)),
-        ("MZD_STATE_SIZE_BYTES", u64::from(MZD_STATE_SIZE)),
-        ("MZD_FLAG_REVERSE_GPIO", u64::from(MzdFlags::REVERSE_GPIO)),
-        ("MZD_FLAG_REVERSE_VIP", u64::from(MzdFlags::REVERSE_VIP)),
-        (
-            "MZD_FLAG_REVERSE_ACTIVE",
-            u64::from(MzdFlags::REVERSE_ACTIVE),
-        ),
-        ("MZD_FLAG_ACC_ON", u64::from(MzdFlags::ACC_ON)),
-        ("MZD_FLAG_STEALTH_DARK", u64::from(MzdFlags::STEALTH_DARK)),
-        ("MZD_FLAG_NIGHT_MODE", u64::from(MzdFlags::NIGHT_MODE)),
-        ("MZD_FLAG_SCREEN_OFF", u64::from(MzdFlags::SCREEN_OFF)),
-        ("MZD_FLAG_MUTED", u64::from(MzdFlags::MUTED)),
-        ("MZD_FLAG_BOSE_AMP", u64::from(MzdFlags::BOSE_AMP)),
-        ("MZD_FLAG_DRM_FAILOVER", u64::from(MzdFlags::DRM_FAILOVER)),
-        (
-            "MZD_FLAG_PREWAKE_ACTIVE",
-            u64::from(MzdFlags::PREWAKE_ACTIVE),
-        ),
-        ("MZD_FLAG_QUIESCING", u64::from(MzdFlags::QUIESCING)),
-        ("MZD_FLAG_HAL_READY", u64::from(MzdFlags::HAL_READY)),
-        ("MZD_FLAG_PARKING_BRAKE", u64::from(MzdFlags::PARKING_BRAKE)),
-        ("MZD_FLAG_DUCKED", u64::from(MzdFlags::DUCKED)),
-        ("MZD_FLAG_CAMERA_LOCKED", u64::from(MzdFlags::CAMERA_LOCKED)),
-        ("MZD_FLAG_GUEST_READY", u64::from(MzdFlags::GUEST_READY)),
-        (
-            "MZD_FLAG_BT_PAIRING_ACTIVE",
-            u64::from(MzdFlags::BT_PAIRING_ACTIVE),
-        ),
-        (
-            "MZD_FLAG_CRASH_RECOVERY",
-            u64::from(MzdFlags::CRASH_RECOVERY),
-        ),
-        (
-            "MZD_FLAG_POWER_HOLD_ACTIVE",
-            u64::from(MzdFlags::POWER_HOLD_ACTIVE),
-        ),
-        ("MZD_FLAG_BATTERY_FRESH", u64::from(MzdFlags::BATTERY_FRESH)),
-        ("MZD_FLAG_LIVE_USB", u64::from(MzdFlags::LIVE_USB)),
-        ("MZD_POWER_PHASE_RUNNING", PowerPhase::Running as u64),
-        ("MZD_POWER_PHASE_PREWAKE", PowerPhase::PreWake as u64),
-        (
-            "MZD_POWER_PHASE_ACC_OFF_DEBOUNCE",
-            PowerPhase::AccOffDebounce as u64,
-        ),
-        ("MZD_POWER_PHASE_POWER_HOLD", PowerPhase::PowerHold as u64),
-        ("MZD_POWER_PHASE_QUIESCING", PowerPhase::Quiescing as u64),
-        (
-            "MZD_POWER_PHASE_POWERING_DOWN",
-            PowerPhase::PoweringDown as u64,
-        ),
-        ("MZD_INPUT_KIND_ROTARY", InputKind::Rotary as u64),
-        ("MZD_INPUT_KIND_BUTTON", InputKind::Button as u64),
-        ("MZD_INPUT_KIND_TOUCH", InputKind::Touch as u64),
-        ("MZD_ROTARY_COMMANDER", RotaryId::Commander as u64),
-        ("MZD_ROTARY_VOLUME", RotaryId::Volume as u64),
-        ("MZD_KEY_NAV", mzd_protocol::CarKey::Nav as u64),
-        ("MZD_KEY_HOME", mzd_protocol::CarKey::Home as u64),
-        ("MZD_KEY_MUSIC", mzd_protocol::CarKey::Music as u64),
-        ("MZD_KEY_BACK", mzd_protocol::CarKey::Back as u64),
-        ("MZD_KEY_FAVORITES", mzd_protocol::CarKey::Favorites as u64),
-        (
-            "MZD_KEY_COMMANDER_PUSH",
-            mzd_protocol::CarKey::CommanderPush as u64,
-        ),
-        (
-            "MZD_KEY_COMMANDER_UP",
-            mzd_protocol::CarKey::CommanderUp as u64,
-        ),
-        (
-            "MZD_KEY_COMMANDER_DOWN",
-            mzd_protocol::CarKey::CommanderDown as u64,
-        ),
-        (
-            "MZD_KEY_COMMANDER_LEFT",
-            mzd_protocol::CarKey::CommanderLeft as u64,
-        ),
-        (
-            "MZD_KEY_COMMANDER_RIGHT",
-            mzd_protocol::CarKey::CommanderRight as u64,
-        ),
-        ("MZD_KEY_SWC_VOL_UP", mzd_protocol::CarKey::SwcVolUp as u64),
-        (
-            "MZD_KEY_SWC_VOL_DOWN",
-            mzd_protocol::CarKey::SwcVolDown as u64,
-        ),
-        ("MZD_KEY_SWC_MUTE", mzd_protocol::CarKey::SwcMute as u64),
-        (
-            "MZD_KEY_SWC_TRACK_NEXT",
-            mzd_protocol::CarKey::SwcTrackNext as u64,
-        ),
-        (
-            "MZD_KEY_SWC_TRACK_PREV",
-            mzd_protocol::CarKey::SwcTrackPrev as u64,
-        ),
-        ("MZD_KEY_SWC_VOICE", mzd_protocol::CarKey::SwcVoice as u64),
-        (
-            "MZD_KEY_SWC_CALL_ANSWER",
-            mzd_protocol::CarKey::SwcCallAnswer as u64,
-        ),
-        (
-            "MZD_KEY_SWC_CALL_HANGUP",
-            mzd_protocol::CarKey::SwcCallHangup as u64,
-        ),
-        ("MZD_PHASE_UP", InputPhase::Up as u64),
-        ("MZD_PHASE_DOWN", InputPhase::Down as u64),
-        ("MZD_PHASE_MOVE", InputPhase::Move as u64),
-        ("MZD_PHASE_CANCEL", InputPhase::Cancel as u64),
-        ("MZD_INPUT_FLAG_SIM", u64::from(INPUT_FLAG_SIM)),
-        ("MZD_INPUT_FLAG_REPEAT", u64::from(INPUT_FLAG_REPEAT)),
-        (
-            "MZD_INPUT_FLAG_WAKE_CONSUMED",
-            u64::from(INPUT_FLAG_WAKE_CONSUMED),
-        ),
-        (
-            "MZD_INPUT_FLAG_REVERSE_ACTIVE",
-            u64::from(INPUT_FLAG_REVERSE_ACTIVE),
-        ),
-        (
-            "MZD_INPUT_FLAG_STEALTH_DARK",
-            u64::from(INPUT_FLAG_STEALTH_DARK),
-        ),
-        ("MZD_HAL_MAGIC_VER", u64::from(MZD_HAL_MAGIC_VER)),
-        ("MZD_HAL_HDR_SIZE", MZD_HAL_HDR_SIZE as u64),
-        ("MZD_TLV_HDR_SIZE", TLV_HDR_LEN as u64),
-        ("MZD_HAL_FLAG_CMD", u64::from(HalFlags::CMD)),
-        ("MZD_HAL_FLAG_EVENT", u64::from(HalFlags::EVENT)),
-        ("MZD_HAL_FLAG_ACK", u64::from(HalFlags::ACK)),
-        ("MZD_HAL_FLAG_WANT_ACK", u64::from(HalFlags::WANT_ACK)),
-        ("MZD_HAL_FLAG_PERSISTED", u64::from(HalFlags::PERSISTED)),
-        ("MZD_STATUS_OK", AckStatus::Ok as u64),
-        ("MZD_STATUS_UNSUPPORTED", AckStatus::Unsupported as u64),
-        (
-            "MZD_STATUS_DISABLED_BY_POLICY",
-            AckStatus::DisabledByPolicy as u64,
-        ),
-        (
-            "MZD_STATUS_INHIBITED_BY_REVERSE",
-            AckStatus::InhibitedByReverse as u64,
-        ),
-        (
-            "MZD_STATUS_INHIBITED_BY_TBT",
-            AckStatus::InhibitedByTbtOwner as u64,
-        ),
-        (
-            "MZD_STATUS_BLOCKED_BY_INTERLOCK",
-            AckStatus::BlockedByInterlock as u64,
-        ),
-        ("MZD_STATUS_INVALID_VALUE", AckStatus::InvalidValue as u64),
-        ("MZD_STATUS_BAD_REQUEST", AckStatus::BadRequest as u64),
-        ("MZD_STATUS_UNKNOWN_OPCODE", AckStatus::UnknownOpcode as u64),
-        ("MZD_OP_EVT_HELLO", HalOpcode::EvtHello as u64),
-        ("MZD_OP_EVT_REVERSE", HalOpcode::EvtReverse as u64),
-        ("MZD_OP_EVT_CAMERA", HalOpcode::EvtCamera as u64),
-        ("MZD_OP_EVT_AUDIO", HalOpcode::EvtAudio as u64),
-        ("MZD_OP_EVT_DISPLAY", HalOpcode::EvtDisplay as u64),
-        ("MZD_OP_EVT_POWER", HalOpcode::EvtPower as u64),
-        (
-            "MZD_OP_EVT_DOOR_UNLOCK_WAKE",
-            HalOpcode::EvtDoorUnlockWake as u64,
-        ),
-        (
-            "MZD_OP_EVT_SHUTDOWN_REQUESTED",
-            HalOpcode::EvtShutdownRequested as u64,
-        ),
-        (
-            "MZD_OP_EVT_WATCHDOG_HEARTBEAT",
-            HalOpcode::EvtWatchdogHeartbeat as u64,
-        ),
-        ("MZD_OP_EVT_VEHICLE", HalOpcode::EvtVehicle as u64),
-        ("MZD_OP_EVT_TUNER", HalOpcode::EvtTuner as u64),
-        ("MZD_OP_EVT_BLUETOOTH", HalOpcode::EvtBluetooth as u64),
-        (
-            "MZD_OP_EVT_BT_SSP_REQUEST",
-            HalOpcode::EvtBtSspRequest as u64,
-        ),
-        (
-            "MZD_OP_EVT_BT_SSP_CLEARED",
-            HalOpcode::EvtBtSspCleared as u64,
-        ),
-        (
-            "MZD_OP_EVT_VEHICLE_SETTING",
-            HalOpcode::EvtVehicleSetting as u64,
-        ),
-        ("MZD_OP_EVT_LIFECYCLE", HalOpcode::EvtLifecycle as u64),
-        ("MZD_OP_EVT_VOLUME_UI", HalOpcode::EvtVolumeUi as u64),
-        (
-            "MZD_OP_EVT_YIELD_DRM_MASTER",
-            HalOpcode::EvtYieldDrmMaster as u64,
-        ),
-        (
-            "MZD_OP_EVT_FLIGHT_RECORDER",
-            HalOpcode::EvtFlightRecorder as u64,
-        ),
-        (
-            "MZD_OP_EVT_TIME_OBSERVATION",
-            HalOpcode::EvtTimeObservation as u64,
-        ),
-        (
-            "MZD_OP_EVT_USB_BUNDLE_READY",
-            HalOpcode::EvtUsbBundleReady as u64,
-        ),
-        ("MZD_OP_EVT_POWERTRAIN", HalOpcode::EvtPowertrain as u64),
-        ("MZD_OP_EVT_GNSS_FIX", HalOpcode::EvtGnssFix as u64),
-        (
-            "MZD_OP_EVT_VEHICLE_CAPABILITIES",
-            HalOpcode::EvtVehicleCapabilities as u64,
-        ),
-        (
-            "MZD_OP_EVT_KEYLESS_AND_DRIVER",
-            HalOpcode::EvtKeylessAndDriver as u64,
-        ),
-        (
-            "MZD_OP_EVT_BODY_LIGHTING_WIPERS",
-            HalOpcode::EvtBodyLightingWipers as u64,
-        ),
-        (
-            "MZD_OP_EVT_SAFETY_AND_ADAS",
-            HalOpcode::EvtSafetyAndAdas as u64,
-        ),
-        (
-            "MZD_OP_EVT_PARKING_SENSORS",
-            HalOpcode::EvtParkingSensors as u64,
-        ),
-        (
-            "MZD_OP_EVT_VEHICLE_DYNAMICS",
-            HalOpcode::EvtVehicleDynamics as u64,
-        ),
-        (
-            "MZD_OP_EVT_ENERGY_ECONOMY",
-            HalOpcode::EvtEnergyEconomy as u64,
-        ),
-        ("MZD_OP_EVT_HUD_STATUS", HalOpcode::EvtHudStatus as u64),
-        ("MZD_OP_EVT_MAINTENANCE", HalOpcode::EvtMaintenance as u64),
-        (
-            "MZD_OP_EVT_VEHICLE_WARNINGS",
-            HalOpcode::EvtVehicleWarnings as u64,
-        ),
-        (
-            "MZD_OP_EVT_VEHICLE_CLOCK",
-            HalOpcode::EvtVehicleClock as u64,
-        ),
-        ("MZD_OP_ACK", HalOpcode::Ack as u64),
-        ("MZD_OP_CMD_SET_VOLUME", HalOpcode::CmdSetVolume as u64),
-        (
-            "MZD_OP_CMD_ADJUST_VOLUME",
-            HalOpcode::CmdAdjustVolume as u64,
-        ),
-        ("MZD_OP_CMD_SET_MUTE", HalOpcode::CmdSetMute as u64),
-        (
-            "MZD_OP_CMD_SET_AUDIO_FOCUS",
-            HalOpcode::CmdSetAudioFocus as u64,
-        ),
-        (
-            "MZD_OP_CMD_SET_VOLUME_HOLD",
-            HalOpcode::CmdSetVolumeHudHold as u64,
-        ),
-        ("MZD_OP_CMD_SET_EQ", HalOpcode::CmdSetEq as u64),
-        (
-            "MZD_OP_CMD_SET_BRIGHTNESS",
-            HalOpcode::CmdSetBrightness as u64,
-        ),
-        (
-            "MZD_OP_CMD_SET_BRIGHT_STEP",
-            HalOpcode::CmdSetBrightnessStep as u64,
-        ),
-        (
-            "MZD_OP_CMD_SET_NIGHT_MODE",
-            HalOpcode::CmdSetNightMode as u64,
-        ),
-        (
-            "MZD_OP_CMD_SET_SCREEN_OFF",
-            HalOpcode::CmdSetScreenOff as u64,
-        ),
-        (
-            "MZD_OP_CMD_SET_SCREEN_TIMEOUT",
-            HalOpcode::CmdSetScreenOffTimeout as u64,
-        ),
-        (
-            "MZD_OP_CMD_CLAIM_DRM_MASTER",
-            HalOpcode::CmdClaimDrmMaster as u64,
-        ),
-        (
-            "MZD_OP_CMD_SET_NIGHT_TRIM",
-            HalOpcode::CmdSetNightTrimStep as u64,
-        ),
-        ("MZD_OP_CMD_DRM_YIELDED", HalOpcode::CmdDrmYielded as u64),
-        (
-            "MZD_OP_CMD_SET_BACKLIGHT_SCALE",
-            HalOpcode::CmdSetBacklightScale as u64,
-        ),
-        (
-            "MZD_BACKLIGHT_SCALE_MAX_RAMP_MS",
-            u64::from(BACKLIGHT_SCALE_MAX_RAMP_MS),
-        ),
-        ("MZD_OP_CMD_TUNE_RADIO", HalOpcode::CmdTuneRadio as u64),
-        ("MZD_OP_CMD_SEEK_RADIO", HalOpcode::CmdSeekRadio as u64),
-        ("MZD_OP_CMD_SET_HUD_NAV", HalOpcode::CmdSetHudNav as u64),
-        (
-            "MZD_OP_CMD_SET_HUD_BRIGHTNESS",
-            HalOpcode::CmdSetHudBrightness as u64,
-        ),
-        ("MZD_OP_CMD_CLEAR_HUD", HalOpcode::CmdClearHud as u64),
-        (
-            "MZD_OP_CMD_SET_VEH_SETTING",
-            HalOpcode::CmdSetVehicleSetting as u64,
-        ),
-        (
-            "MZD_OP_CMD_MAINTENANCE_ACTION",
-            HalOpcode::CmdMaintenanceAction as u64,
-        ),
-        (
-            "MZD_OP_CMD_BT_START_PAIRING",
-            HalOpcode::CmdBtStartPairing as u64,
-        ),
-        (
-            "MZD_OP_CMD_BT_CANCEL_PAIRING",
-            HalOpcode::CmdBtCancelPairing as u64,
-        ),
-        (
-            "MZD_OP_CMD_BT_RESPOND_SSP",
-            HalOpcode::CmdBtRespondSsp as u64,
-        ),
-        ("MZD_OP_CMD_BT_CONNECT", HalOpcode::CmdBtConnect as u64),
-        (
-            "MZD_OP_CMD_BT_DISCONNECT",
-            HalOpcode::CmdBtDisconnect as u64,
-        ),
-        ("MZD_OP_CMD_BT_FORGET", HalOpcode::CmdBtForget as u64),
-        ("MZD_OP_CMD_BT_CLEAR_ALL", HalOpcode::CmdBtClearAll as u64),
-        (
-            "MZD_OP_CMD_SET_RADIO_COEX",
-            HalOpcode::CmdSetRadioCoex as u64,
-        ),
-        ("MZD_OP_CMD_POWER_HOLD", HalOpcode::CmdPowerHold as u64),
-        ("MZD_OP_CMD_GUEST_READY", HalOpcode::CmdGuestReady as u64),
-        (
-            "MZD_OP_CMD_POWERDOWN_READY",
-            HalOpcode::CmdPowerdownReady as u64,
-        ),
-        (
-            "MZD_OP_CMD_GUEST_HEARTBEAT",
-            HalOpcode::CmdGuestHeartbeat as u64,
-        ),
-        (
-            "MZD_OP_CMD_SYNC_GUEST_STORAGE",
-            HalOpcode::CmdSyncGuestStorage as u64,
-        ),
-        ("MZD_OP_CMD_REBOOT_STOCK", HalOpcode::CmdRebootStock as u64),
-        ("MZD_OP_CMD_UNINSTALL", HalOpcode::CmdUninstall as u64),
-        ("MZD_OP_CMD_USB_UPDATE", HalOpcode::CmdUsbUpdate as u64),
-        (
-            "MZD_OP_CMD_DUMP_FLIGHT_REC",
-            HalOpcode::CmdDumpFlightRecorder as u64,
-        ),
-        (
-            "MZD_OP_CMD_ENTER_BOOT_MENU",
-            HalOpcode::CmdEnterBootMenu as u64,
-        ),
-        (
-            "MZD_OP_CMD_CAM_TEST_PATTERN",
-            HalOpcode::CmdCameraTestPattern as u64,
-        ),
-        ("MZD_OP_CMD_SIM_INJECT", HalOpcode::CmdSimInject as u64),
-        ("MZD_TLV_DETAIL_TEXT", u64::from(tlv_tags::DETAIL_TEXT)),
-        ("MZD_TLV_BOARD_ID", u64::from(tlv_tags::BOARD_ID)),
-        (
-            "MZD_TLV_GUEST_STORAGE_PATH",
-            u64::from(tlv_tags::GUEST_STORAGE_PATH),
-        ),
-        ("MZD_TLV_AUDIO_EQ_DESC", u64::from(tlv_tags::AUDIO_EQ_DESC)),
-        (
-            "MZD_TLV_VEH_SETTING_DESC",
-            u64::from(tlv_tags::VEH_SETTING_DESC),
-        ),
-        ("MZD_TLV_LAST_WAKE", u64::from(tlv_tags::LAST_WAKE)),
-        ("MZD_TLV_STATION_NAME", u64::from(tlv_tags::STATION_NAME)),
-        ("MZD_TLV_RADIO_TEXT", u64::from(tlv_tags::RADIO_TEXT)),
-        ("MZD_TLV_PTY_TEXT", u64::from(tlv_tags::PTY_TEXT)),
-        (
-            "MZD_TLV_BT_ADAPTER_NAME",
-            u64::from(tlv_tags::BT_ADAPTER_NAME),
-        ),
-        ("MZD_TLV_BT_DEVICE", u64::from(tlv_tags::BT_DEVICE)),
-        ("MZD_TLV_BT_FAULT", u64::from(tlv_tags::BT_FAULT)),
-        ("MZD_TLV_BT_ADDRESS", u64::from(tlv_tags::BT_ADDRESS)),
-        ("MZD_TLV_BT_NAME", u64::from(tlv_tags::BT_NAME)),
-        ("MZD_TLV_SETTING_KEY", u64::from(tlv_tags::SETTING_KEY)),
-        ("MZD_TLV_HUD_MANEUVER", u64::from(tlv_tags::HUD_MANEUVER)),
-        ("MZD_TLV_HUD_ROAD", u64::from(tlv_tags::HUD_ROAD)),
-        ("MZD_TLV_EQ_ENTRY", u64::from(tlv_tags::EQ_ENTRY)),
-        ("MZD_TLV_FLIGHT_LOG", u64::from(tlv_tags::FLIGHT_LOG)),
-        ("MZD_TLV_BUNDLE_NAME", u64::from(tlv_tags::BUNDLE_NAME)),
-        ("MZD_TLV_BUNDLE_BOARD", u64::from(tlv_tags::BUNDLE_BOARD)),
-        ("MZD_TLV_BUNDLE_SHA256", u64::from(tlv_tags::BUNDLE_SHA256)),
-        ("MZD_TLV_BUNDLE_PATH", u64::from(tlv_tags::BUNDLE_PATH)),
-        (
-            "MZD_TLV_BUNDLE_VERSION",
-            u64::from(tlv_tags::BUNDLE_VERSION),
-        ),
-        ("MZD_TLV_NMEA_SENTENCE", u64::from(tlv_tags::NMEA_SENTENCE)),
-        ("MZD_VEH_SETTING_CUSTOM", VehicleSettingKey::Custom as u64),
-        (
-            "MZD_VEH_SETTING_WALK_AWAY_LOCK",
-            VehicleSettingKey::WalkAwayLock as u64,
-        ),
-        (
-            "MZD_VEH_SETTING_THREE_BLINK_TURN_SIGNAL",
-            VehicleSettingKey::ThreeBlinkTurnSignal as u64,
-        ),
-        (
-            "MZD_VEH_SETTING_AUTO_HEADLIGHT_SENS",
-            VehicleSettingKey::AutoHeadlightSensitivity as u64,
-        ),
-        (
-            "MZD_VEH_SETTING_HUD_HEIGHT",
-            VehicleSettingKey::HudHeight as u64,
-        ),
-        (
-            "MZD_VEH_SETTING_INTERIOR_LIGHT_TIMEOUT_S",
-            VehicleSettingKey::InteriorLightTimeoutSec as u64,
-        ),
-        (
-            "MZD_VEH_SETTING_AUTO_RELOCK_TIME_S",
-            VehicleSettingKey::AutoRelockTimeSec as u64,
-        ),
-        (
-            "MZD_VEH_SETTING_RAIN_SENSING_WIPERS",
-            VehicleSettingKey::RainSensingWipers as u64,
-        ),
-        (
-            "MZD_VEH_SETTING_DOOR_LOCK_MODE",
-            VehicleSettingKey::DoorLockMode as u64,
-        ),
-        (
-            "MZD_VEH_SETTING_HUD_BRIGHTNESS",
-            VehicleSettingKey::HudBrightness as u64,
-        ),
-        (
-            "MZD_VEH_SETTING_HUD_TILT",
-            VehicleSettingKey::HudTilt as u64,
-        ),
-        (
-            "MZD_VEH_SETTING_INTERIOR_LIGHT_DOOR_OPEN_MIN",
-            VehicleSettingKey::InteriorLightDoorOpenMin as u64,
-        ),
-        (
-            "MZD_VEH_SETTING_HEADLIGHT_OFF_TIMER_S",
-            VehicleSettingKey::HeadlightOffTimerSec as u64,
-        ),
-        (
-            "MZD_VEH_SETTING_KEYLESS_UNLOCK_MODE",
-            VehicleSettingKey::KeylessUnlockMode as u64,
-        ),
-        (
-            "MZD_VEH_SETTING_KEYLESS_BEEP_VOL",
-            VehicleSettingKey::KeylessBeepVolume as u64,
-        ),
-        (
-            "MZD_VEH_SETTING_TURN_SIGNAL_VOL",
-            VehicleSettingKey::TurnSignalVolume as u64,
-        ),
-        (
-            "MZD_VEH_SETTING_HEADLIGHT_ON_WARN_VOL",
-            VehicleSettingKey::HeadlightOnWarningVol as u64,
-        ),
-        (
-            "MZD_VEH_SETTING_BSM_VOL",
-            VehicleSettingKey::BsmVolume as u64,
-        ),
-        (
-            "MZD_VEH_SETTING_BSM_ENABLED",
-            VehicleSettingKey::BsmEnabled as u64,
-        ),
-        (
-            "MZD_VEH_SETTING_FUEL_TRIP_A_SYNC",
-            VehicleSettingKey::FuelTripASync as u64,
-        ),
-        (
-            "MZD_VEH_SETTING_HIGH_BEAM_CONTROL",
-            VehicleSettingKey::HighBeamControl as u64,
-        ),
-        (
-            "MZD_VEH_SETTING_LDWS_ALERT_SOUND",
-            VehicleSettingKey::LdwsAlertSound as u64,
-        ),
-        (
-            "MZD_VEH_SETTING_LDWS_VOL",
-            VehicleSettingKey::LdwsVolume as u64,
-        ),
-        (
-            "MZD_VEH_SETTING_HUD_ACTIVE",
-            VehicleSettingKey::HudActive as u64,
-        ),
-        (
-            "MZD_VEH_SETTING_HUD_AUTO_BRIGHTNESS",
-            VehicleSettingKey::HudAutoBrightness as u64,
-        ),
-        (
-            "MZD_VEH_SETTING_HUD_CALIBRATION",
-            VehicleSettingKey::HudCalibration as u64,
-        ),
-        (
-            "MZD_VEH_SETTING_DISTANCE_UNIT_MILES",
-            VehicleSettingKey::DistanceUnitMiles as u64,
-        ),
-        (
-            "MZD_VEH_SETTING_TEMP_UNIT_FAHRENHEIT",
-            VehicleSettingKey::TempUnitFahrenheit as u64,
-        ),
-        (
-            "MZD_VEH_SETTING_DRL_ENABLED",
-            VehicleSettingKey::DrlEnabled as u64,
-        ),
-        (
-            "MZD_VEH_SETTING_COMING_HOME_LIGHT_S",
-            VehicleSettingKey::ComingHomeLightSec as u64,
-        ),
-        (
-            "MZD_VEH_SETTING_LEAVING_HOME_LIGHT",
-            VehicleSettingKey::LeavingHomeLight as u64,
-        ),
-        (
-            "MZD_VEH_SETTING_AFS_ENABLED",
-            VehicleSettingKey::AfsEnabled as u64,
-        ),
-        ("MZD_REGION_UNKNOWN", VehicleRegion::Unknown as u64),
-        (
-            "MZD_REGION_NORTH_AMERICA",
-            VehicleRegion::NorthAmerica as u64,
-        ),
-        ("MZD_REGION_EUROPE", VehicleRegion::Europe as u64),
-        ("MZD_REGION_JAPAN", VehicleRegion::Japan as u64),
-        (
-            "MZD_GUEST_CAP_REVERSE_RENDER",
-            u64::from(GUEST_CAP_REVERSE_RENDER),
-        ),
-        ("MZD_GUEST_CAP_BOOT_UI", u64::from(GUEST_CAP_BOOT_UI)),
-        (
-            "MZD_GUEST_CAP_EXTENDED_TELEMETRY",
-            u64::from(GUEST_CAP_EXTENDED_TELEMETRY),
-        ),
-        ("MZD_KEYLESS_VALID_STATUS", u64::from(KEYLESS_VALID_STATUS)),
-        (
-            "MZD_KEYLESS_VALID_START_KEY",
-            u64::from(KEYLESS_VALID_START_KEY),
-        ),
-        (
-            "MZD_KEYLESS_VALID_DSM_MEMORY",
-            u64::from(KEYLESS_VALID_DSM_MEMORY),
-        ),
-        ("MZD_KEY_FLAG_GREEN", u64::from(KEY_FLAG_GREEN)),
-        ("MZD_KEY_FLAG_BATTERY_LOW", u64::from(KEY_FLAG_BATTERY_LOW)),
-        ("MZD_KEY_FLAG_NOT_FOUND", u64::from(KEY_FLAG_NOT_FOUND)),
-        (
-            "MZD_KEY_FLAG_POWER_NOT_OFF",
-            u64::from(KEY_FLAG_POWER_NOT_OFF),
-        ),
-        ("MZD_KEY_FLAG_BUZZER", u64::from(KEY_FLAG_BUZZER)),
-        (
-            "MZD_KEY_FLAG_SYSTEM_CHECK",
-            u64::from(KEY_FLAG_SYSTEM_CHECK),
-        ),
-        (
-            "MZD_KEYLESS_START_KEY_UNSEEN",
-            u64::from(KEYLESS_START_KEY_UNSEEN),
-        ),
-        ("MZD_BODY_VALID_DOORS", u64::from(BODY_VALID_DOORS)),
-        (
-            "MZD_BODY_VALID_LIGHTS_WIPERS",
-            u64::from(BODY_VALID_LIGHTS_WIPERS),
-        ),
-        (
-            "MZD_BODY_VALID_STOP_HAZARD",
-            u64::from(BODY_VALID_STOP_HAZARD),
-        ),
-        ("MZD_BODY_VALID_FBCM", u64::from(BODY_VALID_FBCM)),
-        ("MZD_DOOR_AJAR_DRIVER", u64::from(DOOR_AJAR_DRIVER)),
-        ("MZD_DOOR_AJAR_PASSENGER", u64::from(DOOR_AJAR_PASSENGER)),
-        ("MZD_DOOR_AJAR_REAR_LEFT", u64::from(DOOR_AJAR_REAR_LEFT)),
-        ("MZD_DOOR_AJAR_REAR_RIGHT", u64::from(DOOR_AJAR_REAR_RIGHT)),
-        ("MZD_TURN_HAZARD_LEFT", u64::from(TURN_HAZARD_LEFT)),
-        ("MZD_TURN_HAZARD_RIGHT", u64::from(TURN_HAZARD_RIGHT)),
-        ("MZD_TURN_HAZARD_HAZARD", u64::from(TURN_HAZARD_HAZARD)),
-        ("MZD_TURN_HAZARD_ESS", u64::from(TURN_HAZARD_ESS)),
-        ("MZD_EXT_LAMP_PARK", u64::from(EXT_LAMP_PARK)),
-        ("MZD_EXT_LAMP_HIGH_BEAM", u64::from(EXT_LAMP_HIGH_BEAM)),
-        ("MZD_EXT_LAMP_FRONT_FOG", u64::from(EXT_LAMP_FRONT_FOG)),
-        ("MZD_EXT_LAMP_REAR_FOG", u64::from(EXT_LAMP_REAR_FOG)),
-        ("MZD_EXT_LAMP_STOP", u64::from(EXT_LAMP_STOP)),
-        (
-            "MZD_EXT_LAMP_HEADLIGHT_FAULT",
-            u64::from(EXT_LAMP_HEADLIGHT_FAULT),
-        ),
-        ("MZD_SAFETY_VALID_RCM", u64::from(SAFETY_VALID_RCM)),
-        ("MZD_SAFETY_VALID_BSM", u64::from(SAFETY_VALID_BSM)),
-        ("MZD_SAFETY_VALID_TPMS", u64::from(SAFETY_VALID_TPMS)),
-        ("MZD_SAFETY_VALID_DSC", u64::from(SAFETY_VALID_DSC)),
-        ("MZD_SAFETY_VALID_SCBS", u64::from(SAFETY_VALID_SCBS)),
-        (
-            "MZD_SAFETY_VALID_SMARTBRAKE",
-            u64::from(SAFETY_VALID_SMARTBRAKE),
-        ),
-        ("MZD_SAFETY_VALID_CCM", u64::from(SAFETY_VALID_CCM)),
-        (
-            "MZD_OCCUPANT_BUCKLE_DRIVER",
-            u64::from(OCCUPANT_BUCKLE_DRIVER),
-        ),
-        (
-            "MZD_OCCUPANT_BUCKLE_PASSENGER",
-            u64::from(OCCUPANT_BUCKLE_PASSENGER),
-        ),
-        ("MZD_OCCUPANT_AIRBAG_WARN", u64::from(OCCUPANT_AIRBAG_WARN)),
-        (
-            "MZD_OCCUPANT_CRASH_FUEL_CUTOFF",
-            u64::from(OCCUPANT_CRASH_FUEL_CUTOFF),
-        ),
-        (
-            "MZD_OCCUPANT_DEPLOY_FRONT",
-            u64::from(OCCUPANT_DEPLOY_FRONT),
-        ),
-        ("MZD_OCCUPANT_DEPLOY_REAR", u64::from(OCCUPANT_DEPLOY_REAR)),
-        ("MZD_BSM_RCTA_BSM_BUZZER", u64::from(BSM_RCTA_BSM_BUZZER)),
-        ("MZD_BSM_RCTA_BSM_OFF", u64::from(BSM_RCTA_BSM_OFF)),
-        ("MZD_BSM_RCTA_LEFT", u64::from(BSM_RCTA_LEFT)),
-        ("MZD_BSM_RCTA_RIGHT", u64::from(BSM_RCTA_RIGHT)),
-        ("MZD_BSM_RCTA_BUZZER", u64::from(BSM_RCTA_BUZZER)),
-        ("MZD_BSM_RCTA_OFF", u64::from(BSM_RCTA_OFF)),
-        ("MZD_DSC_ACTIVE_ABS", u64::from(DSC_ACTIVE_ABS)),
-        (
-            "MZD_DSC_ACTIVE_BRAKE_ASSIST",
-            u64::from(DSC_ACTIVE_BRAKE_ASSIST),
-        ),
-        ("MZD_DSC_ACTIVE_DSC", u64::from(DSC_ACTIVE_DSC)),
-        ("MZD_DSC_ACTIVE_TCS", u64::from(DSC_ACTIVE_TCS)),
-        (
-            "MZD_DSC_ACTIVE_BRAKE_LAMP_REQ",
-            u64::from(DSC_ACTIVE_BRAKE_LAMP_REQ),
-        ),
-        (
-            "MZD_ADAS_FAULT_SCBS_UNAVAIL",
-            u64::from(ADAS_FAULT_SCBS_UNAVAIL),
-        ),
-        (
-            "MZD_ADAS_FAULT_SCBS_BLOCKED",
-            u64::from(ADAS_FAULT_SCBS_BLOCKED),
-        ),
-        (
-            "MZD_ADAS_FAULT_CAM_OVERTEMP",
-            u64::from(ADAS_FAULT_CAM_OVERTEMP),
-        ),
-        (
-            "MZD_ADAS_FAULT_RADAR_BLOCKED",
-            u64::from(ADAS_FAULT_RADAR_BLOCKED),
-        ),
-        ("MZD_ADAS_FAULT_DRSS_FAIL", u64::from(ADAS_FAULT_DRSS_FAIL)),
-        ("MZD_ADAS_FAULT_ACC_FAIL", u64::from(ADAS_FAULT_ACC_FAIL)),
-        ("MZD_ADAS_FAULT_PCS_FAIL", u64::from(ADAS_FAULT_PCS_FAIL)),
-        ("MZD_SIM_INJECT_KEYLESS_AND_DRIVER", 19),
-        ("MZD_SIM_INJECT_BODY_LIGHTING_WIPERS", 20),
-        ("MZD_SIM_INJECT_SAFETY_AND_ADAS", 21),
-        ("MZD_SIM_INJECT_VEHICLE_CLOCK", 22),
-        ("MZD_SIM_INJECT_VEHICLE_CAPABILITIES", 23),
-        ("MZD_SIM_INJECT_PARKING_SENSORS", 24),
-        ("MZD_SIM_INJECT_VEHICLE_DYNAMICS", 25),
-        ("MZD_SIM_INJECT_HUD_STATUS", 26),
-        ("MZD_SIM_INJECT_VEHICLE_WARNINGS", 27),
-        ("MZD_HUD_VALID_EQUIPPED", u64::from(HUD_VALID_EQUIPPED)),
-        ("MZD_HUD_VALID_ACTIVE", u64::from(HUD_VALID_ACTIVE)),
-        ("MZD_HUD_VALID_TYPE", u64::from(HUD_VALID_TYPE)),
-        ("MZD_HUD_VALID_TSR", u64::from(HUD_VALID_TSR)),
-        ("MZD_HUD_VALID_OWNER", u64::from(HUD_VALID_OWNER)),
-        ("MZD_HUD_TYPE_NONE", u64::from(HUD_TYPE_NONE)),
-        (
-            "MZD_HUD_TYPE_MONO_COMBINER",
-            u64::from(HUD_TYPE_MONO_COMBINER),
-        ),
-        (
-            "MZD_HUD_TYPE_COLOR_COMBINER",
-            u64::from(HUD_TYPE_COLOR_COMBINER),
-        ),
-        (
-            "MZD_HUD_TYPE_J78_WINDSHIELD",
-            u64::from(HUD_TYPE_J78_WINDSHIELD),
-        ),
-        ("MZD_HUD_OWNER_NONE", u64::from(HUD_OWNER_NONE)),
-        ("MZD_WARN_SRC_0157", u64::from(WARN_SRC_0157)),
-        ("MZD_WARN_SRC_0106", u64::from(WARN_SRC_0106)),
-        ("MZD_WARN_SRC_0143", u64::from(WARN_SRC_0143)),
-        ("MZD_WARN_SRC_0102", u64::from(WARN_SRC_0102)),
-        ("MZD_WARN_SRC_0158", u64::from(WARN_SRC_0158)),
-        ("MZD_WARN_MIL", WARN_MIL),
-        ("MZD_WARN_GLOWPLUG", WARN_GLOWPLUG),
-        ("MZD_WARN_BATTERY_CHARGING", WARN_BATTERY_CHARGING),
-        ("MZD_WARN_FUEL_CAP_OFF", WARN_FUEL_CAP_OFF),
-        ("MZD_WARN_OIL_PRESSURE", WARN_OIL_PRESSURE),
-        ("MZD_WARN_FUEL_FILTER", WARN_FUEL_FILTER),
-        ("MZD_WARN_OIL_DETERIORATE", WARN_OIL_DETERIORATE),
-        ("MZD_WARN_DPF", WARN_DPF),
-        ("MZD_WARN_SEDIMENT", WARN_SEDIMENT),
-        ("MZD_WARN_OIL_LEVEL", WARN_OIL_LEVEL),
-        ("MZD_WARN_ETC", WARN_ETC),
-        ("MZD_WARN_AFTER_RUN_COOL", WARN_AFTER_RUN_COOL),
-        ("MZD_WARN_GLOBAL_CONFIG", WARN_GLOBAL_CONFIG),
-        ("MZD_WARN_OIL_PSOL", WARN_OIL_PSOL),
-        ("MZD_WARN_BRAKE_SW_FAIL", WARN_BRAKE_SW_FAIL),
-        ("MZD_WARN_BMS", WARN_BMS),
-        ("MZD_WARN_REGEN_BRK_FAIL", WARN_REGEN_BRK_FAIL),
-        ("MZD_WARN_COOLANT_TEMP_HIGH", WARN_COOLANT_TEMP_HIGH),
-        ("MZD_WARN_FREEZE_ICE", WARN_FREEZE_ICE),
-        ("MZD_WARN_LOW_FUEL", WARN_LOW_FUEL),
-        ("MZD_WARN_TPMS", WARN_TPMS),
-        ("MZD_WARN_AWD_4X4", WARN_AWD_4X4),
-        ("MZD_WARN_EPB_RED", WARN_EPB_RED),
-        ("MZD_WARN_EPB_MALFUNCTION", WARN_EPB_MALFUNCTION),
-        ("MZD_WARN_ACTIVE_BONNET", WARN_ACTIVE_BONNET),
-        ("MZD_WARN_EVP_MALFUNCTION", WARN_EVP_MALFUNCTION),
-        ("MZD_WARN_RUNFLAT", WARN_RUNFLAT),
-        ("MZD_WARN_OIL_LEVEL_PT", WARN_OIL_LEVEL_PT),
-        ("MZD_WARN_OVER_REV", WARN_OVER_REV),
-        ("MZD_VEH_CAP_BLK_BF01", u64::from(VEH_CAP_BLK_BF01)),
-        ("MZD_VEH_CAP_BLK_BF02", u64::from(VEH_CAP_BLK_BF02)),
-        ("MZD_VEH_CAP_BLK_BF03", u64::from(VEH_CAP_BLK_BF03)),
-        ("MZD_VEH_CAP_BLK_BF04", u64::from(VEH_CAP_BLK_BF04)),
-        ("MZD_VEH_CAP_BLK_BF05", u64::from(VEH_CAP_BLK_BF05)),
-        ("MZD_VEH_CAP_BLK_BF06", u64::from(VEH_CAP_BLK_BF06)),
-        ("MZD_VEH_CAP_BLK_BF07", u64::from(VEH_CAP_BLK_BF07)),
-        ("MZD_VEH_CAP_BLK_BF08", u64::from(VEH_CAP_BLK_BF08)),
-        ("MZD_VEH_CAP_BLK_BF09", u64::from(VEH_CAP_BLK_BF09)),
-        ("MZD_VEH_CAP_BLK_BF10", u64::from(VEH_CAP_BLK_BF10)),
-        ("MZD_VEH_CAP_BLK_BF11_P1", u64::from(VEH_CAP_BLK_BF11_P1)),
-        ("MZD_VEH_CAP_BLK_BF11_P2", u64::from(VEH_CAP_BLK_BF11_P2)),
-        ("MZD_VEH_CAP_BLK_C103", u64::from(VEH_CAP_BLK_C103)),
-        ("MZD_VEH_CAP_BLK_C104", u64::from(VEH_CAP_BLK_C104)),
-        ("MZD_VEH_CAP_BLK_HEC_0134", u64::from(VEH_CAP_BLK_HEC_0134)),
-        (
-            "MZD_VEH_CAP_BLK_WIPER_0101",
-            u64::from(VEH_CAP_BLK_WIPER_0101),
-        ),
-        ("MZD_VEH_CAP_FEAT_BOSE", u64::from(VEH_CAP_FEAT_BOSE)),
-        ("MZD_VEH_CAP_FEAT_BSM", u64::from(VEH_CAP_FEAT_BSM)),
-        ("MZD_VEH_CAP_FEAT_IELOOP", u64::from(VEH_CAP_FEAT_IELOOP)),
-        ("MZD_VEH_CAP_FEAT_BISG", u64::from(VEH_CAP_FEAT_BISG)),
-        (
-            "MZD_VEH_CAP_FEAT_HUD_ACTIVE",
-            u64::from(VEH_CAP_FEAT_HUD_ACTIVE),
-        ),
-        (
-            "MZD_VEH_CAP_FEAT_DRIVER_ID_UI",
-            u64::from(VEH_CAP_FEAT_DRIVER_ID_UI),
-        ),
-        ("MZD_VEH_CAP_FEAT_PSM", u64::from(VEH_CAP_FEAT_PSM)),
-        (
-            "MZD_VEH_CAP_FEAT_MRCC_PCS",
-            u64::from(VEH_CAP_FEAT_MRCC_PCS),
-        ),
-        ("MZD_VEH_CAP_FEAT_FSC_LKA", u64::from(VEH_CAP_FEAT_FSC_LKA)),
-        (
-            "MZD_VEH_CAP_FEAT_AUTO_LIGHT_OFF",
-            u64::from(VEH_CAP_FEAT_AUTO_LIGHT_OFF),
-        ),
-        (
-            "MZD_VEH_CAP_FEAT_CARPLAY_OEM",
-            u64::from(VEH_CAP_FEAT_CARPLAY_OEM),
-        ),
-        ("MZD_VEH_CAP_FEAT_AA_OEM", u64::from(VEH_CAP_FEAT_AA_OEM)),
-        (
-            "MZD_VEH_CAP_FEAT_TOP_VIEW",
-            u64::from(VEH_CAP_FEAT_TOP_VIEW),
-        ),
-        (
-            "MZD_VEH_CAP_FEAT_REAR_WIDE_VIEW",
-            u64::from(VEH_CAP_FEAT_REAR_WIDE_VIEW),
-        ),
-        ("MZD_VEH_CAP_FEAT_LHD", u64::from(VEH_CAP_FEAT_LHD)),
-        (
-            "MZD_PARKING_VALID_SONAR_0114",
-            u64::from(PARKING_VALID_SONAR_0114),
-        ),
-        (
-            "MZD_PARKING_VALID_VIEW_0102",
-            u64::from(PARKING_VALID_VIEW_0102),
-        ),
-        (
-            "MZD_PARKING_STATUS_ACTIVE",
-            u64::from(PARKING_STATUS_ACTIVE),
-        ),
-        ("MZD_PARKING_STATUS_ERROR", u64::from(PARKING_STATUS_ERROR)),
-        (
-            "MZD_PARKING_STATUS_DISP_REQ",
-            u64::from(PARKING_STATUS_DISP_REQ),
-        ),
-        ("MZD_DYNAMICS_VALID_YAW", u64::from(DYNAMICS_VALID_YAW)),
-        (
-            "MZD_DYNAMICS_VALID_LONG_ACCEL",
-            u64::from(DYNAMICS_VALID_LONG_ACCEL),
-        ),
-        (
-            "MZD_DYNAMICS_VALID_BRAKE_PRESSURE",
-            u64::from(DYNAMICS_VALID_BRAKE_PRESSURE),
-        ),
-        (
-            "MZD_DYNAMICS_VALID_LAT_ACCEL",
-            u64::from(DYNAMICS_VALID_LAT_ACCEL),
-        ),
-        (
-            "MZD_DYNAMICS_INVALID_I16_U16",
-            u64::from(DYNAMICS_INVALID_I16 as u16),
-        ),
-        (
-            "MZD_VEHICLE_CLOCK_FLAG_HAS_GRT",
-            u64::from(VEHICLE_CLOCK_FLAG_HAS_GRT),
-        ),
-        (
-            "MZD_VEHICLE_CLOCK_FLAG_HAS_IG_TIMER",
-            u64::from(VEHICLE_CLOCK_FLAG_HAS_IG_TIMER),
-        ),
-        (
-            "MZD_VEHICLE_CLOCK_FLAG_HAS_POWER_MODE",
-            u64::from(VEHICLE_CLOCK_FLAG_HAS_POWER_MODE),
-        ),
-        (
-            "MZD_VEHICLE_CLOCK_GRT_SNA",
-            u64::from(VEHICLE_CLOCK_GRT_SNA),
-        ),
-        (
-            "MZD_VEHICLE_CLOCK_IG_TIMER_SNA",
-            u64::from(VEHICLE_CLOCK_IG_TIMER_SNA),
-        ),
-        (
-            "MZD_VEHICLE_CLOCK_POWER_MODE_SNA",
-            u64::from(VEHICLE_CLOCK_POWER_MODE_SNA),
-        ),
-        ("MZD_EEM_VALID_PULSES", u64::from(EEM_VALID_PULSES)),
-        (
-            "MZD_EEM_VALID_CLUSTER_AVG",
-            u64::from(EEM_VALID_CLUSTER_AVG),
-        ),
-        (
-            "MZD_EEM_VALID_IELOOP_BARS",
-            u64::from(EEM_VALID_IELOOP_BARS),
-        ),
-        (
-            "MZD_EEM_VALID_IELOOP_TOTALS",
-            u64::from(EEM_VALID_IELOOP_TOTALS),
-        ),
-        (
-            "MZD_EEM_VALID_IELOOP_FLOW",
-            u64::from(EEM_VALID_IELOOP_FLOW),
-        ),
-        (
-            "MZD_EEM_VALID_IELOOP_WARN",
-            u64::from(EEM_VALID_IELOOP_WARN),
-        ),
-        (
-            "MZD_EEM_VALID_ISTOP_STATE",
-            u64::from(EEM_VALID_ISTOP_STATE),
-        ),
-        (
-            "MZD_EEM_VALID_ISTOP_READINESS",
-            u64::from(EEM_VALID_ISTOP_READINESS),
-        ),
-        ("MZD_EEM_VALID_CYL_DEACT", u64::from(EEM_VALID_CYL_DEACT)),
-        ("MZD_EEM_VALID_UNITS", u64::from(EEM_VALID_UNITS)),
-        (
-            "MZD_EEM_VALID_EQUIP_FLAGS",
-            u64::from(EEM_VALID_EQUIP_FLAGS),
-        ),
-        (
-            "MZD_EEM_VALID_OIL_DETERIOR",
-            u64::from(EEM_VALID_OIL_DETERIOR),
-        ),
-        ("MZD_EEM_VALID_DCDC", u64::from(EEM_VALID_DCDC)),
-        (
-            "MZD_EEM_VALID_REGEN_EQUIP",
-            u64::from(EEM_VALID_REGEN_EQUIP),
-        ),
-        ("MZD_EEM_VALID_FUEL_EQUIP", u64::from(EEM_VALID_FUEL_EQUIP)),
-        (
-            "MZD_DCDC_FLAG_FORCED_TERM",
-            u64::from(DCDC_FLAG_FORCED_TERM),
-        ),
-        ("MZD_DCDC_FLAG_CTL_START", u64::from(DCDC_FLAG_CTL_START)),
-        (
-            "MZD_DCDC_FLAG_DIR_CNNCT_RLY",
-            u64::from(DCDC_FLAG_DIR_CNNCT_RLY),
-        ),
-        (
-            "MZD_DCDC_FLAG_RSTRT_SWTCH",
-            u64::from(DCDC_FLAG_RSTRT_SWTCH),
-        ),
-        ("MZD_DCDC_FLAG_CAPA_DCHRG", u64::from(DCDC_FLAG_CAPA_DCHRG)),
-        ("MZD_ISTOP_FLAG_READY", u64::from(ISTOP_FLAG_READY)),
-        ("MZD_ISTOP_FLAG_PT_READY", u64::from(ISTOP_FLAG_PT_READY)),
-        ("MZD_ISTOP_FLAG_DENY_BATT", u64::from(ISTOP_FLAG_DENY_BATT)),
-        ("MZD_ISTOP_FLAG_DENY_AC", u64::from(ISTOP_FLAG_DENY_AC)),
-        (
-            "MZD_ISTOP_FLAG_DENY_KEY_CABIN",
-            u64::from(ISTOP_FLAG_DENY_KEY_CABIN),
-        ),
-        (
-            "MZD_ISTOP_FLAG_DENY_STEER",
-            u64::from(ISTOP_FLAG_DENY_STEER),
-        ),
-        (
-            "MZD_ISTOP_FLAG_DENY_BRAKE",
-            u64::from(ISTOP_FLAG_DENY_BRAKE),
-        ),
-        ("MZD_ISTOP_FLAG_DENY_DPF", u64::from(ISTOP_FLAG_DENY_DPF)),
-        (
-            "MZD_ISTOP_FLAG_DENY_NRANGE",
-            u64::from(ISTOP_FLAG_DENY_NRANGE),
-        ),
-        (
-            "MZD_ISTOP_FLAG_LAMP_GREEN",
-            u64::from(ISTOP_FLAG_LAMP_GREEN),
-        ),
-        (
-            "MZD_ISTOP_FLAG_LAMP_AMBER",
-            u64::from(ISTOP_FLAG_LAMP_AMBER),
-        ),
-        (
-            "MZD_ISTOP_FLAG_HEC_AVG_RESET",
-            u64::from(ISTOP_FLAG_HEC_AVG_RESET),
-        ),
-        (
-            "MZD_MAINT_VALID_OIL_DTR_PCT",
-            u64::from(MAINT_VALID_OIL_DTR_PCT),
-        ),
-        (
-            "MZD_MAINT_VALID_OIL_DTR_WARN",
-            u64::from(MAINT_VALID_OIL_DTR_WARN),
-        ),
-        (
-            "MZD_MAINT_VALID_OIL_DTR_ACTIVE",
-            u64::from(MAINT_VALID_OIL_DTR_ACTIVE),
-        ),
-        (
-            "MZD_MAINT_VALID_OIL_DTR_RESET_ECHO",
-            u64::from(MAINT_VALID_OIL_DTR_RESET_ECHO),
-        ),
-        (
-            "MZD_MAINT_VALID_OIL_LEVEL_MONITOR",
-            u64::from(MAINT_VALID_OIL_LEVEL_MONITOR),
-        ),
-        (
-            "MZD_MAINT_VALID_OIL_LEVEL_SENS_WARN",
-            u64::from(MAINT_VALID_OIL_LEVEL_SENS_WARN),
-        ),
-        (
-            "MZD_MAINT_VALID_MAINT_WRENCH",
-            u64::from(MAINT_VALID_MAINT_WRENCH),
-        ),
-        (
-            "MZD_MAINT_VALID_FUEL_TYPE",
-            u64::from(MAINT_VALID_FUEL_TYPE),
-        ),
-        (
-            "MZD_MAINT_VALID_OLS_VARIANT",
-            u64::from(MAINT_VALID_OLS_VARIANT),
-        ),
-        (
-            "MZD_MAINT_ACTION_POLL_ENGINE_CONF",
-            u64::from(MAINT_ACTION_POLL_ENGINE_CONF),
-        ),
-        (
-            "MZD_MAINT_ACTION_RESET_OIL_DETERIORATION",
-            u64::from(MAINT_ACTION_RESET_OIL_DETERIORATION),
-        ),
-        (
-            "MZD_MAINT_ACTION_SET_SCHEDULED_DIST",
-            u64::from(MAINT_ACTION_SET_SCHEDULED_DIST),
-        ),
-        (
-            "MZD_MAINT_ACTION_SET_SCHEDULED_PERIOD",
-            u64::from(MAINT_ACTION_SET_SCHEDULED_PERIOD),
-        ),
-        (
-            "MZD_MAINT_ACTION_RESET_SCHEDULED_MAINT",
-            u64::from(MAINT_ACTION_RESET_SCHEDULED_MAINT),
-        ),
-        (
-            "MZD_MAINT_ACTION_RESET_TIRE_ROTATION",
-            u64::from(MAINT_ACTION_RESET_TIRE_ROTATION),
-        ),
-        (
-            "MZD_MAINT_ACTION_RESET_OIL_CHANGE",
-            u64::from(MAINT_ACTION_RESET_OIL_CHANGE),
-        ),
-        (
-            "MZD_MAINT_ACTION_RESET_AVG_FUEL",
-            u64::from(MAINT_ACTION_RESET_AVG_FUEL),
-        ),
-        (
-            "MZD_MAINT_ACTION_SET_OIL_MONITOR_MODE",
-            u64::from(MAINT_ACTION_SET_OIL_MONITOR_MODE),
-        ),
-        ("MZD_MAINT_SCHED_DIST_MAX", u64::from(MAINT_SCHED_DIST_MAX)),
-        (
-            "MZD_MAINT_SCHED_PERIOD_INACTIVE",
-            u64::from(MAINT_SCHED_PERIOD_INACTIVE),
-        ),
-        ("MZD_DRM_YIELD_REVERSE", DrmYieldReason::Reverse as u64),
-        ("MZD_DRM_YIELD_RECOVERY", DrmYieldReason::Recovery as u64),
-        (
-            "MZD_DRM_YIELD_BOOT_PROMPT",
-            DrmYieldReason::BootPrompt as u64,
-        ),
-        ("MZD_BT_FLAG_DISCOVERABLE", u64::from(BT_FLAG_DISCOVERABLE)),
-        ("MZD_BT_FLAG_PAIRABLE", u64::from(BT_FLAG_PAIRABLE)),
-        ("MZD_BT_FLAG_READY", u64::from(BT_FLAG_READY)),
-        (
-            "MZD_USB_BUNDLE_FLAG_PRESENT",
-            u64::from(USB_BUNDLE_FLAG_PRESENT),
-        ),
-        (
-            "MZD_USB_BUNDLE_FLAG_CAN_INSTALL",
-            u64::from(USB_BUNDLE_FLAG_CAN_INSTALL),
-        ),
-        (
-            "MZD_USB_BUNDLE_FLAG_HAS_INITRAMFS",
-            u64::from(USB_BUNDLE_FLAG_HAS_INITRAMFS),
-        ),
-        ("MZD_USB_UPDATE_INSTALL", UsbUpdateMode::Install as u64),
-        ("MZD_USB_UPDATE_TRY", UsbUpdateMode::Try as u64),
-        ("MZD_SIM_INJECT_USB_BUNDLE", 12),
-        (
-            "MZD_VOL_ORIGIN_USER_KNOB",
-            VolumeEventOrigin::UserKnob as u64,
-        ),
-        ("MZD_VOL_ORIGIN_USER_SWC", VolumeEventOrigin::UserSwc as u64),
-        (
-            "MZD_VOL_ORIGIN_USER_MUTE",
-            VolumeEventOrigin::UserMute as u64,
-        ),
-        (
-            "MZD_VOL_ORIGIN_HW_SYNC",
-            VolumeEventOrigin::HardwareSync as u64,
-        ),
-        ("MZD_TIME_SRC_UNKNOWN", TimeSource::Unknown as u64),
-        ("MZD_TIME_SRC_GNSS", TimeSource::Gnss as u64),
-        ("MZD_TIME_SRC_RTC", TimeSource::Rtc as u64),
-        ("MZD_TIME_SRC_VEHICLE_BUS", TimeSource::VehicleBus as u64),
-        ("MZD_TIME_SRC_SIM", TimeSource::Sim as u64),
-        ("MZD_TIME_FLAG_VALID", u64::from(TIME_FLAG_VALID)),
-        (
-            "MZD_TIME_FLAG_HAS_UTC_OFFSET",
-            u64::from(TIME_FLAG_HAS_UTC_OFFSET),
-        ),
-        (
-            "MZD_TIME_FLAG_HAS_DST_OFFSET",
-            u64::from(TIME_FLAG_HAS_DST_OFFSET),
-        ),
-        (
-            "MZD_TIME_FLAG_HAS_UNCERTAINTY",
-            u64::from(TIME_FLAG_HAS_UNCERTAINTY),
-        ),
-        ("MZD_SIM_INJECT_TIME_OBSERVATION", 11),
-        ("MZD_SIM_INJECT_POWERTRAIN", 13),
-        ("MZD_PT_VALID_RPM", u64::from(PT_VALID_RPM)),
-        ("MZD_PT_VALID_PCM_SPEED", u64::from(PT_VALID_PCM_SPEED)),
-        ("MZD_PT_VALID_ACCEL_PEDAL", u64::from(PT_VALID_ACCEL_PEDAL)),
-        (
-            "MZD_PT_VALID_COOLANT_TEMP",
-            u64::from(PT_VALID_COOLANT_TEMP),
-        ),
-        ("MZD_PT_VALID_BARO_KPA", u64::from(PT_VALID_BARO_KPA)),
-        ("MZD_PT_VALID_ODOMETER_KM", u64::from(PT_VALID_ODOMETER_KM)),
-        (
-            "MZD_PT_VALID_AMBIENT_TEMP",
-            u64::from(PT_VALID_AMBIENT_TEMP),
-        ),
-        (
-            "MZD_PT_VALID_CAN_BATTERY_MV",
-            u64::from(PT_VALID_CAN_BATTERY_MV),
-        ),
-        ("MZD_PT_VALID_FUEL_LEVEL", u64::from(PT_VALID_FUEL_LEVEL)),
-        (
-            "MZD_PT_VALID_STEERING_TORQUE",
-            u64::from(PT_VALID_STEERING_TORQUE),
-        ),
-        ("MZD_PT_VALID_EPAS_POWER", u64::from(PT_VALID_EPAS_POWER)),
-        ("MZD_SIM_INJECT_GNSS_FIX", 14),
-        ("MZD_SIM_INJECT_ENERGY_ECONOMY", 15),
-        ("MZD_SIM_INJECT_MAINTENANCE", 16),
-        ("MZD_SIM_INJECT_BT_SSP", 17),
-        ("MZD_SIM_INJECT_BT_DEVICES", 18),
-        ("MZD_GNSS_FIX_INVALID", GnssFixQuality::Invalid as u64),
-        ("MZD_GNSS_FIX_GPS", GnssFixQuality::Gps as u64),
-        ("MZD_GNSS_FIX_DGPS", GnssFixQuality::Dgps as u64),
-        (
-            "MZD_GNSS_FIX_DEAD_RECKONING",
-            GnssFixQuality::DeadReckoning as u64,
-        ),
-        ("MZD_GNSS_VALID_POS", u64::from(GNSS_VALID_POS)),
-        ("MZD_GNSS_VALID_ALT", u64::from(GNSS_VALID_ALT)),
-        ("MZD_GNSS_VALID_GEOID", u64::from(GNSS_VALID_GEOID)),
-        ("MZD_GNSS_VALID_SPEED", u64::from(GNSS_VALID_SPEED)),
-        ("MZD_GNSS_VALID_HEADING", u64::from(GNSS_VALID_HEADING)),
-        ("MZD_GNSS_VALID_HDOP", u64::from(GNSS_VALID_HDOP)),
-        ("MZD_GNSS_VALID_UTC", u64::from(GNSS_VALID_UTC)),
-        (
-            "MZD_GNSS_MAX_NMEA_SENTENCES",
-            MAX_GNSS_NMEA_SENTENCES as u64,
-        ),
-        (
-            "MZD_GNSS_MAX_NMEA_BYTES",
-            MAX_GNSS_NMEA_SENTENCE_BYTES as u64,
-        ),
-        ("MZD_HELLO_CAP_BACKUP_CAMERA", 1 << 0),
-        ("MZD_HELLO_CAP_CARPLAY", 1 << 1),
-        ("MZD_HELLO_CAP_TUNER", 1 << 2),
-        ("MZD_HELLO_CAP_HUD_LIVE_TX", 1 << 3),
-        ("MZD_HELLO_CAP_BOSE_AMP", 1 << 4),
-        ("MZD_HELLO_CAP_HUD", 1 << 5),
-        ("MZD_CAM_SHM_MAGIC", u64::from(CAM_SHM_MAGIC)),
-        ("MZD_CAM_SHM_HEADER_SIZE", CAM_SHM_HEADER_SIZE as u64),
-        (
-            "MZD_CAM_SHM_PROVIDER_MZD_CAM",
-            u64::from(CAM_SHM_PROVIDER_MZD_CAM),
-        ),
-        (
-            "MZD_CAM_PIXFMT_RGB565_PINGPONG",
-            u64::from(CAM_PIXFMT_RGB565_PINGPONG),
-        ),
-        ("MZD_CAM_SHM_SIG_UNKNOWN", u64::from(CAM_SHM_SIGNAL_UNKNOWN)),
-        ("MZD_CAM_SHM_SIG_WARMING", u64::from(CAM_SHM_SIGNAL_WARMING)),
-        ("MZD_CAM_SHM_SIG_LOCKED", u64::from(CAM_SHM_SIGNAL_LOCKED)),
-        ("MZD_CAM_SHM_SLOT0_OFFSET", CAM_SHM_SLOT0_OFFSET as u64),
-        (
-            "MZD_CAM_SHM_SLOT_STRIDE_BYTES",
-            CAM_SHM_SLOT_STRIDE_BYTES as u64,
-        ),
-        ("MZD_CAM_SHM_TOTAL_BYTES", CAM_SHM_TOTAL_BYTES as u64),
-        ("MZD_FOURCC_RG16", u64::from(FOURCC_RG16)),
-        ("MZD_FOURCC_NV12", u64::from(FOURCC_NV12)),
-        ("MZD_FOURCC_YU12", u64::from(FOURCC_YU12)),
-        (
-            "MZD_PRESENT_FLAG_RIGHT_EDGE_LUMA",
-            u64::from(PRESENT_FLAG_RIGHT_EDGE_LUMA),
-        ),
-        (
-            "MZD_PRESENT_FLAG_CAM_SIGNAL",
-            u64::from(PRESENT_FLAG_CAM_SIGNAL),
-        ),
-        ("MZD_DISPLAY_SHM_MAGIC", u64::from(DISPLAY_SHM_MAGIC)),
-        ("MZD_DISPLAY_SHM_VERSION", u64::from(DISPLAY_SHM_VERSION)),
-        (
-            "MZD_DISPLAY_SHM_HEADER_SIZE",
-            u64::from(DISPLAY_SHM_HEADER_SIZE),
-        ),
-        ("MZD_DISPLAY_SHM_WIDTH", u64::from(DISPLAY_SHM_WIDTH)),
-        ("MZD_DISPLAY_SHM_HEIGHT", u64::from(DISPLAY_SHM_HEIGHT)),
-        (
-            "MZD_DISPLAY_SHM_STRIDE_BYTES",
-            u64::from(DISPLAY_SHM_STRIDE_BYTES),
-        ),
-        (
-            "MZD_DISPLAY_PIXFMT_XRGB8888",
-            u64::from(DISPLAY_PIXFMT_XRGB8888),
-        ),
-        (
-            "MZD_DISPLAY_PIXFMT_RGBA8888",
-            u64::from(DISPLAY_PIXFMT_RGBA8888),
-        ),
-        (
-            "MZD_DISPLAY_SHM_SLOT0_OFFSET",
-            DISPLAY_SHM_SLOT0_OFFSET as u64,
-        ),
-        (
-            "MZD_DISPLAY_SHM_SLOT_STRIDE_BYTES",
-            DISPLAY_SHM_SLOT_STRIDE_BYTES as u64,
-        ),
-        (
-            "MZD_DISPLAY_SHM_TOTAL_BYTES",
-            DISPLAY_SHM_TOTAL_BYTES as u64,
-        ),
-        ("sizeof_state_shm", size_of::<MzdStateShm>() as u64),
-        ("alignof_state_shm", align_of::<MzdStateShm>() as u64),
-        ("off_state_seq", offset_of!(MzdStateShm, seq) as u64),
-        ("off_state_flags", offset_of!(MzdStateShm, flags) as u64),
-        ("off_state_mono_ms", offset_of!(MzdStateShm, mono_ms) as u64),
-        (
-            "off_state_battery_mv",
-            offset_of!(MzdStateShm, battery_mv) as u64,
-        ),
-        (
-            "off_state_steering",
-            offset_of!(MzdStateShm, steering_deg_x10) as u64,
-        ),
-        ("off_state_volume", offset_of!(MzdStateShm, volume) as u64),
-        (
-            "off_state_boot_phase",
-            offset_of!(MzdStateShm, boot_phase) as u64,
-        ),
-        (
-            "off_state_power_phase",
-            offset_of!(MzdStateShm, power_phase) as u64,
-        ),
-        (
-            "off_state_reserved",
-            offset_of!(MzdStateShm, _reserved) as u64,
-        ),
-        ("sizeof_input_event", size_of::<MzdInputEvent>() as u64),
-        ("off_input_kind", offset_of!(MzdInputEvent, kind) as u64),
-        ("off_input_flags", offset_of!(MzdInputEvent, flags) as u64),
-        ("off_input_x", offset_of!(MzdInputEvent, x) as u64),
-        ("off_input_seq", offset_of!(MzdInputEvent, seq) as u64),
-        ("sizeof_hal_hdr", size_of::<MzdHalHdr>() as u64),
-        ("off_hal_op", offset_of!(MzdHalHdr, op) as u64),
-        ("off_hal_flags", offset_of!(MzdHalHdr, flags) as u64),
-        ("off_hal_status", offset_of!(MzdHalHdr, status) as u64),
-        ("off_hal_id", offset_of!(MzdHalHdr, id) as u64),
-        (
-            "off_hal_payload_len",
-            offset_of!(MzdHalHdr, payload_len) as u64,
-        ),
-        ("sizeof_cam_shm_hdr", size_of::<CamShmHeader>() as u64),
-        (
-            "off_cam_provider_kind",
-            offset_of!(CamShmHeader, provider_kind) as u64,
-        ),
-        ("off_cam_demand", offset_of!(CamShmHeader, demand) as u64),
-        (
-            "off_cam_signal_state",
-            offset_of!(CamShmHeader, camera_signal_state) as u64,
-        ),
-        (
-            "off_cam_active_slot",
-            offset_of!(CamShmHeader, active_slot) as u64,
-        ),
-        (
-            "off_cam_pixel_format",
-            offset_of!(CamShmHeader, pixel_format) as u64,
-        ),
-        (
-            "off_cam_slot_stride",
-            offset_of!(CamShmHeader, slot_stride_bytes) as u64,
-        ),
-        ("sizeof_evt_hello", 40),
-        ("sizeof_evt_volume_ui", 8),
-        ("sizeof_evt_yield_drm", 4),
-        ("sizeof_evt_flight_recorder", 12),
-        ("sizeof_evt_time_observation", 32),
-        ("sizeof_evt_usb_bundle_ready", 16),
-        ("sizeof_evt_powertrain", 32),
-        ("sizeof_evt_gnss_fix", 48),
-        ("sizeof_evt_vehicle_capabilities", 32),
-        ("off_veh_cap_vehicle_type", 8),
-        ("off_veh_cap_tire_mm", 10),
-        ("off_veh_cap_gearbox", 15),
-        ("off_veh_cap_drive_type", 23),
-        ("sizeof_evt_keyless_driver", 20),
-        ("off_keyless_start_key", 4),
-        ("off_keyless_key_flags", 8),
-        ("sizeof_evt_body_lighting_wipers", 24),
-        ("off_body_headlight_mode", 7),
-        ("off_body_oil_pressure_warn", 14),
-        ("sizeof_evt_safety_adas", 32),
-        ("off_safety_tpms_lamp", 13),
-        ("off_safety_adas_fault_flags", 23),
-        ("sizeof_evt_parking_sensors", 16),
-        ("off_parking_zones", 3),
-        ("off_parking_view_sys", 10),
-        ("sizeof_evt_vehicle_dynamics", 24),
-        ("off_dynamics_yaw_x10", 12),
-        ("off_dynamics_brake_kpa", 18),
-        ("off_dynamics_lat_qf", 23),
-        ("sizeof_evt_energy_economy", 48),
-        ("off_eem_istop_flags", 22),
-        ("off_eem_trip_reset_sync_mode", 39),
-        ("off_eem_dcdc_flags", 40),
-        ("off_eem_dcdc_out_u_rq", 41),
-        ("off_eem_dcdc_soc_chrg_over_u_rq", 42),
-        ("off_eem_regen_ctl_stat", 43),
-        ("off_eem_reserved", 44),
-        ("sizeof_evt_hud_status", 12),
-        ("alignof_evt_hud_status", 4),
-        ("off_hud_owner", 7),
-        ("off_hud_tsr_mode", 9),
-        ("sizeof_evt_maintenance", 24),
-        ("off_maint_ols_variant", 12),
-        ("sizeof_evt_vehicle_warnings", 24),
-        ("alignof_evt_vehicle_warnings", 8),
-        ("off_warn_valid_mask", 8),
-        ("off_warn_coolant_raw", 13),
-        ("off_warn_epb_raw", 14),
-        ("sizeof_cmd_maintenance_action", 8),
-        ("off_cmd_maint_distance", 4),
-        ("sizeof_cmd_usb_update", 1),
-        ("sizeof_cmd_night_trim", 4),
-        ("sizeof_cmd_set_backlight_scale", 4),
-        ("off_cmd_backlight_scale_pct", 0),
-        ("off_cmd_backlight_ramp_ms", 2),
-        ("sizeof_cmd_radio_coex", 4),
-        ("sizeof_cmd_guest_ready", 4),
-        ("sizeof_setting_payload", 8),
-        ("sizeof_dmabuf_reg_v1", size_of::<DmabufRegV1>() as u64),
-        ("sizeof_dmabuf_reg_v2", size_of::<DmabufRegV2>() as u64),
-        ("sizeof_dmabuf_present", size_of::<DmabufPresent>() as u64),
-        ("sizeof_dmabuf_stop", size_of::<DmabufStop>() as u64),
-        ("sizeof_dmabuf_release", size_of::<DmabufRelease>() as u64),
-        (
-            "sizeof_display_shm_hdr",
-            size_of::<DisplayShmHeader>() as u64,
-        ),
-        (
-            "alignof_display_shm_hdr",
-            align_of::<DisplayShmHeader>() as u64,
-        ),
-        ("off_display_seq", offset_of!(DisplayShmHeader, seq) as u64),
-        (
-            "off_display_width",
-            offset_of!(DisplayShmHeader, width) as u64,
-        ),
-        (
-            "off_display_height",
-            offset_of!(DisplayShmHeader, height) as u64,
-        ),
-        (
-            "off_display_stride",
-            offset_of!(DisplayShmHeader, stride_bytes) as u64,
-        ),
-        (
-            "off_display_pixfmt",
-            offset_of!(DisplayShmHeader, pixel_format) as u64,
-        ),
-        (
-            "off_display_active_slot",
-            offset_of!(DisplayShmHeader, active_slot) as u64,
-        ),
-        (
-            "off_display_slot_stride",
-            offset_of!(DisplayShmHeader, slot_stride_bytes) as u64,
-        ),
-        (
-            "off_display_reserved",
-            offset_of!(DisplayShmHeader, _reserved) as u64,
-        ),
-    ];
-    for &(key, expected_val) in expected_constants {
+    for &(key, expected_val) in EXPECTED_CONSTANTS {
         let actual = *c
             .get(key)
             .unwrap_or_else(|| panic!("missing C11 constant '{key}'"));
@@ -3895,8 +4006,12 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
             "C11 <-> Rust constant mismatch for '{key}'"
         );
     }
+}
 
-    // 6. Assert raw struct byte-for-byte parity (state.shm, live seqlock, input.sock, camera.shm, DMABUF).
+fn assert_state_shm_and_input_parity(
+    records: &mut HashMap<String, Vec<u8>>,
+    expected_live_shm: &MzdStateShm,
+) {
     let expected_state = MzdStateShm {
         magic: MZD_STATE_MAGIC,
         version: MZD_STATE_VERSION,
@@ -3911,7 +4026,8 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
             | MzdFlags::CRASH_RECOVERY
             | MzdFlags::POWER_HOLD_ACTIVE
             | MzdFlags::BATTERY_FRESH
-            | MzdFlags::LIVE_USB,
+            | MzdFlags::LIVE_USB
+            | MzdFlags::HAS_DISPLAY_POWER_MODE,
         mono_ms: 0x0102_0304_0506_0708,
         battery_mv: 14_125,
         speed_kph_x10: 645,
@@ -3926,7 +4042,8 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
         camera_sig_state: CameraSignalState::Locked as u8,
         boot_phase: 2,
         power_phase: PowerPhase::PowerHold as u8,
-        _reserved: [0; 24],
+        display_power_mode: DisplayPowerMode::Quiescing as u8,
+        _reserved: [0; 23],
     };
     assert_eq!(
         records.remove("state_shm").expect("state_shm").as_slice(),
@@ -3988,7 +4105,12 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
             .as_slice(),
         expected_touch.to_le_bytes()
     );
+}
 
+fn assert_cam_and_display_shm_parity(
+    records: &mut HashMap<String, Vec<u8>>,
+    live_disp_host: &DisplayShmHost,
+) {
     let expected_cam_shm = CamShmHeader {
         magic: CAM_SHM_MAGIC,
         active: 1,
@@ -4044,7 +4166,9 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
     );
     assert_eq!(disp_px[0], 0x0011_2233);
     assert_eq!(disp_px[DISPLAY_SHM_PIXEL_COUNT - 1], 0x00CA_FE42);
+}
 
+fn assert_dmabuf_struct_parity(records: &mut HashMap<String, Vec<u8>>) {
     let expected_reg1 = DmabufRegV1 {
         cmd: 1,
         count: 6,
@@ -4112,10 +4236,11 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
             .as_slice(),
         raw_bytes_of(&expected_rel)
     );
+}
 
-    // 7. Assert byte-for-byte parity across ALL 20 HAL Event/Ack wire frames.
+fn assert_hello_frame_parity(records: &mut HashMap<String, Vec<u8>>) {
     assert_frame_parity(
-        &mut records,
+        records,
         "evt_hello",
         HalFrame::Hello(Box::new(HalHello {
             board_id: "mazda3-gen1".to_owned(),
@@ -4141,13 +4266,26 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
                 default: 0,
                 live_tx: true,
             }],
-            vehicle_settings: vec![VehicleSettingDescriptor {
-                key_id: VehicleSettingKey::WalkAwayLock,
-                key: "walk_away_lock".to_owned(),
-                support: CapabilitySupport::Verified,
-                value_kind: 0,
-                live_tx: true,
-            }],
+            vehicle_settings: vec![
+                VehicleSettingDescriptor {
+                    key_id: VehicleSettingKey::WalkAwayLock,
+                    key: "walk_away_lock".to_owned(),
+                    support: CapabilitySupport::Verified,
+                    value_kind: 0,
+                    live_tx: true,
+                    min_value: Some(0),
+                    max_value: Some(1),
+                },
+                VehicleSettingDescriptor {
+                    key_id: VehicleSettingKey::DoorLockMode,
+                    key: "door_lock_mode".to_owned(),
+                    support: CapabilitySupport::Verified,
+                    value_kind: 1,
+                    live_tx: true,
+                    min_value: Some(0),
+                    max_value: Some(4),
+                },
+            ],
             guest_storage: GuestStorageInfo {
                 path: "/var/lib/mzd/guest/demo".to_owned(),
                 backing: GuestStorageBacking::Boot1,
@@ -4155,8 +4293,11 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
             },
         })),
     );
+}
+
+fn assert_event_frames_core_a(records: &mut HashMap<String, Vec<u8>>) {
     assert_frame_parity(
-        &mut records,
+        records,
         "evt_reverse",
         HalFrame::Event(HalEvent::Reverse {
             engaged: true,
@@ -4164,7 +4305,7 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
         }),
     );
     assert_frame_parity(
-        &mut records,
+        records,
         "evt_camera",
         HalFrame::Event(HalEvent::Camera {
             signal: CameraSignalState::Locked,
@@ -4175,7 +4316,7 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
     let mut eq_map = BTreeMap::new();
     eq_map.insert(AudioEqParam::Bass, -3);
     assert_frame_parity(
-        &mut records,
+        records,
         "evt_audio",
         HalFrame::Event(HalEvent::Audio {
             active_stream: AudioStream::Nav,
@@ -4193,7 +4334,7 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
         }),
     );
     assert_frame_parity(
-        &mut records,
+        records,
         "evt_display",
         HalFrame::Event(HalEvent::Display {
             backlight_pct: 45,
@@ -4206,7 +4347,7 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
         }),
     );
     assert_frame_parity(
-        &mut records,
+        records,
         "evt_power",
         HalFrame::Event(HalEvent::Power {
             acc_on: true,
@@ -4218,15 +4359,16 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
             power_hold_active: true,
             battery_fresh: true,
             power_phase: PowerPhase::Quiescing,
+            display_power_mode: DisplayPowerMode::Quiescing,
         }),
     );
     assert_frame_parity(
-        &mut records,
+        records,
         "evt_door_unlock",
         HalFrame::Event(HalEvent::DoorUnlockWake),
     );
     assert_frame_parity(
-        &mut records,
+        records,
         "evt_shutdown",
         HalFrame::Event(HalEvent::ShutdownRequested {
             reason: ShutdownReason::AccOff,
@@ -4234,7 +4376,7 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
         }),
     );
     assert_frame_parity(
-        &mut records,
+        records,
         "evt_watchdog",
         HalFrame::Event(HalEvent::WatchdogHeartbeat {
             seq: 9001,
@@ -4242,7 +4384,7 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
         }),
     );
     assert_frame_parity(
-        &mut records,
+        records,
         "evt_vehicle",
         HalFrame::Event(HalEvent::Vehicle {
             speed_kph_x10: 1042,
@@ -4253,8 +4395,11 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
             dimmer_level: 6,
         }),
     );
+}
+
+fn assert_event_frames_core_b(records: &mut HashMap<String, Vec<u8>>) {
     assert_frame_parity(
-        &mut records,
+        records,
         "evt_tuner",
         HalFrame::Event(HalEvent::Tuner {
             band: RadioBand::Fm,
@@ -4268,7 +4413,7 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
         }),
     );
     assert_frame_parity(
-        &mut records,
+        records,
         "evt_bluetooth",
         HalFrame::Event(HalEvent::Bluetooth {
             adapter_name: "Mazda".to_owned(),
@@ -4286,7 +4431,7 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
         }),
     );
     assert_frame_parity(
-        &mut records,
+        records,
         "evt_bt_ssp_req",
         HalFrame::Event(HalEvent::BtSspRequest {
             address: "11:22:33:44:55:66".to_owned(),
@@ -4295,12 +4440,12 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
         }),
     );
     assert_frame_parity(
-        &mut records,
+        records,
         "evt_bt_ssp_cleared",
         HalFrame::Event(HalEvent::BtSspCleared),
     );
     assert_frame_parity(
-        &mut records,
+        records,
         "evt_vehicle_setting",
         HalFrame::Event(HalEvent::VehicleSetting {
             key_id: VehicleSettingKey::HudTilt,
@@ -4309,7 +4454,7 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
         }),
     );
     assert_frame_parity(
-        &mut records,
+        records,
         "evt_lifecycle",
         HalFrame::Event(HalEvent::Lifecycle {
             storage: GuestStorageBacking::Removable,
@@ -4321,7 +4466,7 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
         }),
     );
     assert_frame_parity(
-        &mut records,
+        records,
         "evt_volume_ui",
         HalFrame::Event(HalEvent::VolumeUi(VolumeUiEvent {
             display_stream: AudioStream::Media,
@@ -4334,7 +4479,7 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
         })),
     );
     assert_frame_parity(
-        &mut records,
+        records,
         "evt_yield_drm",
         HalFrame::Event(HalEvent::YieldDrmMaster {
             reason: DrmYieldReason::Reverse,
@@ -4342,15 +4487,18 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
         }),
     );
     assert_frame_parity(
-        &mut records,
+        records,
         "evt_yield_drm_boot_prompt",
         HalFrame::Event(HalEvent::YieldDrmMaster {
             reason: DrmYieldReason::BootPrompt,
             deadline_ms: BOOT_PROMPT_YIELD_TIMEOUT_MS as u16,
         }),
     );
+}
+
+fn assert_event_frames_extended_a(records: &mut HashMap<String, Vec<u8>>) {
     assert_frame_parity(
-        &mut records,
+        records,
         "evt_usb_bundle_ready",
         HalFrame::Event(HalEvent::UsbBundleReady(UsbBundleInfo {
             present: true,
@@ -4368,12 +4516,12 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
         })),
     );
     assert_frame_parity(
-        &mut records,
+        records,
         "evt_usb_bundle_removed",
         HalFrame::Event(HalEvent::UsbBundleReady(UsbBundleInfo::absent())),
     );
     assert_frame_parity(
-        &mut records,
+        records,
         "evt_powertrain",
         HalFrame::Event(HalEvent::Powertrain(PowertrainTelemetry {
             engine_rpm: Some(1_478),
@@ -4390,7 +4538,7 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
         })),
     );
     assert_frame_parity(
-        &mut records,
+        records,
         "evt_gnss_fix",
         HalFrame::Event(HalEvent::GnssFix(GnssFixObservation {
             observed_mono_ms: 42_500,
@@ -4414,7 +4562,7 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
         })),
     );
     assert_frame_parity(
-        &mut records,
+        records,
         "evt_energy_economy",
         HalFrame::Event(HalEvent::EnergyEconomy(EnergyEconomyEvent {
             valid_mask: EEM_VALID_PULSES
@@ -4465,8 +4613,11 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
             regen_ctl_stat: 2,
         })),
     );
+}
+
+fn assert_event_frames_extended_b(records: &mut HashMap<String, Vec<u8>>) {
     assert_frame_parity(
-        &mut records,
+        records,
         "evt_vehicle_capabilities",
         HalFrame::Event(HalEvent::VehicleCapabilities(VehicleCapabilitiesEvent {
             observed_blocks_mask: VEH_CAP_BLK_BF01
@@ -4501,7 +4652,7 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
         })),
     );
     assert_frame_parity(
-        &mut records,
+        records,
         "evt_keyless_driver",
         HalFrame::Event(HalEvent::KeylessAndDriver(KeylessDriverEvent {
             valid_mask: KEYLESS_VALID_STATUS | KEYLESS_VALID_START_KEY,
@@ -4514,7 +4665,7 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
         })),
     );
     assert_frame_parity(
-        &mut records,
+        records,
         "evt_body_lighting_wipers",
         HalFrame::Event(HalEvent::BodyLightingWipers(BodyLightingWipersEvent {
             valid_mask: BODY_VALID_DOORS
@@ -4538,7 +4689,7 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
         })),
     );
     assert_frame_parity(
-        &mut records,
+        records,
         "evt_safety_adas",
         HalFrame::Event(HalEvent::SafetyAndAdas(SafetyAdasEvent {
             valid_mask: SAFETY_VALID_RCM
@@ -4568,8 +4719,11 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
             adas_fault_flags: ADAS_FAULT_CAM_OVERTEMP | ADAS_FAULT_RADAR_BLOCKED,
         })),
     );
+}
+
+fn assert_event_frames_extended_c(records: &mut HashMap<String, Vec<u8>>) {
     assert_frame_parity(
-        &mut records,
+        records,
         "evt_parking_sensors",
         HalFrame::Event(HalEvent::ParkingSensors(ParkingSensorsEvent {
             valid_mask: PARKING_VALID_SONAR_0114 | PARKING_VALID_VIEW_0102,
@@ -4581,7 +4735,7 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
         })),
     );
     assert_frame_parity(
-        &mut records,
+        records,
         "evt_vehicle_dynamics",
         HalFrame::Event(HalEvent::VehicleDynamics(VehicleDynamicsEvent {
             valid_mask: DYNAMICS_VALID_YAW
@@ -4603,7 +4757,7 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
         })),
     );
     assert_frame_parity(
-        &mut records,
+        records,
         "evt_hud_status",
         HalFrame::Event(HalEvent::HudStatus(HudStatusEvent {
             valid_mask: HUD_VALID_EQUIPPED
@@ -4620,7 +4774,7 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
         })),
     );
     assert_frame_parity(
-        &mut records,
+        records,
         "evt_maintenance",
         HalFrame::Event(HalEvent::Maintenance(MaintenanceEvent {
             valid_mask: MAINT_VALID_OIL_DTR_PCT
@@ -4644,7 +4798,7 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
         })),
     );
     assert_frame_parity(
-        &mut records,
+        records,
         "evt_vehicle_warnings",
         HalFrame::Event(HalEvent::VehicleWarnings(VehicleWarningsEvent {
             warning_bits_lo: WARN_MIL
@@ -4662,8 +4816,28 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
             epb_disp_raw: 1,
         })),
     );
+}
+
+fn assert_event_frames_extended_d(records: &mut HashMap<String, Vec<u8>>) {
     assert_frame_parity(
-        &mut records,
+        records,
+        "evt_bt_device_bonded",
+        HalFrame::Event(HalEvent::BtDeviceBonded {
+            mac: "AA:BB:CC:DD:EE:FF".to_owned(),
+            name: "DriverPhone".to_owned(),
+            connected: true,
+            repaired: true,
+        }),
+    );
+    assert_frame_parity(
+        records,
+        "evt_bt_pairing_ended",
+        HalFrame::Event(HalEvent::BtPairingEnded {
+            reason: BtPairingEndReason::Bonded,
+        }),
+    );
+    assert_frame_parity(
+        records,
         "evt_vehicle_clock",
         HalFrame::Event(HalEvent::VehicleClock(VehicleClockEvent {
             observed_mono_ms: 123_456_789,
@@ -4676,7 +4850,7 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
         })),
     );
     assert_frame_parity(
-        &mut records,
+        records,
         "evt_flight_recorder",
         HalFrame::Event(HalEvent::FlightRecorder {
             chunk_index: 0,
@@ -4687,7 +4861,7 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
         }),
     );
     assert_frame_parity(
-        &mut records,
+        records,
         "evt_time_observation",
         HalFrame::Event(HalEvent::TimeObservation(TimeObservation {
             source: TimeSource::Gnss,
@@ -4699,8 +4873,29 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
             uncertainty_ms: Some(250),
         })),
     );
+    let hud_tbl = records
+        .remove("hud_brightness_helpers")
+        .expect("hud_brightness_helpers");
+    assert_eq!(hud_tbl.len(), 101 + 41);
+    for pct in 0u8..=100 {
+        assert_eq!(
+            i32::from(hud_tbl[usize::from(pct)] as i8),
+            hud_brightness_pct_to_step(pct),
+            "C11 <-> Rust hud_brightness_pct_to_step mismatch at {pct}%"
+        );
+    }
+    for step in HUD_BRIGHTNESS_STEP_MIN..=HUD_BRIGHTNESS_STEP_MAX {
+        let idx = 101 + usize::try_from(step - HUD_BRIGHTNESS_STEP_MIN).unwrap();
+        assert_eq!(
+            hud_tbl[idx],
+            hud_brightness_step_to_pct(step),
+            "C11 <-> Rust hud_brightness_step_to_pct mismatch at step {step}"
+        );
+    }
+    assert_display_power_mode_helpers(records);
+
     assert_frame_parity(
-        &mut records,
+        records,
         "evt_ack",
         HalFrame::Ack {
             id: 77,
@@ -4711,8 +4906,9 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
             },
         },
     );
+}
 
-    // 8. Assert byte-for-byte parity across ALL 39 HAL Command wire frames (+ both GuestReady caps).
+fn assert_command_frames_part1(records: &mut HashMap<String, Vec<u8>>) {
     let cmd_cases: Vec<(&str, u32, bool, HalCommand)> = vec![
         (
             "cmd_set_volume",
@@ -4815,6 +5011,14 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
                 freq_khz: 101_500,
             },
         ),
+    ];
+    for (name, id, want_ack, cmd) in cmd_cases {
+        assert_frame_parity(records, name, HalFrame::Command { id, want_ack, cmd });
+    }
+}
+
+fn assert_command_frames_part2(records: &mut HashMap<String, Vec<u8>>) {
+    let cmd_cases: Vec<(&str, u32, bool, HalCommand)> = vec![
         (
             "cmd_seek_radio",
             17,
@@ -4917,6 +5121,14 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
             true,
             HalCommand::PowerHold { hold: true },
         ),
+    ];
+    for (name, id, want_ack, cmd) in cmd_cases {
+        assert_frame_parity(records, name, HalFrame::Command { id, want_ack, cmd });
+    }
+}
+
+fn assert_command_frames_part3(records: &mut HashMap<String, Vec<u8>>) {
+    let cmd_cases: Vec<(&str, u32, bool, HalCommand)> = vec![
         (
             "cmd_guest_ready_default",
             31,
@@ -4944,7 +5156,10 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
             50,
             true,
             HalCommand::GuestReady {
-                caps: GUEST_CAP_REVERSE_RENDER | GUEST_CAP_BOOT_UI | GUEST_CAP_EXTENDED_TELEMETRY,
+                caps: GUEST_CAP_REVERSE_RENDER
+                    | GUEST_CAP_BOOT_UI
+                    | GUEST_CAP_EXTENDED_TELEMETRY
+                    | GUEST_CAP_BT_PAIRING_EVENTS,
             },
         ),
         ("cmd_powerdown_ready", 33, true, HalCommand::PowerdownReady),
@@ -4986,6 +5201,14 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
             true,
             HalCommand::CameraTestPattern { enabled: true },
         ),
+    ];
+    for (name, id, want_ack, cmd) in cmd_cases {
+        assert_frame_parity(records, name, HalFrame::Command { id, want_ack, cmd });
+    }
+}
+
+fn assert_command_frames_part4(records: &mut HashMap<String, Vec<u8>>) {
+    let cmd_cases: Vec<(&str, u32, bool, HalCommand)> = vec![
         (
             "cmd_sim_inject_input",
             41,
@@ -5084,6 +5307,14 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
                 ..EnergyEconomyEvent::default()
             })),
         ),
+    ];
+    for (name, id, want_ack, cmd) in cmd_cases {
+        assert_frame_parity(records, name, HalFrame::Command { id, want_ack, cmd });
+    }
+}
+
+fn assert_command_frames_part5(records: &mut HashMap<String, Vec<u8>>) {
+    let cmd_cases: Vec<(&str, u32, bool, HalCommand)> = vec![
         (
             "cmd_sim_inject_maintenance",
             50,
@@ -5173,6 +5404,14 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
                 power_mode_raw: 6,
             })),
         ),
+    ];
+    for (name, id, want_ack, cmd) in cmd_cases {
+        assert_frame_parity(records, name, HalFrame::Command { id, want_ack, cmd });
+    }
+}
+
+fn assert_command_frames_part6(records: &mut HashMap<String, Vec<u8>>) {
+    let cmd_cases: Vec<(&str, u32, bool, HalCommand)> = vec![
         (
             "cmd_sim_inject_vehicle_capabilities",
             57,
@@ -5247,11 +5486,12 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
             })),
         ),
     ];
-
     for (name, id, want_ack, cmd) in cmd_cases {
-        assert_frame_parity(&mut records, name, HalFrame::Command { id, want_ack, cmd });
+        assert_frame_parity(records, name, HalFrame::Command { id, want_ack, cmd });
     }
+}
 
+fn assert_legacy_and_truncated_commands(records: &mut HashMap<String, Vec<u8>>) {
     // 8b. Legacy 0-byte CmdUsbUpdate from C11 MUST decode cleanly as UsbUpdateMode::Install.
     let legacy_usb_update = records
         .remove("cmd_usb_update_legacy_0b")
@@ -5285,5 +5525,30 @@ fn c11_and_rust_v1_wire_abi_golden_parity() {
         records.is_empty(),
         "unchecked C11 golden records remained: {:?}",
         records.keys().collect::<Vec<_>>()
+    );
+}
+
+fn assert_display_power_mode_helpers(records: &mut HashMap<String, Vec<u8>>) {
+    let dpm = records
+        .remove("display_power_mode_helpers")
+        .expect("display_power_mode_helpers");
+    let expected = [
+        DisplayPowerMode::Awake as u8,
+        DisplayPowerMode::StealthDark as u8,
+        DisplayPowerMode::Quiescing as u8,
+        DisplayPowerMode::StealthDark as u8,
+        DisplayPowerMode::Awake as u8,
+        DisplayPowerMode::Quiescing as u8,
+        DisplayPowerMode::Awake as u8,
+        DisplayPowerMode::Quiescing as u8,
+        DisplayPowerMode::Quiescing as u8,
+        DisplayPowerMode::StealthDark as u8,
+        DisplayPowerMode::Quiescing as u8,
+        DisplayPowerMode::StealthDark as u8,
+    ];
+    assert_eq!(
+        dpm.as_slice(),
+        &expected,
+        "C11 <-> Rust DisplayPowerMode inline helper mismatch"
     );
 }

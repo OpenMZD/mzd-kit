@@ -121,7 +121,7 @@ jobs:
         id: keys
         env:
           DOCKER_HASH: ${{ hashFiles('bsp/docker/Dockerfile.rust-armhf', 'bsp/docker/Dockerfile.kernel-builder') }}
-          OVERLAYS_HASH: ${{ hashFiles('bsp/scripts/build-bookworm-sysroot.sh', 'bsp/scripts/build-etnaviv-userspace.sh', 'bsp/scripts/build-slim-radio-userspace.sh', 'bsp/docker/Dockerfile.kernel-builder') }}
+          OVERLAYS_HASH: ${{ hashFiles('bsp/scripts/build-bookworm-sysroot.sh', 'bsp/scripts/build-etnaviv-userspace.sh', 'bsp/scripts/lib/etnaviv-*.sh', 'bsp/scripts/build-slim-radio-userspace.sh', 'bsp/docker/Dockerfile.kernel-builder') }}
         run: |
           set -euo pipefail
           if [ -z "${DOCKER_HASH:-}" ]; then
