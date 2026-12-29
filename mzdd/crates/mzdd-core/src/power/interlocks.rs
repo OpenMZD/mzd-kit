@@ -76,6 +76,12 @@ impl CameraPowerPolicy {
     pub const SPEED_OFF_THRESHOLD_X10: u16 = 200; // 20.0 km/h
     pub const SPEED_ON_THRESHOLD_X10: u16 = 150; // 15.0 km/h
 
+    /// Last camera power rail state (`0x004B`) emitted by this policy, if evaluated.
+    #[inline]
+    pub const fn last_enabled(&self) -> Option<bool> {
+        self.last_enabled
+    }
+
     pub fn evaluate(
         &mut self,
         now_ms: u64,

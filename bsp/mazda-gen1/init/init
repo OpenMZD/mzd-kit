@@ -315,9 +315,9 @@ if should_launch_mzdd /etc/mzd/mzdd-disabled; then
     fi
     export MZD_CAM_BOOT_PREFERENCE MZD_CAM_ACCESS MZD_CAM_VDIC_REASON
     if [ -n "$MZD_STOCK_TOOB" ]; then
-        "$INIT_DIR/supervise.sh" mzdd /tmp/mzdd.log 4194304 --crash-rescue-stock "$MZD_STOCK_TOOB" -- /bin/mzdd --cmu --stock-backup "$MZD_STOCK_TOOB" &
+        MZD_CAMERA_DIAGNOSTICS="${MZD_CAMERA_DIAGNOSTICS:-0}" "$INIT_DIR/supervise.sh" mzdd /tmp/mzdd.log 4194304 --crash-rescue-stock "$MZD_STOCK_TOOB" -- /bin/mzdd --cmu --stock-backup "$MZD_STOCK_TOOB" &
     else
-        "$INIT_DIR/supervise.sh" mzdd /tmp/mzdd.log 4194304 -- /bin/mzdd --cmu &
+        MZD_CAMERA_DIAGNOSTICS="${MZD_CAMERA_DIAGNOSTICS:-0}" "$INIT_DIR/supervise.sh" mzdd /tmp/mzdd.log 4194304 -- /bin/mzdd --cmu &
     fi
     boot_stage "mzdd_spawned"
     MZD_MZDD_STARTED=1

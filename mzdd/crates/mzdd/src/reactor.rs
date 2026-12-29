@@ -2,7 +2,7 @@
 //! Persistent 1-syscall `epoll`/poll reactor loop for `mzdd`.
 
 use crate::boot_prompt::BootPromptHost;
-use crate::camera_diag::CameraDiag;
+use crate::camera_diag::{CameraDiag, CameraDiagContext};
 use crate::cli::CliArgs;
 use crate::drm_failover::{CamDemandDriver, DrmFailoverController};
 use crate::inbox::{should_log_drop, HwEvent, PriorityHwInbox, VIP_TX_QUEUE_CAP};
@@ -261,7 +261,15 @@ impl ReactorCtx {
         self.sync_drm_failover_and_boot_prompt();
 
         if let Some(diag) = &mut self.camera_diag {
-            diag.report(now_ms, self.server.engine.snapshot(now_ms));
+            diag.report(
+                now_ms,
+                CameraDiagContext {
+                    snap: self.server.engine.snapshot(now_ms),
+                    cam_power_en: self.server.engine.cam_pwr.last_enabled(),
+                    cam_demand: self.cam_demand.last_written(),
+                    cam_mode: self.cam_demand.read_capture_mode().unwrap_or(0),
+                },
+            );
         }
 
         if let Some(req) = agg.lifecycle_request.take() {

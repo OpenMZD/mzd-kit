@@ -80,6 +80,7 @@ parse_cmdline() {
     MZD_CAM_VDIC=0
     MZD_CAM_VDIC_EXPLICIT=0
     MZD_CAM_VDIC_REASON=""
+    MZD_CAMERA_DIAGNOSTICS=0
     MZD_ENABLE_MZDD=1
     MZD_CMDLINE_MZDD=""
     MZD_SKIP_BOOT_MENU=0
@@ -126,6 +127,12 @@ parse_cmdline() {
             mzd.cam_vdic=1|greenlight.cam_vdic=1|MZD_CAM_VDIC=1)
                 MZD_CAM_VDIC=1
                 MZD_CAM_VDIC_EXPLICIT=1
+                ;;
+            mzd.cam_diag=0|greenlight.cam_diag=0|MZD_CAMERA_DIAGNOSTICS=0)
+                MZD_CAMERA_DIAGNOSTICS=0
+                ;;
+            mzd.cam_diag=1|greenlight.cam_diag=1|MZD_CAMERA_DIAGNOSTICS=1)
+                MZD_CAMERA_DIAGNOSTICS=1
                 ;;
             mzd.mzdd=0|MZD_MZDD=0)
                 MZD_ENABLE_MZDD=0

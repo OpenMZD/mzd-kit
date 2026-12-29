@@ -182,8 +182,20 @@ static int detail_luma(const uint8_t *p) {
     return (int)((77u * r + 150u * g + 29u * b + 128u) >> 8);
 }
 
-static void report_detail(const uint8_t *base, size_t stride, uint32_t dma_seq,
-                          const char *mode) {
+typedef struct {
+    uint32_t dma_seq;
+    const char *mode;
+    uint32_t field;
+    uint32_t buf_w;
+    uint32_t buf_h;
+    uint32_t out_w;
+    uint32_t out_h;
+    uint32_t bpl;
+    uint32_t fps_x10;
+    uint32_t target_fps_x10;
+} CamDetailMeta;
+
+static void report_detail(const uint8_t *base, size_t stride, const CamDetailMeta *meta) {
     unsigned dx = 0, dy = 0, dy2 = 0, comb = 0, n = 0;
     /* 25 x 20 interior points. Alternate field parity between sampled rows.
      * Same-field vertical differences help contextualize adjacent-line combs. */
@@ -202,8 +214,10 @@ static void report_detail(const uint8_t *base, size_t stride, uint32_t dma_seq,
             ++n;
         }
     }
-    cam_log("V4L2_CAM_DETAIL: dma_seq=%u deint=%s samples=%u dx_x100=%u dy_x100=%u dy2_x100=%u alternating=%u\n",
-            dma_seq, mode, n, dx * 100 / n, dy * 100 / n, dy2 * 100 / n, comb);
+    cam_log("V4L2_CAM_DETAIL: dma_seq=%u deint=%s field=%u buf=%ux%u out=%ux%u bpl=%u fps_x10=%u target_fps_x10=%u samples=%u dx_x100=%u dy_x100=%u dy2_x100=%u alternating=%u\n",
+            meta->dma_seq, meta->mode, meta->field, meta->buf_w, meta->buf_h,
+            meta->out_w, meta->out_h, meta->bpl, meta->fps_x10, meta->target_fps_x10,
+            n, dx * 100 / n, dy * 100 / n, dy2 * 100 / n, comb);
 }
 
 static int adv7182_open_i2c(void) {
@@ -1527,6 +1541,8 @@ int main(int argc, char **argv) {
     const char *diag = getenv("MZD_CAMERA_DIAGNOSTICS");
     int detail_enabled = diag && strcmp(diag, "1") == 0 && rg16_capture;
     uint64_t next_detail_ms = 0;
+    uint64_t detail_prev_ms = 0;
+    uint64_t detail_prev_dma = 0;
     uint32_t seq = 0u;
     uint32_t current_slot = 1u; /* First published frame lands in slot 0 */
     uint64_t dma_frames = 0u;
@@ -1624,6 +1640,8 @@ int main(int argc, char **argv) {
             post_restart_drop = pipe_cfg.post_restart_drop_frames;
             rate_window_ms = streamon_ms;
             rate_window_dma = dma_frames;
+            detail_prev_ms = 0u;
+            detail_prev_dma = 0u;
             if (fim_enabled) {
                 (void)drain_fim_events(fd);
             }
@@ -1789,6 +1807,8 @@ int main(int argc, char **argv) {
                 cam_resync_record_fim(&resync, mono_ms());
                 rate_window_ms = mono_ms();
                 rate_window_dma = dma_frames;
+                detail_prev_ms = 0u;
+                detail_prev_dma = 0u;
                 post_restart_drop = pipe_cfg.post_restart_drop_frames;
                 logged_locked = 0;
                 continue;
@@ -1856,6 +1876,8 @@ int main(int argc, char **argv) {
                 cam_resync_record_buf_err(&resync, mono_ms());
                 rate_window_ms = mono_ms();
                 rate_window_dma = dma_frames;
+                detail_prev_ms = 0u;
+                detail_prev_dma = 0u;
                 post_restart_drop = pipe_cfg.post_restart_drop_frames;
                 logged_locked = 0;
                 continue;
@@ -1922,6 +1944,8 @@ int main(int argc, char **argv) {
                         cam_resync_record_bg_in_lock_snap(&resync, mono_ms());
                         rate_window_ms = mono_ms();
                         rate_window_dma = dma_frames;
+                        detail_prev_ms = 0u;
+                        detail_prev_dma = 0u;
                         post_restart_drop = pipe_cfg.post_restart_drop_frames;
                         logged_locked = 0;
                         continue;
@@ -1985,7 +2009,32 @@ int main(int argc, char **argv) {
             && (size_t)bpl <= b.bytesused / CAM_RG16_HEIGHT) {
             uint64_t now = mono_ms();
             if (now >= next_detail_ms && now >= streamon_ms + 500u) {
-                report_detail(bufs[b.index], (size_t)bpl, b.sequence, pipe_cfg.mode_name);
+                uint32_t det_fps_x10 = 0u;
+                if (detail_prev_ms > 0u && now > detail_prev_ms && dma_frames >= detail_prev_dma) {
+                    det_fps_x10 = cam_measure_fps_x10(
+                        (uint32_t)(dma_frames - detail_prev_dma), now - detail_prev_ms);
+                } else if (now > rate_window_ms && dma_frames >= rate_window_dma) {
+                    det_fps_x10 = cam_measure_fps_x10(
+                        (uint32_t)(dma_frames - rate_window_dma), now - rate_window_ms);
+                }
+                if (det_fps_x10 == 0u) {
+                    det_fps_x10 = last_fps_x10;
+                }
+                CamDetailMeta det = {
+                    .dma_seq = b.sequence,
+                    .mode = pipe_cfg.mode_name,
+                    .field = field,
+                    .buf_w = (uint32_t)src_w,
+                    .buf_h = (uint32_t)src_h,
+                    .out_w = (ipc_fd >= 0) ? (uint32_t)src_w : (uint32_t)shm_out_w,
+                    .out_h = (uint32_t)src_h,
+                    .bpl = (uint32_t)bpl,
+                    .fps_x10 = det_fps_x10,
+                    .target_fps_x10 = pipe_cfg.nominal_fps_x10,
+                };
+                report_detail(bufs[b.index], (size_t)bpl, &det);
+                detail_prev_ms = now;
+                detail_prev_dma = dma_frames;
                 next_detail_ms = now + 1000u;
             }
         }

@@ -212,10 +212,10 @@ launch_camera() {
             _cam_nice=0
         fi
         if [ "$_cam_nice" = "0" ]; then
-            MZD_CAM_MODE_FILE="$cam_mode_out" "$INIT_DIR/supervise.sh" mzd-cam /tmp/v4l2_cam.log 1048576 -- \
+            MZD_CAM_MODE_FILE="$cam_mode_out" MZD_CAMERA_DIAGNOSTICS="${MZD_CAMERA_DIAGNOSTICS:-0}" "$INIT_DIR/supervise.sh" mzd-cam /tmp/v4l2_cam.log 1048576 -- \
                 /usr/bin/mzd-cam --camera-sock /run/mzd/camera.sock /dev/video6 &
         else
-            MZD_CAM_MODE_FILE="$cam_mode_out" run_at_nice "$_cam_nice" "$INIT_DIR/supervise.sh" mzd-cam /tmp/v4l2_cam.log 1048576 -- \
+            MZD_CAM_MODE_FILE="$cam_mode_out" MZD_CAMERA_DIAGNOSTICS="${MZD_CAMERA_DIAGNOSTICS:-0}" run_at_nice "$_cam_nice" "$INIT_DIR/supervise.sh" mzd-cam /tmp/v4l2_cam.log 1048576 -- \
                 /usr/bin/mzd-cam --camera-sock /run/mzd/camera.sock /dev/video6 &
             if { [ -f /run/mzd/reverse-early ] && [ ! -L /run/mzd/reverse-early ]; } \
                 || { [ -f /run/mzd-init/guest-warmed-done ] && [ ! -L /run/mzd-init/guest-warmed-done ]; }; then
