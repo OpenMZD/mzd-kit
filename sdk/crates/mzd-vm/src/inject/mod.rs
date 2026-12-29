@@ -140,7 +140,7 @@ pub const SCRIPT_COMMANDS: &[ScriptCommandDoc] = &[
     },
     ScriptCommandDoc {
         command: "safety",
-        syntax: "safety [--belt-drv|--belt-psngr|--airbag-warn|--bsm-off|--rcta-off|--tpms-buzz on|off] [--bsm-left N] [--bsm-right N] [--bsm-status N] [--rcta-status N] [--tpms-lamp N] [--tpms-disp N] [--reset]",
+        syntax: "safety [--belt-drv|--belt-psngr|--airbag-warn|--bsm-off|--rcta-off|--rcta-left|--rcta-right|--tpms-buzz on|off] [--bsm-left N] [--bsm-right N] [--bsm-status N] [--rcta-status N] [--tpms-lamp N] [--tpms-disp N] [--reset]",
         summary: "Merge per VIP source group (0x010D RCM / 0x0110 BSM+RCTA / 0x0120 TPMS; or --reset) EvtSafetyAndAdas fields (pass co-grouped flags in one command)",
     },
     ScriptCommandDoc {

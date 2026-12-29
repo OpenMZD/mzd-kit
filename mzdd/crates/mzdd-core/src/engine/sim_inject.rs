@@ -121,8 +121,9 @@ impl MzdCoreEngine {
         now_ms: u64,
         out: &mut EngineStepOutput,
     ) {
+        let rev = self.dual_rev.is_effective_reverse();
         self.telem
-            .sim_set_vehicle(speed_kph_x10, steering_deg_x10, gear, parking_brake);
+            .sim_set_vehicle(speed_kph_x10, steering_deg_x10, gear, parking_brake, rev);
         out.hal_events.push(self.vehicle_event());
         out.hal_events.push(self.lifecycle_event(now_ms));
         self.evaluate_drm_failover(now_ms, out);

@@ -10,6 +10,7 @@ mod media;
 mod pipeline;
 mod sidebar;
 mod theme;
+mod vehicle;
 mod views;
 mod watch;
 
@@ -24,6 +25,7 @@ use self::pipeline::{
 use self::theme::{MIN_WIN_H, MIN_WIN_W, WIN_H, WIN_W};
 use self::watch::{check_healthy_file, shm_watch_subscription};
 use crate::render::read_state_or_default;
+use crate::sim_server::{CameraProfile, CameraSelector};
 use crate::{DiagnosticLogContext, GuestController};
 use iced::keyboard;
 use iced::mouse::ScrollDelta;
@@ -31,9 +33,8 @@ use iced::theme::Mode;
 use iced::widget::image;
 use iced::{Element, Size, Subscription, Task, Theme, window};
 use mzd_protocol::{
-    CameraSignalState, CarKey, DISPLAY_SHM_FILE, DisplayShmHost, IgnitionState, MzdFlags,
-    MzdInputEvent, MzdStateShm, ReverseSource, RotaryId, STATE_SHM_FILE, SimInject, StateShmReader,
-    VehicleGear, VideoStandard, endpoint_path,
+    CarKey, DISPLAY_SHM_FILE, DisplayShmHost, IgnitionState, MzdFlags, MzdInputEvent, MzdStateShm,
+    RotaryId, STATE_SHM_FILE, SimInject, StateShmReader, VehicleGear, endpoint_path,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -73,6 +74,11 @@ enum Message {
     SetAcc(bool),
     ToggleAcc,
     CycleCamera,
+    CameraView,
+    ParkingGear(VehicleGear),
+    ParkingSpeed,
+    SetCameraProfile(CameraProfile),
+    CycleCameraProfile,
     SetSteering(i32),
     ResetSteering,
     RestartGuest,
@@ -94,6 +100,7 @@ struct MzdVmGui {
     guest_id: String,
     boot_at: Instant,
     guest: GuestSessionState,
+    camera_selector: Option<CameraSelector>,
     injector: Arc<Mutex<FastInjector>>,
     state_reader: Option<StateShmReader>,
     display_reader: Option<DisplayShmHost>,
@@ -113,6 +120,7 @@ impl MzdVmGui {
         run_dir: PathBuf,
         guest_id: String,
         guest_controller: Option<Arc<Mutex<GuestController>>>,
+        camera_selector: Option<CameraSelector>,
     ) -> (Self, Task<Message>) {
         let boot_at = Instant::now();
         let state_reader = StateShmReader::open(&endpoint_path(&run_dir, STATE_SHM_FILE)).ok();
@@ -134,6 +142,7 @@ impl MzdVmGui {
             guest_id,
             boot_at,
             guest,
+            camera_selector,
             state_reader,
             display_reader,
             frames,
@@ -335,132 +344,6 @@ impl MzdVmGui {
         self.set_toast(msg, tone);
     }
 
-    fn apply_reverse(&mut self, engaged: bool) {
-        self.send_inject(SimInject::Reverse {
-            engaged,
-            source: ReverseSource::Sim,
-        });
-        self.log
-            .push(if engaged { "Reverse on" } else { "Reverse off" });
-        self.set_toast(
-            if engaged {
-                "Reverse engaged (FMVSS 111)"
-            } else {
-                "Reverse disengaged"
-            },
-            if engaged {
-                ToastTone::Alert
-            } else {
-                ToastTone::Info
-            },
-        );
-    }
-
-    fn apply_night(&mut self, night_mode: bool) {
-        self.send_inject(SimInject::Illumination {
-            night_mode,
-            dimmer_level: if night_mode { 30 } else { 80 },
-        });
-        self.set_toast(
-            if night_mode {
-                "Illumination set to Night (30%)"
-            } else {
-                "Illumination set to Day (80%)"
-            },
-            ToastTone::Info,
-        );
-    }
-
-    fn apply_acc(&mut self, on: bool) {
-        self.send_inject(SimInject::Acc {
-            on,
-            ignition: if on {
-                IgnitionState::Run
-            } else {
-                IgnitionState::Off
-            },
-        });
-        self.log.push(if on {
-            "ACC ignition on"
-        } else {
-            "ACC ignition off"
-        });
-        if on && self.guest.has_managed_guest && self.guest.poll_controller().exit_code().is_some()
-        {
-            self.guest.prev_acc_on = true;
-            self.restart_guest("ACC On", true);
-            return;
-        }
-        self.set_toast(
-            if on {
-                "ACC ignition on"
-            } else {
-                "ACC ignition off (quiescing)"
-            },
-            if on {
-                ToastTone::Success
-            } else {
-                ToastTone::Alert
-            },
-        );
-    }
-
-    fn cycle_camera_signal(&mut self) {
-        let next = match self.snap.camera_sig_state {
-            0 => CameraSignalState::Locked,
-            2 => CameraSignalState::NoSignal,
-            _ => CameraSignalState::Unknown,
-        };
-        self.send_inject(SimInject::CameraSignal {
-            signal: next,
-            standard: VideoStandard::Ntsc,
-            power_good: next == CameraSignalState::Locked,
-        });
-        match next {
-            CameraSignalState::Locked => self.set_toast("Camera signal locked", ToastTone::Success),
-            CameraSignalState::NoSignal => self.set_toast("Camera signal lost", ToastTone::Alert),
-            CameraSignalState::Unknown => {
-                self.set_toast("Camera signal set to Auto", ToastTone::Info)
-            }
-        }
-    }
-
-    fn set_steering_deg(&mut self, deg: i32) {
-        let clamped = deg.clamp(-45, 45);
-        let cur_deg = ((f32::from(self.snap.steering_deg_x10) * 0.1).round() as i32).clamp(-45, 45);
-        if clamped == cur_deg {
-            return;
-        }
-        let steer_x10 = (clamped * 10) as i16;
-        self.snap.steering_deg_x10 = steer_x10;
-        let gear = VehicleGear::try_from(self.snap.gear).unwrap_or(VehicleGear::Park);
-        self.send_inject(SimInject::Vehicle {
-            speed_kph_x10: self.snap.speed_kph_x10,
-            steering_deg_x10: steer_x10,
-            gear,
-            parking_brake: self.snap.has_flag(MzdFlags::PARKING_BRAKE),
-        });
-        if self.snap.is_drm_failover() {
-            let now = Instant::now();
-            if self.frames.optimistic_reverse_update(
-                now,
-                &self.run_dir,
-                self.display_reader.as_ref(),
-                &self.snap,
-                self.guest.state,
-            ) {
-                self.hud.sync(
-                    now,
-                    self.frames.displayed_fps,
-                    self.frames.last_source,
-                    self.snap.seq,
-                    false,
-                );
-                self.sync_next_wake();
-            }
-        }
-    }
-
     fn send_rotary(&self, id: RotaryId, delta: i16) {
         if delta != 0 {
             self.send_inject(SimInject::Input(MzdInputEvent::rotary(0, id, delta, 0)));
@@ -511,6 +394,11 @@ impl MzdVmGui {
             Message::SetAcc(on) => self.apply_acc(on),
             Message::ToggleAcc => self.apply_acc(!self.snap.is_acc_on()),
             Message::CycleCamera => self.cycle_camera_signal(),
+            Message::CameraView => self.request_camera_view(),
+            Message::ParkingGear(gear) => self.parking_gear(gear, 0),
+            Message::ParkingSpeed => self.cycle_parking_speed(),
+            Message::SetCameraProfile(profile) => self.set_camera_profile(profile),
+            Message::CycleCameraProfile => self.cycle_camera_profile(),
             Message::SetSteering(deg) => self.set_steering_deg(deg),
             Message::ResetSteering => {
                 self.set_steering_deg(0);
@@ -563,13 +451,27 @@ impl MzdVmGui {
 
 /// Launch the native HiDPI `iced 0.14` GUI event loop on the current (main) thread.
 pub fn run_gui(opts: GuiOptions<'_>) -> Result<(), String> {
+    run_gui_with_camera_selector(opts, None)
+}
+
+pub(crate) fn run_gui_with_camera_selector(
+    opts: GuiOptions<'_>,
+    selector: Option<CameraSelector>,
+) -> Result<(), String> {
     let run_dir = opts.run_dir.to_path_buf();
     let guest_id = opts.guest_id.to_string();
     let guest_controller = opts.guest_controller;
     let _display_host_ref = opts.display_host;
 
     iced::application(
-        move || MzdVmGui::boot(run_dir.clone(), guest_id.clone(), guest_controller.clone()),
+        move || {
+            MzdVmGui::boot(
+                run_dir.clone(),
+                guest_id.clone(),
+                guest_controller.clone(),
+                selector.clone(),
+            )
+        },
         MzdVmGui::update,
         MzdVmGui::view,
     )

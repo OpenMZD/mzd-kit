@@ -12,7 +12,7 @@ use iced::widget::canvas;
 use iced::{Point, Rectangle, Renderer, Size, Theme};
 use mzd_protocol::{
     CarKey, HAL_SOCK_FILE, HalClient, HalCommand, InputPhase, MzdFlags, MzdInputEvent, MzdStateShm,
-    RotaryId, SimInject, endpoint_path,
+    RotaryId, SimInject, VehicleGear, endpoint_path,
 };
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -461,6 +461,7 @@ pub(super) fn map_keyboard_shortcut(event: &keyboard::Event) -> Option<Message> 
     let keyboard::Event::KeyPressed {
         physical_key: key::Physical::Code(code),
         modifiers,
+        repeat,
         ..
     } = event
     else {
@@ -473,7 +474,12 @@ pub(super) fn map_keyboard_shortcut(event: &keyboard::Event) -> Option<Message> 
         key::Code::KeyS if modifiers.shift() => Some(Message::SaveBenchScreenshot),
         key::Code::KeyS => Some(Message::SaveScreenshot),
         key::Code::KeyL => Some(Message::SaveLogs),
-        key::Code::KeyR => Some(Message::ToggleReverse),
+        key::Code::KeyR if !repeat => Some(Message::ToggleReverse),
+        key::Code::KeyP if !repeat => Some(Message::ParkingGear(VehicleGear::Park)),
+        key::Code::KeyD if !repeat => Some(Message::ParkingGear(VehicleGear::Drive)),
+        key::Code::KeyK if !repeat => Some(Message::ParkingSpeed),
+        key::Code::KeyV if !repeat => Some(Message::CameraView),
+        key::Code::KeyC if !repeat => Some(Message::CycleCameraProfile),
         key::Code::KeyN => Some(Message::ToggleNight),
         key::Code::KeyA => Some(Message::ToggleAcc),
         key::Code::KeyH => Some(Message::ButtonTap(CarKey::Home, "Home pressed")),

@@ -15,6 +15,7 @@ use mzd_protocol::{
 /// recency, and the persisted `i-ELOOP` equipment latch.
 pub(super) struct TelemetryController {
     allow_sim_inject: bool,
+    lock_gear_in_reverse: bool,
     bus_last_rx_ms: Option<u64>,
     wheel_speed_ms: Option<u64>,
     speed_kph_x10: u16,
@@ -36,6 +37,7 @@ impl TelemetryController {
     pub(super) fn new(ieloop_equipped: Option<bool>, allow_sim_inject: bool) -> Self {
         Self {
             allow_sim_inject,
+            lock_gear_in_reverse: false,
             bus_last_rx_ms: None,
             wheel_speed_ms: None,
             speed_kph_x10: 0,
@@ -403,14 +405,31 @@ impl TelemetryController {
         steering_deg_x10: i16,
         gear: VehicleGear,
         parking_brake: bool,
+        is_reverse: bool,
     ) {
         self.speed_kph_x10 = speed_kph_x10;
         self.steering_deg_x10 = steering_deg_x10;
-        self.gear = gear;
         if gear != VehicleGear::Reverse {
             self.prev_non_reverse_gear = gear;
         }
+        self.gear = if self.lock_gear_in_reverse && is_reverse {
+            VehicleGear::Reverse
+        } else {
+            gear
+        };
         self.parking_brake = parking_brake;
+    }
+
+    pub(super) fn sim_set_lock_gear_in_reverse(&mut self, lock: bool) {
+        self.lock_gear_in_reverse = lock;
+    }
+
+    pub(super) fn sim_set_vehicle_capabilities(&mut self, caps: VehicleCapabilitiesEvent) {
+        self.vehicle_capabilities = caps;
+    }
+
+    pub(super) fn sim_set_parking_sensors(&mut self, parking: ParkingSensorsEvent) {
+        self.parking_sensors = parking;
     }
 
     pub(super) fn sim_sync_amp_capability(&mut self, bose_amp: bool, out: &mut EngineStepOutput) {

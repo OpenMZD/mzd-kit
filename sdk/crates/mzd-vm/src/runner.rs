@@ -14,6 +14,8 @@ use crate::inject::{
     run_actions_cancelable_summary, send_action,
 };
 use crate::render::capture_screenshot;
+#[cfg(feature = "gui")]
+use crate::sim_server::CameraSelector;
 use crate::sim_server::{SimServerHandle, SimServerOptions};
 use crate::{VmConfig, VmMode};
 use mzd_protocol::{DISPLAY_SHM_FILE, DisplayShmHost, ENV_SIM_DISPLAY_SHM, endpoint_path};
@@ -80,7 +82,17 @@ pub fn run_vm(cfg: &VmConfig) -> Result<i32, String> {
 
     let (interactive, exit_after_script) = match cfg.mode {
         VmMode::Gui => {
-            return run_gui_session(cfg, &display_shm_path, &display_host, script_actions);
+            #[cfg(feature = "gui")]
+            let selector = _sim_handle.camera_selector.clone();
+            #[cfg(not(feature = "gui"))]
+            let selector = ();
+            return run_gui_session(
+                cfg,
+                &display_shm_path,
+                &display_host,
+                script_actions,
+                selector,
+            );
         }
         VmMode::Headless {
             interactive,
@@ -118,6 +130,7 @@ fn run_gui_session(
     _display_shm_path: &Path,
     _display_host: &DisplayShmHost,
     _script_actions: Option<Vec<SimAction>>,
+    _camera_selector: (),
 ) -> Result<i32, String> {
     Err(
         "mzd-vm was compiled without the 'gui' feature (rebuild without --no-default-features)"
@@ -131,6 +144,7 @@ fn run_gui_session(
     display_shm_path: &Path,
     display_host: &DisplayShmHost,
     script_actions: Option<Vec<SimAction>>,
+    camera_selector: Option<CameraSelector>,
 ) -> Result<i32, String> {
     let launch_plan = plan_gui_launch(cfg)?;
     let guest_ctrl = Arc::new(Mutex::new(GuestController::start(
@@ -146,12 +160,15 @@ fn run_gui_session(
         thread::spawn(move || run_actions(&rd, &actions, 2000))
     });
 
-    let gui_res = crate::gui::run_gui(crate::gui::GuiOptions {
-        run_dir: &cfg.run_dir,
-        display_host,
-        guest_id: &cfg.guest_id,
-        guest_controller: Some(Arc::clone(&guest_ctrl)),
-    });
+    let gui_res = crate::gui::run_gui_with_camera_selector(
+        crate::gui::GuiOptions {
+            run_dir: &cfg.run_dir,
+            display_host,
+            guest_id: &cfg.guest_id,
+            guest_controller: Some(Arc::clone(&guest_ctrl)),
+        },
+        camera_selector,
+    );
 
     let shot_res = capture_end_shot(cfg, display_host);
     let exit_code = guest_ctrl

@@ -4,6 +4,7 @@
 
 use super::outbound::{configure_hal_sock_buffers, OutboundQueue, SendOutcome, MAX_PENDING_FRAMES};
 use super::persistence::sync_guest_directory;
+use super::sim_hook::{PreInjectSnapshot, SimCommandHook};
 #[cfg(target_os = "linux")]
 use super::wakeup::{epoll_add_fd, epoll_del_fd};
 use super::{merge_step, sync_healthy_sentinel, MzdRuntimeServer};
@@ -386,7 +387,7 @@ impl MzdRuntimeServer {
         now_ms: u64,
         agg: &mut EngineStepOutput,
         on_yield_drm: &mut impl FnMut(),
-        on_pre_ack: &mut impl FnMut(&crate::engine::MzdCoreEngine, u64),
+        sim_hook: &mut impl SimCommandHook,
     ) -> bool {
         let IncomingCommand { id, want_ack, cmd } = incoming;
         let is_lifecycle = is_guest_lifecycle_command(&cmd);
@@ -395,11 +396,33 @@ impl MzdRuntimeServer {
             HalCommand::GuestReady { caps } => Some(caps),
             _ => None,
         };
+        let sim_meta = if self.engine.is_virtual_cmu() {
+            if let HalCommand::SimInject(ref inj) = cmd {
+                if let Err(err_ack) = sim_hook.pre_sim_inject(&self.engine, inj) {
+                    return !want_ack
+                        || self.send_frame_to_slot(
+                            idx,
+                            &HalFrame::Ack { id, ack: err_ack },
+                            now_ms,
+                        );
+                }
+                Some((PreInjectSnapshot::capture(&self.engine), inj.clone()))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let cid = self.clients[idx].id;
         let peer_pid = self.clients[idx].peer_pid;
         let (mut ack, mut step) = self
             .engine
             .handle_command_from_peer(cmd, peer_pid, cid, now_ms);
+        if let Some((pre, inj)) = sim_meta {
+            if ack.status == AckStatus::Ok {
+                sim_hook.post_sim_inject(&mut self.engine, &inj, &pre, now_ms, &mut step);
+            }
+        }
         if is_lifecycle && ack.status == AckStatus::Ok {
             self.clients[idx].sent_guest_lifecycle = true;
         } else if !self.clients[idx].sent_guest_lifecycle {
@@ -441,8 +464,9 @@ impl MzdRuntimeServer {
                 Err(failure) => ack = failure,
             }
         }
+        sim_hook.before_shm_publish(&self.engine, now_ms);
         self.publish_shm_at(now_ms);
-        on_pre_ack(&self.engine, now_ms);
+        sim_hook.after_shm_publish(&self.engine, now_ms);
         let mut send_ok = true;
         for ev in step.unicast_events.drain(..) {
             if !self.send_frame_to_slot(idx, &HalFrame::Event(ev), now_ms) {
@@ -494,7 +518,7 @@ impl MzdRuntimeServer {
         now_ms: u64,
         agg: &mut EngineStepOutput,
         on_yield_drm: &mut impl FnMut(),
-        on_pre_ack: &mut impl FnMut(&crate::engine::MzdCoreEngine, u64),
+        sim_hook: &mut impl SimCommandHook,
     ) {
         let mut dead_indices = Vec::new();
         for idx in start_idx..self.clients.len() {
@@ -507,7 +531,7 @@ impl MzdRuntimeServer {
                             now_ms,
                             agg,
                             on_yield_drm,
-                            on_pre_ack,
+                            sim_hook,
                         ) {
                             dead_indices.push(idx);
                             break;

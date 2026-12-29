@@ -36,7 +36,7 @@ pub(super) fn view_app(gui: &MzdVmGui) -> Element<'_, Message> {
         view_audio_group(gui, tok),
         view_vehicle_group(gui, tok),
     ]
-    .spacing(12)
+    .spacing(if gui.camera_selector.is_some() { 8 } else { 12 })
     .width(Length::Fixed(SIDEBAR_W))
     .height(Length::Fixed(BODY_H));
 
@@ -297,7 +297,11 @@ fn view_telemetry_card(gui: &MzdVmGui, tok: NativeTokens) -> Element<'_, Message
             .color(col)
             .into()
     } else {
-        text("Shortcuts: S PNG · L Logs · R Reverse · N Night · A ACC · M Mute · Arrows/Enter Commander · Esc/Bksp Back · [ ] Dial · -/+ Volume")
+        text(if gui.camera_selector.is_some() {
+            "P Park · R Reverse · D Drive · K Speed · V View · Enter Cycle · Esc Back · C Camera · S PNG"
+        } else {
+            "Shortcuts: S PNG · L Logs · R Reverse · N Night · A ACC · M Mute · Arrows/Enter Commander · Esc/Bksp Back · [ ] Dial · -/+ Volume"
+        })
             .size(11.5)
             .font(FONT_REGULAR)
             .wrapping(text::Wrapping::None)

@@ -5,15 +5,16 @@
 use super::{FlagCursor, SimAction, set_flag_u8};
 use mzd_protocol::{
     BODY_VALID_DOORS, BODY_VALID_FBCM, BODY_VALID_LIGHTS_WIPERS, BODY_VALID_STOP_HAZARD,
-    BSM_RCTA_BSM_OFF, BSM_RCTA_OFF, BodyLightingWipersEvent, DOOR_AJAR_DRIVER, DOOR_AJAR_PASSENGER,
-    DOOR_AJAR_REAR_LEFT, DOOR_AJAR_REAR_RIGHT, EXT_LAMP_FRONT_FOG, EXT_LAMP_HIGH_BEAM,
-    EXT_LAMP_PARK, EXT_LAMP_REAR_FOG, EXT_LAMP_STOP, KEY_FLAG_BATTERY_LOW, KEY_FLAG_GREEN,
-    KEY_FLAG_NOT_FOUND, KEYLESS_VALID_START_KEY, KEYLESS_VALID_STATUS, KeylessDriverEvent,
-    OCCUPANT_AIRBAG_WARN, OCCUPANT_BUCKLE_DRIVER, OCCUPANT_BUCKLE_PASSENGER, SAFETY_VALID_BSM,
-    SAFETY_VALID_RCM, SAFETY_VALID_TPMS, SafetyAdasEvent, SimInject, TURN_HAZARD_HAZARD,
-    TURN_HAZARD_LEFT, TURN_HAZARD_RIGHT, VEHICLE_CLOCK_FLAG_HAS_GRT,
-    VEHICLE_CLOCK_FLAG_HAS_IG_TIMER, VEHICLE_CLOCK_FLAG_HAS_POWER_MODE, VEHICLE_CLOCK_GRT_SNA,
-    VEHICLE_CLOCK_IG_TIMER_SNA, VEHICLE_CLOCK_POWER_MODE_SNA, VehicleClockEvent,
+    BSM_RCTA_BSM_OFF, BSM_RCTA_LEFT, BSM_RCTA_OFF, BSM_RCTA_RIGHT, BodyLightingWipersEvent,
+    DOOR_AJAR_DRIVER, DOOR_AJAR_PASSENGER, DOOR_AJAR_REAR_LEFT, DOOR_AJAR_REAR_RIGHT,
+    EXT_LAMP_FRONT_FOG, EXT_LAMP_HIGH_BEAM, EXT_LAMP_PARK, EXT_LAMP_REAR_FOG, EXT_LAMP_STOP,
+    KEY_FLAG_BATTERY_LOW, KEY_FLAG_GREEN, KEY_FLAG_NOT_FOUND, KEYLESS_VALID_START_KEY,
+    KEYLESS_VALID_STATUS, KeylessDriverEvent, OCCUPANT_AIRBAG_WARN, OCCUPANT_BUCKLE_DRIVER,
+    OCCUPANT_BUCKLE_PASSENGER, SAFETY_VALID_BSM, SAFETY_VALID_RCM, SAFETY_VALID_TPMS,
+    SafetyAdasEvent, SimInject, TURN_HAZARD_HAZARD, TURN_HAZARD_LEFT, TURN_HAZARD_RIGHT,
+    VEHICLE_CLOCK_FLAG_HAS_GRT, VEHICLE_CLOCK_FLAG_HAS_IG_TIMER, VEHICLE_CLOCK_FLAG_HAS_POWER_MODE,
+    VEHICLE_CLOCK_GRT_SNA, VEHICLE_CLOCK_IG_TIMER_SNA, VEHICLE_CLOCK_POWER_MODE_SNA,
+    VehicleClockEvent,
 };
 
 pub(super) fn parse_keyless(args: &[&str]) -> Result<SimAction, String> {
@@ -240,8 +241,13 @@ pub(super) fn parse_safety(args: &[&str]) -> Result<SimAction, String> {
                 );
                 s.valid_mask |= SAFETY_VALID_BSM;
             }
-            "--rcta-off" => {
-                set_flag_u8(&mut s.bsm_rcta_flags, BSM_RCTA_OFF, cur.next_on_off(flag)?);
+            flag @ ("--rcta-off" | "--rcta-left" | "--rcta-right") => {
+                let mask = match flag {
+                    "--rcta-left" => BSM_RCTA_LEFT,
+                    "--rcta-right" => BSM_RCTA_RIGHT,
+                    _ => BSM_RCTA_OFF,
+                };
+                set_flag_u8(&mut s.bsm_rcta_flags, mask, cur.next_on_off(flag)?);
                 s.valid_mask |= SAFETY_VALID_BSM;
             }
             "--tpms-buzz" => {

@@ -258,6 +258,43 @@ impl MzdCoreEngine {
         self.cfg.virtual_cmu_profile
     }
 
+    /// Current observed vehicle shifter gear.
+    pub const fn vehicle_gear(&self) -> mzd_protocol::VehicleGear {
+        self.telem.gear()
+    }
+
+    /// Current observed vehicle speed in tenths of a km/h.
+    pub const fn vehicle_speed_kph_x10(&self) -> u16 {
+        self.telem.speed_kph_x10()
+    }
+
+    /// Current observed parking brake state.
+    pub const fn vehicle_parking_brake(&self) -> bool {
+        self.telem.parking_brake()
+    }
+
+    /// Virtual-CMU-only helper: keep observed gear at `Reverse` while staging a non-reverse
+    /// destination gear via `SimInject::Vehicle` during active Reverse.
+    pub fn sim_set_lock_gear_in_reverse(&mut self, lock: bool) {
+        if self.cfg.virtual_cmu_profile {
+            self.telem.sim_set_lock_gear_in_reverse(lock);
+        }
+    }
+
+    /// Virtual-CMU-only helper: replace latched `EvtVehicleCapabilities` state directly.
+    pub fn sim_set_vehicle_capabilities(&mut self, caps: VehicleCapabilitiesEvent) {
+        if self.cfg.virtual_cmu_profile {
+            self.telem.sim_set_vehicle_capabilities(caps);
+        }
+    }
+
+    /// Virtual-CMU-only helper: replace latched `EvtParkingSensors` state directly.
+    pub fn sim_set_parking_sensors(&mut self, parking: ParkingSensorsEvent) {
+        if self.cfg.virtual_cmu_profile {
+            self.telem.sim_set_parking_sensors(parking);
+        }
+    }
+
     /// True once a real OEM backup camera (`CameraSignalState::Locked`) has ever been observed
     /// on this vehicle (either hydrated from `hw-prefs.cfg` or latched in this boot).
     pub const fn camera_ever_detected(&self) -> bool {
