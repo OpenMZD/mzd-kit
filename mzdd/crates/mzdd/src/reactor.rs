@@ -2,6 +2,7 @@
 //! Persistent 1-syscall `epoll`/poll reactor loop for `mzdd`.
 
 use crate::boot_prompt::BootPromptHost;
+use crate::camera_diag::CameraDiag;
 use crate::cli::CliArgs;
 use crate::drm_failover::{CamDemandDriver, DrmFailoverController};
 use crate::inbox::{should_log_drop, HwEvent, PriorityHwInbox, VIP_TX_QUEUE_CAP};
@@ -37,6 +38,7 @@ pub(crate) struct ReactorCtx {
     last_vip_rx_drops: u64,
     next_vip_rx_drop_log_ms: u64,
     vip_link: VipLinkState,
+    camera_diag: Option<CameraDiag>,
     pub(crate) power_teardown: PowerTeardownController,
     pub(crate) p3_rw_ready: bool,
     pub(crate) last_rw_ready_check_ms: u64,
@@ -156,6 +158,7 @@ impl ReactorCtx {
             last_vip_rx_drops: 0,
             next_vip_rx_drop_log_ms: 0,
             vip_link: VipLinkState::new(),
+            camera_diag: CameraDiag::from_env(),
             power_teardown: PowerTeardownController::new(),
             p3_rw_ready,
             last_rw_ready_check_ms: 0,
@@ -257,6 +260,10 @@ impl ReactorCtx {
 
         self.sync_drm_failover_and_boot_prompt();
 
+        if let Some(diag) = &mut self.camera_diag {
+            diag.report(now_ms, self.server.engine.snapshot(now_ms));
+        }
+
         if let Some(req) = agg.lifecycle_request.take() {
             self.handle_lifecycle_request(req, shutdown_flag);
         }
@@ -265,6 +272,9 @@ impl ReactorCtx {
     fn drain_hw_inbox(&mut self, agg: &mut EngineStepOutput, now_ms: u64) -> Vec<VipMessage> {
         let mut batch = Vec::new();
         let vip_rx_drops = self.hw_inbox.drain_prioritized(&mut batch);
+        if let Some(diag) = &mut self.camera_diag {
+            diag.begin_batch(vip_rx_drops);
+        }
         if vip_rx_drops != self.last_vip_rx_drops && now_ms >= self.next_vip_rx_drop_log_ms {
             self.server.engine.flight.record(
                 now_ms,
@@ -290,6 +300,9 @@ impl ReactorCtx {
                 HwEvent::VipRx(msg) => {
                     if self.server.engine.input_client_count() == 0 {
                         self.server.sync_input_clients();
+                    }
+                    if let Some(diag) = &mut self.camera_diag {
+                        diag.receive(&msg, now_ms);
                     }
                     let bus_events = self.vip_link.handle_rx(msg, now_ms);
                     while let Some(reply) = self.vip_link.next_tx_frame() {

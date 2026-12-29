@@ -172,6 +172,40 @@ static void cam_log(const char *fmt, ...) {
             msg);
 }
 
+/* Sparse spatial diagnostics, before the Guest samples the frame. Only touch
+ * a dequeued, locked RGB565 buffer we still own. No images leave the stream. */
+static int detail_luma(const uint8_t *p) {
+    unsigned v = (unsigned)p[0] | ((unsigned)p[1] << 8);
+    unsigned r = (v >> 11) * 255u / 31u;
+    unsigned g = ((v >> 5) & 63u) * 255u / 63u;
+    unsigned b = (v & 31u) * 255u / 31u;
+    return (int)((77u * r + 150u * g + 29u * b + 128u) >> 8);
+}
+
+static void report_detail(const uint8_t *base, size_t stride, uint32_t dma_seq,
+                          const char *mode) {
+    unsigned dx = 0, dy = 0, dy2 = 0, comb = 0, n = 0;
+    /* 25 x 20 interior points. Alternate field parity between sampled rows.
+     * Same-field vertical differences help contextualize adjacent-line combs. */
+    for (unsigned y = 12; y < CAM_RG16_HEIGHT - 2; y += 24) {
+        const uint8_t *row = base + (y + ((y / 24) & 1u)) * stride;
+        for (unsigned x = 16; x < CAM_RG16_WIDTH - 1; x += 32) {
+            const uint8_t *p = row + 2u * x;
+            int a = detail_luma(p), b = detail_luma(p + stride);
+            int c = detail_luma(p + 2 * stride);
+            dx += abs(a - detail_luma(p + 2));
+            dy += abs(a - b);
+            dy2 += abs(a - c);
+            if (abs(a - c) <= 8 && abs(a - b) >= 24 && abs(c - b) >= 24) {
+                ++comb;
+            }
+            ++n;
+        }
+    }
+    cam_log("V4L2_CAM_DETAIL: dma_seq=%u deint=%s samples=%u dx_x100=%u dy_x100=%u dy2_x100=%u alternating=%u\n",
+            dma_seq, mode, n, dx * 100 / n, dy * 100 / n, dy2 * 100 / n, comb);
+}
+
 static int adv7182_open_i2c(void) {
     int i2c_fd = open(ADV7182_I2C_DEV, O_RDWR);
     if (i2c_fd < 0) {
@@ -1490,6 +1524,9 @@ int main(int argc, char **argv) {
      * independent warm-up grace measured from the initial demand edge. */
     uint64_t watchdog_since_ms = 0u;
 
+    const char *diag = getenv("MZD_CAMERA_DIAGNOSTICS");
+    int detail_enabled = diag && strcmp(diag, "1") == 0 && rg16_capture;
+    uint64_t next_detail_ms = 0;
     uint32_t seq = 0u;
     uint32_t current_slot = 1u; /* First published frame lands in slot 0 */
     uint64_t dma_frames = 0u;
@@ -1936,6 +1973,21 @@ int main(int argc, char **argv) {
             hdr->reserved[2] = sig_state;
             __sync_synchronize();
             last_published_sig = sig_state;
+        }
+
+        /* Leave first-frame latency alone. The fixed grid is only valid on
+         * full 800x480 interleaved or progressive frames, never separate fields. */
+        if (detail_enabled && demand && sig_state == CAM_SIGNAL_LOCKED
+            && !(b.flags & V4L2_BUF_FLAG_ERROR) && seq != 0u
+            && src_w == CAM_RG16_WIDTH && src_h == CAM_RG16_HEIGHT
+            && field != V4L2_FIELD_SEQ_BT && field != V4L2_FIELD_SEQ_TB
+            && (size_t)bpl <= blens[b.index] / CAM_RG16_HEIGHT
+            && (size_t)bpl <= b.bytesused / CAM_RG16_HEIGHT) {
+            uint64_t now = mono_ms();
+            if (now >= next_detail_ms && now >= streamon_ms + 500u) {
+                report_detail(bufs[b.index], (size_t)bpl, b.sequence, pipe_cfg.mode_name);
+                next_detail_ms = now + 1000u;
+            }
         }
 
         int presented_zero_copy = 0;

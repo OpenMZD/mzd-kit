@@ -311,6 +311,15 @@ Use the [camera HAL extension](PROTOCOL_V1.md#75-optional-camera-capture-mode) f
 
 The VDIC watchdog keeps a 2500 ms budget above the kernel’s 1000 ms frame timeout. It restarts on each successful stream start or resync. Complete buffers refresh it, including deliberate post-restart discards. Idle and cooldown time do not count. A startup timeout, later stall or fatal VDIC capture error triggers a weave recovery attempt. The daemon checks the sink field and can re-exec once before normal supervisor backoff. Reconfiguration and signal acquisition take additional time. Confirm startup, repeated demand and recovery on hardware before changing the default.
 
+### Distinguishing a monitor request from shifting into Reverse
+
+Set `MZD_CAMERA_DIAGNOSTICS=1` in the launch environment of both `mzdd` and `mzd-cam` for a diagnostic session. The USB marker controls log collection separately. Neither observer changes camera demand, the power rail, Reverse fusion or any vehicle setting.
+
+- `logs/mzdd.log` records `CAMERA_HW` changes after output dispatch, at most ten per second. Match `t_ms` to the flight recorder and to the Guest's state snapshot clock. `gpio43`, `vip_latched` and `takeover` are the two hardware inputs and their effective latch. `vip_raw_pg` contains raw VIP Reverse and camera power-good. `gear` comes from the shifter block of `0x011A`. `lamp` is the independent, transient `0x0118` lamp byte.
+- `reverse_corroborated` requires takeover, R and the lamp on. `reverse_gear` lacks independent lamp confirmation. `gear_without_takeover` records a shifter report without an active latch. `view_candidate` requires a recent change in the two observed view bytes, fresh non-R gear and the lamp off. Automatic activation, dismissal and layout changes can give the same result. A dash press cannot be identified from this label alone. Check `non_reverse_gear`, `conflict` and `unknown` against the individual readings.
+- Ages are in milliseconds since receipt by the reactor. The comparison window is 1,500 ms. A queue overflow invalidates prior samples. `vip_drops` counts all lost VIP messages, and `coalesced` counts additional changes combined into a report. A first observation or a gap cannot establish a view change. `view_sys_cam` holds the opaque system and camera bytes of `0x0102`. `settings_0148` preserves an observed five-byte response, including its mask. No control values are inferred.
+- `logs/v4l2_cam.log` records `V4L2_CAM_DETAIL` on locked, demanded 800 × 480 RGB565 capture, starting at least 500 ms after stream start and at most once per second. Each sample covers 500 interior positions. Divide `dx_x100`, `dy_x100` and `dy2_x100` by 100 for mean absolute luma differences across one column, one line and two lines. `alternating` counts three-line patterns whose outer values differ by at most 8 and whose center differs from both by at least 24. Compare matched static scenes and lighting. Texture, noise, fine stripes and movement all affect these measures. No images are saved.
+
 ---
 
 ## 6. Non-Negotiable Safety & Hardware Stewardship

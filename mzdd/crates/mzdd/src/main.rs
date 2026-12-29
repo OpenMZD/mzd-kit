@@ -15,6 +15,7 @@
 mod bluez_dbus;
 mod boot_prompt;
 mod bt_worker;
+mod camera_diag;
 mod cli;
 mod drm_failover;
 mod inbox;
