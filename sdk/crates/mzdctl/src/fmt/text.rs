@@ -353,6 +353,10 @@ fn format_lifecycle_event_text(ev: &HalEvent) -> String {
 
 fn format_hal_event_text(ev: &HalEvent) -> String {
     match ev {
+        HalEvent::CameraMode(s) => format!(
+            "camera_mode boot={:?} actual={:?} next={:?} access={:?}",
+            s.boot, s.actual, s.next, s.access
+        ),
         HalEvent::Reverse { .. }
         | HalEvent::Camera { .. }
         | HalEvent::Audio { .. }

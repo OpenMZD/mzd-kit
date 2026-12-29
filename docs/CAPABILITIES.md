@@ -20,7 +20,7 @@ Every `Verified on car` and `Verified on bench` row is backed by a real trace re
 | Simulator only | `17` | Implemented in `mzd-vm`; not yet confirmed on car or bench hardware |
 | **Known in stock, not yet decoded** | `1` | Known in Stock Mazda Connect firmware, not yet decoded or wired in `mzd-kit` |
 | Not possible on Gen-1 | `2` | Physically limited or permanently blocked by Gen-1 zero-brick safety invariants |
-| **Total cataloged capabilities** | **`48`** | Covers 100% of `PROTOCOL_V1` (80 HAL opcodes, 21 `state.shm` fields, 23 status flags) plus documented Gen-1 gaps |
+| **Total cataloged capabilities** | **`48`** | Covers 100% of `PROTOCOL_V1` (82 HAL opcodes, 21 `state.shm` fields, 23 status flags) plus documented Gen-1 gaps |
 <!-- generated:capabilities-summary:end -->
 
 > **Hardware stewardship, eMMC wear, `1970-01-01` cold-boot TLS traps, thermal/1 GiB RAM budgets, and zero-interference safety opt-outs (including disabling `mzdd` to drive hardware via `libmzd`)** are documented in [`docs/HARDWARE_GUIDANCE.md`](HARDWARE_GUIDANCE.md).

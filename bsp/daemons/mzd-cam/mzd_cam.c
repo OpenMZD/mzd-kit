@@ -20,9 +20,9 @@
  *     exports CMA buffers ONCE via VIDIOC_EXPBUF(O_RDWR | O_CLOEXEC), and sends them via
  *     SCM_RIGHTS (REGISTER_BUFFERS_V2) over /run/mzd/camera.sock for 0% CPU pixel copy
  *     into the Layer-1 display consumer's GL_TEXTURE_2D reverse backdrop!
- *   - Fail-safe runtime recovery: if VDIC 60p fails VIDIOC_STREAMON or fails to deliver its first
- *     frame within 2500 ms, closes /dev/video6, re-wires the media graph to weave_30i via
- *     lib-runtime.sh, and exits 1 so supervise.sh immediately recovers proven 30i Reverse video.
+ *   - On fatal VDIC errors or 2500 ms without a usable DMA during active demand,
+ *     close /dev/video6, re-wire the graph to weave_30i,
+ *     verify the sink and restart once in place without supervisor crash backoff.
  *   - If ipu2_ic_prpvf:1 RGB565 setup or VIDIOC_EXPBUF fails, transparently reverts pad 1 to
  *     AYUV8_1X32/720x480 and runs the 720x480 UYVY -> RGB565 ping-pong SHM path; if camera.sock
  *     is temporarily disconnected while capturing 800x480 RGB565, downsamples 800->720 RGB565 into
@@ -414,6 +414,7 @@ static void assert_vdic_high_motion(void) {
     char vdic_sd_path[64] = "";
     int vfd = open_v4l_subdev_by_names(vdic_names, 1u, vdic_sd_path, sizeof(vdic_sd_path));
     if (vfd < 0) {
+        cam_log("V4L2_CAM_WARN: ipu2_vdic motion control unavailable (%s)\n", strerror(errno));
         return;
     }
     if (set_v4l2_ctrl_quiet(vfd, CAM_V4L2_CID_DEINTERLACING_MODE, CAM_VDIC_MOTION_HIGH) == 0) {
@@ -428,16 +429,18 @@ static void assert_vdic_high_motion(void) {
 /* Runtime fail-safe fallback: switch the media-controller graph back to the proven Drive #6..#9a
  * weave_30i pipeline via fixed-argv execv("/bin/sh", ...) (zero user input, zero system()).
  * Caller MUST close /dev/video6 BEFORE calling so media-ctl never hits -EBUSY. */
-static void trigger_vdic_weave_fallback(const char *reason) {
+static void trigger_vdic_weave_fallback(const char *reason, char **restart_argv) {
     cam_log("V4L2_CAM_VDIC_FALLBACK: reason=%s -> switching media graph to weave_30i\n",
             (reason != NULL) ? reason : "unknown");
     const char *no_auto = getenv("MZD_CAM_NO_AUTO_FALLBACK");
     if (no_auto != NULL && strcmp(no_auto, "1") == 0) {
+        cam_log("V4L2_CAM_WARN: automatic fallback explicitly disabled\n");
         return;
     }
     char cmd_mzd[] =
         ". /etc/mzd/init/lib-runtime.sh && configure_camera_media_pipeline weave /usr/bin/media-ctl /run/mzd-init/camera-pipeline-mode";
     if (access("/etc/mzd/init/lib-runtime.sh", R_OK) != 0) {
+        cam_log("V4L2_CAM_ERR: fallback library unavailable (%s)\n", strerror(errno));
         return;
     }
     char *fallback_cmd = cmd_mzd;
@@ -454,11 +457,29 @@ static void trigger_vdic_weave_fallback(const char *reason) {
         execv("/bin/sh", sh_argv);
         _exit(127);
     }
-    if (pid > 0) {
-        int status = 0;
-        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
-            /* retry */
-        }
+    if (pid < 0) {
+        cam_log("V4L2_CAM_ERR: cannot start weave fallback (%s)\n", strerror(errno));
+        return;
+    }
+    int status;
+    pid_t waited;
+    do {
+        waited = waitpid(pid, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    uint32_t field;
+    char subdev[64];
+    if (waited < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0 ||
+        get_prpvf_sink_pad_field(&field, subdev, sizeof(subdev)) != 0 ||
+        field != V4L2_FIELD_SEQ_BT) {
+        cam_log("V4L2_CAM_ERR: weave fallback not confirmed, leaving restart to supervisor\n");
+        return;
+    }
+    /* Only after releasing all resources, and at most once per supervised
+     * launch. A failed reconfiguration must never cause a tight exec loop. */
+    if (restart_argv && !g_stop && !getenv("MZD_CAM_FALLBACK_RESTART")) {
+        if (setenv("MZD_CAM_FALLBACK_RESTART", "1", 1) == 0)
+            execv("/proc/self/exe", restart_argv);
+        cam_log("V4L2_CAM_ERR: weave restart failed (%s)\n", strerror(errno));
     }
 }
 
@@ -1030,7 +1051,7 @@ int main(int argc, char **argv) {
         &prpvf_sink_field, prpvf_sink_dev, sizeof(prpvf_sink_dev)) == 0);
     if (force_no_vdic && prpvf_sink_ok && prpvf_sink_field == V4L2_FIELD_NONE) {
         /* Explicit bench A/B override before opening /dev/video6: re-wire graph to weave_30i. */
-        trigger_vdic_weave_fallback("env_no_vdic");
+        trigger_vdic_weave_fallback("env_no_vdic", NULL);
         prpvf_sink_ok = (get_prpvf_sink_pad_field(
             &prpvf_sink_field, prpvf_sink_dev, sizeof(prpvf_sink_dev)) == 0);
     }
@@ -1093,13 +1114,14 @@ int main(int argc, char **argv) {
     }
 
     CamProjectionHeader *hdr = (CamProjectionHeader *)shm;
+    __atomic_store_n(&hdr->reserved[6], 0u, __ATOMIC_RELEASE);
 
     int fd = open(dev, O_RDWR | O_NONBLOCK);
     if (fd < 0) {
         cam_log("V4L2_CAM_ERR: open %s failed: %s\n", dev, strerror(errno));
         munmap(shm, CAM_SHM_TOTAL_BYTES);
         if (cam_pipeline_should_vdic_fallback_on_err(pipe_cfg.mode, (int)g_stop)) {
-            trigger_vdic_weave_fallback("capture_open_failed");
+            trigger_vdic_weave_fallback("capture_open_failed", argv);
         }
         return 1;
     }
@@ -1211,7 +1233,7 @@ int main(int argc, char **argv) {
                     close(fd);
                     munmap(shm, CAM_SHM_TOTAL_BYTES);
                     if (cam_pipeline_should_vdic_fallback_on_err(pipe_cfg.mode, (int)g_stop)) {
-                        trigger_vdic_weave_fallback("g_fmt_failed");
+                        trigger_vdic_weave_fallback("g_fmt_failed", argv);
                     }
                     return 1;
                 }
@@ -1237,7 +1259,7 @@ int main(int argc, char **argv) {
         close(fd);
         munmap(shm, CAM_SHM_TOTAL_BYTES);
         if (cam_pipeline_should_vdic_fallback_on_err(pipe_cfg.mode, (int)g_stop)) {
-            trigger_vdic_weave_fallback("incompatible_field");
+            trigger_vdic_weave_fallback("incompatible_field", argv);
         }
         return 1;
     }
@@ -1258,7 +1280,7 @@ int main(int argc, char **argv) {
         close(fd);
         munmap(shm, CAM_SHM_TOTAL_BYTES);
         if (cam_pipeline_should_vdic_fallback_on_err(pipe_cfg.mode, (int)g_stop)) {
-            trigger_vdic_weave_fallback("invalid_geometry");
+            trigger_vdic_weave_fallback("invalid_geometry", argv);
         }
         return 1;
     }
@@ -1268,7 +1290,7 @@ int main(int argc, char **argv) {
         close(fd);
         munmap(shm, CAM_SHM_TOTAL_BYTES);
         if (cam_pipeline_should_vdic_fallback_on_err(pipe_cfg.mode, (int)g_stop)) {
-            trigger_vdic_weave_fallback("unsupported_pixfmt");
+            trigger_vdic_weave_fallback("unsupported_pixfmt", argv);
         }
         return 1;
     }
@@ -1371,7 +1393,7 @@ int main(int argc, char **argv) {
         close(fd);
         munmap(shm, CAM_SHM_TOTAL_BYTES);
         if (cam_pipeline_should_vdic_fallback_on_err(pipe_cfg.mode, (int)g_stop)) {
-            trigger_vdic_weave_fallback("reqbufs_failed");
+            trigger_vdic_weave_fallback("reqbufs_failed", argv);
         }
         return 1;
     }
@@ -1463,6 +1485,10 @@ int main(int argc, char **argv) {
     CamStreamGate stream_gate;
     cam_stream_gate_init(&stream_gate, CAM_STREAM_COOLDOWN_MS, cam_always_on);
     uint64_t streamon_ms = 0u;
+    int has_usable_dma = 0;
+    /* IN_LOCK/FIM resyncs restart the DMA watchdog without extending the
+     * independent warm-up grace measured from the initial demand edge. */
+    uint64_t watchdog_since_ms = 0u;
 
     uint32_t seq = 0u;
     uint32_t current_slot = 1u; /* First published frame lands in slot 0 */
@@ -1480,6 +1506,14 @@ int main(int argc, char **argv) {
     uint64_t last_i2c_poll_ms = 0u;
     uint32_t last_published_sig = (i2c_fd >= 0) ? CAM_SIGNAL_WARMING : CAM_SIGNAL_LEGACY;
 
+    /* The negotiated layout is observable even while parked with DMA off.
+     * A failed subdev query or inconsistent field cannot confirm a mode. */
+    if (prpvf_sink_ok && pipe_cfg.mode == CAM_PIPE_VDIC_60P) {
+        __atomic_store_n(&hdr->reserved[6], 2u, __ATOMIC_RELEASE);
+    } else if (prpvf_sink_ok && prpvf_sink_field == V4L2_FIELD_SEQ_BT &&
+               (V4L2_FIELD_IS_INTERLACED(field) || V4L2_FIELD_IS_SEQUENTIAL(field))) {
+        __atomic_store_n(&hdr->reserved[6], 1u, __ATOMIC_RELEASE);
+    }
     cam_log("V4L2_CAM_IDLE_STANDBY: bufs=%u i2c=%s fim=%d rg16=%d expbuf=%d deint=%s always_on=%d cooldown_ms=%u\n",
             nbufs, (i2c_fd >= 0) ? "ok" : "absent", fim_enabled, rg16_capture, dmabuf_ready,
             pipe_cfg.mode_name, cam_always_on, (unsigned)CAM_STREAM_COOLDOWN_MS);
@@ -1499,8 +1533,14 @@ int main(int argc, char **argv) {
         int rev_state = cam_state_shm_sync_and_read_reverse(&state_shm, now_gate_ms);
         int demand = cam_fuse_reverse_demand(*demand_ptr, rev_state);
 
+        /* A quick Reverse re-entry resumes a live stream. Do not charge
+         * inactive cooldown time against the new demand's watchdog. */
+        if (!demand || stream_gate.phase == CAM_GATE_COOLDOWN) {
+            watchdog_since_ms = now_gate_ms;
+        }
         CamStreamGateAction gate_act = cam_stream_gate_step(&stream_gate, demand, now_gate_ms);
         if (gate_act == CAM_GATE_ACT_STREAMON) {
+            has_usable_dma = 0;
             /* Probe ADV7182 hardware lock right BEFORE VIDIOC_STREAMON: if 6 V camera power
              * already stabilized NTSC-M sync, this fresh STREAMON is already V-sync aligned
              * (2-frame drop only, ZERO redundant second STREAMOFF/STREAMON!). */
@@ -1528,6 +1568,7 @@ int main(int argc, char **argv) {
             stream_active = 1;
             cam_stream_gate_commit_streamon(&stream_gate);
             streamon_ms = mono_ms();
+            watchdog_since_ms = streamon_ms;
             unsigned streamon_ioctl_ms =
                 (streamon_ms >= streamon_t0_ms) ? (unsigned)(streamon_ms - streamon_t0_ms) : 0u;
             cam_dmabuf_ring_on_stream_restart(&dmabuf_ring);
@@ -1609,7 +1650,18 @@ int main(int argc, char **argv) {
             nfds++;
         }
 
-        int poll_timeout_ms = cam_stream_gate_poll_timeout_ms(&stream_gate, mono_ms());
+        uint64_t poll_ms = mono_ms();
+        int poll_timeout_ms = cam_stream_gate_poll_timeout_ms(&stream_gate, poll_ms);
+        /* Check on every pass, including continuous IPC/POLLPRI wakeups. */
+        if (cam_pipeline_vdic_frame_timed_out(pipe_cfg.mode, stream_active && demand,
+                                             watchdog_since_ms, poll_ms)) {
+            vdic_fallback_reason = has_usable_dma ? "frame_stall" : "first_frame_timeout";
+            break;
+        }
+        if (stream_active && demand && pipe_cfg.mode == CAM_PIPE_VDIC_60P && poll_ms >= watchdog_since_ms) {
+            int remaining = (int)(CAM_VDIC_FRAME_TIMEOUT_MS - (poll_ms - watchdog_since_ms));
+            if (remaining < poll_timeout_ms) poll_timeout_ms = remaining;
+        }
         int pr = poll((nfds > 0) ? pfds : NULL, nfds, poll_timeout_ms);
         if (pr < 0) {
             if (errno == EINTR) {
@@ -1657,10 +1709,6 @@ int main(int argc, char **argv) {
         }
 
         if (pr == 0) {
-            if (cam_pipeline_vdic_startup_timed_out(pipe_cfg.mode, dma_frames, streamon_ms, mono_ms())) {
-                vdic_fallback_reason = "first_frame_timeout";
-                break;
-            }
             continue;
         }
 
@@ -1688,6 +1736,7 @@ int main(int argc, char **argv) {
             }
             uint64_t now = mono_ms();
             if (cam_resync_should_fim(&resync, demand, i2c_fd >= 0, fim_hw_locked, now)) {
+                hdr->active = 0u;
                 hdr->reserved[2] = (i2c_fd >= 0) ? CAM_SIGNAL_WARMING : CAM_SIGNAL_LEGACY;
                 last_published_sig = hdr->reserved[2];
                 __sync_synchronize();
@@ -1697,6 +1746,8 @@ int main(int argc, char **argv) {
                     vdic_fallback_reason = "resync_failed";
                     break;
                 }
+                has_usable_dma = 0;
+                watchdog_since_ms = mono_ms();
                 cam_dmabuf_ring_on_stream_restart(&dmabuf_ring);
                 cam_resync_record_fim(&resync, mono_ms());
                 rate_window_ms = mono_ms();
@@ -1739,7 +1790,8 @@ int main(int argc, char **argv) {
             || b.bytesused < min_frame_bytes
             || b.bytesused > blens[b.index];
 
-        rev_state = cam_state_shm_sync_and_read_reverse(&state_shm, mono_ms());
+        uint64_t buffer_ms = mono_ms();
+        rev_state = cam_state_shm_sync_and_read_reverse(&state_shm, buffer_ms);
         demand = cam_fuse_reverse_demand(*demand_ptr, rev_state);
         if (cam_resync_on_demand_preserve_bg_lock(&resync, demand, bg_hw_locked)) {
             if (fim_enabled) {
@@ -1751,6 +1803,7 @@ int main(int argc, char **argv) {
         if (demand && bad_dma) {
             uint64_t now = mono_ms();
             if (cam_resync_should_buf_err(&resync, demand, now)) {
+                hdr->active = 0u;
                 hdr->reserved[2] = (i2c_fd >= 0) ? CAM_SIGNAL_WARMING : CAM_SIGNAL_LEGACY;
                 last_published_sig = hdr->reserved[2];
                 __sync_synchronize();
@@ -1760,6 +1813,8 @@ int main(int argc, char **argv) {
                     vdic_fallback_reason = "resync_failed";
                     break;
                 }
+                has_usable_dma = 0;
+                watchdog_since_ms = mono_ms();
                 cam_dmabuf_ring_on_stream_restart(&dmabuf_ring);
                 cam_resync_record_buf_err(&resync, mono_ms());
                 rate_window_ms = mono_ms();
@@ -1767,6 +1822,21 @@ int main(int argc, char **argv) {
                 post_restart_drop = pipe_cfg.post_restart_drop_frames;
                 logged_locked = 0;
                 continue;
+            }
+        }
+
+        /* A suppressed restart still invalidates the last published image.
+         * Use the normal disconnect path on first loss under demand. No
+         * re-registration in the capture loop, even if STOP hits EAGAIN. */
+        if (demand && bad_dma && has_usable_dma) {
+            hdr->active = 0u;
+            hdr->reserved[2] = CAM_SIGNAL_WARMING;
+            last_published_sig = CAM_SIGNAL_WARMING;
+            __sync_synchronize();
+            logged_locked = 0;
+            has_usable_dma = 0;
+            if (ipc_fd >= 0) {
+                cam_ipc_disconnect(&ipc_fd, fd, stream_active, &dmabuf_ring, "bad_dma");
             }
         }
 
@@ -1791,6 +1861,7 @@ int main(int argc, char **argv) {
                          * warmup path) so /run/mzd/camera.sock and all consumer EGLImageKHR handles
                          * stay hot with zero reconnect penalty. Fall back to full IPC reset ONLY if
                          * the consumer still holds >= 1 buffer. */
+                        hdr->active = 0u;
                         hdr->reserved[2] = CAM_SIGNAL_WARMING;
                         last_published_sig = CAM_SIGNAL_WARMING;
                         __sync_synchronize();
@@ -1808,6 +1879,8 @@ int main(int argc, char **argv) {
                             vdic_fallback_reason = "resync_failed";
                             break;
                         }
+                        has_usable_dma = 0;
+                        watchdog_since_ms = mono_ms();
                         cam_dmabuf_ring_on_stream_restart(&dmabuf_ring);
                         cam_resync_record_bg_in_lock_snap(&resync, mono_ms());
                         rate_window_ms = mono_ms();
@@ -1827,6 +1900,8 @@ int main(int argc, char **argv) {
          * while keeping reserved[2]=warming_up so damaged buffers never reach PRESENT/SHM. */
         if (bad_dma || post_restart_drop > 0) {
             if (!bad_dma) {
+                /* A deliberate post-restart discard is proof of DMA progress. */
+                watchdog_since_ms = buffer_ms;
                 post_restart_drop--;
             }
             if (i2c_fd >= 0) {
@@ -1841,6 +1916,8 @@ int main(int argc, char **argv) {
             cam_dmabuf_ring_on_qbuf(&dmabuf_ring, b.index);
             continue;
         }
+        has_usable_dma = 1;
+        watchdog_since_ms = buffer_ms;
 
         uint32_t sig_state;
         if (i2c_fd < 0) {
@@ -1999,6 +2076,7 @@ int main(int argc, char **argv) {
             stream_gate.streamon_count, stream_gate.streamoff_count);
 
 cleanup:
+    __atomic_store_n(&hdr->reserved[6], 0u, __ATOMIC_RELEASE);
     cam_state_shm_close(&state_shm);
     if (stream_active && fd >= 0) {
         xioctl(fd, VIDIOC_STREAMOFF, &type);
@@ -2033,7 +2111,7 @@ cleanup:
      * once /dev/video6 has been closed (including errors after the first frame). */
     if (cam_pipeline_should_vdic_fallback_on_err(pipe_cfg.mode, (int)g_stop)) {
         trigger_vdic_weave_fallback(
-            (vdic_fallback_reason != NULL) ? vdic_fallback_reason : "capture_failed");
+            (vdic_fallback_reason != NULL) ? vdic_fallback_reason : "capture_failed", argv);
         return 1;
     }
     return g_stop ? 0 : 1;

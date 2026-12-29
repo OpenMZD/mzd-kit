@@ -305,6 +305,12 @@ Drop an empty `MZD_DRIVE_DIAG` file on your FAT32 Live-USB / `CMUBOOT` thumb dri
 - **Hardware / Reverse / VIP trace:** `mzdd`'s 64 KiB flight recorder is dumped via `mzdctl diag` into `logs/mzdd-flight-recorder.txt` on every flush (startup, Reverse edge, crash, periodic, and shutdown).
 - **Pull-USB-and-debug:** Unplug the thumb drive after any drive and hand `mzd-drive-logs/latest/` (or `mzd-drive-logs/boot-<NNN>/`) straight to an AI coding agent, with zero SSH or serial cable required.
 
+### Camera capture selection and recovery
+
+Use the [camera HAL extension](PROTOCOL_V1.md#75-optional-camera-capture-mode) for next-boot selection. The kit resolves the installed hardware preference once before starting the supervisors. A daemon restart retains the boot decision. Read `EvtCameraMode` for the preference and negotiated path, then check locked frames (`sig=2`) for delivered cadence.
+
+The VDIC watchdog keeps a 2500 ms budget above the kernel’s 1000 ms frame timeout. It restarts on each successful stream start or resync. Complete buffers refresh it, including deliberate post-restart discards. Idle and cooldown time do not count. A startup timeout, later stall or fatal VDIC capture error triggers a weave recovery attempt. The daemon checks the sink field and can re-exec once before normal supervisor backoff. Reconfiguration and signal acquisition take additional time. Confirm startup, repeated demand and recovery on hardware before changing the default.
+
 ---
 
 ## 6. Non-Negotiable Safety & Hardware Stewardship

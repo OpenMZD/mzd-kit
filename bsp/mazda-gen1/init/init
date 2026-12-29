@@ -284,6 +284,36 @@ fi
 tune_unix_ipc_sysctls
 MZD_MZDD_STARTED=0
 if should_launch_mzdd /etc/mzd/mzdd-disabled; then
+    # Freeze one hardware-owned selection before either supervisor starts.
+    # An explicit kernel switch still takes precedence, including forced 30i.
+    MZD_CAM_BOOT_PREFERENCE=standard
+    MZD_CAM_ACCESS=volatile
+    MZD_CAM_VDIC_REASON=default_30i
+    if [ "$MZD_CAM_VDIC_EXPLICIT" = 1 ]; then
+        MZD_CAM_ACCESS=override
+        if [ "$MZD_CAM_VDIC" = 1 ]; then
+            MZD_CAM_BOOT_PREFERENCE=progressive
+            MZD_CAM_VDIC_REASON=""
+        else
+            MZD_CAM_VDIC_REASON=disabled_cmdline
+        fi
+    elif [ "$MZD_LIVE_USB_BOOT" = 1 ]; then
+        MZD_CAM_VDIC_REASON=live_usb
+    elif [ "$MZD_P3_PERSIST_ACTIVE" = 1 ]; then
+        if _cam_choice=$(/bin/mzdd --camera-boot-mode 2>>/tmp/mzdd.log); then
+            MZD_CAM_ACCESS=persistent
+            case "$_cam_choice" in
+                standard) MZD_CAM_VDIC_REASON=pref_standard ;;
+                progressive) MZD_CAM_BOOT_PREFERENCE=progressive; MZD_CAM_VDIC=1; MZD_CAM_VDIC_REASON="" ;;
+                auto-standard) MZD_CAM_BOOT_PREFERENCE=auto; MZD_CAM_VDIC_REASON=auto_unseen ;;
+                auto-progressive) MZD_CAM_BOOT_PREFERENCE=auto; MZD_CAM_VDIC=1; MZD_CAM_VDIC_REASON="" ;;
+                *) MZD_CAM_ACCESS=volatile; MZD_CAM_VDIC_REASON=default_30i; init_log "CAMERA_WARN: invalid boot preference result" ;;
+            esac
+        else
+            init_log "CAMERA_WARN: hardware preference unavailable, using standard"
+        fi
+    fi
+    export MZD_CAM_BOOT_PREFERENCE MZD_CAM_ACCESS MZD_CAM_VDIC_REASON
     if [ -n "$MZD_STOCK_TOOB" ]; then
         "$INIT_DIR/supervise.sh" mzdd /tmp/mzdd.log 4194304 --crash-rescue-stock "$MZD_STOCK_TOOB" -- /bin/mzdd --cmu --stock-backup "$MZD_STOCK_TOOB" &
     else

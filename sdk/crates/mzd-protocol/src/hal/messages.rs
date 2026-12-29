@@ -7,9 +7,63 @@ use crate::input::MzdInputEvent;
 use crate::layer1_ext::{BtPairingEndReason, DisplayPowerMode};
 use std::collections::BTreeMap;
 
+/// Capture preference at boot. Auto selects progressive only after a prior camera lock.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CameraMode {
+    #[default]
+    Standard = 1,
+    Progressive = 2,
+    Auto = 3,
+}
+
+impl TryFrom<u8> for CameraMode {
+    type Error = ProtocolError;
+    fn try_from(raw: u8) -> Result<Self, Self::Error> {
+        match raw {
+            1 => Ok(Self::Standard),
+            2 => Ok(Self::Progressive),
+            3 => Ok(Self::Auto),
+            _ => Err(ProtocolError::InvalidField("camera_mode")),
+        }
+    }
+}
+
+/// Only persistent mode permits a next-boot change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CameraModeAccess {
+    Persistent = 1,
+    Volatile = 2,
+    Override = 3,
+}
+
+impl TryFrom<u8> for CameraModeAccess {
+    type Error = ProtocolError;
+    fn try_from(raw: u8) -> Result<Self, Self::Error> {
+        match raw {
+            1 => Ok(Self::Persistent),
+            2 => Ok(Self::Volatile),
+            3 => Ok(Self::Override),
+            _ => Err(ProtocolError::InvalidField("camera_mode.access")),
+        }
+    }
+}
+
+/// Delivered only to Guests opting in through GUEST_CAP_CAMERA_MODE.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CameraModeStatus {
+    pub boot: CameraMode,
+    /// Negotiated path only. None means unavailable or simulated.
+    pub actual: Option<CameraMode>,
+    pub next: CameraMode,
+    pub access: CameraModeAccess,
+}
+
 /// Low-rate events emitted by `mzdd` on `/run/mzd/hal.sock`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HalEvent {
+    CameraMode(CameraModeStatus),
     Reverse {
         engaged: bool,
         source: ReverseSource,
@@ -178,7 +232,9 @@ impl HalEvent {
     /// Required `CmdGuestReady { caps }` bitmask for delivering this event (`0` for base events).
     #[inline]
     pub const fn required_guest_cap(&self) -> u32 {
-        if self.requires_extended_telemetry() {
+        if matches!(self, Self::CameraMode(_)) {
+            GUEST_CAP_CAMERA_MODE
+        } else if self.requires_extended_telemetry() {
             GUEST_CAP_EXTENDED_TELEMETRY
         } else if matches!(
             self,
@@ -378,6 +434,9 @@ pub enum HalCommand {
     Ping,
     CameraTestPattern {
         enabled: bool,
+    },
+    SetCameraMode {
+        mode: CameraMode,
     },
     /// Simulator-only signal injection (`0x0F00`); real `mzdd` ALWAYS replies `Unsupported`.
     SimInject(SimInject),

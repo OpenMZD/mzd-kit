@@ -509,6 +509,8 @@ pub const GUEST_CAP_BOOT_UI: u32 = 1 << 1;
 pub const GUEST_CAP_EXTENDED_TELEMETRY: u32 = 1 << 2;
 /// Guest capability flag (`CmdGuestReady::caps`): Guest opts in to authoritative Bluetooth pairing
 pub const GUEST_CAP_BT_PAIRING_EVENTS: u32 = 1 << 3;
+/// Subscribe to the boot, negotiated and next-boot camera modes.
+pub const GUEST_CAP_CAMERA_MODE: u32 = 1 << 5;
 /// Maximum transient backlight PWM ramp duration (`MZD_BACKLIGHT_SCALE_MAX_RAMP_MS` in `sdk/include/mzd.h`).
 pub const BACKLIGHT_SCALE_MAX_RAMP_MS: u16 = 3_000;
 /// Flag bits for [`HalEvent::Bluetooth`] (`MZD_BT_FLAG_*` in `sdk/include/mzd.h`).
@@ -870,6 +872,7 @@ pub enum HalOpcode {
     EvtBtDeviceBonded = 0x0023,
     EvtBtPairingEnded = 0x0024,
     EvtVehicleClock = 0x0025,
+    EvtCameraMode = 0x0027,
     Ack = 0x00FF,
     CmdSetVolume = 0x0100,
     CmdAdjustVolume = 0x0101,
@@ -913,6 +916,7 @@ pub enum HalOpcode {
     CmdEnterBootMenu = 0x0169,
     CmdPing = 0x016A,
     CmdCameraTestPattern = 0x0170,
+    CmdSetCameraMode = 0x0171,
     CmdSimInject = 0x0F00,
 }
 // impl TryFrom<u16> for HalOpcode
@@ -2112,12 +2116,53 @@ impl MaintenanceAction {
 }
 ```
 
+#### `CameraMode` (enum)
+
+```rust
+/// Capture preference at boot. Auto selects progressive only after a prior camera lock.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CameraMode {
+    Standard = 1,
+    Progressive = 2,
+    Auto = 3,
+}
+// impl TryFrom<u8> for CameraMode
+```
+
+#### `CameraModeAccess` (enum)
+
+```rust
+/// Only persistent mode permits a next-boot change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CameraModeAccess {
+    Persistent = 1,
+    Volatile = 2,
+    Override = 3,
+}
+// impl TryFrom<u8> for CameraModeAccess
+```
+
+#### `CameraModeStatus` (struct)
+
+```rust
+/// Delivered only to Guests opting in through GUEST_CAP_CAMERA_MODE.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CameraModeStatus {
+    pub boot: CameraMode,
+    /// Negotiated path only. None means unavailable or simulated.
+    pub actual: Option<CameraMode>,
+    pub next: CameraMode,
+    pub access: CameraModeAccess,
+}
+```
+
 #### `HalEvent` (enum)
 
 ```rust
 /// Low-rate events emitted by `mzdd` on `/run/mzd/hal.sock`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HalEvent {
+    CameraMode(CameraModeStatus),
     Reverse { engaged: bool, source: ReverseSource },
     Camera { signal: CameraSignalState, standard: VideoStandard, power_good: bool },
     Audio { active_stream: AudioStream, latched_stream: AudioStream, volume: u8, media_volume: u8, nav_volume: u8, call_volume: u8, max_volume: u8, muted: bool, ducked: bool, mic_enabled: bool, bose_amp: bool, eq: BTreeMap<AudioEqParam, i8> },
@@ -2249,6 +2294,7 @@ pub enum HalCommand {
     /// Zero-side-effect utility ping (`0x016A`) identifying read-only CLI peers.
     Ping,
     CameraTestPattern { enabled: bool },
+    SetCameraMode { mode: CameraMode },
     /// Simulator-only signal injection (`0x0F00`); real `mzdd` ALWAYS replies `Unsupported`.
     SimInject(SimInject),
 }
@@ -2505,6 +2551,7 @@ pub struct CamShmHeader {
     pub active_slot: u32,
     pub pixel_format: u32,
     pub slot_stride_bytes: u32,
+    /// Word 0 reports negotiated capture (0 unknown, 1 weave 30i, 2 VDIC 60p).
     pub reserved_tail: [u32; 3],
 }
 ```

@@ -35,4 +35,8 @@ mzd-vm run -- mzd-check live --test-sim-interlocks
 
 `--script` supports interactive inputs (`dial`, `button`, `touch`), vehicle & trim events (`reverse`, `camera`, `night`, `tuner`, `vehicle`, `bose`, `battery`, `acc`, `door-wake`, `time`), extended telemetry (`powertrain`, mergeable `eco`/`energy-economy`, `maintenance`), Bluetooth pairing (`bt-ssp`, `bt-device`), and synchronization (`wait-ready`, `sleep`, `screenshot`).
 
+## Camera mode preference
+
+Opt in with `GUEST_CAP_CAMERA_MODE`, then use `HalCommand::SetCameraMode` and `HalEvent::CameraMode` as described in the [camera HAL contract](../../../docs/PROTOCOL_V1.md#75-optional-camera-capture-mode). The simulator keeps hardware preferences in `.mzd-vm-hw-prefs.cfg` under `--data-dir`. Reuse that directory on the next launch to observe the new boot preference. The actual capture mode stays unknown because the VM publishes a synthetic image. The setting does not affect its cadence.
+
 Licensed under **GPL-3.0-or-later**. See [`docs/BUILD_AN_OS.md`](../../../docs/BUILD_AN_OS.md) for the compiler-synced `--script` DSL reference and full Guest developer workflow.

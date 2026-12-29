@@ -89,13 +89,15 @@ impl LifecycleRequest {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct StepPersistence {
     pub hw_prefs: bool,
+    /// Acknowledge and broadcast a next-boot preference only after the hardware writer commits it.
+    pub camera_mode: Option<mzd_protocol::CameraMode>,
     pub guest_storage_sync: bool,
 }
 
 impl StepPersistence {
     #[inline]
     pub const fn any(&self) -> bool {
-        self.hw_prefs || self.guest_storage_sync
+        self.hw_prefs || self.guest_storage_sync || self.camera_mode.is_some()
     }
 }
 

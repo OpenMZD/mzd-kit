@@ -40,7 +40,23 @@ extern "C" fn handle_term_signal(_sig: libc::c_int) {
     SHUTDOWN_FLAG.store(true, Ordering::SeqCst);
 }
 
+/// One-shot, read-only init helper. Does not initialize any hardware or IPC.
+fn print_camera_boot_mode() -> std::io::Result<()> {
+    println!(
+        "{}",
+        cli::resolve_camera_boot_mode(&cli::default_prefs_file())?
+    );
+    Ok(())
+}
+
 fn main() {
+    if std::env::args_os().skip(1).eq(["--camera-boot-mode"]) {
+        if let Err(e) = print_camera_boot_mode() {
+            eprintln!("mzdd: cannot load camera boot mode: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     unsafe {
         libc::signal(
             libc::SIGINT,

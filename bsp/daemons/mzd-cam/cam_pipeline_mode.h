@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
- * Pure C11 pipeline mode detection, capture configuration, and startup fallback
+ * Pure C11 pipeline mode detection, capture configuration, and capture fallback
  * watchdog for mzd-cam (#68 IPU2 VDIC 60p hardware deinterlacer).
  *
  * Kernel graph invariants (verified against Linux 7.3.7 drivers/staging/media/imx/):
@@ -40,9 +40,9 @@
 #define CAM_POST_RESTART_DROP_WEAVE_30I 2
 #define CAM_POST_RESTART_DROP_VDIC_60P  4
 
-/* Strictly > kernel IMX_MEDIA_EOF_TIMEOUT (1000 ms) so any VDIC hardware stall triggers
- * clean automatic fallback to weave_30i well before the driver shifts into Reverse. */
-#define CAM_VDIC_FIRST_FRAME_TIMEOUT_MS 2500u
+/* Let the kernel's 1000 ms IMX_MEDIA_EOF_TIMEOUT expire first. Preserve the
+ * 2500 ms cold-start budget on every start and after a V-sync recovery. */
+#define CAM_VDIC_FRAME_TIMEOUT_MS 2500u
 
 typedef enum {
     CAM_PIPE_WEAVE_30I = 0,
@@ -112,23 +112,17 @@ static inline int cam_pipeline_capture_field_ok(CamPipelineMode mode, uint32_t n
     return 1;
 }
 
-/* Returns 1 iff VDIC 60p has failed to deliver its very first frame within the bounded
- * startup timeout (triggering one-shot runtime fallback to weave_30i). Never fires once
- * >= 1 frame has been received or when already running in weave_30i mode. */
-static inline int cam_pipeline_vdic_startup_timed_out(
-    CamPipelineMode mode, uint64_t dma_frames, uint64_t streamon_ms, uint64_t now_ms)
+/* Start at each successful STREAMON, including after resync. Keep the
+ * watchdog off during idle/cooldown and on the standard weave path. */
+static inline int cam_pipeline_vdic_frame_timed_out(
+    CamPipelineMode mode, int demand, uint64_t since_ms, uint64_t now_ms)
 {
-    if (mode != CAM_PIPE_VDIC_60P || dma_frames > 0u) {
-        return 0;
-    }
-    if (now_ms < streamon_ms) {
-        return 0;
-    }
-    return ((now_ms - streamon_ms) >= (uint64_t)CAM_VDIC_FIRST_FRAME_TIMEOUT_MS) ? 1 : 0;
+    return mode == CAM_PIPE_VDIC_60P && demand && now_ms >= since_ms &&
+           now_ms - since_ms >= CAM_VDIC_FRAME_TIMEOUT_MS;
 }
 
 /* Returns 1 iff a fatal capture error in VDIC 60p mode outside requested shutdown should
- * re-wire the media graph to weave_30i before exiting for supervisor restart (including after
+ * re-wire the media graph to weave_30i before restarting capture (including after
  * the first frame has already been received). */
 static inline int cam_pipeline_should_vdic_fallback_on_err(
     CamPipelineMode mode, int stopping)

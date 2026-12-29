@@ -224,6 +224,7 @@ Strictly low-rate (`~0–5 msgs/s`): **never carries 100 Hz input or pixel data*
 | `0x0023` | `EvtBtDeviceBonded` | `4 B` + TLVs | Opt-in (`GUEST_CAP_BT_PAIRING_EVENTS`): `flags:u8` (`bit0`=connected, `bit1`=repaired) + `BT_ADDRESS`, opt `BT_NAME`; authoritative edge event for newly bonded or same-phone re-paired device |
 | `0x0024` | `EvtBtPairingEnded` | `4 B` | Opt-in (`GUEST_CAP_BT_PAIRING_EVENTS`): `reason:u8` (`0`=bonded, `1`=cancelled, `2`=timed_out, `3`=fault); authoritative edge event when a Layer-1 pairing window closes |
 | `0x0025` | `EvtVehicleClock` | `16 B` | Opt-in (`GUEST_CAP_EXTENDED_TELEMETRY`): `observed_mono_ms:u64`, `global_real_time_ds:u32` (`0x0123 0xC000`, `0.1 s/LSB`, `u32::MAX` SNA), `ig_on_timer_s:u16` (`0x0123 0xBF00`, `1 s/LSB`, `u16::MAX` SNA), `flags:u8` (`MZD_VEHICLE_CLOCK_FLAG_*`), `power_mode_raw:u8` (`0x0123 0xC000 p[6]` `pwMdeExtern_D_Actl`); emitted immediately on first observation, power-mode change, or discontinuity, and rate-limited (`>= 10 s`) during steady monotonic ticking |
+| `0x0027` | `EvtCameraMode` | `4 B` | `boot:u8, actual:u8, next:u8, access:u8` (see §7.5). Opt in with `GUEST_CAP_CAMERA_MODE`. |
 | `0x00FF` | `Ack` | `0 B` | Header carries `status`, `id`, and `PERSISTED` flag + opt `DETAIL_TEXT` TLV |
 <!-- generated:protocol-hal-events:end -->
 
@@ -274,6 +275,7 @@ Strictly low-rate (`~0–5 msgs/s`): **never carries 100 Hz input or pixel data*
 | `0x0169` | `CmdEnterBootMenu` | `0 B` | Interlock-guarded reboot/handover into standalone `mzd-boot` menu (stationary `0 km/h`, `ACC ON`, not Reverse) |
 | `0x016A` | `CmdPing` | `0 B` | Zero-side-effect utility ping; identifies read-only CLI peers (`mzdctl bt info`, `mzdctl watch`) so disconnect never increments Guest crash-loop failover |
 | `0x0170` | `CmdCameraTestPattern` | `4 B`: `[enabled:u8]` | Bench diagnostic only; rejected while moving or in Reverse |
+| `0x0171` | `CmdSetCameraMode` | `4 B` | `mode:u8, reserved[3]=0` for the next boot. Stationary, parked and outside Reverse. |
 | `0x0F00` | `CmdSimInject` | `4 B` `[sim_kind:u8]` + body | **Simulator only (`mzd-vm`)**; real `mzdd` ALWAYS fails closed with `Unsupported` |
 <!-- generated:protocol-hal-commands:end -->
 
@@ -547,7 +549,24 @@ Created exclusively by `mzd-vm` (`<run_dir>/display.shm`, `0660`, `3,076,096 B`)
 - **Ping-pong slots:** Slot `0` at offset `4096` (`1,536,000 B`), Slot `1` at offset `1,540,096` (`1,536,000 B`). Guests draw into `1 - (active_slot & 1)` and atomically flip `seq` (`odd -> update pixel_format & active_slot -> even`, `Release`) via `DisplayShmGuest` (Rust) or `mzd_display_shm_present()` (`sdk/include/mzd.h`).
 - **DRM Failover Override:** Whenever `state.shm` sets `MZD_FLAG_DRM_FAILOVER`, `mzd-vm` (both `--gui` and headless `screenshot`) overrides Guest pixels with a live simulated Reverse camera test card when `MZD_FLAG_REVERSE_ACTIVE` is set, or the simulated USB Boot Prompt overlay outside Reverse.
 
----
+### 7.5 Optional camera capture mode
+
+Subscribe with `GUEST_CAP_CAMERA_MODE` (bit 5) in `CmdGuestReady`. A supporting kit replays `EvtCameraMode` (0x0027) to that connection and then publishes changes to subscribers. Guests should hide mode controls until they receive this event. Legacy clients receive no new opcode. Camera signal, DMA delivery, Reverse priority and the existing 64-byte camera header layout stay unchanged.
+
+The event carries four bytes in order.
+
+| Byte | Field | Values |
+|---|---|---|
+| 0 | boot | Selection frozen at startup. Standard = 1, Progressive = 2, Auto = 3. |
+| 1 | actual | Negotiated capture path. Unknown = 0, weave 30i = 1, VDIC 60p = 2. |
+| 2 | next | Saved next-boot preference using the same values as boot. |
+| 3 | access | Persistent = 1, Volatile = 2, Override = 3. Only Persistent allows writes. |
+
+`CmdSetCameraMode` (0x0171) accepts a mode byte and three zero bytes. Request an ACK. The daemon rejects Reverse, movement, Drive or Low, missing or stale speed observations, ACC off, shutdown and read-only configurations. Neutral is allowed so a stationary manual-transmission vehicle can change modes. A busy or unavailable writer rejects the request. The runtime replies with `Ok` and `persisted=true` only after the hardware preferences worker completes atomic persistence. The event then reports the new next-boot selection. The command never changes live capture.
+
+The hardware service owns `camera_mode=standard|progressive|auto` in `hw-prefs.cfg`. Standard is the default. Auto requests progressive only after a prior camera lock was recorded. A kernel override takes priority and Live USB ignores saved preferences. A fallback to weave can leave the actual mode different from the selected mode. A negotiated path alone does not establish signal lock, frame rate or image quality.
+
+`mzd-cam` reports its negotiated path in the first reserved tail word of `camera.shm` at offset 52, using the same values as actual. Older producers leave the word zero. Guest code uses the HAL status event.
 
 ## 8. Optional External CarPlay Sidecar (`/run/cprxd/*`: Quarantined Outside `mzd-kit`)
 

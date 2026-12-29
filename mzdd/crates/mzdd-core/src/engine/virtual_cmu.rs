@@ -256,8 +256,13 @@ impl MzdCoreEngine {
     /// Construct a ready virtual CMU [`MzdCoreEngine`] for `mzd-vm`, seeded with realistic parked
     /// North America Mazda3 Grand Touring baseline telemetry and vehicle settings.
     pub fn new_virtual_cmu(guest_dir: &Path, bose_amp: bool) -> Self {
-        let cfg = EngineConfig::virtual_cmu(guest_dir, bose_amp);
+        let mut cfg = EngineConfig::virtual_cmu(guest_dir, bose_amp);
+        cfg.hw_prefs_path = Some(guest_dir.join(".mzd-vm-hw-prefs.cfg"));
         let mut engine = Self::new(cfg, Arc::new(DualSourceReverse::new()));
+        engine.set_camera_boot(
+            engine.camera_mode_status().next,
+            mzd_protocol::CameraModeAccess::Persistent,
+        );
         engine.set_hal_ready(true);
         let _ = engine.power.on_battery_mv(12_600, 0);
         engine.power.ignition = IgnitionState::Run;

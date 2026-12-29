@@ -1915,6 +1915,7 @@ pub const fn car_key_capability(key: CarKey) -> CapabilityId {
 pub const fn hal_event_opcode(ev: &HalEvent) -> HalOpcode {
     match ev {
         HalEvent::Reverse { .. } => HalOpcode::EvtReverse,
+        HalEvent::CameraMode(_) => HalOpcode::EvtCameraMode,
         HalEvent::Camera { .. } => HalOpcode::EvtCamera,
         HalEvent::Audio { .. } => HalOpcode::EvtAudio,
         HalEvent::Display { .. } => HalOpcode::EvtDisplay,
@@ -1997,6 +1998,7 @@ pub const fn hal_command_opcode(cmd: &HalCommand) -> HalOpcode {
         HalCommand::EnterBootMenu => HalOpcode::CmdEnterBootMenu,
         HalCommand::Ping => HalOpcode::CmdPing,
         HalCommand::CameraTestPattern { .. } => HalOpcode::CmdCameraTestPattern,
+        HalCommand::SetCameraMode { .. } => HalOpcode::CmdSetCameraMode,
         HalCommand::SimInject(_) => HalOpcode::CmdSimInject,
     }
 }
@@ -2055,6 +2057,7 @@ pub const ALL_HAL_OPCODES: &[HalOpcode] = &[
     HalOpcode::EvtBtDeviceBonded,
     HalOpcode::EvtBtPairingEnded,
     HalOpcode::EvtVehicleClock,
+    HalOpcode::EvtCameraMode,
     HalOpcode::Ack,
     // Commands (Guest -> `mzdd`)
     HalOpcode::CmdSetVolume,
@@ -2099,6 +2102,7 @@ pub const ALL_HAL_OPCODES: &[HalOpcode] = &[
     HalOpcode::CmdEnterBootMenu,
     HalOpcode::CmdPing,
     HalOpcode::CmdCameraTestPattern,
+    HalOpcode::CmdSetCameraMode,
     HalOpcode::CmdSimInject,
 ];
 
@@ -2124,6 +2128,24 @@ pub const fn hal_opcode_meta(op: HalOpcode) -> HalOpcodeMeta {
             wire_details: "`engaged:u8`, `source:u8` (`0`=gpio, `1`=vip, `2`=sim); mirrored `< 50 ns` in `state.shm`",
             site_brief: "engaged + source (gpio/vip/sim)",
             capability: CapabilityId::CameraReverseInterlock,
+        },
+        HalOpcode::EvtCameraMode => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "EvtCameraMode",
+            is_command: false,
+            payload_spec: "`4 B`",
+            wire_details: "`boot:u8, actual:u8, next:u8, access:u8` (see §7.5). Opt in with `GUEST_CAP_CAMERA_MODE`.",
+            site_brief: "boot, negotiated and next-boot capture modes, persistence policy",
+            capability: CapabilityId::CameraLiveVideoStreams,
+        },
+        HalOpcode::CmdSetCameraMode => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "CmdSetCameraMode",
+            is_command: true,
+            payload_spec: "`4 B`",
+            wire_details: "`mode:u8, reserved[3]=0` for the next boot. Stationary, parked and outside Reverse.",
+            site_brief: "save next-boot capture preference",
+            capability: CapabilityId::CameraLiveVideoStreams,
         },
         HalOpcode::EvtCamera => HalOpcodeMeta {
             opcode: op,

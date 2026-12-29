@@ -50,6 +50,7 @@ pub struct CamShmHeader {
     pub active_slot: u32,
     pub pixel_format: u32,
     pub slot_stride_bytes: u32,
+    /// Word 0 reports negotiated capture (0 unknown, 1 weave 30i, 2 VDIC 60p).
     pub reserved_tail: [u32; 3],
 }
 

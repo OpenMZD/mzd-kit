@@ -67,7 +67,7 @@ impl MzdCoreEngine {
         let mut audio = AudioController::new(cfg.bose_amp, stealth_boot);
         let mut flight = FlightRecorder::default();
 
-        let (camera_ever_detected, hud_equipped, ieloop_equipped, hud_prefs) =
+        let (cam, hud_equipped, ieloop_equipped, hud_prefs) =
             Self::hydrate_prefs(&cfg, &mut backlight, &mut audio, &mut flight);
         if init_rev {
             backlight.set_reverse(true, 0);
@@ -121,7 +121,7 @@ impl MzdCoreEngine {
             telem,
             warnings,
             hud,
-            cam: CameraController::new(camera_ever_detected),
+            cam,
             bt,
             coex: RadioCoexController::default(),
             guest: GuestSessionController::new(init_rev),
@@ -135,21 +135,31 @@ impl MzdCoreEngine {
         backlight: &mut BacklightController,
         audio: &mut AudioController,
         flight: &mut FlightRecorder,
-    ) -> (bool, Option<bool>, Option<bool>, PersistedHudPrefs) {
+    ) -> (
+        CameraController,
+        Option<bool>,
+        Option<bool>,
+        PersistedHudPrefs,
+    ) {
         if let Some(ref prefs_path) = cfg.hw_prefs_path {
             if let Ok(prefs) = HwPrefs::load_file(prefs_path, audio.max_volume()) {
                 backlight.apply_prefs(&prefs);
                 audio.apply_prefs(&prefs);
                 flight.record(0, "prefs", "hydrated persisted hw-prefs");
                 return (
-                    prefs.camera_ever_detected,
+                    CameraController::new(prefs.camera_ever_detected, prefs.camera_mode),
                     prefs.hud_equipped,
                     prefs.ieloop_equipped,
                     prefs.hud_settings_prefs(),
                 );
             }
         }
-        (false, None, None, PersistedHudPrefs::default())
+        (
+            CameraController::new(false, mzd_protocol::CameraMode::Standard),
+            None,
+            None,
+            PersistedHudPrefs::default(),
+        )
     }
 
     fn init_oem(

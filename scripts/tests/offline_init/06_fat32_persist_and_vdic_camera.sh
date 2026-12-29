@@ -333,7 +333,7 @@ rm -f "${VDIC_TMP}/mode-ab"
 V_OUT5="$(MOCK_MCTL_LOG="${VDIC_TMP}/calls-ab.log" MOCK_MCTL_OK_TOPO="${VDIC_TMP}/topo-vdic-ok.txt" \
     sh -c ". '${INIT_DIR}/lib-runtime.sh'; configure_camera_media_pipeline auto '${VDIC_TMP}/mock-media-ctl.sh' '${VDIC_TMP}/mode-ab'")"
 if [ "$(cat "${VDIC_TMP}/mode-ab" 2>/dev/null)" = "weave_30i" ] \
-    && printf '%s\n' "$V_OUT5" | grep -Fq 'reason=disabled_cmdline' \
+    && printf '%s\n' "$V_OUT5" | grep -Fq 'reason=default_30i' \
     && ! grep -Fq "ipu2_vdic" "${VDIC_TMP}/calls-ab.log"; then
     pass "#68: default MZD_CAM_VDIC=0 cleanly bypasses VDIC and wires weave_30i"
 else
@@ -367,7 +367,7 @@ if grep -Fq 'get_prpvf_sink_pad_field' "$CAM_SRC" \
     && grep -Fq 'assert_vdic_high_motion' "$CAM_SRC" \
     && grep -Fq 'trigger_vdic_weave_fallback' "$CAM_SRC" \
     && grep -Fq 'cam_pipeline_detect_from_prpvf_sink' "$CAM_SRC" \
-    && grep -Fq 'cam_pipeline_vdic_startup_timed_out' "$CAM_SRC" \
+    && grep -Fq 'cam_pipeline_vdic_frame_timed_out' "$CAM_SRC" \
     && grep -Fq 'camera-pipeline-mode' "${DIAG_ALL[@]}"; then
     pass "#68: mzd_cam.c & drive-diag.sh wire VDIC auto-detect, HIGH_MOTION, runtime weave fallback & mode telemetry"
 else

@@ -141,7 +141,7 @@ impl MzdCoreEngine {
         out: &mut EngineStepOutput,
         need_lifecycle: &mut bool,
     ) {
-        if self.telem.on_wheel_speed(speed_kph_x10, gear) {
+        if self.telem.on_wheel_speed(speed_kph_x10, gear, now_ms) {
             *need_lifecycle = true;
             self.evaluate_drm_failover(now_ms, out);
         }

@@ -84,23 +84,23 @@ static void test_capture_field_validation(void) {
     assert(cam_pipeline_capture_field_ok(CAM_PIPE_WEAVE_30I, CAM_V4L2_FIELD_SEQ_BT) == 1);
 }
 
-static void test_vdic_startup_fallback_watchdog(void) {
-    /* Before 2500 ms with 0 frames -> wait */
-    assert(cam_pipeline_vdic_startup_timed_out(CAM_PIPE_VDIC_60P, 0u, 1000u, 1000u) == 0);
-    assert(cam_pipeline_vdic_startup_timed_out(CAM_PIPE_VDIC_60P, 0u, 1000u, 3499u) == 0);
+static void test_vdic_frame_fallback_watchdog(void) {
+    /* Before 2500 ms without a usable frame -> wait */
+    assert(cam_pipeline_vdic_frame_timed_out(CAM_PIPE_VDIC_60P, 1, 1000u, 1000u) == 0);
+    assert(cam_pipeline_vdic_frame_timed_out(CAM_PIPE_VDIC_60P, 1, 1000u, 3499u) == 0);
 
-    /* At >= 2500 ms with 0 frames -> trigger fail-safe weave fallback! */
-    assert(cam_pipeline_vdic_startup_timed_out(CAM_PIPE_VDIC_60P, 0u, 1000u, 3500u) == 1);
-    assert(cam_pipeline_vdic_startup_timed_out(CAM_PIPE_VDIC_60P, 0u, 1000u, 9000u) == 1);
+    /* At >= 2500 ms without a usable frame -> trigger fail-safe weave fallback! */
+    assert(cam_pipeline_vdic_frame_timed_out(CAM_PIPE_VDIC_60P, 1, 1000u, 3500u) == 1);
+    assert(cam_pipeline_vdic_frame_timed_out(CAM_PIPE_VDIC_60P, 1, 1000u, 9000u) == 1);
 
     /* Clock monotonicity safety (now < streamon) -> never spuriously trips */
-    assert(cam_pipeline_vdic_startup_timed_out(CAM_PIPE_VDIC_60P, 0u, 5000u, 4000u) == 0);
+    assert(cam_pipeline_vdic_frame_timed_out(CAM_PIPE_VDIC_60P, 1, 5000u, 4000u) == 0);
 
-    /* Once >= 1 frame has been received -> NEVER spuriously falls back */
-    assert(cam_pipeline_vdic_startup_timed_out(CAM_PIPE_VDIC_60P, 1u, 1000u, 90000u) == 0);
+    /* Idle/cooldown without demand must not trigger fallback */
+    assert(cam_pipeline_vdic_frame_timed_out(CAM_PIPE_VDIC_60P, 0, 1000u, 90000u) == 0);
 
     /* Already in weave 30i -> never triggers VDIC fallback */
-    assert(cam_pipeline_vdic_startup_timed_out(CAM_PIPE_WEAVE_30I, 0u, 1000u, 90000u) == 0);
+    assert(cam_pipeline_vdic_frame_timed_out(CAM_PIPE_WEAVE_30I, 1, 1000u, 90000u) == 0);
 
     /* Error fallback predicate: strictly VDIC outside requested shutdown */
     assert(cam_pipeline_should_vdic_fallback_on_err(CAM_PIPE_VDIC_60P, 0) == 1);
@@ -112,7 +112,7 @@ int main(void) {
     test_detect_from_prpvf_sink_field();
     test_mode_configs_and_60p_ring_headroom();
     test_capture_field_validation();
-    test_vdic_startup_fallback_watchdog();
+    test_vdic_frame_fallback_watchdog();
     printf("test_cam_pipeline_mode: ALL TESTS PASSED\n");
     return 0;
 }

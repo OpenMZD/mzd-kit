@@ -41,7 +41,8 @@ typedef struct {
      * reserved[2] = camera_signal_state (cam -> daemon: 0=legacy, 1=warming, 2=locked)
      * reserved[3] = active_slot (0 or 1 — complete slot holding frame_seq)
      * reserved[4] = pixel_format (1 = CAM_PIXFMT_RGB565_PINGPONG; 0 = legacy 800x480 BGRA)
-     * reserved[5] = slot_stride_bytes (692224 = 0xA9000) */
+     * reserved[5] = slot_stride_bytes (692224 = 0xA9000)
+     * reserved[6] = capture path (0=unknown, 1=weave 30i, 2=VDIC 60p) */
     uint32_t reserved[9];
 } CamProjectionHeader;
 

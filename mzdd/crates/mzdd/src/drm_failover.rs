@@ -176,6 +176,25 @@ impl CamDemandDriver {
         }
     }
 
+    /// The first reserved tail word reports negotiated layout even when the
+    /// producer is idling with no frames. Unknown values include older daemons.
+    pub fn capture_mode(&self) -> Option<mzd_protocol::CameraMode> {
+        let map = self.map.as_ref()?;
+        // SAFETY: mapped header is 64 bytes, the reserved tail begins on a 4-byte boundary.
+        let value = unsafe {
+            &*map
+                .ptr
+                .add(offset_of!(CamShmHeader, reserved_tail))
+                .cast::<AtomicU32>()
+        }
+        .load(Ordering::Acquire);
+        match value {
+            1 => Some(mzd_protocol::CameraMode::Standard),
+            2 => Some(mzd_protocol::CameraMode::Progressive),
+            _ => None,
+        }
+    }
+
     /// Poll `CamShmHeader::camera_signal_state` from the currently mapped `/run/mzd/camera.shm`,
     /// returning `Some(signal)` strictly on state transitions (`Locked` <-> `Unknown`) so `mzdd`
     /// can latch `camera_ever_detected` and broadcast live camera lock state with zero syscalls.

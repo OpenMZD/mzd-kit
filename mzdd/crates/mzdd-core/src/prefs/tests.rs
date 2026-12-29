@@ -22,6 +22,7 @@ fn hw_prefs_roundtrip_atomic_save() {
         call_vol: 40,
         music_muted: true,
         camera_ever_detected: true,
+        camera_mode: CameraMode::Auto,
         hud_equipped: Some(true),
         ieloop_equipped: Some(true),
         hud_active: Some(true),
@@ -118,6 +119,30 @@ fn hw_prefs_decodes_legacy_and_sanitizes_corrupt_values() {
     assert_eq!(
         (bad.screen_off_timeout_s, bad.hud_brightness, bad.hud_active),
         (0, None, None)
+    );
+
+    // Invalid camera_mode falls back cleanly to Standard without clobbering other prefs.
+    let bad_cam = HwPrefs::decode(
+        "version=1\nday_pct=85\ncamera_mode=bogus_60p\nmedia_vol=33\ncamera_ever_detected=1\nhud_equipped=1\n",
+        63,
+    );
+    assert_eq!(bad_cam.camera_mode, CameraMode::Standard);
+    assert_eq!(bad_cam.day_pct, 85);
+    assert_eq!(bad_cam.media_vol, 33);
+    assert!(bad_cam.camera_ever_detected);
+    assert_eq!(bad_cam.hud_equipped, Some(true));
+
+    assert_eq!(
+        HwPrefs::decode("camera_mode=standard\n", 63).camera_mode,
+        CameraMode::Standard
+    );
+    assert_eq!(
+        HwPrefs::decode("camera_mode=progressive\n", 63).camera_mode,
+        CameraMode::Progressive
+    );
+    assert_eq!(
+        HwPrefs::decode("camera_mode=auto\n", 63).camera_mode,
+        CameraMode::Auto
     );
 }
 

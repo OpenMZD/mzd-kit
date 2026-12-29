@@ -294,7 +294,19 @@ configure_camera_media_pipeline() {
         cmp_fallback_reason="requested_weave"
     elif [ "$cmp_req" = "auto" ] && [ "${MZD_CAM_VDIC:-0}" != "1" ]; then
         cmp_try_vdic=0
-        cmp_fallback_reason="disabled_cmdline"
+        if [ -n "${MZD_CAM_VDIC_REASON:-}" ]; then
+            cmp_fallback_reason="$MZD_CAM_VDIC_REASON"
+        elif [ "${MZD_CAM_VDIC_EXPLICIT:-0}" = "1" ]; then
+            cmp_fallback_reason="disabled_cmdline"
+        elif [ "${MZD_LIVE_USB_BOOT:-0}" = "1" ]; then
+            cmp_fallback_reason="live_usb"
+        elif [ "${MZD_CAM_ACCESS:-}" = "persistent" ] && [ "${MZD_CAM_BOOT_PREFERENCE:-}" = "auto" ]; then
+            cmp_fallback_reason="auto_unseen"
+        elif [ "${MZD_CAM_ACCESS:-}" = "persistent" ] && [ "${MZD_CAM_BOOT_PREFERENCE:-}" = "standard" ]; then
+            cmp_fallback_reason="pref_standard"
+        else
+            cmp_fallback_reason="default_30i"
+        fi
     elif [ "$cmp_has_vdic" -ne 1 ]; then
         cmp_try_vdic=0
         cmp_fallback_reason="no_vdic_entity"

@@ -8,7 +8,17 @@ use super::persistence::sync_guest_directory;
 use super::wakeup::{epoll_add_fd, epoll_del_fd};
 use super::{merge_step, sync_healthy_sentinel, MzdRuntimeServer};
 use crate::engine::EngineStepOutput;
-use mzd_protocol::{AckStatus, HalAck, HalCommand, HalConn, HalEvent, HalFrame, ProtocolError};
+use mzd_protocol::{
+    AckStatus, CameraMode, HalAck, HalCommand, HalConn, HalEvent, HalFrame, ProtocolError,
+};
+
+/// Single outstanding camera save. Identify the caller by stable connection
+/// ID, since a socket can close and its array slot can be reused before fsync.
+pub(super) struct CameraWrite {
+    pub(super) mode: CameraMode,
+    generation: u64,
+    request: Option<(u64, u32)>,
+}
 
 /// Maximum concurrent `/run/mzd/hal.sock` clients on hardware (bounded for the 1 GiB CMU).
 pub const MAX_HAL_CLIENTS: usize = 4;
@@ -306,6 +316,69 @@ impl MzdRuntimeServer {
         }
     }
 
+    pub(super) fn start_camera_write(
+        &mut self,
+        mode: CameraMode,
+        request: Option<(u64, u32)>,
+    ) -> Result<(), HalAck> {
+        let fail = |detail: &str| HalAck {
+            status: AckStatus::Unsupported,
+            detail: detail.into(),
+            persisted: false,
+        };
+        if self.pending_camera.is_some() || self.defer_hw_prefs {
+            return Err(fail("camera preference storage busy"));
+        }
+        let path = self
+            .engine
+            .hw_prefs_path()
+            .ok_or_else(|| fail("hardware preferences disabled"))?;
+        let mut prefs = self.engine.export_hw_prefs();
+        prefs.camera_mode = mode;
+        let generation = self
+            .prefs_writer
+            .submit_tracked(path.to_path_buf(), prefs)
+            .ok_or_else(|| fail("camera preference writer unavailable"))?;
+        self.pending_camera = Some(CameraWrite {
+            mode,
+            generation,
+            request,
+        });
+        Ok(())
+    }
+
+    pub(super) fn finish_camera_write(&mut self, now_ms: u64, agg: &mut EngineStepOutput) {
+        let Some(pending) = &self.pending_camera else {
+            return;
+        };
+        let Some(saved) = self.prefs_writer.completion(pending.generation) else {
+            return;
+        };
+        let CameraWrite { mode, request, .. } =
+            self.pending_camera.take().expect("pending camera write");
+        let (status, detail) = if saved {
+            agg.hal_events.push(self.engine.commit_camera_mode(mode));
+            (AckStatus::Ok, "camera preference saved for next boot")
+        } else {
+            // Restore the last confirmed selection if a later concurrent volume
+            // snapshot included an uncommitted mode, or directory sync failed.
+            agg.persistence.hw_prefs = true;
+            (AckStatus::Unsupported, "camera preference write failed")
+        };
+        if let Some((cid, id)) = request {
+            if let Some(idx) = self.clients.iter().position(|c| c.id == cid) {
+                let ack = HalAck {
+                    status,
+                    detail: detail.into(),
+                    persisted: saved,
+                };
+                if !self.send_frame_to_slot(idx, &HalFrame::Ack { id, ack }, now_ms) {
+                    self.evict_clients(vec![idx], now_ms, Some(agg));
+                }
+            }
+        }
+    }
+
     fn handle_client_command(
         &mut self,
         idx: usize,
@@ -358,6 +431,15 @@ impl MzdRuntimeServer {
         // confirms `AckStatus::Ok, persisted: true` before flush or on I/O error!
         if step.persistence.guest_storage_sync {
             self.flush_guest_storage_before_ack(&mut step, is_sync_cmd, &mut ack);
+        }
+        if let Some(mode) = step.persistence.camera_mode.take() {
+            match self.start_camera_write(mode, want_ack.then_some((cid, id))) {
+                Ok(()) => {
+                    merge_step(agg, step);
+                    return true;
+                }
+                Err(failure) => ack = failure,
+            }
         }
         self.publish_shm_at(now_ms);
         on_pre_ack(&self.engine, now_ms);

@@ -16,6 +16,7 @@ use mzd_protocol::{
 pub(super) struct TelemetryController {
     allow_sim_inject: bool,
     bus_last_rx_ms: Option<u64>,
+    wheel_speed_ms: Option<u64>,
     speed_kph_x10: u16,
     steering_deg_x10: i16,
     gear: VehicleGear,
@@ -36,6 +37,7 @@ impl TelemetryController {
         Self {
             allow_sim_inject,
             bus_last_rx_ms: None,
+            wheel_speed_ms: None,
             speed_kph_x10: 0,
             steering_deg_x10: 0,
             gear: VehicleGear::Park,
@@ -112,6 +114,13 @@ impl TelemetryController {
     }
 
     #[inline]
+    pub(super) fn has_fresh_speed(&self, now_ms: u64) -> bool {
+        self.allow_sim_inject
+            || self
+                .wheel_speed_ms
+                .is_some_and(|last| now_ms.saturating_sub(last) <= VIP_ALIVE_MAX_AGE_MS)
+    }
+
     pub(super) fn is_vip_alive(&self, now_ms: u64) -> bool {
         self.allow_sim_inject
             || self
@@ -166,7 +175,13 @@ impl TelemetryController {
     }
 
     /// Returns `true` when moving vs stopped state (`speed_kph_x10 > 0`) flipped.
-    pub(super) fn on_wheel_speed(&mut self, speed_kph_x10: u16, gear: VehicleGear) -> bool {
+    pub(super) fn on_wheel_speed(
+        &mut self,
+        speed_kph_x10: u16,
+        gear: VehicleGear,
+        now_ms: u64,
+    ) -> bool {
+        self.wheel_speed_ms = Some(now_ms);
         let prev_moving = self.speed_kph_x10 > 0;
         self.speed_kph_x10 = speed_kph_x10;
         if gear != VehicleGear::Unknown {

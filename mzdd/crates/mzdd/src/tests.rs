@@ -753,3 +753,43 @@ fn sanitize_cancelled_quiesce_outputs_and_inbox_acc_on_pending_peek() {
         [HwEvent::Gpio43Reverse(true), HwEvent::Gpio106Acc(true)]
     ));
 }
+
+#[test]
+fn camera_boot_mode_cli_helper_resolves_standard_progressive_auto_and_errors() {
+    use crate::cli::resolve_camera_boot_mode;
+    use mzd_protocol::CameraMode;
+    use mzdd_core::prefs::HwPrefs;
+
+    let base = std::env::temp_dir().join(format!("mzdd-cam-boot-mode-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let prefs_path = base.join("hw-prefs.cfg");
+
+    // Missing file defaults cleanly to standard.
+    assert_eq!(resolve_camera_boot_mode(&prefs_path).unwrap(), "standard");
+
+    for (mode, ever_detected, expected) in [
+        (CameraMode::Standard, false, "standard"),
+        (CameraMode::Standard, true, "standard"),
+        (CameraMode::Progressive, false, "progressive"),
+        (CameraMode::Progressive, true, "progressive"),
+        (CameraMode::Auto, false, "auto-standard"),
+        (CameraMode::Auto, true, "auto-progressive"),
+    ] {
+        let prefs = HwPrefs {
+            camera_mode: mode,
+            camera_ever_detected: ever_detected,
+            ..HwPrefs::default()
+        };
+        prefs.save_file_atomic(&prefs_path).unwrap();
+        assert_eq!(
+            resolve_camera_boot_mode(&prefs_path).unwrap(),
+            expected,
+            "mode={mode:?} ever_detected={ever_detected}"
+        );
+    }
+
+    // Passing a directory instead of a regular file returns Err so init does not guess silently.
+    assert!(resolve_camera_boot_mode(&base).is_err());
+    let _ = std::fs::remove_dir_all(&base);
+}

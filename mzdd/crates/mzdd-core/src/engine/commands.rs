@@ -309,6 +309,9 @@ impl MzdCoreEngine {
                 self.guest.primary_guest_pid()
             ),
         );
+        if caps & mzd_protocol::GUEST_CAP_CAMERA_MODE != 0 && self.cfg.hw.has_backup_camera {
+            out.unicast_events.push(HalEvent::CameraMode(self.cam.mode));
+        }
         if (caps & GUEST_CAP_EXTENDED_TELEMETRY) != 0 {
             self.replay_extended_telemetry(out);
         }
@@ -569,6 +572,7 @@ impl MzdCoreEngine {
             C::DumpFlightRecorder => self.handle_dump_flight_recorder(o),
             C::Ping => ok_ack("pong", false),
             C::CameraTestPattern { .. } => self.handle_camera_test_pattern(rev),
+            C::SetCameraMode { mode } => self.handle_set_camera_mode(mode, t, o),
             C::SimInject(inj) => self.handle_sim_inject_cmd(inj, t, o),
         };
 

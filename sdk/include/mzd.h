@@ -320,6 +320,7 @@ struct mzd_input_event {
 #define MZD_OP_EVT_VEHICLE_WARNINGS     0x0022u
 #define MZD_OP_EVT_BT_DEVICE_BONDED     0x0023u
 #define MZD_OP_EVT_BT_PAIRING_ENDED     0x0024u
+#define MZD_OP_EVT_CAMERA_MODE          0x0027u
 #define MZD_OP_EVT_VEHICLE_CLOCK        0x0025u
 #define MZD_OP_ACK                    0x00FFu
 
@@ -367,6 +368,7 @@ struct mzd_input_event {
 #define MZD_OP_CMD_ENTER_BOOT_MENU    0x0169u
 #define MZD_OP_CMD_PING               0x016Au
 #define MZD_OP_CMD_CAM_TEST_PATTERN   0x0170u
+#define MZD_OP_CMD_SET_CAMERA_MODE    0x0171u
 /* Simulator-only inject (real mzdd ALWAYS replies MZD_STATUS_UNSUPPORTED) */
 #define MZD_OP_CMD_SIM_INJECT         0x0F00u
 
@@ -545,6 +547,15 @@ struct mzd_input_event {
 #define MZD_GUEST_CAP_REVERSE_RENDER     (1u << 0) /* Guest owns Reverse rendering (zero interference) */
 #define MZD_GUEST_CAP_BOOT_UI            (1u << 1) /* Guest owns USB OS bundle prompt (zero interference) */
 #define MZD_GUEST_CAP_EXTENDED_TELEMETRY (1u << 2) /* Guest opts in to EvtVehicleCapabilities (0x0018), EvtKeylessAndDriver (0x0019), EvtBodyLightingWipers (0x001A), EvtSafetyAndAdas (0x001B), EvtParkingSensors (0x001C), EvtVehicleDynamics (0x001D), EvtEnergyEconomy (0x001E), EvtHudStatus (0x0020), EvtMaintenance (0x0021), EvtVehicleWarnings (0x0022), & EvtVehicleClock (0x0025) */
+#define MZD_GUEST_CAP_CAMERA_MODE        (1u << 5)
+#define MZD_CAMERA_MODE_STANDARD         1u
+#define MZD_CAMERA_MODE_PROGRESSIVE      2u
+#define MZD_CAMERA_MODE_AUTO             3u
+#define MZD_CAMERA_ACCESS_PERSISTENT     1u
+#define MZD_CAMERA_ACCESS_VOLATILE       2u
+#define MZD_CAMERA_ACCESS_OVERRIDE       3u
+struct mzd_evt_camera_mode { uint8_t boot, actual, next, access; };
+struct mzd_cmd_set_camera_mode { uint8_t mode, reserved[3]; };
 #define MZD_GUEST_CAP_BT_PAIRING_EVENTS  (1u << 3) /* Guest opts in to EvtBtDeviceBonded (0x0023) & EvtBtPairingEnded (0x0024) */
 
 /* EvtYieldDrmMaster reasons */
@@ -1384,7 +1395,7 @@ struct mzd_cam_shm_hdr {
     uint32_t active_slot;         /* 40..44 ping-pong slot index (0 or 1) */
     uint32_t pixel_format;        /* 44..48 1 = MZD_CAM_PIXFMT_RGB565_PINGPONG */
     uint32_t slot_stride_bytes;   /* 48..52 692224 (0xA9000) */
-    uint32_t reserved_tail[3];    /* 52..64 zero-filled */
+    uint32_t reserved_tail[3];    /* 52..56 negotiated mode, 56..64 reserved */
 };
 
 #define MZD_DMABUF_CMD_REGISTER_V1 1u
