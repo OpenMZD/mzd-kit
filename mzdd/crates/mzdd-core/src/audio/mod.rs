@@ -3,6 +3,7 @@
 
 mod amp_sync;
 mod controller;
+mod media;
 mod router;
 mod state;
 mod tau_gate;
@@ -12,6 +13,7 @@ mod tau_types;
 mod tests;
 
 pub use controller::{AmpStatus2Outcome, AudioController, AudioHwTarget};
+pub(crate) use media::MediaInput;
 pub use router::TauAudioStreamRouter;
 pub use tau_gate::TauRouteGate;
 pub use tau_types::{
@@ -28,6 +30,7 @@ pub const MUTE_TYPE_SOFT: u8 = 0x01;
 pub const MUTE_TYPE_EVENT: u8 = 0x02;
 
 pub const AUDIO_SRC_NONE: u8 = 0x00;
+pub const AUDIO_SRC_FM: u8 = 0x03;
 pub const AUDIO_SRC_CMUMEDIA: u8 = 0x10;
 pub const AUDIO_SRC_BTHF: u8 = 0x13;
 pub const AUDIO_SRC_RINGTONE_PROMPT: u8 = 0x18;

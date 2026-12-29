@@ -145,15 +145,17 @@ impl AudioController {
     }
 
     pub(super) fn sync_tau_router_and_flush_mute(&mut self, now_ms: u64) -> Vec<HwBusCommand> {
-        if !self.bose_amp || self.volumes.stealth_muted {
+        if !self.bose_amp || self.volumes.stealth_muted || self.tau_gate.changing_input() {
             return Vec::new();
         }
+        self.tau_router.media_input = self.tau_gate.media_input();
         let mut tx = self.tau_router.sync(
             self.tau_gate.is_routed(),
             self.active_stream(),
             self.focus.volume_hud_hold,
         );
         if !tx.is_empty() {
+            self.tau_gate.track_prompt_switch(&tx, now_ms);
             self.focus.last_focus_switch_ms = Some(now_ms);
             if self.amp.bose_soft_mute_pending && self.tau_router.matches_stream(AudioStream::Media)
             {

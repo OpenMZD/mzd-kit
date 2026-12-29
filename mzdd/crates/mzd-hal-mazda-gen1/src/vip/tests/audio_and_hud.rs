@@ -546,6 +546,24 @@ fn assert_navi_eq_and_radio_wire_parity() {
         assert_eq!(msg.payload_slice(), &[0xa0, exp_pid, exp_wire]);
     }
 
+    // Channel replies use Mode at byte 1 and Band at byte 2. Only an
+    // actively tuned FM report confirms the one-based station step.
+    use mzdd_core::bus::{FmChannelSnapshot, FmChannelStatus};
+    let mut link = VipLinkState::new();
+    for (mode, band, expected) in [
+        (1, 0, FmChannelStatus::StableStep(2)),
+        (0, 0, FmChannelStatus::OtherMode),
+        (0, 0xff, FmChannelStatus::OtherMode),
+        (1, 1, FmChannelStatus::OtherBand),
+    ] {
+        let mut report = [0; 13];
+        report[..4].copy_from_slice(&[0x07, mode, band, 2]);
+        let events = link.handle_rx(VipMessage::new(MSG_RADIO_CHANNEL, &report), 1_000);
+        assert!(
+            matches!(events.as_slice(), [HwBusEvent::FmChannel(FmChannelSnapshot { status, .. })] if *status == expected)
+        );
+    }
+
     let fm_lo = encode_hw_command(HwBusCommand::RadioDirectTune {
         band: RadioBand::Fm,
         freq_khz: 87_700,
@@ -567,6 +585,20 @@ fn assert_navi_eq_and_radio_wire_parity() {
         freq_khz: 1_710,
     });
     assert_eq!(am_hi.payload_slice(), &[0xa0, 0x09, 119, 0, 0, 0, 0, 0x00]);
+    let seek_up = encode_hw_command(HwBusCommand::RadioSeek { up: true });
+    assert_eq!(seek_up.msg_id, MSG_RADIO_TUNE_SEEK);
+    assert_eq!(seek_up.payload_slice(), &[0xa0, 0x03, 0x02]);
+    assert_eq!(
+        format_hw_command_wire_hex(HwBusCommand::RadioSeek { up: true }),
+        "0192:a00302"
+    );
+    let seek_down = encode_hw_command(HwBusCommand::RadioSeek { up: false });
+    assert_eq!(seek_down.msg_id, MSG_RADIO_TUNE_SEEK);
+    assert_eq!(seek_down.payload_slice(), &[0xa0, 0x03, 0x03]);
+    assert_eq!(
+        format_hw_command_wire_hex(HwBusCommand::RadioSeek { up: false }),
+        "0192:a00303"
+    );
 }
 
 #[test]
@@ -765,6 +797,27 @@ fn assert_lagging_can_never_cancels_acc_off_or_stealth(
     }
 }
 
+fn live_fm_trial_fixture() -> (MzdCoreEngine, VipLinkState) {
+    let mut trial = MzdCoreEngine::new(
+        EngineConfig {
+            region: mzd_protocol::VehicleRegion::NorthAmerica,
+            boot: mzdd_core::engine::BootLifecycleConfig {
+                live_usb: true,
+                ..Default::default()
+            },
+            ..EngineConfig::default()
+        },
+        Arc::new(DualSourceReverse::new()),
+    );
+    let mut radio = VipLinkState::new();
+    trial.set_hal_ready(true);
+    assert!(trial.enable_live_fm());
+    assert_drive8_vbs_probe_and_tau_route(&mut radio, &mut trial);
+    let tau = decode_tau_status(&[0x7f, 0, 1, 1, 1, 0, 0, 0]).unwrap();
+    let _ = trial.on_bus_events(&[HwBusEvent::TauStatus(tau)], 1_100);
+    (trial, radio)
+}
+
 #[test]
 fn stock_74_00_324a_vip_parity_navi_duck_eq_radio_can_status_ignition_and_amp2() {
     assert_navi_eq_and_radio_wire_parity();
@@ -780,6 +833,107 @@ fn stock_74_00_324a_vip_parity_navi_duck_eq_radio_can_status_ignition_and_amp2()
     assert_can_status_and_ignition_decoders(&mut link, &mut eng);
     assert_amp2_stream_and_sna_decoders(&mut link);
     assert_lagging_can_never_cancels_acc_off_or_stealth(&mut link, &mut eng);
+
+    // Exercise the same tune and 0x0198 wire cases through the real scheduler.
+    // The trigger is opt-in and requires observed Bose trim, not the boot default.
+    let (mut trial, mut radio) = live_fm_trial_fixture();
+    let tune = HalCommand::TuneRadio {
+        band: RadioBand::Fm,
+        freq_khz: 87_900,
+    };
+    assert_eq!(
+        trial.handle_command(tune.clone(), 1_120).0.status,
+        AckStatus::BlockedByInterlock
+    );
+    let _ = trial.on_bus_events(&[HwBusEvent::AmpTrim { bose_amp: true }], 1_150);
+    assert_eq!(trial.handle_command(tune, 1_200).0.status, AckStatus::Ok);
+    assert!(trial.tick(1_200).bus_tx.contains(&HwBusCommand::TauMute {
+        muted: true,
+        mute_type: MUTE_TYPE_EVENT,
+    }));
+    assert!(trial
+        .tick(1_260)
+        .bus_tx
+        .contains(&HwBusCommand::TauSourceSelect {
+            new_src: 3,
+            old_src: 0x10
+        }));
+    let _ = trial.on_bus_events(
+        &radio.handle_rx(VipMessage::new(MSG_SOUND_SELECT_STATUS, &[1, 3, 0]), 1_260),
+        1_260,
+    );
+    assert!(trial.tick(1_320).bus_tx.contains(&HwBusCommand::TauMute {
+        muted: false,
+        mute_type: MUTE_TYPE_EVENT,
+    }));
+    let channel = radio.handle_rx(
+        VipMessage::new(MSG_RADIO_CHANNEL, &[7, 1, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+        1_321,
+    );
+    assert!(!trial
+        .on_bus_events(&channel, 1_321)
+        .hal_events
+        .iter()
+        .any(|e| matches!(e, HalEvent::TunerState { .. })));
+    assert!(trial
+        .tick(1_321)
+        .bus_tx
+        .contains(&HwBusCommand::RadioDirectTune {
+            band: RadioBand::Fm,
+            freq_khz: 87_900
+        }));
+    assert!(trial
+        .on_bus_events(&channel, 1_321)
+        .hal_events
+        .contains(&HalEvent::TunerState {
+            state: mzd_protocol::TunerState::Tuned,
+            freq_khz: 87_900
+        }));
+    let focus = |stream, active| HalCommand::SetAudioFocus { stream, active };
+    assert!(!trial
+        .handle_command(focus(AudioStream::Media, true), 1_340)
+        .1
+        .hal_events
+        .iter()
+        .any(|e| matches!(e, HalEvent::TunerState { .. } | HalEvent::Tuner { .. })));
+    assert_eq!(
+        trial
+            .handle_command(focus(AudioStream::Call, true), 1_400)
+            .0
+            .status,
+        AckStatus::Ok
+    );
+    let (ack, release) = trial.handle_command(HalCommand::ReleaseTuner, 1_500);
+    assert_eq!(ack.status, AckStatus::Ok);
+    assert!(release.hal_events.contains(&HalEvent::TunerState {
+        state: mzd_protocol::TunerState::Releasing,
+        freq_khz: 0
+    }));
+    let _ = trial.on_bus_alive(8_500);
+    assert!(!trial
+        .tick(8_500)
+        .hal_events
+        .iter()
+        .any(|e| matches!(e, HalEvent::TunerState { .. })));
+    let (_, after_call) = trial.handle_command(focus(AudioStream::Call, false), 8_510);
+    assert!(after_call.bus_tx.contains(&HwBusCommand::TauSourceSelect {
+        new_src: 0x10,
+        old_src: 0x13
+    }));
+    let _ = trial.on_bus_events(
+        &radio.handle_rx(
+            VipMessage::new(MSG_SOUND_SELECT_STATUS, &[1, 0x10, 0]),
+            8_510,
+        ),
+        8_510,
+    );
+    assert!(trial
+        .tick(8_511)
+        .hal_events
+        .contains(&HalEvent::TunerState {
+            state: mzd_protocol::TunerState::Released,
+            freq_khz: 0
+        }));
 }
 
 #[test]

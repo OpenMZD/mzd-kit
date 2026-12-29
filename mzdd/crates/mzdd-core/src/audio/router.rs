@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! External amp per-stream source & interrupt transition state machine.
 
-use super::{AUDIO_SRC_BTHF, AUDIO_SRC_CMUMEDIA, AUDIO_SRC_RINGTONE_PROMPT};
+use super::{MediaInput, AUDIO_SRC_BTHF, AUDIO_SRC_RINGTONE_PROMPT};
 use crate::bus::HwBusCommand;
 use mzd_protocol::AudioStream;
 
@@ -15,9 +15,9 @@ enum TauActiveMode {
 }
 
 impl TauActiveMode {
-    const fn source_id(self) -> u8 {
+    fn source_id(self, input: MediaInput) -> u8 {
         match self {
-            Self::Media | Self::Nav => AUDIO_SRC_CMUMEDIA,
+            Self::Media | Self::Nav => input.source(),
             Self::Voice => AUDIO_SRC_RINGTONE_PROMPT,
             Self::Call => AUDIO_SRC_BTHF,
         }
@@ -28,6 +28,7 @@ impl TauActiveMode {
 #[derive(Debug, Default, Clone)]
 pub struct TauAudioStreamRouter {
     current: TauActiveMode,
+    pub(super) media_input: MediaInput,
 }
 
 impl TauAudioStreamRouter {
@@ -78,10 +79,10 @@ impl TauAudioStreamRouter {
         if from == TauActiveMode::Nav {
             out.push(HwBusCommand::TauNaviInterrupt(false));
         }
-        if from.source_id() != target.source_id() {
+        if from.source_id(self.media_input) != target.source_id(self.media_input) {
             out.push(HwBusCommand::TauSourceSelect {
-                new_src: target.source_id(),
-                old_src: from.source_id(),
+                new_src: target.source_id(self.media_input),
+                old_src: from.source_id(self.media_input),
             });
         }
         if target == TauActiveMode::Nav {

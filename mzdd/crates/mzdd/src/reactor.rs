@@ -93,6 +93,16 @@ impl ReactorCtx {
                 cli.prewake.timeout_ms
             );
         }
+        if std::env::var("MZD_FM_LIVE_TX").as_deref() == Ok("1") {
+            if engine.enable_live_fm() {
+                eprintln!("mzdd: experimental FM transmission enabled (Live USB, NA grid)");
+            } else {
+                eprintln!(
+                    "mzdd: FM transmission disabled: requires Bose Live USB Try and MZD_REGION=NA"
+                );
+            }
+        }
+
         let lvds = LvdsAtomics::from_engine(&engine);
         let mut server = match MzdRuntimeServer::bind(&cli.run_dir, cli.guest_dir.clone(), engine) {
             Ok(s) => s,

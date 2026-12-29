@@ -560,6 +560,10 @@ impl Drop for RealMzddBackend {
 }
 
 impl ConformanceBackend for RealMzddBackend {
+    fn simulates_tuner(&self) -> bool {
+        false
+    }
+
     fn name(&self) -> &'static str {
         "real_mzdd_trace_driven"
     }

@@ -104,6 +104,7 @@ impl HalFrame {
             | HalOpcode::EvtShutdownRequested
             | HalOpcode::EvtWatchdogHeartbeat
             | HalOpcode::EvtVehicle
+            | HalOpcode::EvtTunerState
             | HalOpcode::EvtTuner
             | HalOpcode::EvtBluetooth
             | HalOpcode::EvtBtSspRequest

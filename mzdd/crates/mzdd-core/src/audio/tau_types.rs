@@ -29,11 +29,13 @@ pub enum AmpTrimDecision {
     DeferredPrewakeBoot { first_deferred: bool },
 }
 
-/// Reason why [`super::TauRouteGate::poll_route_detailed`] emitted `CMUMEDIA` routing commands.
+/// Reason why [`super::TauRouteGate::poll_route_detailed`] emitted routing commands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TauRouteReason {
     /// Normal `acc=true` cold boot (`MSG_VBS_READY + LastMode` or `600 ms` fallback).
     ColdBoot,
+    /// Guest request to switch between CMU media and the tuner.
+    MediaChange,
     /// Post-PreWake / Post-Quiesce ACC-ON wake window satisfied (`AmpTrim { bose_amp: true }` +
     /// `100 ms` settle, `0x0195` `Connected` + `100 ms` settle, `1,200 ms` Bose fallback, or
     /// `900 ms` non-Bose settle).

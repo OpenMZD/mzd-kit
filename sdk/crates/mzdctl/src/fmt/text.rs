@@ -366,6 +366,9 @@ fn format_hal_event_text(ev: &HalEvent) -> String {
         | HalEvent::DoorUnlockWake
         | HalEvent::ShutdownRequested { .. }
         | HalEvent::WatchdogHeartbeat { .. } => format_power_watchdog_event_text(ev),
+        HalEvent::TunerState { state, freq_khz } => {
+            format!("tuner state={state:?} freq_khz={freq_khz}")
+        }
         HalEvent::Vehicle { .. }
         | HalEvent::Tuner { .. }
         | HalEvent::Bluetooth { .. }

@@ -111,6 +111,14 @@ fn roundtrip_core_events_and_acks_part1() {
             night_mode: true,
             dimmer_level: 5,
         }),
+        HalFrame::Event(HalEvent::TunerState {
+            state: TunerState::Tuned,
+            freq_khz: 97_500,
+        }),
+        HalFrame::Event(HalEvent::TunerState {
+            state: TunerState::Released,
+            freq_khz: 0,
+        }),
         HalFrame::Event(HalEvent::Tuner {
             band: RadioBand::Fm,
             freq_khz: 89_900,
@@ -378,6 +386,7 @@ fn roundtrip_hal_commands_audio_display_and_oem() {
             },
         ),
         cmd_frame(14, false, HalCommand::SeekRadio { up: true }),
+        cmd_frame(214, true, HalCommand::ReleaseTuner),
         cmd_frame(
             15,
             true,

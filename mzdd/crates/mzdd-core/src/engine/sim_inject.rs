@@ -172,6 +172,12 @@ impl MzdCoreEngine {
         self.tuner.station = snap.station;
         self.tuner.radio_text = snap.radio_text;
         out.hal_events.push(self.tuner.to_hal_event());
+        let phase = if snap.freq_khz == 0 {
+            super::radio::FmPhase::Released
+        } else {
+            super::radio::FmPhase::Tuned
+        };
+        self.set_fm_phase(phase, out);
     }
 
     fn sim_inject_time_obs(

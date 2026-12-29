@@ -289,9 +289,51 @@ pub fn scenario_audio_eq_canonical_ranges_bose_gating_and_reverse_inhibit(
     );
 }
 
+fn expect_tuner_state(hal: &mut HalClient, expected: mzd_protocol::TunerState, freq_khz: u32) {
+    recv_event_matching(hal, Duration::from_secs(1), |ev| match ev {
+        HalEvent::TunerState { state, freq_khz: k } if *state == expected && *k == freq_khz => {
+            Some(())
+        }
+        _ => None,
+    });
+}
+
 pub fn scenario_tuner_na_bounds_and_seek(b: &mut dyn ConformanceBackend) {
     let ctx = b.name();
-    let (mut hal, _, _) = connect_hal(b.run_dir());
+    let (mut hal, hello, _) = connect_hal(b.run_dir());
+    // The real trace backend has no active tuner. Only the simulator can
+    // acknowledge and report a channel without actual TAU readback.
+    let supported = b.simulates_tuner();
+    assert_eq!(
+        hello.has_tuner, supported,
+        "[{ctx}] unexpected tuner policy"
+    );
+    let (_, replay) = send_cmd_expect(
+        &mut hal,
+        10,
+        HalCommand::GuestReady {
+            caps: mzd_protocol::GUEST_CAP_TUNER_STATE,
+        },
+        AckStatus::Ok,
+        ctx,
+    );
+    let expected_state = if supported {
+        mzd_protocol::TunerState::Released
+    } else {
+        mzd_protocol::TunerState::Unavailable
+    };
+    assert!(
+        replay.contains(&HalEvent::TunerState {
+            state: expected_state,
+            freq_khz: 0
+        }),
+        "[{ctx}] missing tuner replay"
+    );
+    let valid_status = if supported {
+        AckStatus::Ok
+    } else {
+        AckStatus::DisabledByPolicy
+    };
 
     send_cmd_expect(
         &mut hal,
@@ -300,25 +342,28 @@ pub fn scenario_tuner_na_bounds_and_seek(b: &mut dyn ConformanceBackend) {
             band: RadioBand::Fm,
             freq_khz: 97_500,
         },
-        AckStatus::Ok,
+        valid_status,
         ctx,
     );
-    let freq = recv_event_matching(&mut hal, Duration::from_secs(1), |ev| match ev {
-        HalEvent::Tuner {
-            band: RadioBand::Fm,
-            freq_khz,
-            station,
-            ..
-        } => {
-            assert!(
-                station.is_none(),
-                "[{ctx}] direct tune must clear stale RDS"
-            );
-            Some(*freq_khz)
-        }
-        _ => None,
-    });
-    assert_eq!(freq, 97_500, "[{ctx}]");
+    if supported {
+        let freq = recv_event_matching(&mut hal, Duration::from_secs(1), |ev| match ev {
+            HalEvent::Tuner {
+                band: RadioBand::Fm,
+                freq_khz,
+                station,
+                ..
+            } => {
+                assert!(
+                    station.is_none(),
+                    "[{ctx}] direct tune must clear stale RDS"
+                );
+                Some(*freq_khz)
+            }
+            _ => None,
+        });
+        assert_eq!(freq, 97_500, "[{ctx}]");
+        expect_tuner_state(&mut hal, mzd_protocol::TunerState::Tuned, 97_500);
+    }
 
     // Off-grid NA FM (even 100 kHz) rejected.
     send_cmd_expect(
@@ -340,7 +385,7 @@ pub fn scenario_tuner_na_bounds_and_seek(b: &mut dyn ConformanceBackend) {
             band: RadioBand::Am,
             freq_khz: 1_000,
         },
-        AckStatus::Ok,
+        valid_status,
         ctx,
     );
     send_cmd_expect(
@@ -357,18 +402,24 @@ pub fn scenario_tuner_na_bounds_and_seek(b: &mut dyn ConformanceBackend) {
         &mut hal,
         5,
         HalCommand::SeekRadio { up: true },
-        AckStatus::Ok,
+        valid_status,
         ctx,
     );
-    let sought = recv_event_matching(&mut hal, Duration::from_secs(1), |ev| match ev {
-        HalEvent::Tuner {
-            band: RadioBand::Am,
-            freq_khz: 1_010,
-            ..
-        } => Some(1_010u32),
-        _ => None,
-    });
-    assert_eq!(sought, 1_010, "[{ctx}]");
+    if supported {
+        let sought = recv_event_matching(&mut hal, Duration::from_secs(1), |ev| match ev {
+            HalEvent::Tuner {
+                band: RadioBand::Am,
+                freq_khz: 1_010,
+                ..
+            } => Some(1_010u32),
+            _ => None,
+        });
+        assert_eq!(sought, 1_010, "[{ctx}]");
+    }
+    send_cmd_expect(&mut hal, 6, HalCommand::ReleaseTuner, valid_status, ctx);
+    if supported {
+        expect_tuner_state(&mut hal, mzd_protocol::TunerState::Released, 0);
+    }
 }
 
 pub fn scenario_bluetooth_pairing_coex_override_and_unicast_flight_recorder(

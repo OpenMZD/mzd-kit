@@ -183,6 +183,7 @@ pub(super) fn encode_command(
             encode_backlight_scale_cmd(f, id, *scale_pct, *ramp_ms)
         }
         HalCommand::TuneRadio { band, freq_khz } => encode_tune_radio_cmd(f, id, *band, *freq_khz),
+        HalCommand::ReleaseTuner => cmd_frame(HalOpcode::CmdReleaseTuner, f, id, &[]),
         HalCommand::SeekRadio { up } => cmd_byte(HalOpcode::CmdSeekRadio, f, id, u8::from(*up)),
         HalCommand::SetHudNav {
             source,

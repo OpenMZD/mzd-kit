@@ -284,6 +284,39 @@ impl TryFrom<u8> for VehicleGear {
     }
 }
 
+/// Ownership of the native FM tuner, independent of temporary voice/call focus.
+/// Only a confirmed station (Tuned) carries a nonzero frequency.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TunerState {
+    /// This session cannot control a native tuner.
+    Unavailable = 0,
+    /// CMU media is selected or no switch out of CMU was needed.
+    Released = 1,
+    /// Awaiting source and station feedback.
+    Tuning = 2,
+    Tuned = 3,
+    /// Explicit release queued, awaiting the end of interruptions and/or CMU confirmation.
+    Releasing = 4,
+    /// Involuntary loss of the station or an unconfirmed transition.
+    Lost = 5,
+}
+
+impl TryFrom<u8> for TunerState {
+    type Error = u8;
+    fn try_from(v: u8) -> Result<Self, u8> {
+        match v {
+            0 => Ok(Self::Unavailable),
+            1 => Ok(Self::Released),
+            2 => Ok(Self::Tuning),
+            3 => Ok(Self::Tuned),
+            4 => Ok(Self::Releasing),
+            5 => Ok(Self::Lost),
+            other => Err(other),
+        }
+    }
+}
+
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RadioBand {

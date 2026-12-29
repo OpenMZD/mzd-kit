@@ -7,7 +7,7 @@ use super::types::{err_ack, ok_ack, DrmFailoverMode, EngineStepOutput};
 use crate::bus::HwBusCommand;
 use crate::flight::FLIGHT_RECORDER_CHUNK_BYTES;
 use mzd_protocol::{
-    AckStatus, AudioEqParam, AudioStream, HalAck, HalCommand, HalEvent, NightModePolicy, RadioBand,
+    AckStatus, AudioEqParam, AudioStream, HalAck, HalCommand, HalEvent, NightModePolicy,
     VolumeEventOrigin, BRIGHTNESS_STEP_MAX, BRIGHTNESS_STEP_MIN, GUEST_CAP_EXTENDED_TELEMETRY,
 };
 
@@ -257,32 +257,6 @@ impl MzdCoreEngine {
         ok_ack("screen_off updated", false)
     }
 
-    fn handle_tune_radio(
-        &mut self,
-        band: RadioBand,
-        freq_khz: u32,
-        out: &mut EngineStepOutput,
-    ) -> HalAck {
-        match self.tuner.tune(band, freq_khz) {
-            Ok(cmd_tx) => {
-                if let Some(m) = cmd_tx {
-                    out.bus_tx.push(m);
-                }
-                out.hal_events.push(self.tuner.to_hal_event());
-                ok_ack("tuned", true)
-            }
-            Err(status) => err_ack(status, "invalid radio frequency"),
-        }
-    }
-
-    fn handle_seek_radio(&mut self, up: bool, out: &mut EngineStepOutput) -> HalAck {
-        if let Some(m) = self.tuner.seek(up) {
-            out.bus_tx.push(m);
-        }
-        out.hal_events.push(self.tuner.to_hal_event());
-        ok_ack("seek issued", false)
-    }
-
     fn handle_guest_ready(
         &mut self,
         caps: u32,
@@ -309,6 +283,9 @@ impl MzdCoreEngine {
                 self.guest.primary_guest_pid()
             ),
         );
+        if (caps & mzd_protocol::GUEST_CAP_TUNER_STATE) != 0 {
+            out.unicast_events.push(self.tuner_state_event());
+        }
         if caps & mzd_protocol::GUEST_CAP_CAMERA_MODE != 0 && self.cfg.hw.has_backup_camera {
             out.unicast_events.push(HalEvent::CameraMode(self.cam.mode));
         }
@@ -520,8 +497,11 @@ impl MzdCoreEngine {
                 seconds: s,
                 wake_for_nav: w,
             } => self.handle_set_screen_off_timeout(s, w, t, o),
-            C::TuneRadio { band, freq_khz } => self.handle_tune_radio(band, freq_khz, o),
-            C::SeekRadio { up } => self.handle_seek_radio(up, o),
+            C::TuneRadio { band, freq_khz } => {
+                self.radio_command(super::radio::Request::Tune { band, freq_khz }, t, o)
+            }
+            C::ReleaseTuner => self.release_tuner(t, o),
+            C::SeekRadio { up } => self.radio_command(super::radio::Request::Seek { up }, t, o),
             C::SetHudNav {
                 source: s,
                 maneuver: m,

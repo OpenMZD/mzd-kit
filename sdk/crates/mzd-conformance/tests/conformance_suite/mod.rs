@@ -87,6 +87,7 @@ pub enum CarStimulus {
 }
 
 pub trait ConformanceBackend {
+    fn simulates_tuner(&self) -> bool;
     fn name(&self) -> &'static str;
     fn run_dir(&self) -> &Path;
     fn stimulate(&mut self, stim: CarStimulus);

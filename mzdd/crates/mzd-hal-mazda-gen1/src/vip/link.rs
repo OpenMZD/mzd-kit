@@ -4,8 +4,8 @@
 //! ([`VipSwitchTracker`], [`Hud0134CapsTracker`]).
 
 use super::audio_tau::{
-    rx_amp_status_1, rx_entertainment_mute, rx_last_mode, rx_sound_select_status, rx_tau_status,
-    rx_vol_mgr_status, AmpStatus2LayoutTracker,
+    rx_amp_status_1, rx_entertainment_mute, rx_last_mode, rx_radio_channel, rx_radio_status,
+    rx_sound_select_status, rx_tau_status, rx_vol_mgr_status, AmpStatus2LayoutTracker,
 };
 use super::body_safety::{
     rx_bsm_blind_spot_status, rx_ccm_information, rx_dsc_control_status, rx_fbcm_info_group,
@@ -28,13 +28,13 @@ use super::constants::{
     MSG_IELOOP_BARS, MSG_IELOOP_FLOW, MSG_IELOOP_TOTALS, MSG_IGNITION_STATUS_5SEC,
     MSG_KEYLESS_CONTROL_STATUS, MSG_LAST_MODE_STATUS, MSG_MIC_PWR_EN, MSG_PARKING_ASSISTANCE,
     MSG_PARKING_SENSOR_INFO, MSG_PCM_WARNING_STATUS_1, MSG_PCM_WARNING_STATUS_2,
-    MSG_POWERTRAIN_DATA, MSG_POWERTRAIN_WARNINGS, MSG_PT_BMS_INFO, MSG_RBCM_CUSTOMISED,
-    MSG_RCM_AIRBAG_SEATBELT_STATUS, MSG_REGEN_CONTROL, MSG_SAFE_SHUTDOWN, MSG_SCBS_CONTROL_STATUS,
-    MSG_SISS_GROUP, MSG_SMART_BRAKE_SYSTEM_STATUS, MSG_SMART_KEYLESS_KEY_ID,
-    MSG_SOUND_SELECT_STATUS, MSG_SPI_COMM_READY, MSG_SSU_CUSTOMISED, MSG_SYS_HELLO, MSG_TAU_STATUS,
-    MSG_TPMS_LAMP_CONTROL, MSG_TRANS_GEAR_ENGINE_INFO, MSG_TSR_CONTROL, MSG_VBS_READY,
-    MSG_VOLUME_ROTARY_CCW, MSG_VOLUME_ROTARY_CW, MSG_WHEEL_SPEED, MSG_WIPER_LIGHTS_TURN_STATUS,
-    MSG_YAW_RATE_BRAKE_CONTROL,
+    MSG_POWERTRAIN_DATA, MSG_POWERTRAIN_WARNINGS, MSG_PT_BMS_INFO, MSG_RADIO_CHANNEL,
+    MSG_RADIO_STATUS, MSG_RBCM_CUSTOMISED, MSG_RCM_AIRBAG_SEATBELT_STATUS, MSG_REGEN_CONTROL,
+    MSG_SAFE_SHUTDOWN, MSG_SCBS_CONTROL_STATUS, MSG_SISS_GROUP, MSG_SMART_BRAKE_SYSTEM_STATUS,
+    MSG_SMART_KEYLESS_KEY_ID, MSG_SOUND_SELECT_STATUS, MSG_SPI_COMM_READY, MSG_SSU_CUSTOMISED,
+    MSG_SYS_HELLO, MSG_TAU_STATUS, MSG_TPMS_LAMP_CONTROL, MSG_TRANS_GEAR_ENGINE_INFO,
+    MSG_TSR_CONTROL, MSG_VBS_READY, MSG_VOLUME_ROTARY_CCW, MSG_VOLUME_ROTARY_CW, MSG_WHEEL_SPEED,
+    MSG_WIPER_LIGHTS_TURN_STATUS, MSG_YAW_RATE_BRAKE_CONTROL,
 };
 use super::eco::{
     rx_battery_soc, rx_dcdc_control, rx_idm_cyl_state, rx_ieloop_bars, rx_ieloop_flow,
@@ -339,6 +339,8 @@ const _: () = {
                     | MSG_HEC_ILLUMINATION_STATUS
                     | MSG_GCC_TELEMETRY
                     | MSG_HEC_DISP_STATUS
+                    | MSG_RADIO_STATUS
+                    | MSG_RADIO_CHANNEL
                     | MSG_AMP_STATUS_2
                     | MSG_VOLUME_ROTARY_CW
                     | MSG_VOLUME_ROTARY_CCW
@@ -470,6 +472,8 @@ impl VipLinkState {
             MSG_HEC_ILLUMINATION_STATUS => self.handle_hec_illumination(p, &mut out),
             MSG_GCC_TELEMETRY => push_gcc_events(p, now_ms, &mut out),
             MSG_HEC_DISP_STATUS => self.hud_0134.observe(p, &mut out),
+            MSG_RADIO_STATUS => rx_radio_status(p, &mut out),
+            MSG_RADIO_CHANNEL => rx_radio_channel(p, &mut out),
             MSG_AMP_STATUS_2 => self.amp_status2.observe(p, &mut out),
             MSG_VOLUME_ROTARY_CW => {
                 self.switches

@@ -158,6 +158,7 @@ impl MzdCoreEngine {
             }
             self.guest.clear_backlight_scale_owner();
             self.drm.on_primary_cleared();
+            self.abandon_fm(&mut out);
             if self.backlight.reset_transient_scale() {
                 let eff_pwm = self.effective_lvds_pwm();
                 out.desired_pwm = Some(eff_pwm);
@@ -239,6 +240,9 @@ impl MzdCoreEngine {
             );
         }
 
+        if is_primary || remaining_clients == 0 {
+            self.abandon_fm(&mut out);
+        }
         if is_primary || remaining_clients == 0 || self.guest.owns_backlight_scale(client_id) {
             self.guest.clear_backlight_scale_owner();
             if self.backlight.reset_transient_scale() {

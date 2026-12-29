@@ -39,6 +39,7 @@ pub struct MzdCoreEngine {
     pub backlight: BacklightController,
     pub audio: AudioController,
     pub tuner: TunerController,
+    pub(super) fm_phase: super::radio::FmPhase,
     pub oem: OemControls,
     pub hud_tx: HudTxController,
     pub power: PowerSupervisor,
@@ -96,7 +97,10 @@ impl MzdCoreEngine {
             );
         }
         let power = PowerSupervisor::new(cfg.power);
-        let tuner = TunerController::with_region(cfg.region);
+        let mut tuner = TunerController::with_region(cfg.region);
+        if !cfg.allow_sim_inject {
+            tuner.clear_hardware_station();
+        }
         let early_boot_back = EarlyBootBackTrigger::new(cfg.boot.boot_menu_already_ran);
         let bt = BluetoothController::new(&cfg.bt_adapter_name, cfg.allow_sim_inject);
         let warnings = WarningController::new(power.acc_on(), ieloop_equipped);
@@ -110,6 +114,7 @@ impl MzdCoreEngine {
             backlight,
             audio,
             tuner,
+            fm_phase: super::radio::FmPhase::Released,
             oem,
             hud_tx: HudTxController::default(),
             power,
@@ -356,6 +361,7 @@ impl MzdCoreEngine {
             self.bt.confirm_deadline_ms(),
             self.early_boot_back.hold_deadline_ms(),
             self.audio.tau_gate.next_deadline_ms(audio_allowed),
+            self.fm_phase.next_deadline_ms(now_ms),
             self.telem.dynamics_flush_deadline_ms(),
         ]
         .into_iter()

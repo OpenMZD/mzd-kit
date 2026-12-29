@@ -381,6 +381,8 @@ impl MzdCoreEngine {
             E::AmpStatus2(st) => self.handle_bus_amp_status2(*st, t, o),
             E::AmpStatus1(snap) => self.handle_amp_status1(*snap, t, o),
             E::TauStatus(snap) => self.handle_bus_tau_status(*snap, t, o),
+            E::FmChannel(report) => self.on_fm_channel(*report, t, o),
+            E::RadioStereo(stereo) => self.on_radio_stereo(*stereo, o),
             E::SoundSelectStatus(snap) => self.handle_bus_sound_select(*snap, t, o),
             E::AmpTrim { bose_amp } => self.handle_bus_amp_trim(*bose_amp, t, o),
             E::EntertainmentMute(m) => self.handle_bus_entertainment_mute(*m, t, o),
@@ -406,18 +408,14 @@ impl MzdCoreEngine {
                 bthf_vol: b,
                 ringtone_vol: r,
                 navi_vol: n,
-            } => {
-                self.handle_bus_prompt_volumes(*b, *r, *n, t, o);
-            }
+            } => self.handle_bus_prompt_volumes(*b, *r, *n, t, o),
             E::KeylessDriverUpdate(d) => self.telem.on_keyless_driver(d, o),
             E::BodyLightingWipersUpdate(d) => self.warnings.on_bus_body_lighting(d, t, f, o),
             E::SafetyAdasUpdate(d) => self.warnings.on_bus_safety_adas(d, t, f, o),
             E::ScbsControlUpdate {
                 safety: s,
                 cam_overtemp_raw: c,
-            } => {
-                self.warnings.on_bus_scbs_control(s, *c, t, f, o);
-            }
+            } => self.warnings.on_bus_scbs_control(s, *c, t, f, o),
             E::ScbsOnOff(on) => self.warnings.on_bus_scbs_on_off(*on, t, f, o),
             E::IcaType(ica) => self.handle_bus_ica_type(*ica, t, o),
             E::VehicleClockUpdate(d) => self.telem.on_vehicle_clock(d, t, f, o),
@@ -426,9 +424,7 @@ impl MzdCoreEngine {
             E::VehicleDynamicsUpdate {
                 delta: d,
                 source_mask: m,
-            } => {
-                self.telem.on_vehicle_dynamics(d, *m, t, o);
-            }
+            } => self.telem.on_vehicle_dynamics(d, *m, t, o),
             E::TsrStatus {
                 tsr_mode: m,
                 tsr_status: s,
@@ -514,6 +510,9 @@ impl MzdCoreEngine {
     }
 
     pub fn on_rds_groups(&mut self, groups: &[crate::rds::RdsRawGroup]) -> Option<HalEvent> {
+        if self.tuner.bus_tx_enabled && !self.fm_station_active() {
+            return None;
+        }
         let mut changed = false;
         for &group in groups {
             if self.tuner.push_rds_group(group) {
@@ -524,6 +523,9 @@ impl MzdCoreEngine {
     }
 
     pub fn on_rds_update(&mut self, update: &crate::rds::RdsMetadataUpdate) -> Option<HalEvent> {
+        if self.tuner.bus_tx_enabled && !self.fm_station_active() {
+            return None;
+        }
         self.tuner
             .apply_rds_update(update)
             .then(|| self.tuner.to_hal_event())

@@ -331,6 +331,16 @@ pub(super) fn decode_event(op: HalOpcode, payload: &[u8]) -> Result<HalEvent, Pr
         HalOpcode::EvtDisplay => decode_display_event(payload),
         HalOpcode::EvtPower => decode_power_event(payload),
         HalOpcode::EvtDoorUnlockWake => Ok(HalEvent::DoorUnlockWake),
+        HalOpcode::EvtTunerState => {
+            require_len(payload, 8)?;
+            let freq_khz = read_u32_le(payload, 0)?;
+            let state = TunerState::try_from(payload[4])
+                .map_err(|_| ProtocolError::InvalidField("tuner_state.state"))?;
+            if (state == TunerState::Tuned) != (freq_khz != 0) {
+                return Err(ProtocolError::InvalidField("tuner_state.freq_khz"));
+            }
+            Ok(HalEvent::TunerState { state, freq_khz })
+        }
         HalOpcode::EvtTuner => decode_tuner_event(payload),
         HalOpcode::EvtBluetooth => decode_bluetooth_event(payload),
         HalOpcode::EvtBtSspRequest => decode_bt_ssp_request(payload),

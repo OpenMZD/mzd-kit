@@ -44,6 +44,9 @@ pub const GUEST_CAP_BT_PAIRING_EVENTS: u32 = 1 << 3;
 /// Subscribe to the boot, negotiated and next-boot camera modes.
 pub const GUEST_CAP_CAMERA_MODE: u32 = 1 << 5;
 
+/// Opt in per connection to tuner ownership replay and transitions (EvtTunerState).
+pub const GUEST_CAP_TUNER_STATE: u32 = 1 << 4;
+
 /// Bitmask flags for [`MzdHalHdr::flags`].
 pub struct HalFlags;
 
@@ -185,6 +188,7 @@ pub enum HalOpcode {
     EvtBtDeviceBonded = 0x0023,
     EvtBtPairingEnded = 0x0024,
     EvtVehicleClock = 0x0025,
+    EvtTunerState = 0x0026,
     EvtCameraMode = 0x0027,
     Ack = 0x00FF,
 
@@ -207,6 +211,7 @@ pub enum HalOpcode {
     // 0x0118 reserved (retired CmdReversePresented in v0.4.0: CAP_REVERSE_RENDER=1 Guests are trusted)
     CmdTuneRadio = 0x0120,
     CmdSeekRadio = 0x0121,
+    CmdReleaseTuner = 0x0122,
     CmdSetHudNav = 0x0130,
     CmdSetHudBrightness = 0x0131,
     CmdClearHud = 0x0132,
@@ -279,6 +284,7 @@ impl TryFrom<u16> for HalOpcode {
             0x0023 => Ok(Self::EvtBtDeviceBonded),
             0x0024 => Ok(Self::EvtBtPairingEnded),
             0x0025 => Ok(Self::EvtVehicleClock),
+            0x0026 => Ok(Self::EvtTunerState),
             0x0027 => Ok(Self::EvtCameraMode),
             0x00FF => Ok(Self::Ack),
             0x0100 => Ok(Self::CmdSetVolume),
@@ -298,6 +304,7 @@ impl TryFrom<u16> for HalOpcode {
             0x0119 => Ok(Self::CmdSetBacklightScale),
             0x0120 => Ok(Self::CmdTuneRadio),
             0x0121 => Ok(Self::CmdSeekRadio),
+            0x0122 => Ok(Self::CmdReleaseTuner),
             0x0130 => Ok(Self::CmdSetHudNav),
             0x0131 => Ok(Self::CmdSetHudBrightness),
             0x0132 => Ok(Self::CmdClearHud),

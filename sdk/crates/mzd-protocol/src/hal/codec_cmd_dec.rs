@@ -157,6 +157,8 @@ fn decode_vehicle_bt_cmd(op: HalOpcode, payload: &[u8]) -> Result<HalCommand, Pr
                     .map_err(|_| ProtocolError::InvalidField("tune_radio.band"))?,
             })
         }
+        HalOpcode::CmdReleaseTuner if payload.is_empty() => Ok(HalCommand::ReleaseTuner),
+        HalOpcode::CmdReleaseTuner => Err(ProtocolError::InvalidField("release_tuner.payload")),
         HalOpcode::CmdSeekRadio => {
             require_len(payload, 4)?;
             Ok(HalCommand::SeekRadio {
@@ -225,6 +227,7 @@ pub(super) fn decode_command(op: HalOpcode, payload: &[u8]) -> Result<HalCommand
         | HalOpcode::CmdDrmYielded
         | HalOpcode::CmdSetBacklightScale => decode_audio_display_cmd(op, payload),
         HalOpcode::CmdTuneRadio
+        | HalOpcode::CmdReleaseTuner
         | HalOpcode::CmdSeekRadio
         | HalOpcode::CmdSetHudNav
         | HalOpcode::CmdSetHudBrightness

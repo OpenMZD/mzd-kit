@@ -8,6 +8,7 @@ mod bluetooth;
 mod camera_mode;
 mod drm_usb;
 mod hud_eco_maint;
+mod radio;
 mod telemetry_clock;
 mod warnings_power;
 

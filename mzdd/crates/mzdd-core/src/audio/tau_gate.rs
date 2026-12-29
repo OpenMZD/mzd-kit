@@ -5,9 +5,8 @@ use super::tau_types::{
     AccWakeWindow, AmpTrimDecision, CachedLastMode, TauRoutePhase, TauWakeReadiness,
 };
 use super::{
-    AUDIO_SRC_CMUMEDIA, AUDIO_SRC_NONE, TAU_BOSE_TRANSIENT_SUPPRESS_MS,
-    TAU_POST_BOSE_WAKE_SETTLE_MS, TAU_PREWAKE_BOSE_MIN_ELAPSED_MS,
-    TAU_PREWAKE_MIN_CONNECT_ELAPSED_MS,
+    AUDIO_SRC_NONE, TAU_BOSE_TRANSIENT_SUPPRESS_MS, TAU_POST_BOSE_WAKE_SETTLE_MS,
+    TAU_PREWAKE_BOSE_MIN_ELAPSED_MS, TAU_PREWAKE_MIN_CONNECT_ELAPSED_MS,
 };
 use crate::bus::{
     AmpStatus2Snapshot, HwBusCommand, SoundSelectStatusSnapshot, TauStatusSnapshot,
@@ -22,6 +21,7 @@ use crate::bus::{
 /// `0x019B`, and never emits bus commands while `audio_allowed == false`.
 #[derive(Debug, Default, Clone)]
 pub struct TauRouteGate {
+    pub(super) media_route: super::media::MediaRoute,
     pub(super) phase: TauRoutePhase,
     pub(super) wait_started_ms: Option<u64>,
     pub(super) cached_last_mode: Option<CachedLastMode>,
@@ -226,6 +226,15 @@ impl TauRouteGate {
         snap: SoundSelectStatusSnapshot,
         audio_allowed: bool,
     ) -> (bool, bool) {
+        self.on_sound_select_status_at(snap, 0, audio_allowed)
+    }
+
+    pub(crate) fn on_sound_select_status_at(
+        &mut self,
+        snap: SoundSelectStatusSnapshot,
+        now_ms: u64,
+        audio_allowed: bool,
+    ) -> (bool, bool) {
         let changed = self.last_sound_select.map_or(true, |prev| {
             prev.active_src != snap.active_src
                 || prev.interrupt_idx != snap.interrupt_idx
@@ -233,11 +242,7 @@ impl TauRouteGate {
         });
         self.last_sound_select = Some(snap);
 
-        let newly_confirmed = if snap.active_src == AUDIO_SRC_CMUMEDIA {
-            self.phase.mark_confirmed()
-        } else {
-            false
-        };
+        let newly_confirmed = self.confirm_source(snap.active_src, now_ms);
         if audio_allowed && !self.is_explicitly_disconnected() {
             let cold_boot_active = self.acc_wake.is_none()
                 && !self.last_tau_status.is_some_and(|s| s.is_not_ready())
@@ -254,7 +259,8 @@ impl TauRouteGate {
     /// presence when `0x0195` is not reporting `Standby`/`Disconnected`.
     pub fn on_amp_status2_ack(&mut self, st: AmpStatus2Snapshot, audio_allowed: bool) -> bool {
         let confirmed = if st.volume.is_some_and(|v| v > 0) && st.event_mute != Some(true) {
-            self.phase.mark_confirmed()
+            // An explicit switch requires a source reply even if the amplifier is active.
+            self.media_route.explicit_input().is_none() && self.phase.mark_confirmed()
         } else {
             false
         };
@@ -279,6 +285,7 @@ impl TauRouteGate {
         self.last_sound_select = None;
         self.late_bose_reroute_used = false;
         self.last_route_tx_ms = None;
+        self.clear_media_input();
         self.acc_wake = Some(AccWakeWindow {
             started_ms: now_ms,
             bose_expected,
@@ -292,6 +299,7 @@ impl TauRouteGate {
     /// Cancel any in-flight spaced TX queue, pending retries, transient `bose=false` drop, or
     /// late-Bose re-route when ACC drops OFF / SafeShutdown begins.
     pub fn on_acc_off(&mut self) {
+        self.clear_media_input();
         self.phase = match std::mem::take(&mut self.phase) {
             TauRoutePhase::AwaitingReady => TauRoutePhase::AwaitingReady,
             TauRoutePhase::TransmittingSequence(st) => match st.prior_routed_at_ms {

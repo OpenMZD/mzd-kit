@@ -48,7 +48,7 @@ impl MzdCoreEngine {
             display: [800, 480],
             has_backup_camera: self.cfg.hw.has_backup_camera,
             has_carplay: true,
-            has_tuner: true,
+            has_tuner: self.cfg.allow_sim_inject || self.live_fm_enabled(),
             has_hud: self.hud.has_hud_hello(self.oem.policy.hud_support),
             hud_support: self.oem.policy.hud_support,
             hud_live_tx_enabled: self.oem.policy.hud_live_tx,

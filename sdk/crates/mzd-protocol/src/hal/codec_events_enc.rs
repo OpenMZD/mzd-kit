@@ -183,6 +183,15 @@ fn encode_media_bt_event(ev: &HalEvent) -> Result<Vec<u8>, ProtocolError> {
             p[6] = pack_flags(&[(*parking_brake, 1 << 0), (*night_mode, 1 << 1)]);
             event_frame(HalOpcode::EvtVehicle, &p)
         }
+        HalEvent::TunerState { state, freq_khz } => {
+            if (*state == TunerState::Tuned) != (*freq_khz != 0) {
+                return Err(ProtocolError::InvalidField("tuner_state.freq_khz"));
+            }
+            let mut p = [0; 8];
+            p[..4].copy_from_slice(&freq_khz.to_le_bytes());
+            p[4] = *state as u8;
+            event_frame(HalOpcode::EvtTunerState, &p)
+        }
         HalEvent::Tuner {
             band,
             freq_khz,
@@ -362,6 +371,7 @@ pub(super) fn encode_event(ev: &HalEvent) -> Result<Vec<u8>, ProtocolError> {
         | HalEvent::ShutdownRequested { .. }
         | HalEvent::WatchdogHeartbeat { .. } => encode_power_watchdog_event(ev),
         HalEvent::Vehicle { .. }
+        | HalEvent::TunerState { .. }
         | HalEvent::Tuner { .. }
         | HalEvent::Bluetooth { .. }
         | HalEvent::BtSspRequest { .. }

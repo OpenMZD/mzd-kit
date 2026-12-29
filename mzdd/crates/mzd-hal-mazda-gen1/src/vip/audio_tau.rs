@@ -6,8 +6,8 @@ use super::wire::{decode_amp_bool_flag, parse_continuation_pid_mask};
 use mzd_protocol::{AudioEqParam, AudioStream};
 use mzdd_core::audio::AMP_MAX_VOLUME;
 use mzdd_core::bus::{
-    AmpStatus1Snapshot, AmpStatus2Snapshot, HwBusEvent, SoundSelectStatusSnapshot,
-    TauStatusSnapshot,
+    AmpStatus1Snapshot, AmpStatus2Snapshot, FmChannelSnapshot, FmChannelStatus, HwBusEvent,
+    SoundSelectStatusSnapshot, TauStatusSnapshot,
 };
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -298,10 +298,47 @@ pub(super) fn rx_amp_status_1(p: &[u8], out: &mut Vec<HwBusEvent>) {
     }
 }
 
+/// Capture the channel header even when its layout is unknown. The final eight
+/// bytes of a complete report contain the station name and are intentionally omitted.
+fn decode_fm_channel(p: &[u8]) -> FmChannelSnapshot {
+    let mut header = [0; 5];
+    let n = p.len().min(header.len());
+    header[..n].copy_from_slice(&p[..n]);
+    let status = if p.len() != 13 {
+        FmChannelStatus::InvalidLength
+    } else if p[0] != 0x07 {
+        FmChannelStatus::InvalidMask
+    } else if p[1] != 0x01 {
+        FmChannelStatus::OtherMode
+    } else if p[2] != 0x00 {
+        FmChannelStatus::OtherBand
+    } else {
+        match u16::from_le_bytes([p[3], p[4]]) {
+            0 => FmChannelStatus::ZeroStep,
+            step => FmChannelStatus::StableStep(step),
+        }
+    };
+    FmChannelSnapshot {
+        status,
+        raw_len: p.len() as u8,
+        header,
+    }
+}
+
 pub(super) fn rx_sound_select_status(p: &[u8], out: &mut Vec<HwBusEvent>) {
     if let Some(snap) = decode_sound_select_status(p) {
         out.push(HwBusEvent::SoundSelectStatus(snap));
     }
+}
+
+pub(super) fn rx_radio_status(p: &[u8], out: &mut Vec<HwBusEvent>) {
+    if let [0x03, 0..=3, stereo @ 0..=1] = p {
+        out.push(HwBusEvent::RadioStereo(*stereo == 1));
+    }
+}
+
+pub(super) fn rx_radio_channel(p: &[u8], out: &mut Vec<HwBusEvent>) {
+    out.push(HwBusEvent::FmChannel(decode_fm_channel(p)));
 }
 
 pub(super) fn rx_entertainment_mute(p: &[u8], out: &mut Vec<HwBusEvent>) {

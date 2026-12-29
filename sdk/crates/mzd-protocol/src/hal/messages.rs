@@ -134,6 +134,10 @@ pub enum HalEvent {
         night_mode: bool,
         dimmer_level: u8,
     },
+    TunerState {
+        state: TunerState,
+        freq_khz: u32,
+    },
     Tuner {
         band: RadioBand,
         freq_khz: u32,
@@ -250,6 +254,8 @@ impl HalEvent {
             Self::BtDeviceBonded { .. } | Self::BtPairingEnded { .. }
         ) {
             GUEST_CAP_BT_PAIRING_EVENTS
+        } else if matches!(self, Self::TunerState { .. }) {
+            GUEST_CAP_TUNER_STATE
         } else {
             0
         }
@@ -383,6 +389,8 @@ pub enum HalCommand {
         band: RadioBand,
         freq_khz: u32,
     },
+    /// Return from native tuning to CMU media. Await EvtTunerState::Released.
+    ReleaseTuner,
     SeekRadio {
         up: bool,
     },

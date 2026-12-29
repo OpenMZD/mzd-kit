@@ -17,6 +17,25 @@ use mzd_protocol::{
     VehicleDynamicsEvent, VehicleGear, VehicleWarningsEvent,
 };
 
+/// A tuner observation, including unusable frames so a request can distinguish
+/// rejected replies from a silent tuner. Never carry station text into the recorder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FmChannelSnapshot {
+    pub status: FmChannelStatus,
+    pub raw_len: u8,
+    pub header: [u8; 5],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FmChannelStatus {
+    StableStep(u16),
+    InvalidLength,
+    InvalidMask,
+    OtherBand,
+    OtherMode,
+    ZeroStep,
+}
+
 /// Normalized hardware event emitted upward by a board HAL into [`crate::engine::MzdCoreEngine`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HwBusEvent {
@@ -58,6 +77,9 @@ pub enum HwBusEvent {
     TauStatus(TauStatusSnapshot),
     /// Decoded `0x019D` (`SoundSelect_Status`, CAN0 `0x419`) active source confirmation.
     SoundSelectStatus(SoundSelectStatusSnapshot),
+    /// Only stable one-based steps can establish a station on the configured regional grid.
+    FmChannel(FmChannelSnapshot),
+    RadioStereo(bool),
     AmpTrim {
         bose_amp: bool,
     },

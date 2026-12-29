@@ -226,6 +226,7 @@ Strictly low-rate (`~0–5 msgs/s`): **never carries 100 Hz input or pixel data*
 | `0x0023` | `EvtBtDeviceBonded` | `4 B` + TLVs | Opt-in (`GUEST_CAP_BT_PAIRING_EVENTS`): `flags:u8` (`bit0`=connected, `bit1`=repaired) + `BT_ADDRESS`, opt `BT_NAME`; authoritative edge event for newly bonded or same-phone re-paired device |
 | `0x0024` | `EvtBtPairingEnded` | `4 B` | Opt-in (`GUEST_CAP_BT_PAIRING_EVENTS`): `reason:u8` (`0`=bonded, `1`=cancelled, `2`=timed_out, `3`=fault); authoritative edge event when a Layer-1 pairing window closes |
 | `0x0025` | `EvtVehicleClock` | `16 B` | Opt-in (`GUEST_CAP_EXTENDED_TELEMETRY`): `observed_mono_ms:u64`, `global_real_time_ds:u32` (`0x0123 0xC000`, `0.1 s/LSB`, `u32::MAX` SNA), `ig_on_timer_s:u16` (`0x0123 0xBF00`, `1 s/LSB`, `u16::MAX` SNA), `flags:u8` (`MZD_VEHICLE_CLOCK_FLAG_*`), `power_mode_raw:u8` (`0x0123 0xC000 p[6]` `pwMdeExtern_D_Actl`); emitted immediately on first observation, power-mode change, or discontinuity, and rate-limited (`>= 10 s`) during steady monotonic ticking |
+| `0x0026` | `EvtTunerState` | `8 B` | Opt-in (`GUEST_CAP_TUNER_STATE`) `freq_khz:u32` (nonzero only when tuned), `state:u8` (0 unavailable, 1 released, 2 tuning, 3 tuned, 4 releasing, 5 lost), 3 reserved bytes |
 | `0x0027` | `EvtCameraMode` | `4 B` | `boot:u8, actual:u8, next:u8, access:u8` (see §7.5). Opt in with `GUEST_CAP_CAMERA_MODE`. |
 | `0x00FF` | `Ack` | `0 B` | Header carries `status`, `id`, and `PERSISTED` flag + opt `DETAIL_TEXT` TLV |
 <!-- generated:protocol-hal-events:end -->
@@ -252,6 +253,7 @@ Strictly low-rate (`~0–5 msgs/s`): **never carries 100 Hz input or pixel data*
 | `0x0119` | `CmdSetBacklightScale` | `4 B`: `[scale_pct:u8, rsv:u8, ramp_ms:u16]` | Transient LVDS PWM multiplier (`0..=100%`, `0..=3000 ms` perceptual gamma-2.0, `0`=LED off; never persists, `0 ms` Reverse bypass & auto-reset on Guest disconnect) |
 | `0x0120` | `CmdTuneRadio` | `8 B`: `[freq_khz:u32, band:u8]` | NA FM `87700..=107900` (200 kHz), AM `530..=1710` (10 kHz) |
 | `0x0121` | `CmdSeekRadio` | `4 B`: `[up:u8]` | Hardware TAU seek up/down |
+| `0x0122` | `CmdReleaseTuner` | `0 B` | Return native FM to CMU media. Await `EvtTunerState` with state `Released` before handing over playback. |
 | `0x0130` | `CmdSetHudNav` | `8 B` + TLVs | `[dist_m:u32, speed_lim:u16, src:u8]` + `HUD_MANEUVER`, opt `HUD_ROAD`; enforces TBT exclusivity & verified-HUD gate |
 | `0x0131` | `CmdSetHudBrightness` | `4 B`: `[percent:u8]` | Fails closed (`Unsupported`/`DisabledByPolicy`) if ADD HUD absent |
 | `0x0132` | `CmdClearHud` | `4 B`: `[source:u8]` | Clears active ADD HUD owned by `source` |
@@ -267,7 +269,7 @@ Strictly low-rate (`~0–5 msgs/s`): **never carries 100 Hz input or pixel data*
 | `0x0157` | `CmdSetRadioCoex` | `4 B`: `[wifi_priority:u8]` | Sole-writer `wl12xx/bt_coex_state` (`1`=`coex=0`, `0`=`coex=1`); unconditionally forced to `coex=1` while `CmdBtStartPairing` is active |
 | `0x0158` | `CmdEvictWifiSta` | `4 B`: `[ipv4:u8; 4]` | Async local AP (`wlan0`) STA eviction via live `hostapd` `DEAUTHENTICATE`: targeted client IPv4 in `192.168.100.100..=200`, or `0.0.0.0` to evict all non-service STAs while preserving protected `192.168.100.1:80` / `:22` TCP peers (other IPs return `BadRequest`) |
 | `0x0160` | `CmdPowerHold` | `4 B`: `[hold:u8]` | Bounded `<= 50 s` inside `mzdd` (`53 s` safety ceiling inside VIP's `~60 s` post-CAN-sleep / `~63.8 s` post-ACC-OFF HW cut); `hold=0` returns `InhibitedByReverse` in Reverse |
-| `0x0161` | `CmdGuestReady` | `4 B`: `[caps:u32]` | `MZD_GUEST_CAP_REVERSE_RENDER` (`1 << 0` zero-interference Reverse opt-out) \| `MZD_GUEST_CAP_BOOT_UI` (`1 << 1` zero-interference USB prompt opt-out) \| `MZD_GUEST_CAP_EXTENDED_TELEMETRY` (`1 << 2` opt-in for `0x0018`..=`0x001E`/`0x0020`/`0x0021`/`0x0022`/`0x0025`) \| `MZD_GUEST_CAP_BT_PAIRING_EVENTS` (`1 << 3` opt-in for `0x0023`/`0x0024`); `mzdd` writes `/run/mzd/healthy`, sets `GUEST_READY`, enters `boot_phase=2` |
+| `0x0161` | `CmdGuestReady` | `4 B`: `[caps:u32]` | `MZD_GUEST_CAP_REVERSE_RENDER` (`1 << 0` zero-interference Reverse opt-out) \| `MZD_GUEST_CAP_BOOT_UI` (`1 << 1` zero-interference USB prompt opt-out) \| `MZD_GUEST_CAP_EXTENDED_TELEMETRY` (`1 << 2` opt-in for `0x0018`..=`0x001E`/`0x0020`/`0x0021`/`0x0022`/`0x0025`) \| `MZD_GUEST_CAP_BT_PAIRING_EVENTS` (`1 << 3` opt-in for `0x0023`/`0x0024`) \| `MZD_GUEST_CAP_TUNER_STATE` (`1 << 4` opt-in for `0x0026`); `mzdd` writes `/run/mzd/healthy`, sets `GUEST_READY`, enters `boot_phase=2` |
 | `0x0162` | `CmdPowerdownReady` | `0 B` | Guest finished flushing `$MZD_GUEST_DIR` after `EvtShutdownRequested`; returns `InhibitedByReverse` in Reverse |
 | `0x0163` | `CmdGuestHeartbeat` | `4 B`: `[seq:u32]` | Optional 1 Hz Guest liveness signal |
 | `0x0164` | `CmdSyncGuestStorage` | `0 B` | Requests immediate crash-safe flush of `$MZD_GUEST_DIR` |
@@ -300,8 +302,24 @@ Strictly low-rate (`~0–5 msgs/s`): **never carries 100 Hz input or pixel data*
 | `3` `Japan` | `76_000..=95_000`, step `100` | `522..=1_629`, step `9` | Enforced when `EvtHello.region == Japan` (`mzd-protocol` single source of truth) |
 | `0` `Unknown` | Falls back to NA grid | Falls back to NA grid | Validates `(freq_khz - min) % step == 0` against NA fallback grid |
 
-- **Direct tune (`CmdTuneRadio` `0x0120`):** Rejects out-of-range or off-grid frequencies with `AckStatus::InvalidValue`. On success, clears stale RDS strings (`station`, `radio_text`, `pty`), emits VIP `0x01A1` (`sub_band`: `0x01` FM / `0x00` AM, step index `(freq_khz - min) / step`), and broadcasts `EvtTuner` (`0x000B`).
-- **Seek (`CmdSeekRadio` `0x0121`).** The encoder writes `0x01` for up and `0x00` for down. The decoder treats any nonzero value as up. The command steps/wraps within band bounds, transmits VIP `0x0192`, and broadcasts `EvtTuner`.
+**Hardware support.** The VIP codecs have bench coverage. End-to-end station reception and prompt restoration still need parked verification. Hardware transmission is disabled by default (`EvtHello.has_tuner=false`, `DisabledByPolicy`). The trial requires Live USB Try, `MZD_REGION=NA`, `MZD_FM_LIVE_TX=1`, Bose configuration and a positive Bose amplifier observation on the bus. A missing or ambiguous amp report blocks tuning. Installed systems and standard amplifiers cannot opt in. The simulator retains all regional grids, synthetic station state and stepped seek behavior.
+
+**Ownership.** Subscribe with `GUEST_CAP_TUNER_STATE` (bit 4) in `CmdGuestReady`. The server unicasts its current `EvtTunerState` before the ready acknowledgment. Subsequent transitions go only to subscribed connections. Older servers may ignore the bit. Wait for the replay and check `EvtHello.has_tuner` before using this extension. An `Ok` acknowledgment means the command was accepted. Use `EvtTunerState` for ownership, never the acknowledgment persistence flag or the presence or absence of RDS metadata.
+
+| State | Meaning |
+|---|---|
+| `Unavailable` (0) | Native FM control disabled for this session. |
+| `Released` (1) | No switch away from CMU was needed, or the return to CMU was confirmed. Also the initial idle state. |
+| `Tuning` (2) | A new frequency or a seek awaits feedback. |
+| `Tuned` (3) | Confirmed station. This is the only state with nonzero `freq_khz`. |
+| `Releasing` (4) | Explicit release pending, including during temporary interruptions. |
+| `Lost` (5) | Acquisition failed, the source was lost, or release was interrupted or unconfirmed. This event does not request automatic playback. |
+
+- **Direct tune (`CmdTuneRadio` `0x0120`).** Reject off-grid requests with `InvalidValue`. Require an awake, connected TAU, active media focus and no Reverse. An accepted request selects FM (`0x03`) through the existing spaced EventMute sequence. The latest dial target wins. After source confirmation, send `0x01A1` with sub-band 0 and one-based step `1 + (freq_khz - min) / step`.
+- **Seek (`CmdSeekRadio` `0x0121`).** The encoder writes `0x01` for up and `0x00` for down; the decoder treats any nonzero value as up. Require a confirmed FM station with no pending tune. Send `0x0192` (`[0xA0, 0x03, 0x02]` up, `[0xA0, 0x03, 0x03]` down; `0x01` is stop) and await a different valid channel. A seek never predicts the next frequency on hardware.
+- **Feedback.** A fresh matching `0x019D` source response followed by a full `0x0198` channel reply confirms the station. A tuned FM report starts with mask `0x07`, mode `0x01`, band `0x00`, then a nonzero in-range little-endian channel index. Source and channel replies count if processed after dispatch, including within the same millisecond. Both three-byte and four-byte source reports use the normal decoder. Amplifier volume alone cannot confirm an explicit switch.
+- **Missing stations.** Compare `FM dispatch` with `FM confirmed` or `FM fallback to CMU` in the flight recorder. During acquisition, `stale` counts pre-dispatch reports and `rx0198` counts subsequent reports. A rejected first reply and the terminal result include the last payload length, up to five header bytes and the decoder decision. No station name is copied. A 5.8 s acquisition timeout, interruption or lost FM route invalidates the station and requests CMU fallback when safe.
+- **Return to CMU media (`CmdReleaseTuner` `0x0122`).** Send this command to leave FM. Wait for `Released` before restoring USB or projection. A release while already on CMU still emits `Released`. A temporary call, prompt or Reverse defers switching, with a fresh 5.8 s confirmation window when switching can resume. `CmdSetAudioFocus` continues to manage temporary focus independently. An idle or unknown `EvtTuner.freq_khz=0` is never a release acknowledgment.
 - **RDS/RBDS & HD metadata (`EvtTuner` `0x000B`):** Layer 1 absorbs Mazda's dual-bus radio split below the API; UART5 RS-485 (`/dev/ttymxc4`, `500 kbps` 8N1 SDLP) carries RDS-TMC 4-block groups, HD Radio data services, Japan VICS, and HD DSQM, while VIP SPI (`VBS_RADIO`) carries analog FM `PS`/`RT`/`PTY`/`PI` strings (see [`docs/UART5_SDLP_RDS.md`](UART5_SDLP_RDS.md); currently `SimulatorOnly` pending live-car TAU verification).
 - **Presets:** Guest-owned (no hardware TAU preset opcode). Persist `{band, freq_khz, label}` in `$MZD_GUEST_DIR` and recall via `CmdTuneRadio`.
 

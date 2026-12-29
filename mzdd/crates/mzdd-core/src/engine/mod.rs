@@ -13,6 +13,7 @@ mod hud;
 mod input;
 mod oem_lifecycle;
 mod power_sync;
+mod radio;
 mod sim_inject;
 mod snapshot;
 mod state;

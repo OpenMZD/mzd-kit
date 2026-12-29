@@ -327,6 +327,10 @@ impl Drop for MzdVmBackend {
 }
 
 impl ConformanceBackend for MzdVmBackend {
+    fn simulates_tuner(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &'static str {
         "mzd_vm_virtual_cmu"
     }

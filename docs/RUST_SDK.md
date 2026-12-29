@@ -515,6 +515,8 @@ pub const GUEST_CAP_BOOT_UI: u32 = 1 << 1;
 pub const GUEST_CAP_EXTENDED_TELEMETRY: u32 = 1 << 2;
 /// Guest capability flag (`CmdGuestReady::caps`): Guest opts in to authoritative Bluetooth pairing
 pub const GUEST_CAP_BT_PAIRING_EVENTS: u32 = 1 << 3;
+/// Opt in per connection to tuner ownership replay and transitions (EvtTunerState).
+pub const GUEST_CAP_TUNER_STATE: u32 = 1 << 4;
 /// Subscribe to the boot, negotiated and next-boot camera modes.
 pub const GUEST_CAP_CAMERA_MODE: u32 = 1 << 5;
 /// Maximum transient backlight PWM ramp duration (`MZD_BACKLIGHT_SCALE_MAX_RAMP_MS` in `sdk/include/mzd.h`).
@@ -878,6 +880,7 @@ pub enum HalOpcode {
     EvtBtDeviceBonded = 0x0023,
     EvtBtPairingEnded = 0x0024,
     EvtVehicleClock = 0x0025,
+    EvtTunerState = 0x0026,
     EvtCameraMode = 0x0027,
     Ack = 0x00FF,
     CmdSetVolume = 0x0100,
@@ -897,6 +900,7 @@ pub enum HalOpcode {
     CmdSetBacklightScale = 0x0119,
     CmdTuneRadio = 0x0120,
     CmdSeekRadio = 0x0121,
+    CmdReleaseTuner = 0x0122,
     CmdSetHudNav = 0x0130,
     CmdSetHudBrightness = 0x0131,
     CmdClearHud = 0x0132,
@@ -1344,6 +1348,27 @@ pub enum VehicleGear {
     Low = 5,
 }
 // impl TryFrom<u8> for VehicleGear
+```
+
+#### `TunerState` (enum)
+
+```rust
+/// Ownership of the native FM tuner, independent of temporary voice/call focus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TunerState {
+    /// This session cannot control a native tuner.
+    Unavailable = 0,
+    /// CMU media is selected or no switch out of CMU was needed.
+    Released = 1,
+    /// Awaiting source and station feedback.
+    Tuning = 2,
+    Tuned = 3,
+    /// Explicit release queued, awaiting the end of interruptions and/or CMU confirmation.
+    Releasing = 4,
+    /// Involuntary loss of the station or an unconfirmed transition.
+    Lost = 5,
+}
+// impl TryFrom<u8> for TunerState
 ```
 
 #### `RadioBand` (enum)
@@ -2179,6 +2204,7 @@ pub enum HalEvent {
     ShutdownRequested { reason: ShutdownReason, deadline_ms: u32 },
     WatchdogHeartbeat { seq: u32, uptime_ms: u64 },
     Vehicle { speed_kph_x10: u16, gear: VehicleGear, parking_brake: bool, steering_deg_x10: i16, night_mode: bool, dimmer_level: u8 },
+    TunerState { state: TunerState, freq_khz: u32 },
     Tuner { band: RadioBand, freq_khz: u32, station: Option<String>, radio_text: Option<String>, pty: Option<String>, stereo: bool, signal: u8, hd_subchannel: Option<u8> },
     Bluetooth { adapter_name: String, discoverable: bool, remaining_s: u16, pairable: bool, bt_ready: bool, devices: Vec<BluetoothDevice>, fault: Option<String> },
     BtSspRequest { address: String, name: String, passkey: u32 },
@@ -2275,6 +2301,8 @@ pub enum HalCommand {
     /// Transient hardware LVDS backlight PWM multiplier (`0..=100%`) with optional perceptual gamma-2.0
     SetBacklightScale { scale_pct: u8, ramp_ms: u16 },
     TuneRadio { band: RadioBand, freq_khz: u32 },
+    /// Return from native tuning to CMU media. Await EvtTunerState::Released.
+    ReleaseTuner,
     SeekRadio { up: bool },
     SetHudNav { source: HudGuidanceSource, maneuver: String, distance_m: u32, road: Option<String>, speed_limit_kph: Option<u16> },
     SetHudBrightness { percent: u8 },

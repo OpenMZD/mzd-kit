@@ -121,6 +121,23 @@ impl TauRouteGate {
         in_pre_route_acc_wake || in_active_sequence || in_post_tx_settle || in_unconfirmed_acc_retry
     }
 
+    pub(super) fn start_media_switch(&mut self, now_ms: u64) -> TauRouteEmission {
+        self.start_spaced_sequence(
+            now_ms,
+            SequenceLaunch {
+                reason: TauRouteReason::MediaChange,
+                attempt: 1,
+                include_last_mode: false,
+                include_status_query: false,
+                source_select_sent: false,
+                first_attempt_started_ms: now_ms,
+                next_retry_idx: 0,
+                prior_routed_at_ms: self.routed_at_ms(),
+                late_bose_reroute_at_ms: None,
+            },
+        )
+    }
+
     pub fn poll_route(&mut self, now_ms: u64, audio_allowed: bool) -> Vec<HwBusCommand> {
         self.poll_route_detailed(now_ms, audio_allowed)
             .map(|em| em.cmds)
@@ -245,7 +262,11 @@ impl TauRouteGate {
     }
 
     fn start_spaced_sequence(&mut self, now_ms: u64, launch: SequenceLaunch) -> TauRouteEmission {
-        let (off_src, ent_muted, set_last_mode) = self.resolve_route_params();
+        let (off_src, ent_muted, set_last_mode) = match self.media_route.explicit_input() {
+            // Explicit switches preserve the driver's soft mute and LastMode.
+            Some(input) => (input.other().source(), false, None),
+            None => self.resolve_route_params(),
+        };
         let mut pending_tx = VecDeque::with_capacity(6);
         if launch.include_status_query {
             pending_tx.push_back(ScheduledTauTx {
@@ -264,7 +285,7 @@ impl TauRouteGate {
         pending_tx.push_back(ScheduledTauTx {
             due_ms: t_src,
             cmd: HwBusCommand::TauSourceSelect {
-                new_src: AUDIO_SRC_CMUMEDIA,
+                new_src: self.media_input().source(),
                 old_src: off_src,
             },
         });
@@ -329,16 +350,19 @@ impl TauRouteGate {
                 break;
             }
             let item = st.pending_tx.pop_front().unwrap();
-            if matches!(
-                item.cmd,
-                HwBusCommand::TauSourceSelect {
-                    new_src: AUDIO_SRC_CMUMEDIA,
-                    ..
-                }
-            ) {
+            let selecting = matches!(item.cmd, HwBusCommand::TauSourceSelect { .. });
+            if selecting {
                 st.source_select_sent = true;
+                self.media_route.mark_sent(now_ms);
             }
             cmds.push(item.cmd);
+            // Keep the mute bracket spaced even after a delayed reactor tick.
+            if selecting && self.media_route.explicit_input().is_some() {
+                if let Some(next) = st.pending_tx.front_mut() {
+                    next.due_ms = now_ms.saturating_add(TAU_ROUTE_CMD_SPACING_MS);
+                }
+                break;
+            }
         }
         if cmds.is_empty() {
             return None;

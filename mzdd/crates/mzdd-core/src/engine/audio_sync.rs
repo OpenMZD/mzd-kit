@@ -217,6 +217,7 @@ impl MzdCoreEngine {
                     let prev_prefs = self.export_hw_prefs();
                     let prev_hw = self.audio.hw_target();
                     self.audio.set_bose_amp(bose_amp);
+                    self.on_amp_trim_changed(prev_bose, out);
                     let eq_changed = self.audio.apply_amp_status1_eq(&snap, now_ms);
                     let new_hw = self.audio.hw_target();
                     if new_hw != prev_hw || prev_bose != bose_amp {
@@ -361,10 +362,10 @@ impl MzdCoreEngine {
         out: &mut EngineStepOutput,
     ) {
         let audio_allowed = self.is_tau_audio_allowed();
-        let (changed, confirmed) = self
-            .audio
-            .tau_gate
-            .on_sound_select_status(snap, audio_allowed);
+        let (changed, confirmed) =
+            self.audio
+                .tau_gate
+                .on_sound_select_status_at(snap, now_ms, audio_allowed);
         if changed || confirmed {
             let raw_suffix = if snap.raw_len > 0 {
                 format!(" raw={}", crate::bus::format_hex_bytes(snap.raw_slice()))
@@ -486,6 +487,7 @@ impl MzdCoreEngine {
             let prev_bose = self.audio.is_bose();
             let prev_hw = self.audio.hw_target();
             self.audio.set_bose_amp(false);
+            self.on_amp_trim_changed(prev_bose, out);
             let deferred_snap = self.audio_sync.take_deferred();
             let eq_changed =
                 deferred_snap.is_some_and(|snap| self.audio.apply_amp_status1_eq(&snap, now_ms));
@@ -509,11 +511,7 @@ impl MzdCoreEngine {
         }
 
         let had_last_mode = self.audio.tau_gate.has_last_mode();
-        if let Some(em) = self
-            .audio
-            .tau_gate
-            .poll_route_detailed(now_ms, audio_allowed)
-        {
+        if let Some(em) = self.poll_audio_route(now_ms, out) {
             let tx_suffix = match self.cfg.bus_tx_wire_fmt {
                 Some(fmt_fn) if !em.cmds.is_empty() => {
                     let joined = em
@@ -529,6 +527,7 @@ impl MzdCoreEngine {
             if em.seq_started {
                 let reason_suffix = match em.reason {
                     TauRouteReason::ColdBoot => String::new(),
+                    TauRouteReason::MediaChange => " media_change=true".to_string(),
                     TauRouteReason::PrewakeAccWake { bose_confirmed } => {
                         format!(" prewake_acc_wake=true bose_confirmed={bose_confirmed}")
                     }
@@ -541,7 +540,8 @@ impl MzdCoreEngine {
                     now_ms,
                     "audio",
                     &format!(
-                        "tau_routed cmumedia off_src=0x{:02x} timeout={} soft_unmute={}{reason_suffix}{tx_suffix}",
+                        "tau_routed {} off_src=0x{:02x} timeout={} soft_unmute={}{reason_suffix}{tx_suffix}",
+                        if self.audio.tau_gate.media_input() == crate::audio::MediaInput::Fm { "fm" } else { "cmumedia" },
                         em.off_src, !had_last_mode, em.soft_unmute
                     ),
                 );

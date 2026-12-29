@@ -324,6 +324,7 @@ struct mzd_input_event {
 #define MZD_OP_EVT_BT_PAIRING_ENDED     0x0024u
 #define MZD_OP_EVT_CAMERA_MODE          0x0027u
 #define MZD_OP_EVT_VEHICLE_CLOCK        0x0025u
+#define MZD_OP_EVT_TUNER_STATE          0x0026u
 #define MZD_OP_ACK                    0x00FFu
 
 /* Commands (Guest -> mzdd) */
@@ -345,6 +346,7 @@ struct mzd_input_event {
 #define MZD_OP_CMD_SET_BACKLIGHT_SCALE 0x0119u
 #define MZD_OP_CMD_TUNE_RADIO         0x0120u
 #define MZD_OP_CMD_SEEK_RADIO         0x0121u
+#define MZD_OP_CMD_RELEASE_TUNER      0x0122u /* no payload */
 #define MZD_OP_CMD_SET_HUD_NAV        0x0130u
 #define MZD_OP_CMD_SET_HUD_BRIGHTNESS 0x0131u
 #define MZD_OP_CMD_CLEAR_HUD          0x0132u
@@ -551,6 +553,8 @@ struct mzd_input_event {
 #define MZD_GUEST_CAP_REVERSE_RENDER     (1u << 0) /* Guest owns Reverse rendering (zero interference) */
 #define MZD_GUEST_CAP_BOOT_UI            (1u << 1) /* Guest owns USB OS bundle prompt (zero interference) */
 #define MZD_GUEST_CAP_EXTENDED_TELEMETRY (1u << 2) /* Guest opts in to EvtVehicleCapabilities (0x0018), EvtKeylessAndDriver (0x0019), EvtBodyLightingWipers (0x001A), EvtSafetyAndAdas (0x001B), EvtParkingSensors (0x001C), EvtVehicleDynamics (0x001D), EvtEnergyEconomy (0x001E), EvtHudStatus (0x0020), EvtMaintenance (0x0021), EvtVehicleWarnings (0x0022), & EvtVehicleClock (0x0025) */
+#define MZD_GUEST_CAP_BT_PAIRING_EVENTS  (1u << 3) /* Guest opts in to EvtBtDeviceBonded (0x0023) & EvtBtPairingEnded (0x0024) */
+#define MZD_GUEST_CAP_TUNER_STATE        (1u << 4) /* Tuner ownership replay and updates */
 #define MZD_GUEST_CAP_CAMERA_MODE        (1u << 5)
 #define MZD_CAMERA_MODE_STANDARD         1u
 #define MZD_CAMERA_MODE_PROGRESSIVE      2u
@@ -560,7 +564,6 @@ struct mzd_input_event {
 #define MZD_CAMERA_ACCESS_OVERRIDE       3u
 struct mzd_evt_camera_mode { uint8_t boot, actual, next, access; };
 struct mzd_cmd_set_camera_mode { uint8_t mode, reserved[3]; };
-#define MZD_GUEST_CAP_BT_PAIRING_EVENTS  (1u << 3) /* Guest opts in to EvtBtDeviceBonded (0x0023) & EvtBtPairingEnded (0x0024) */
 
 /* EvtYieldDrmMaster reasons */
 #define MZD_DRM_YIELD_REVERSE     1u
@@ -995,6 +998,18 @@ struct mzd_evt_vehicle {
     uint8_t  _reserved[4];     /* 8..12 0 */
 };
 
+#define MZD_TUNER_STATE_UNAVAILABLE   0u
+#define MZD_TUNER_STATE_RELEASED      1u
+#define MZD_TUNER_STATE_TUNING        2u
+#define MZD_TUNER_STATE_TUNED         3u
+#define MZD_TUNER_STATE_RELEASING     4u
+#define MZD_TUNER_STATE_LOST          5u
+
+struct mzd_evt_tuner_state {
+    uint32_t freq_khz; /* nonzero only while Tuned */
+    uint8_t  state;
+    uint8_t  reserved[3];
+};
 struct mzd_evt_tuner {
     uint32_t freq_khz;      /* 0..4 */
     uint8_t  band;          /* 4 MZD_BAND_* */
@@ -1545,6 +1560,7 @@ MZD_STATIC_ASSERT(sizeof(struct mzd_evt_shutdown) == 8, "mzd_evt_shutdown must b
 MZD_STATIC_ASSERT(sizeof(struct mzd_evt_watchdog) == 16, "mzd_evt_watchdog must be 16 bytes");
 MZD_STATIC_ASSERT(offsetof(struct mzd_evt_watchdog, uptime_ms) == 8, "uptime_ms offset must be 8");
 MZD_STATIC_ASSERT(sizeof(struct mzd_evt_vehicle) == 12, "mzd_evt_vehicle must be 12 bytes");
+MZD_STATIC_ASSERT(sizeof(struct mzd_evt_tuner_state) == 8, "mzd_evt_tuner_state must be 8 bytes");
 MZD_STATIC_ASSERT(sizeof(struct mzd_evt_tuner) == 12, "mzd_evt_tuner must be 12 bytes");
 MZD_STATIC_ASSERT(sizeof(struct mzd_evt_bluetooth) == 8, "mzd_evt_bluetooth must be 8 bytes");
 MZD_STATIC_ASSERT(sizeof(struct mzd_evt_bt_ssp) == 4, "mzd_evt_bt_ssp must be 4 bytes");
