@@ -123,7 +123,8 @@ fn set_camera_mode_enforces_speed_gear_and_mt_interlocks() {
     assert_eq!(ack.status, AckStatus::Ok);
     assert_eq!(out.persistence.camera_mode, Some(CameraMode::Auto));
 
-    eng.telem.sim_set_vehicle(0, 0, VehicleGear::Unknown, true);
+    eng.telem
+        .sim_set_vehicle(0, 0, VehicleGear::Unknown, true, false);
     let _ = eng.on_bus_events(
         &[HwBusEvent::WheelSpeed {
             speed_kph_x10: 0,

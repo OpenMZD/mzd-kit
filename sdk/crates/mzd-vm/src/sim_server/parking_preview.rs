@@ -79,13 +79,13 @@ impl CameraSelector {
         }
     }
 
-    #[cfg(feature = "gui")]
+    #[cfg(any(feature = "gui", test))]
     pub(crate) fn select(&self, profile: CameraProfile) {
         self.surround
             .store(profile == CameraProfile::Surround, Ordering::Relaxed);
     }
 
-    #[cfg(feature = "gui")]
+    #[cfg(any(feature = "gui", test))]
     pub(crate) fn press_view(&self) {
         self.toggle.fetch_xor(true, Ordering::Relaxed);
     }
@@ -132,6 +132,7 @@ fn setting(name: &str, default: bool) -> io::Result<bool> {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct Vehicle {
     pub reverse: bool,
     pub ignition_on: bool,
@@ -187,6 +188,25 @@ impl Layout {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct PreviewConfig {
+    pub(super) profile: CameraProfile,
+    pub(super) startup: bool,
+    pub(super) after_reverse: bool,
+    pub(super) obstacle_popup: bool,
+}
+
+impl PreviewConfig {
+    fn from_env() -> io::Result<Self> {
+        Ok(Self {
+            profile: CameraProfile::initial()?,
+            startup: setting("MZD_VM_CAMERA_STARTUP", false)?,
+            after_reverse: setting("MZD_VM_CAMERA_AFTER_REVERSE", true)?,
+            obstacle_popup: setting("MZD_VM_CAMERA_OBSTACLES", true)?,
+        })
+    }
+}
+
 // Use an ordinary camera-sized RGB565 ring for both camera profiles. Every procedural
 // layout is rendered once at startup, before the simulated HAL goes live, so there is
 // zero disk I/O or per-frame rendering overhead on a gear change.
@@ -206,29 +226,36 @@ impl CameraPreview {
         caps: &mut VehicleCapabilitiesEvent,
         parking: &mut ParkingSensorsEvent,
     ) -> io::Result<Self> {
-        let profile = CameraProfile::initial()?;
+        let cfg = PreviewConfig::from_env()?;
+        Ok(Self::from_config(cfg, caps, parking))
+    }
+
+    pub(super) fn from_config(
+        cfg: PreviewConfig,
+        caps: &mut VehicleCapabilitiesEvent,
+        parking: &mut ParkingSensorsEvent,
+    ) -> Self {
         let frames = parking_scenes::render_all_frames();
 
         caps.feature_flags |= VEH_CAP_FEAT_PSM;
         caps.psm_type = 1;
         parking.status_flags = PARKING_STATUS_ACTIVE;
         parking.zones = [2, 4, 2, 0, 0, 0];
-        let startup = setting("MZD_VM_CAMERA_STARTUP", false)?;
-        profile.configure(caps, parking, false, startup);
-        Ok(Self {
+        cfg.profile.configure(caps, parking, false, cfg.startup);
+        Self {
             frames,
-            profile,
+            profile: cfg.profile,
             selector: CameraSelector {
-                surround: Arc::new(AtomicBool::new(profile == CameraProfile::Surround)),
+                surround: Arc::new(AtomicBool::new(cfg.profile == CameraProfile::Surround)),
                 toggle: Arc::new(AtomicBool::new(false)),
             },
-            startup,
-            after_reverse: setting("MZD_VM_CAMERA_AFTER_REVERSE", true)?,
-            obstacle_popup: setting("MZD_VM_CAMERA_OBSTACLES", true)?,
-            forward: (startup && profile == CameraProfile::Surround)
+            startup: cfg.startup,
+            after_reverse: cfg.after_reverse,
+            obstacle_popup: cfg.obstacle_popup,
+            forward: (cfg.startup && cfg.profile == CameraProfile::Surround)
                 .then(|| ForwardSession::new(0, 0)),
             remembered: 3,
-        })
+        }
     }
 
     pub(super) fn update(

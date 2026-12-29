@@ -8,6 +8,8 @@
 mod parking_preview;
 mod parking_scenes;
 #[cfg(test)]
+mod parking_tests;
+#[cfg(test)]
 mod tests;
 
 #[cfg(feature = "gui")]

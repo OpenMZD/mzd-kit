@@ -174,11 +174,11 @@ fn draw_perspective(fb: &mut [u32], pane: Pane, facing: Facing, fov: LensFov) {
                 let base = lerp_rgb(wall_top, wall_bot, t);
                 // Subtle architectural pillar rhythm along the far edge.
                 let pillar = ((u * 5.0).fract().abs() < 0.08) as i32 * -14;
-                add_luma(base, pillar + grain(pane.x + lx, y, 3))
+                add_luma(base, pillar + grain(lx, y, 3))
             } else {
                 let depth = ((fy - horizon) / ((H as f32) - horizon).max(1.0)).clamp(0.0, 1.0);
                 let base = lerp_rgb(road_far, road_near, depth.powf(0.75));
-                let mut px = add_luma(base, grain(pane.x + lx, y, 5));
+                let mut px = add_luma(base, grain(lx, y, 5));
                 px = apply_road_markings(px, u, depth, facing, fov, bay_spread);
                 px
             };
@@ -268,10 +268,14 @@ fn apply_road_markings(
 }
 
 fn draw_overhead(fb: &mut [u32], pane: Pane, highlight: Option<Facing>) {
+    // Anchor below the top camera header (~58 px) so Guest overhead guides, wheel
+    // markers, and sonar arcs wrap the car silhouette cleanly in both split and sides views.
     let cx = pane.w as f32 * 0.5;
-    let cy = H as f32 * 0.5;
-    let car_hw = (pane.w as f32 * 0.24).min(56.0);
-    let car_hh = 112.0f32;
+    let (cy, car_hw, car_hh) = if highlight.is_some() {
+        (262.0f32, 43.0f32, 108.0f32)
+    } else {
+        (271.0f32, 49.0f32, 122.0f32)
+    };
     let stall_dx = car_hw + 32.0;
 
     for y in 0..H {
@@ -279,16 +283,16 @@ fn draw_overhead(fb: &mut [u32], pane: Pane, highlight: Option<Facing>) {
         let dy = y as f32 + 0.5 - cy;
         for lx in 0..pane.w {
             let dx = lx as f32 + 0.5 - cx;
-            let mut col = add_luma(0x363C45, grain(pane.x + lx, y, 4));
+            let mut col = add_luma(0x363C45, grain(lx, y, 4));
 
             // Painted vertical parking-stall lines flanking the overhead car.
             let line_dist = (dx.abs() - stall_dx).abs();
-            if line_dist < 4.0 && dy.abs() < 208.0 {
+            if line_dist < 4.0 && dy.abs() < 196.0 {
                 let cov = ((4.0 - line_dist) * 0.65).clamp(0.0, 1.0);
                 col = blend(col, 0xD5DCE4, cov);
             }
             // Rear wheel-stop bar behind the car.
-            if (dy - (car_hh + 44.0)).abs() < 6.0 && dx.abs() < stall_dx - 10.0 {
+            if (dy - (car_hh + 40.0)).abs() < 6.0 && dx.abs() < stall_dx - 10.0 {
                 col = blend(col, 0x8F97A2, 0.90);
             }
 

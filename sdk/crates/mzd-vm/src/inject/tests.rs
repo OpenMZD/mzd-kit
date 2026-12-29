@@ -4,12 +4,12 @@
 
 use super::*;
 use mzd_protocol::{
-    BSM_RCTA_OFF, BluetoothDevice, BodyLightingWipersEvent, EEM_VALID_CLUSTER_AVG,
-    EEM_VALID_IELOOP_BARS, EEM_VALID_IELOOP_TOTALS, EEM_VALID_UNITS, HUD_TYPE_COLOR_COMBINER,
-    HudGuidanceSource, HudStatusEvent, KEYLESS_VALID_START_KEY, KeylessDriverEvent,
-    ParkingSensorsEvent, SafetyAdasEvent, UsbBundleInfo, VehicleCapabilitiesEvent,
-    VehicleClockEvent, VehicleDynamicsEvent, VehicleWarningsEvent, WARN_BMS, WARN_EPB_MALFUNCTION,
-    WARN_MIL, WARN_OVER_REV, WARN_TPMS,
+    BSM_RCTA_LEFT, BSM_RCTA_OFF, BSM_RCTA_RIGHT, BluetoothDevice, BodyLightingWipersEvent,
+    EEM_VALID_CLUSTER_AVG, EEM_VALID_IELOOP_BARS, EEM_VALID_IELOOP_TOTALS, EEM_VALID_UNITS,
+    HUD_TYPE_COLOR_COMBINER, HudGuidanceSource, HudStatusEvent, KEYLESS_VALID_START_KEY,
+    KeylessDriverEvent, ParkingSensorsEvent, SafetyAdasEvent, UsbBundleInfo,
+    VehicleCapabilitiesEvent, VehicleClockEvent, VehicleDynamicsEvent, VehicleWarningsEvent,
+    WARN_BMS, WARN_EPB_MALFUNCTION, WARN_MIL, WARN_OVER_REV, WARN_TPMS,
 };
 
 #[test]
@@ -473,6 +473,33 @@ fn parse_safety_command() {
     };
     assert!(bsm.is_bsm_left_alert());
     assert_eq!((bsm.bsm_status, bsm.rcta_status), (1, 1));
+
+    let SimAction::Inject(SimInject::SafetyAndAdas(rcta)) = parse_command(&[
+        "safety",
+        "--rcta-left",
+        "on",
+        "--rcta-right",
+        "on",
+        "--rcta-off",
+        "off",
+    ])
+    .expect("parse rcta alerts") else {
+        panic!("expected safety");
+    };
+    assert_ne!(rcta.bsm_rcta_flags & BSM_RCTA_LEFT, 0);
+    assert_ne!(rcta.bsm_rcta_flags & BSM_RCTA_RIGHT, 0);
+    assert_eq!(rcta.bsm_rcta_flags & BSM_RCTA_OFF, 0);
+
+    let SimAction::Inject(SimInject::SafetyAndAdas(rcta_clr)) =
+        parse_command(&["safety", "--rcta-left", "off", "--rcta-right", "off"])
+            .expect("parse rcta clear")
+    else {
+        panic!("expected safety");
+    };
+    assert_eq!(
+        rcta_clr.bsm_rcta_flags & (BSM_RCTA_LEFT | BSM_RCTA_RIGHT),
+        0
+    );
 }
 
 #[test]
