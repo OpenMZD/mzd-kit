@@ -200,7 +200,7 @@ exit 2
 Q3_MZDCTL_EOF
 chmod 755 "$Q3_MOCK_MZDCTL"
 
-# Valid hw-prefs.cfg containing all 21 allowlisted keys + unknown/secret/PII/bad-value lines
+# Valid hw-prefs.cfg containing all 22 allowlisted keys + unknown/secret/PII/bad-value lines
 Q3_PREFS="${Q3_ROOT}/hw-prefs.cfg"
 cat > "$Q3_PREFS" << 'Q3_PREFS_EOF'
 # comment line should be skipped
@@ -216,6 +216,7 @@ nav_vol=28
 call_vol=30
 music_muted=0
 camera_ever_detected=1
+camera_mode=auto
 hud_equipped=1
 ieloop_equipped=none
 eq_bass=2
@@ -268,17 +269,18 @@ else
     fail "drive-diag Q3 (21y-2): mzdctl diag warning line unexpectedly long (${Q3_WARN_LEN} B)"
 fi
 
-# Verify hw-prefs.cfg kept all 21 valid keys and stripped all unknown/secret/PII/unsafe lines
+# Verify hw-prefs.cfg kept all 22 valid keys and stripped all unknown/secret/PII/unsafe lines
 Q3_PREFS_OUT="$Q3_OUT_LOGS/hw-prefs.cfg"
 Q3_PREFS_LINES="$(wc -l < "$Q3_PREFS_OUT" 2>/dev/null | tr -d ' \t\r\n')"
-if [ "$Q3_PREFS_LINES" = "21" ] \
+if [ "$Q3_PREFS_LINES" = "22" ] \
     && grep -Fxq 'version=1' "$Q3_PREFS_OUT" \
     && grep -Fxq 'night_trim=-2' "$Q3_PREFS_OUT" \
+    && grep -Fxq 'camera_mode=auto' "$Q3_PREFS_OUT" \
     && grep -Fxq 'hud_equipped=1' "$Q3_PREFS_OUT" \
     && grep -Fxq 'ieloop_equipped=none' "$Q3_PREFS_OUT" \
     && grep -Fxq 'eq_audiopilot=1' "$Q3_PREFS_OUT" \
     && ! grep -Eq 'wifi_psk|SUPER_SECRET|vehicle_vin|SYNTHETIC_TEST|bt_mac|unknown_future_key|rm -rf|with space' "$Q3_PREFS_OUT"; then
-    pass "drive-diag Q3 (21y-3): hw-prefs.cfg preserves exact 21 allowlisted keys and strips unknown/secret/PII/unsafe lines"
+    pass "drive-diag Q3 (21y-3): hw-prefs.cfg preserves exact 22 allowlisted keys and strips unknown/secret/PII/unsafe lines"
 else
     fail "drive-diag Q3 (21y-3): hw-prefs.cfg sanitization mismatch (lines=${Q3_PREFS_LINES})"
 fi

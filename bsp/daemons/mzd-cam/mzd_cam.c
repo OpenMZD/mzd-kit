@@ -1830,8 +1830,8 @@ int main(int argc, char **argv) {
          * re-registration in the capture loop, even if STOP hits EAGAIN. */
         if (demand && bad_dma && has_usable_dma) {
             hdr->active = 0u;
-            hdr->reserved[2] = CAM_SIGNAL_WARMING;
-            last_published_sig = CAM_SIGNAL_WARMING;
+            hdr->reserved[2] = (i2c_fd >= 0) ? CAM_SIGNAL_WARMING : CAM_SIGNAL_LEGACY;
+            last_published_sig = hdr->reserved[2];
             __sync_synchronize();
             logged_locked = 0;
             has_usable_dma = 0;

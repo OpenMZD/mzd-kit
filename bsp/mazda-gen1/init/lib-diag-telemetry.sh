@@ -459,7 +459,7 @@ capture_hw_prefs_sanitized() {
         hp_val="${hp_line#*=}"
         case "$hp_key" in
             version|night_mode|day_pct|night_pct|night_trim|screen_off_timeout|wake_for_nav|\
-            media_vol|nav_vol|call_vol|music_muted|camera_ever_detected|hud_equipped|\
+            media_vol|nav_vol|call_vol|music_muted|camera_ever_detected|camera_mode|hud_equipped|\
             ieloop_equipped|eq_bass|eq_treble|eq_fade|eq_balance|eq_speed_volume|\
             eq_centerpoint|eq_audiopilot)
                 ;;
