@@ -22,47 +22,48 @@ use mzd_protocol::{
     KeylessDriverEvent, MaintenanceAction, MaintenanceEvent, MzdFlags, MzdHalHdr, MzdInputEvent,
     MzdStateShm, NightModePolicy, ParkingSensorsEvent, PowerPhase, PowertrainTelemetry, RadioBand,
     ReverseSource, RotaryId, SafetyAdasEvent, ShutdownReason, SimInject, StateShmWriter,
-    TimeObservation, TimeSource, UsbBundleInfo, UsbUpdateMode, VehicleCapabilitiesEvent,
-    VehicleClockEvent, VehicleDynamicsEvent, VehicleGear, VehicleRegion, VehicleSettingDescriptor,
-    VehicleSettingKey, VehicleSettingValue, VehicleWarningsEvent, VideoStandard, VolumeEventOrigin,
-    VolumeUiEvent, ACC_OFF_POWER_CUT_MS, ADAS_FAULT_ACC_FAIL, ADAS_FAULT_CAM_OVERTEMP,
-    ADAS_FAULT_DRSS_FAIL, ADAS_FAULT_PCS_FAIL, ADAS_FAULT_RADAR_BLOCKED, ADAS_FAULT_SCBS_BLOCKED,
-    ADAS_FAULT_SCBS_UNAVAIL, AMP_MAX_VOLUME_BOSE, AMP_MAX_VOLUME_STANDARD, AM_EU_MAX_KHZ,
-    AM_EU_MIN_KHZ, AM_EU_STEP_KHZ, AM_JP_MAX_KHZ, AM_JP_MIN_KHZ, AM_JP_STEP_KHZ, AM_NA_MAX_KHZ,
-    AM_NA_MIN_KHZ, AM_NA_STEP_KHZ, AUDIO_FLAG_HAS_OUTPUT_READY, AUDIO_FLAG_OUTPUT_READY,
-    BACKLIGHT_SCALE_MAX_RAMP_MS, BATTERY_FRESH_TTL_MS, BODY_VALID_DOORS, BODY_VALID_FBCM,
-    BODY_VALID_LIGHTS_WIPERS, BODY_VALID_STOP_HAZARD, BOOT_PROMPT_YIELD_TIMEOUT_MS,
-    BRIGHTNESS_STEP_MAX, BRIGHTNESS_STEP_MIN, BSM_RCTA_BSM_BUZZER, BSM_RCTA_BSM_OFF,
-    BSM_RCTA_BUZZER, BSM_RCTA_LEFT, BSM_RCTA_OFF, BSM_RCTA_RIGHT, BT_BOND_FLAG_CONNECTED,
-    BT_BOND_FLAG_REPAIRED, BT_FLAG_DISCOVERABLE, BT_FLAG_PAIRABLE, BT_FLAG_READY,
-    CAM_PIXFMT_RGB565_PINGPONG, CAM_SHM_HEADER_SIZE, CAM_SHM_MAGIC, CAM_SHM_PROVIDER_MZD_CAM,
-    CAM_SHM_SIGNAL_LOCKED, CAM_SHM_SIGNAL_UNKNOWN, CAM_SHM_SIGNAL_WARMING, CAM_SHM_SLOT0_OFFSET,
-    CAM_SHM_SLOT_STRIDE_BYTES, CAM_SHM_TOTAL_BYTES, CRASH_LOOP_BANNER_THRESHOLD,
-    CRITICAL_BATTERY_MV, DCDC_FLAG_CAPA_DCHRG, DCDC_FLAG_CTL_START, DCDC_FLAG_DIR_CNNCT_RLY,
-    DCDC_FLAG_FORCED_TERM, DCDC_FLAG_RSTRT_SWTCH, DISPLAY_PIXFMT_RGBA8888, DISPLAY_PIXFMT_XRGB8888,
-    DISPLAY_SHM_HEADER_SIZE, DISPLAY_SHM_HEIGHT, DISPLAY_SHM_MAGIC, DISPLAY_SHM_PIXEL_COUNT,
-    DISPLAY_SHM_SLOT0_OFFSET, DISPLAY_SHM_SLOT_STRIDE_BYTES, DISPLAY_SHM_STRIDE_BYTES,
-    DISPLAY_SHM_TOTAL_BYTES, DISPLAY_SHM_VERSION, DISPLAY_SHM_WIDTH, DOOR_AJAR_DRIVER,
-    DOOR_AJAR_PASSENGER, DOOR_AJAR_REAR_LEFT, DOOR_AJAR_REAR_RIGHT, DRM_YIELD_TIMEOUT_MS,
-    DSC_ACTIVE_ABS, DSC_ACTIVE_BRAKE_ASSIST, DSC_ACTIVE_BRAKE_LAMP_REQ, DSC_ACTIVE_DSC,
-    DSC_ACTIVE_TCS, DYNAMICS_INVALID_I16, DYNAMICS_VALID_BRAKE_PRESSURE, DYNAMICS_VALID_LAT_ACCEL,
-    DYNAMICS_VALID_LONG_ACCEL, DYNAMICS_VALID_YAW, EEM_VALID_BATT_SOC, EEM_VALID_CLUSTER_AVG,
-    EEM_VALID_CYL_DEACT, EEM_VALID_DCDC, EEM_VALID_EQUIP_FLAGS, EEM_VALID_FUEL_EQUIP,
-    EEM_VALID_IELOOP_BARS, EEM_VALID_IELOOP_FLOW, EEM_VALID_IELOOP_TOTALS, EEM_VALID_IELOOP_WARN,
-    EEM_VALID_ISTOP_READINESS, EEM_VALID_ISTOP_STATE, EEM_VALID_OIL_DETERIOR, EEM_VALID_PULSES,
-    EEM_VALID_REGEN_EQUIP, EEM_VALID_UNITS, ESCAPE_HATCH_HOLD_MS, EXT_LAMP_FRONT_FOG,
-    EXT_LAMP_HEADLIGHT_FAULT, EXT_LAMP_HIGH_BEAM, EXT_LAMP_PARK, EXT_LAMP_REAR_FOG, EXT_LAMP_STOP,
-    FM_EU_MAX_KHZ, FM_EU_MIN_KHZ, FM_EU_STEP_KHZ, FM_JP_MAX_KHZ, FM_JP_MIN_KHZ, FM_JP_STEP_KHZ,
-    FM_NA_MAX_KHZ, FM_NA_MIN_KHZ, FM_NA_STEP_KHZ, FOURCC_NV12, FOURCC_RG16, FOURCC_YU12,
-    GNSS_VALID_ALT, GNSS_VALID_GEOID, GNSS_VALID_HDOP, GNSS_VALID_HEADING, GNSS_VALID_POS,
-    GNSS_VALID_SPEED, GNSS_VALID_UTC, GUEST_CAP_BOOT_UI, GUEST_CAP_BT_PAIRING_EVENTS,
-    GUEST_CAP_EXTENDED_TELEMETRY, GUEST_CAP_REVERSE_RENDER, GUEST_QUIESCE_BUDGET_MS,
-    HUD_BRIGHTNESS_STEP_MAX, HUD_BRIGHTNESS_STEP_MIN, HUD_BRIGHTNESS_WIRE_MAX, HUD_OWNER_NONE,
-    HUD_TYPE_COLOR_COMBINER, HUD_TYPE_J78_WINDSHIELD, HUD_TYPE_MONO_COMBINER, HUD_TYPE_NONE,
-    HUD_VALID_ACTIVE, HUD_VALID_EQUIPPED, HUD_VALID_OWNER, HUD_VALID_TSR, HUD_VALID_TYPE,
-    INPUT_FLAG_REPEAT, INPUT_FLAG_REVERSE_ACTIVE, INPUT_FLAG_SIM, INPUT_FLAG_STEALTH_DARK,
-    INPUT_FLAG_WAKE_CONSUMED, ISTOP_FLAG_DENY_AC, ISTOP_FLAG_DENY_BATT, ISTOP_FLAG_DENY_BRAKE,
-    ISTOP_FLAG_DENY_DPF, ISTOP_FLAG_DENY_KEY_CABIN, ISTOP_FLAG_DENY_NRANGE, ISTOP_FLAG_DENY_STEER,
+    TimeObservation, TimeSource, TunerState, UsbBundleInfo, UsbUpdateMode,
+    VehicleCapabilitiesEvent, VehicleClockEvent, VehicleDynamicsEvent, VehicleGear, VehicleRegion,
+    VehicleSettingDescriptor, VehicleSettingKey, VehicleSettingValue, VehicleWarningsEvent,
+    VideoStandard, VolumeEventOrigin, VolumeUiEvent, ACC_OFF_POWER_CUT_MS, ADAS_FAULT_ACC_FAIL,
+    ADAS_FAULT_CAM_OVERTEMP, ADAS_FAULT_DRSS_FAIL, ADAS_FAULT_PCS_FAIL, ADAS_FAULT_RADAR_BLOCKED,
+    ADAS_FAULT_SCBS_BLOCKED, ADAS_FAULT_SCBS_UNAVAIL, AMP_MAX_VOLUME_BOSE, AMP_MAX_VOLUME_STANDARD,
+    AM_EU_MAX_KHZ, AM_EU_MIN_KHZ, AM_EU_STEP_KHZ, AM_JP_MAX_KHZ, AM_JP_MIN_KHZ, AM_JP_STEP_KHZ,
+    AM_NA_MAX_KHZ, AM_NA_MIN_KHZ, AM_NA_STEP_KHZ, AUDIO_FLAG_HAS_OUTPUT_READY,
+    AUDIO_FLAG_OUTPUT_READY, BACKLIGHT_SCALE_MAX_RAMP_MS, BATTERY_FRESH_TTL_MS, BODY_VALID_DOORS,
+    BODY_VALID_FBCM, BODY_VALID_LIGHTS_WIPERS, BODY_VALID_STOP_HAZARD,
+    BOOT_PROMPT_YIELD_TIMEOUT_MS, BRIGHTNESS_STEP_MAX, BRIGHTNESS_STEP_MIN, BSM_RCTA_BSM_BUZZER,
+    BSM_RCTA_BSM_OFF, BSM_RCTA_BUZZER, BSM_RCTA_LEFT, BSM_RCTA_OFF, BSM_RCTA_RIGHT,
+    BT_BOND_FLAG_CONNECTED, BT_BOND_FLAG_REPAIRED, BT_FLAG_DISCOVERABLE, BT_FLAG_PAIRABLE,
+    BT_FLAG_READY, CAM_PIXFMT_RGB565_PINGPONG, CAM_SHM_HEADER_SIZE, CAM_SHM_MAGIC,
+    CAM_SHM_PROVIDER_MZD_CAM, CAM_SHM_SIGNAL_LOCKED, CAM_SHM_SIGNAL_UNKNOWN,
+    CAM_SHM_SIGNAL_WARMING, CAM_SHM_SLOT0_OFFSET, CAM_SHM_SLOT_STRIDE_BYTES, CAM_SHM_TOTAL_BYTES,
+    CRASH_LOOP_BANNER_THRESHOLD, CRITICAL_BATTERY_MV, DCDC_FLAG_CAPA_DCHRG, DCDC_FLAG_CTL_START,
+    DCDC_FLAG_DIR_CNNCT_RLY, DCDC_FLAG_FORCED_TERM, DCDC_FLAG_RSTRT_SWTCH, DISPLAY_PIXFMT_RGBA8888,
+    DISPLAY_PIXFMT_XRGB8888, DISPLAY_SHM_HEADER_SIZE, DISPLAY_SHM_HEIGHT, DISPLAY_SHM_MAGIC,
+    DISPLAY_SHM_PIXEL_COUNT, DISPLAY_SHM_SLOT0_OFFSET, DISPLAY_SHM_SLOT_STRIDE_BYTES,
+    DISPLAY_SHM_STRIDE_BYTES, DISPLAY_SHM_TOTAL_BYTES, DISPLAY_SHM_VERSION, DISPLAY_SHM_WIDTH,
+    DOOR_AJAR_DRIVER, DOOR_AJAR_PASSENGER, DOOR_AJAR_REAR_LEFT, DOOR_AJAR_REAR_RIGHT,
+    DRM_YIELD_TIMEOUT_MS, DSC_ACTIVE_ABS, DSC_ACTIVE_BRAKE_ASSIST, DSC_ACTIVE_BRAKE_LAMP_REQ,
+    DSC_ACTIVE_DSC, DSC_ACTIVE_TCS, DYNAMICS_INVALID_I16, DYNAMICS_VALID_BRAKE_PRESSURE,
+    DYNAMICS_VALID_LAT_ACCEL, DYNAMICS_VALID_LONG_ACCEL, DYNAMICS_VALID_YAW, EEM_VALID_BATT_SOC,
+    EEM_VALID_CLUSTER_AVG, EEM_VALID_CYL_DEACT, EEM_VALID_DCDC, EEM_VALID_EQUIP_FLAGS,
+    EEM_VALID_FUEL_EQUIP, EEM_VALID_IELOOP_BARS, EEM_VALID_IELOOP_FLOW, EEM_VALID_IELOOP_TOTALS,
+    EEM_VALID_IELOOP_WARN, EEM_VALID_ISTOP_READINESS, EEM_VALID_ISTOP_STATE,
+    EEM_VALID_OIL_DETERIOR, EEM_VALID_PULSES, EEM_VALID_REGEN_EQUIP, EEM_VALID_UNITS,
+    ESCAPE_HATCH_HOLD_MS, EXT_LAMP_FRONT_FOG, EXT_LAMP_HEADLIGHT_FAULT, EXT_LAMP_HIGH_BEAM,
+    EXT_LAMP_PARK, EXT_LAMP_REAR_FOG, EXT_LAMP_STOP, FM_EU_MAX_KHZ, FM_EU_MIN_KHZ, FM_EU_STEP_KHZ,
+    FM_JP_MAX_KHZ, FM_JP_MIN_KHZ, FM_JP_STEP_KHZ, FM_NA_MAX_KHZ, FM_NA_MIN_KHZ, FM_NA_STEP_KHZ,
+    FOURCC_NV12, FOURCC_RG16, FOURCC_YU12, GNSS_VALID_ALT, GNSS_VALID_GEOID, GNSS_VALID_HDOP,
+    GNSS_VALID_HEADING, GNSS_VALID_POS, GNSS_VALID_SPEED, GNSS_VALID_UTC, GUEST_CAP_BOOT_UI,
+    GUEST_CAP_BT_PAIRING_EVENTS, GUEST_CAP_EXTENDED_TELEMETRY, GUEST_CAP_REVERSE_RENDER,
+    GUEST_CAP_TUNER_STATE, GUEST_QUIESCE_BUDGET_MS, HUD_BRIGHTNESS_STEP_MAX,
+    HUD_BRIGHTNESS_STEP_MIN, HUD_BRIGHTNESS_WIRE_MAX, HUD_OWNER_NONE, HUD_TYPE_COLOR_COMBINER,
+    HUD_TYPE_J78_WINDSHIELD, HUD_TYPE_MONO_COMBINER, HUD_TYPE_NONE, HUD_VALID_ACTIVE,
+    HUD_VALID_EQUIPPED, HUD_VALID_OWNER, HUD_VALID_TSR, HUD_VALID_TYPE, INPUT_FLAG_REPEAT,
+    INPUT_FLAG_REVERSE_ACTIVE, INPUT_FLAG_SIM, INPUT_FLAG_STEALTH_DARK, INPUT_FLAG_WAKE_CONSUMED,
+    ISTOP_FLAG_DENY_AC, ISTOP_FLAG_DENY_BATT, ISTOP_FLAG_DENY_BRAKE, ISTOP_FLAG_DENY_DPF,
+    ISTOP_FLAG_DENY_KEY_CABIN, ISTOP_FLAG_DENY_NRANGE, ISTOP_FLAG_DENY_STEER,
     ISTOP_FLAG_HEC_AVG_RESET, ISTOP_FLAG_LAMP_AMBER, ISTOP_FLAG_LAMP_GREEN, ISTOP_FLAG_PT_READY,
     ISTOP_FLAG_READY, KEYLESS_START_KEY_UNSEEN, KEYLESS_VALID_DSM_MEMORY, KEYLESS_VALID_START_KEY,
     KEYLESS_VALID_STATUS, KEY_FLAG_BATTERY_LOW, KEY_FLAG_BUZZER, KEY_FLAG_GREEN,
@@ -553,6 +554,7 @@ static void emit_constants_and_layouts(void) {
     ADD_U64("MZD_OP_EVT_BT_DEVICE_BONDED", MZD_OP_EVT_BT_DEVICE_BONDED);
     ADD_U64("MZD_OP_EVT_BT_PAIRING_ENDED", MZD_OP_EVT_BT_PAIRING_ENDED);
     ADD_U64("MZD_OP_EVT_VEHICLE_CLOCK", MZD_OP_EVT_VEHICLE_CLOCK);
+    ADD_U64("MZD_OP_EVT_TUNER_STATE", MZD_OP_EVT_TUNER_STATE);
     ADD_U64("MZD_OP_ACK", MZD_OP_ACK);
 
     /* All 39 Command opcodes */
@@ -574,6 +576,7 @@ static void emit_constants_and_layouts(void) {
     ADD_U64("MZD_BACKLIGHT_SCALE_MAX_RAMP_MS", MZD_BACKLIGHT_SCALE_MAX_RAMP_MS);
     ADD_U64("MZD_OP_CMD_TUNE_RADIO", MZD_OP_CMD_TUNE_RADIO);
     ADD_U64("MZD_OP_CMD_SEEK_RADIO", MZD_OP_CMD_SEEK_RADIO);
+    ADD_U64("MZD_OP_CMD_RELEASE_TUNER", MZD_OP_CMD_RELEASE_TUNER);
     ADD_U64("MZD_OP_CMD_SET_HUD_NAV", MZD_OP_CMD_SET_HUD_NAV);
     ADD_U64("MZD_OP_CMD_SET_HUD_BRIGHTNESS", MZD_OP_CMD_SET_HUD_BRIGHTNESS);
     ADD_U64("MZD_OP_CMD_CLEAR_HUD", MZD_OP_CMD_CLEAR_HUD);
@@ -680,6 +683,13 @@ static void emit_constants_and_layouts(void) {
     ADD_U64("MZD_GUEST_CAP_BOOT_UI", MZD_GUEST_CAP_BOOT_UI);
     ADD_U64("MZD_GUEST_CAP_EXTENDED_TELEMETRY", MZD_GUEST_CAP_EXTENDED_TELEMETRY);
     ADD_U64("MZD_GUEST_CAP_BT_PAIRING_EVENTS", MZD_GUEST_CAP_BT_PAIRING_EVENTS);
+    ADD_U64("MZD_GUEST_CAP_TUNER_STATE", MZD_GUEST_CAP_TUNER_STATE);
+    ADD_U64("MZD_TUNER_STATE_UNAVAILABLE", MZD_TUNER_STATE_UNAVAILABLE);
+    ADD_U64("MZD_TUNER_STATE_RELEASED", MZD_TUNER_STATE_RELEASED);
+    ADD_U64("MZD_TUNER_STATE_TUNING", MZD_TUNER_STATE_TUNING);
+    ADD_U64("MZD_TUNER_STATE_TUNED", MZD_TUNER_STATE_TUNED);
+    ADD_U64("MZD_TUNER_STATE_RELEASING", MZD_TUNER_STATE_RELEASING);
+    ADD_U64("MZD_TUNER_STATE_LOST", MZD_TUNER_STATE_LOST);
     ADD_U64("MZD_KEYLESS_VALID_STATUS", MZD_KEYLESS_VALID_STATUS);
     ADD_U64("MZD_KEYLESS_VALID_START_KEY", MZD_KEYLESS_VALID_START_KEY);
     ADD_U64("MZD_KEYLESS_VALID_DSM_MEMORY", MZD_KEYLESS_VALID_DSM_MEMORY);
@@ -1023,6 +1033,11 @@ static void emit_constants_and_layouts(void) {
     ADD_U64("off_cam_slot_stride", offsetof(struct mzd_cam_shm_hdr, slot_stride_bytes));
 
     ADD_U64("sizeof_evt_hello", sizeof(struct mzd_evt_hello));
+    ADD_U64("sizeof_evt_tuner_state", sizeof(struct mzd_evt_tuner_state));
+    ADD_U64("alignof_evt_tuner_state", MZD_ALIGNOF(struct mzd_evt_tuner_state));
+    ADD_U64("off_tuner_state_freq_khz", offsetof(struct mzd_evt_tuner_state, freq_khz));
+    ADD_U64("off_tuner_state_state", offsetof(struct mzd_evt_tuner_state, state));
+    ADD_U64("off_tuner_state_reserved", offsetof(struct mzd_evt_tuner_state, reserved));
     ADD_U64("sizeof_evt_bt_device_bonded", sizeof(struct mzd_evt_bt_device_bonded));
     ADD_U64("sizeof_evt_bt_pairing_ended", sizeof(struct mzd_evt_bt_pairing_ended));
     ADD_U64("sizeof_evt_volume_ui", sizeof(struct mzd_evt_volume_ui));
@@ -1863,6 +1878,21 @@ static void emit_hal_events(void) {
     emit_hal_frame("evt_vehicle_clock", MZD_OP_EVT_VEHICLE_CLOCK, MZD_HAL_FLAG_EVENT, 0u, 0u,
                    (const uint8_t *)&vc, sizeof(vc));
 
+    /* 0x0026 EvtTunerState (8 B fixed C-ABI) */
+    struct mzd_evt_tuner_state ts_tuned;
+    memset(&ts_tuned, 0, sizeof(ts_tuned));
+    ts_tuned.freq_khz = 91500u;
+    ts_tuned.state = MZD_TUNER_STATE_TUNED;
+    emit_hal_frame("evt_tuner_state_tuned", MZD_OP_EVT_TUNER_STATE, MZD_HAL_FLAG_EVENT, 0u, 0u,
+                   (const uint8_t *)&ts_tuned, sizeof(ts_tuned));
+
+    struct mzd_evt_tuner_state ts_rel;
+    memset(&ts_rel, 0, sizeof(ts_rel));
+    ts_rel.freq_khz = 0u;
+    ts_rel.state = MZD_TUNER_STATE_RELEASED;
+    emit_hal_frame("evt_tuner_state_released", MZD_OP_EVT_TUNER_STATE, MZD_HAL_FLAG_EVENT, 0u, 0u,
+                   (const uint8_t *)&ts_rel, sizeof(ts_rel));
+
     /* Canonical ADD HUD brightness C11 inline helper golden table */
     uint8_t hud_tbl[101 + 41];
     for (unsigned pct = 0u; pct <= 100u; ++pct) {
@@ -2023,11 +2053,12 @@ static void emit_hal_commands(void) {
     emit_hal_frame("cmd_set_backlight_scale", MZD_OP_CMD_SET_BACKLIGHT_SCALE, cack, 0u, 15u,
                    (const uint8_t *)&bls, sizeof(bls));
 
-    /* 0x0120..0x0121 Radio */
+    /* 0x0120..0x0122 Radio */
     struct mzd_cmd_tune_radio tr = { 101500u, MZD_BAND_FM, { 0u, 0u, 0u } };
     emit_hal_frame("cmd_tune_radio", MZD_OP_CMD_TUNE_RADIO, cack, 0u, 16u,
                    (const uint8_t *)&tr, sizeof(tr));
     emit_hal_frame("cmd_seek_radio", MZD_OP_CMD_SEEK_RADIO, cack, 0u, 17u, b1, 4u);
+    emit_hal_frame("cmd_release_tuner", MZD_OP_CMD_RELEASE_TUNER, cack, 0u, 51u, NULL, 0u);
 
     /* 0x0130..0x0132 HUD */
     pos = 0u;
@@ -2108,6 +2139,7 @@ static void emit_hal_commands(void) {
     struct mzd_cmd_guest_ready gr_ext = {
         MZD_GUEST_CAP_REVERSE_RENDER | MZD_GUEST_CAP_BOOT_UI
         | MZD_GUEST_CAP_EXTENDED_TELEMETRY | MZD_GUEST_CAP_BT_PAIRING_EVENTS
+        | MZD_GUEST_CAP_TUNER_STATE
     };
     emit_hal_frame("cmd_guest_ready_ext_telemetry", MZD_OP_CMD_GUEST_READY, cack, 0u, 50u,
                    (const uint8_t *)&gr_ext, sizeof(gr_ext));
@@ -2467,9 +2499,10 @@ int main() {
     s.flags = MZD_FLAG_HAS_DISPLAY_POWER_MODE | MZD_FLAG_HAS_AUDIO_OUTPUT_READY;
     s.display_power_mode = MZD_DISPLAY_POWER_QUIESCING;
     mzd_evt_vehicle_clock vc{};
+    mzd_evt_tuner_state ts{};
     mzd_cmd_maintenance_action ma{};
     mzd_cmd_usb_update cu{MZD_USB_UPDATE_TRY};
-    mzd_cmd_guest_ready g{MZD_GUEST_CAP_REVERSE_RENDER | MZD_GUEST_CAP_BOOT_UI | MZD_GUEST_CAP_EXTENDED_TELEMETRY | MZD_GUEST_CAP_BT_PAIRING_EVENTS};
+    mzd_cmd_guest_ready g{MZD_GUEST_CAP_REVERSE_RENDER | MZD_GUEST_CAP_BOOT_UI | MZD_GUEST_CAP_EXTENDED_TELEMETRY | MZD_GUEST_CAP_BT_PAIRING_EVENTS | MZD_GUEST_CAP_TUNER_STATE};
     return (sizeof(s) == 64 && sizeof(c) == 64 && sizeof(d) == 64 &&
             sizeof(h) == 40 && sizeof(v) == 8 && sizeof(y) == 4 &&
             sizeof(f) == 12 && sizeof(t) == 32 && sizeof(u) == 16 &&
@@ -2478,7 +2511,7 @@ int main() {
             sizeof(ps) == 16 && sizeof(vd) == 24 && sizeof(eem) == 48 &&
             sizeof(hs) == 12 && sizeof(maint) == 24 && sizeof(vw) == 24 &&
             sizeof(btb) == 4 && sizeof(btpe) == 4 && sizeof(ep) == 8 &&
-            sizeof(vc) == 16 && sizeof(ma) == 8 && sizeof(cu) == 1 && cu.mode == 1u && g.caps == 15u &&
+            sizeof(vc) == 16 && sizeof(ts) == 8 && sizeof(ma) == 8 && sizeof(cu) == 1 && cu.mode == 1u && g.caps == 31u &&
             mzd_hud_brightness_pct_to_step(50u) == 0 && mzd_hud_brightness_step_to_pct(0) == 50u &&
             mzd_state_shm_display_power_mode(&s) == MZD_DISPLAY_POWER_QUIESCING &&
             mzd_evt_power_display_power_mode(&ep) == MZD_DISPLAY_POWER_STEALTH_DARK &&
@@ -3073,6 +3106,7 @@ const EXPECTED_CONSTANTS: &[(&str, u64)] = &[
         "MZD_OP_EVT_VEHICLE_CLOCK",
         HalOpcode::EvtVehicleClock as u64,
     ),
+    ("MZD_OP_EVT_TUNER_STATE", HalOpcode::EvtTunerState as u64),
     ("MZD_OP_ACK", HalOpcode::Ack as u64),
     ("MZD_OP_CMD_SET_VOLUME", HalOpcode::CmdSetVolume as u64),
     (
@@ -3128,6 +3162,10 @@ const EXPECTED_CONSTANTS: &[(&str, u64)] = &[
     ),
     ("MZD_OP_CMD_TUNE_RADIO", HalOpcode::CmdTuneRadio as u64),
     ("MZD_OP_CMD_SEEK_RADIO", HalOpcode::CmdSeekRadio as u64),
+    (
+        "MZD_OP_CMD_RELEASE_TUNER",
+        HalOpcode::CmdReleaseTuner as u64,
+    ),
     ("MZD_OP_CMD_SET_HUD_NAV", HalOpcode::CmdSetHudNav as u64),
     (
         "MZD_OP_CMD_SET_HUD_BRIGHTNESS",
@@ -3408,6 +3446,16 @@ const EXPECTED_CONSTANTS: &[(&str, u64)] = &[
         "MZD_GUEST_CAP_BT_PAIRING_EVENTS",
         GUEST_CAP_BT_PAIRING_EVENTS as u64,
     ),
+    ("MZD_GUEST_CAP_TUNER_STATE", GUEST_CAP_TUNER_STATE as u64),
+    (
+        "MZD_TUNER_STATE_UNAVAILABLE",
+        TunerState::Unavailable as u64,
+    ),
+    ("MZD_TUNER_STATE_RELEASED", TunerState::Released as u64),
+    ("MZD_TUNER_STATE_TUNING", TunerState::Tuning as u64),
+    ("MZD_TUNER_STATE_TUNED", TunerState::Tuned as u64),
+    ("MZD_TUNER_STATE_RELEASING", TunerState::Releasing as u64),
+    ("MZD_TUNER_STATE_LOST", TunerState::Lost as u64),
     ("MZD_KEYLESS_VALID_STATUS", KEYLESS_VALID_STATUS as u64),
     (
         "MZD_KEYLESS_VALID_START_KEY",
@@ -4025,6 +4073,11 @@ const EXPECTED_CONSTANTS: &[(&str, u64)] = &[
         offset_of!(CamShmHeader, slot_stride_bytes) as u64,
     ),
     ("sizeof_evt_hello", 40),
+    ("sizeof_evt_tuner_state", 8),
+    ("alignof_evt_tuner_state", 4),
+    ("off_tuner_state_freq_khz", 0),
+    ("off_tuner_state_state", 4),
+    ("off_tuner_state_reserved", 5),
     ("sizeof_evt_bt_device_bonded", 4),
     ("sizeof_evt_bt_pairing_ended", 4),
     ("sizeof_evt_volume_ui", 8),
@@ -4990,6 +5043,22 @@ fn assert_event_frames_extended_d(records: &mut HashMap<String, Vec<u8>>) {
     );
     assert_frame_parity(
         records,
+        "evt_tuner_state_tuned",
+        HalFrame::Event(HalEvent::TunerState {
+            state: TunerState::Tuned,
+            freq_khz: 91_500,
+        }),
+    );
+    assert_frame_parity(
+        records,
+        "evt_tuner_state_released",
+        HalFrame::Event(HalEvent::TunerState {
+            state: TunerState::Released,
+            freq_khz: 0,
+        }),
+    );
+    assert_frame_parity(
+        records,
         "evt_flight_recorder",
         HalFrame::Event(HalEvent::FlightRecorder {
             chunk_index: 0,
@@ -5165,6 +5234,7 @@ fn assert_command_frames_part2(records: &mut HashMap<String, Vec<u8>>) {
             true,
             HalCommand::SeekRadio { up: true },
         ),
+        ("cmd_release_tuner", 51, true, HalCommand::ReleaseTuner),
         (
             "cmd_set_hud_nav",
             18,
@@ -5313,7 +5383,8 @@ fn assert_command_frames_part3(records: &mut HashMap<String, Vec<u8>>) {
                 caps: GUEST_CAP_REVERSE_RENDER
                     | GUEST_CAP_BOOT_UI
                     | GUEST_CAP_EXTENDED_TELEMETRY
-                    | GUEST_CAP_BT_PAIRING_EVENTS,
+                    | GUEST_CAP_BT_PAIRING_EVENTS
+                    | GUEST_CAP_TUNER_STATE,
             },
         ),
         ("cmd_powerdown_ready", 33, true, HalCommand::PowerdownReady),

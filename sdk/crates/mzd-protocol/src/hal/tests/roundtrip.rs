@@ -111,14 +111,6 @@ fn roundtrip_core_events_and_acks_part1() {
             night_mode: true,
             dimmer_level: 5,
         }),
-        HalFrame::Event(HalEvent::TunerState {
-            state: TunerState::Tuned,
-            freq_khz: 97_500,
-        }),
-        HalFrame::Event(HalEvent::TunerState {
-            state: TunerState::Released,
-            freq_khz: 0,
-        }),
         HalFrame::Event(HalEvent::Tuner {
             band: RadioBand::Fm,
             freq_khz: 89_900,
@@ -139,6 +131,14 @@ fn roundtrip_core_events_and_acks_part1() {
 #[test]
 fn roundtrip_core_events_and_acks_part2() {
     let frames = vec![
+        HalFrame::Event(HalEvent::TunerState {
+            state: TunerState::Tuned,
+            freq_khz: 97_500,
+        }),
+        HalFrame::Event(HalEvent::TunerState {
+            state: TunerState::Released,
+            freq_khz: 0,
+        }),
         HalFrame::Event(HalEvent::Bluetooth {
             adapter_name: "Mazda CMU".into(),
             discoverable: true,

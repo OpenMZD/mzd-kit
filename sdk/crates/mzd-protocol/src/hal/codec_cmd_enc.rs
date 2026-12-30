@@ -126,12 +126,7 @@ fn encode_bt_cmd(flags: u16, id: u32, cmd: &HalCommand) -> Result<Vec<u8>, Proto
     }
 }
 
-pub(super) fn encode_command(
-    id: u32,
-    want_ack: bool,
-    cmd: &HalCommand,
-) -> Result<Vec<u8>, ProtocolError> {
-    let f = HalFlags::CMD | if want_ack { HalFlags::WANT_ACK } else { 0 };
+fn encode_audio_cmd(f: u16, id: u32, cmd: &HalCommand) -> Result<Vec<u8>, ProtocolError> {
     match cmd {
         HalCommand::SetVolume { level, stream } => cmd_frame(
             HalOpcode::CmdSetVolume,
@@ -158,6 +153,23 @@ pub(super) fn encode_command(
             id,
             &[*param as u8, *value as u8, 0, 0],
         ),
+        _ => unreachable!("non-audio command passed to encode_audio_cmd"),
+    }
+}
+
+pub(super) fn encode_command(
+    id: u32,
+    want_ack: bool,
+    cmd: &HalCommand,
+) -> Result<Vec<u8>, ProtocolError> {
+    let f = HalFlags::CMD | if want_ack { HalFlags::WANT_ACK } else { 0 };
+    match cmd {
+        HalCommand::SetVolume { .. }
+        | HalCommand::AdjustVolume { .. }
+        | HalCommand::SetMute { .. }
+        | HalCommand::SetAudioFocus { .. }
+        | HalCommand::SetVolumeHudHold { .. }
+        | HalCommand::SetEq { .. } => encode_audio_cmd(f, id, cmd),
         HalCommand::SetBrightness { percent } => {
             cmd_byte(HalOpcode::CmdSetBrightness, f, id, *percent)
         }

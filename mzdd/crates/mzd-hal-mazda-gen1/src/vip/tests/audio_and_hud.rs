@@ -851,6 +851,15 @@ fn stock_74_00_324a_vip_parity_navi_duck_eq_radio_can_status_ignition_and_amp2()
         muted: true,
         mute_type: MUTE_TYPE_EVENT,
     }));
+    let channel = radio.handle_rx(
+        VipMessage::new(MSG_RADIO_CHANNEL, &[7, 1, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+        1_220,
+    );
+    assert!(!trial
+        .on_bus_events(&channel, 1_220)
+        .hal_events
+        .iter()
+        .any(|e| matches!(e, HalEvent::TunerState { .. })));
     assert!(trial
         .tick(1_260)
         .bus_tx
@@ -866,15 +875,6 @@ fn stock_74_00_324a_vip_parity_navi_duck_eq_radio_can_status_ignition_and_amp2()
         muted: false,
         mute_type: MUTE_TYPE_EVENT,
     }));
-    let channel = radio.handle_rx(
-        VipMessage::new(MSG_RADIO_CHANNEL, &[7, 1, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
-        1_321,
-    );
-    assert!(!trial
-        .on_bus_events(&channel, 1_321)
-        .hal_events
-        .iter()
-        .any(|e| matches!(e, HalEvent::TunerState { .. })));
     assert!(trial
         .tick(1_321)
         .bus_tx

@@ -19,6 +19,12 @@ pub(super) enum Request {
     Seek { up: bool },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct FmObserved {
+    pub(super) freq_khz: u32,
+    pub(super) observed_ms: u64,
+}
+
 /// Only one station acquisition or CMU release can be in flight. A release
 /// gets its own bounded confirmation window once the foreground is available.
 #[derive(Debug, Clone, Copy, Default)]
@@ -35,9 +41,9 @@ pub(super) enum FmPhase {
 }
 
 impl FmPhase {
-    pub(super) fn next_deadline_ms(self, now_ms: u64) -> Option<u64> {
+    pub(super) fn next_deadline_ms(self, now_ms: u64, can_dispatch: bool) -> Option<u64> {
         match self {
-            Self::Tuning(req) => Some(req.next_deadline_ms(now_ms)),
+            Self::Tuning(req) => Some(req.next_deadline_ms(now_ms, can_dispatch)),
             Self::Releasing { deadline_ms } => Some(deadline_ms),
             Self::ReleaseDeferred | Self::Lost | Self::Released | Self::Tuned => None,
         }
@@ -85,9 +91,15 @@ impl FmRequest {
         summary
     }
 
-    pub(super) fn next_deadline_ms(self, now_ms: u64) -> u64 {
-        if self.sent_ms.is_none() && self.send_after_ms > now_ms {
-            self.send_after_ms
+    pub(super) fn next_deadline_ms(self, now_ms: u64, can_dispatch: bool) -> u64 {
+        if self.sent_ms.is_none() {
+            if self.send_after_ms > now_ms {
+                self.send_after_ms.min(self.deadline_ms)
+            } else if can_dispatch {
+                now_ms.saturating_add(1).min(self.deadline_ms)
+            } else {
+                self.deadline_ms
+            }
         } else {
             self.deadline_ms
         }
@@ -109,11 +121,24 @@ impl MzdCoreEngine {
         self.tuner.bus_tx_enabled && self.audio.is_bose()
     }
 
+    pub(super) fn fm_next_deadline_ms(&self, now_ms: u64) -> Option<u64> {
+        let can_dispatch = self.fm_confirmed()
+            && self.media_foreground()
+            && self.radio_ready(now_ms)
+            && !self.dual_rev.is_effective_reverse();
+        self.fm_phase.next_deadline_ms(now_ms, can_dispatch)
+    }
+
     pub(super) fn on_amp_trim_changed(&mut self, prev_bose: bool, out: &mut EngineStepOutput) {
-        if !self.tuner.bus_tx_enabled || prev_bose == self.audio.is_bose() {
+        if prev_bose == self.audio.is_bose() {
+            return;
+        }
+        out.broadcast_hello = true;
+        if !self.tuner.bus_tx_enabled {
             return;
         }
         if !self.audio.is_bose() {
+            self.audio.tau_gate.demote_fm_route();
             self.forget_station(out);
             self.fm_phase = FmPhase::Released;
         }
@@ -194,6 +219,17 @@ impl MzdCoreEngine {
                     "seek requires a tuned FM source",
                 );
             }
+            if let Request::Tune { band, freq_khz } = request {
+                if self.fm_station_active()
+                    && self.tuner.band == band
+                    && self.tuner.freq_khz == freq_khz
+                    && self.fm_observed.is_some_and(|obs| obs.freq_khz == freq_khz)
+                {
+                    out.hal_events.push(self.tuner_state_event());
+                    out.hal_events.push(self.tuner.to_hal_event());
+                    return ok_ack("FM station already active", false);
+                }
+            }
         }
         let cmd = match request {
             Request::Tune { band, freq_khz } => match self.tuner.tune(band, freq_khz) {
@@ -240,6 +276,7 @@ impl MzdCoreEngine {
     }
 
     fn forget_station(&mut self, out: &mut EngineStepOutput) {
+        self.fm_observed = None;
         self.audio.tau_gate.return_prompt_to_cmu();
         if self.tuner.freq_khz != 0 {
             self.tuner.clear_hardware_station();
@@ -263,6 +300,12 @@ impl MzdCoreEngine {
         }
         if !self.live_fm_enabled() {
             return err_ack(AckStatus::DisabledByPolicy, "native FM disabled");
+        }
+        if matches!(
+            self.fm_phase,
+            FmPhase::ReleaseDeferred | FmPhase::Releasing { .. }
+        ) {
+            return ok_ack("tuner release already in progress", false);
         }
         let already_cmu = self.audio.tau_gate.cmu_already_selected();
         if !already_cmu && !self.radio_ready(now_ms) {
@@ -359,10 +402,14 @@ impl MzdCoreEngine {
             .audio
             .tau_gate
             .poll_media_route(now_ms, allowed, can_switch, target);
+        if can_switch && self.fm_confirmed() {
+            let _ = self.try_confirm_observed_fm(now_ms, out);
+        }
         if can_switch && self.fm_confirmed() && emission.is_none() {
             if let FmPhase::Tuning(request) = &mut self.fm_phase {
                 if request.sent_ms.is_none() && now_ms >= request.send_after_ms {
                     request.sent_ms = Some(now_ms);
+                    self.fm_observed = None;
                     out.bus_tx.push(request.cmd);
                     let cmd = request.cmd;
                     let wire = self.format_bus_tx_suffix(cmd);
@@ -374,10 +421,22 @@ impl MzdCoreEngine {
         emission
     }
 
+    fn decode_fm_step(&self, status: FmChannelStatus) -> Result<u32, &'static str> {
+        let FmChannelStatus::StableStep(step) = status else {
+            return Err("filtered");
+        };
+        let (min, max, spacing) = RadioBand::Fm.region_grid(self.cfg.region);
+        let khz = min + u32::from(step.checked_sub(1).ok_or("zero_step")?) * spacing;
+        if khz > max {
+            return Err("out_of_grid");
+        }
+        Ok(khz)
+    }
+
     fn matching_station(
         &self,
         cmd: HwBusCommand,
-        status: FmChannelStatus,
+        decoded: Result<u32, &'static str>,
         now_ms: u64,
     ) -> Result<u32, &'static str> {
         if !self.fm_confirmed()
@@ -387,19 +446,67 @@ impl MzdCoreEngine {
         {
             return Err("route_unavailable");
         }
-        let FmChannelStatus::StableStep(step) = status else {
-            return Err("filtered");
-        };
-        let (min, max, spacing) = RadioBand::Fm.region_grid(self.cfg.region);
-        let khz = min + u32::from(step.checked_sub(1).ok_or("zero_step")?) * spacing;
-        if khz > max {
-            return Err("out_of_grid");
-        }
+        let khz = decoded?;
         match cmd {
             HwBusCommand::RadioDirectTune { freq_khz, .. } if freq_khz == khz => Ok(khz),
             HwBusCommand::RadioSeek { .. } if khz != self.tuner.freq_khz => Ok(khz),
             _ => Err("mismatch"),
         }
+    }
+
+    fn confirm_fm_tuned(
+        &mut self,
+        khz: u32,
+        request: FmRequest,
+        now_ms: u64,
+        out: &mut EngineStepOutput,
+    ) {
+        self.tuner.clear_hardware_station();
+        self.tuner.freq_khz = khz;
+        self.set_fm_phase(FmPhase::Tuned, out);
+        self.flight.record(
+            now_ms,
+            "radio",
+            &format!("FM confirmed khz={khz} {}", request.feedback()),
+        );
+        out.hal_events.push(self.tuner.to_hal_event());
+    }
+
+    pub(super) fn try_confirm_observed_fm(
+        &mut self,
+        now_ms: u64,
+        out: &mut EngineStepOutput,
+    ) -> bool {
+        let FmPhase::Tuning(request) = self.fm_phase else {
+            return false;
+        };
+        if request.sent_ms.is_some() || now_ms >= request.deadline_ms {
+            return false;
+        }
+        let HwBusCommand::RadioDirectTune { freq_khz, .. } = request.cmd else {
+            return false;
+        };
+        let Some(obs) = self.fm_observed else {
+            return false;
+        };
+        if obs.freq_khz != freq_khz
+            || !self
+                .audio
+                .tau_gate
+                .fm_select_sent_ms()
+                .is_some_and(|sent| obs.observed_ms >= sent)
+        {
+            return false;
+        }
+        if !self.fm_confirmed()
+            || !self.media_foreground()
+            || !self.radio_ready(now_ms)
+            || self.dual_rev.is_effective_reverse()
+        {
+            return false;
+        }
+        self.confirm_fm_tuned(freq_khz, request, now_ms, out);
+        true
     }
 
     pub(super) fn on_radio_stereo(&mut self, stereo: bool, out: &mut EngineStepOutput) {
@@ -415,15 +522,27 @@ impl MzdCoreEngine {
         now_ms: u64,
         out: &mut EngineStepOutput,
     ) {
+        let decoded = self.decode_fm_step(report.status);
+        self.fm_observed = decoded.ok().map(|freq_khz| FmObserved {
+            freq_khz,
+            observed_ms: now_ms,
+        });
         let FmPhase::Tuning(mut request) = self.fm_phase else {
             return;
         };
-        let result = if request.sent_ms.is_some_and(|sent| now_ms >= sent) {
+        let post_cmd = request.sent_ms.is_some_and(|sent| now_ms >= sent);
+        let post_fm_select = matches!(request.cmd, HwBusCommand::RadioDirectTune { .. })
+            && self
+                .audio
+                .tau_gate
+                .fm_select_sent_ms()
+                .is_some_and(|sent| now_ms >= sent);
+        let result = if post_cmd || post_fm_select {
             request.received = request.received.saturating_add(1);
             if now_ms >= request.deadline_ms {
                 Err("expired")
             } else {
-                self.matching_station(request.cmd, report.status, now_ms)
+                self.matching_station(request.cmd, decoded, now_ms)
             }
         } else {
             request.stale = request.stale.saturating_add(1);
@@ -443,14 +562,16 @@ impl MzdCoreEngine {
             self.fm_phase = FmPhase::Tuning(request);
             return;
         };
-        self.tuner.clear_hardware_station();
-        self.tuner.freq_khz = khz;
-        self.set_fm_phase(FmPhase::Tuned, out);
-        self.flight.record(
-            now_ms,
-            "radio",
-            &format!("FM confirmed khz={khz} {}", request.feedback()),
-        );
-        out.hal_events.push(self.tuner.to_hal_event());
+        self.confirm_fm_tuned(khz, request, now_ms, out);
+    }
+
+    pub(super) fn on_audio_acc_off(&mut self) {
+        self.audio.tau_gate.on_acc_off();
+        self.fm_observed = None;
+    }
+
+    pub(super) fn on_audio_acc_wake(&mut self, now_ms: u64) {
+        self.audio.on_acc_wake(now_ms);
+        self.fm_observed = None;
     }
 }

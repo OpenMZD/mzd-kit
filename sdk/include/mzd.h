@@ -322,9 +322,9 @@ struct mzd_input_event {
 #define MZD_OP_EVT_VEHICLE_WARNINGS     0x0022u
 #define MZD_OP_EVT_BT_DEVICE_BONDED     0x0023u
 #define MZD_OP_EVT_BT_PAIRING_ENDED     0x0024u
-#define MZD_OP_EVT_CAMERA_MODE          0x0027u
 #define MZD_OP_EVT_VEHICLE_CLOCK        0x0025u
 #define MZD_OP_EVT_TUNER_STATE          0x0026u
+#define MZD_OP_EVT_CAMERA_MODE          0x0027u
 #define MZD_OP_ACK                    0x00FFu
 
 /* Commands (Guest -> mzdd) */

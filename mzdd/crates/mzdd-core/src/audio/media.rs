@@ -86,6 +86,40 @@ impl TauRouteGate {
         self.media_route.explicit_input().is_some() && self.has_pending_tx()
     }
 
+    pub(crate) fn fm_select_sent_ms(&self) -> Option<u64> {
+        match self.media_route {
+            MediaRoute::Selected(s) if s.input == MediaInput::Fm => Some(s.sent_ms),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn demote_fm_route(&mut self) {
+        if self.media_input() != MediaInput::Fm {
+            return;
+        }
+        self.cancel_media_retry();
+        if let TauRoutePhase::TransmittingSequence(st) = &mut self.phase {
+            let is_fm_select = |cmd: HwBusCommand| {
+                matches!(
+                    cmd,
+                    HwBusCommand::TauSourceSelect { new_src, .. } if new_src == AUDIO_SRC_FM
+                )
+            };
+            if st.pending_tx.iter().any(|item| is_fm_select(item.cmd)) {
+                st.pending_tx.retain(|item| !is_fm_select(item.cmd));
+                if let MediaRoute::Switching { was_confirmed, .. } = self.media_route {
+                    st.confirmed = was_confirmed;
+                    st.source_select_sent = true;
+                } else {
+                    st.next_retry_idx = TAU_ROUTE_RETRY_OFFSETS_MS.len();
+                }
+            } else {
+                st.next_retry_idx = TAU_ROUTE_RETRY_OFFSETS_MS.len();
+            }
+        }
+        self.media_route = MediaRoute::Boot;
+    }
+
     pub(crate) fn return_prompt_to_cmu(&mut self) {
         if let MediaRoute::Prompt { resume } = &mut self.media_route {
             *resume = MediaInput::Cmu;

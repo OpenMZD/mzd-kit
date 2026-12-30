@@ -59,7 +59,7 @@ impl MzdCoreEngine {
                         self.power.set_quiesce_fade_pending(false);
                     }
                     out.desired_pwm = Some(self.effective_lvds_pwm());
-                    self.audio.tau_gate.on_acc_off();
+                    self.on_audio_acc_off();
                     self.clear_hud_for_safety("shutdown", now_ms, out);
                     self.hud_tx.on_power_sleep();
                     if !rev {
@@ -234,7 +234,7 @@ impl MzdCoreEngine {
             // TAU & Bose external amp power down during Door-Open Stealth Pre-Wake,
             // ACC-OFF PowerHold, and Quiescing. Arm the post-ACC wake window instead of
             // firing CMUMEDIA at `T_acc + 0 ms` while the amp is still powered off.
-            self.audio.on_acc_wake(now_ms);
+            self.on_audio_acc_wake(now_ms);
             self.hud_tx.on_power_sleep();
             self.oem.settings.clear_pending_tx();
             if was_display_asleep {
@@ -247,7 +247,7 @@ impl MzdCoreEngine {
             out.bus_tx.push(HwBusCommand::TauQueryStatus);
             out.bus_tx.push(HwBusCommand::TauGetPromptVolumes);
         } else if was_acc && !self.power.acc_on() {
-            self.audio.tau_gate.on_acc_off();
+            self.on_audio_acc_off();
             self.audio_sync.clear_deferred();
             self.oem.settings.clear_pending_tx();
             self.clear_hud_for_safety("acc_off", now_ms, out);

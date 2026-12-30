@@ -386,6 +386,13 @@ impl MzdCoreEngine {
             );
         }
         self.sync_audio_output_ready(now_ms, out);
+        if snap.active_src != crate::audio::AUDIO_SRC_FM
+            && self.audio.tau_gate.media_input() != crate::audio::MediaInput::Fm
+        {
+            self.fm_observed = None;
+        } else if self.fm_confirmed() {
+            let _ = self.try_confirm_observed_fm(now_ms, out);
+        }
     }
 
     pub(super) fn handle_bus_entertainment_mute(

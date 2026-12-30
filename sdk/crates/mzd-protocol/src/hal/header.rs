@@ -41,11 +41,12 @@ pub const GUEST_CAP_EXTENDED_TELEMETRY: u32 = 1 << 2;
 /// edge events (`EvtBtDeviceBonded` `0x0023` and `EvtBtPairingEnded` `0x0024`), shielding earlier
 /// `PROTOCOL_V1` Guests from unknown opcodes while keeping `EvtBluetooth` (`0x000C`) intact.
 pub const GUEST_CAP_BT_PAIRING_EVENTS: u32 = 1 << 3;
-/// Subscribe to the boot, negotiated and next-boot camera modes.
-pub const GUEST_CAP_CAMERA_MODE: u32 = 1 << 5;
 
 /// Opt in per connection to tuner ownership replay and transitions (EvtTunerState).
 pub const GUEST_CAP_TUNER_STATE: u32 = 1 << 4;
+
+/// Subscribe to the boot, negotiated and next-boot camera modes.
+pub const GUEST_CAP_CAMERA_MODE: u32 = 1 << 5;
 
 /// Bitmask flags for [`MzdHalHdr::flags`].
 pub struct HalFlags;

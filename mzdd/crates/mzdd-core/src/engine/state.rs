@@ -40,6 +40,7 @@ pub struct MzdCoreEngine {
     pub audio: AudioController,
     pub tuner: TunerController,
     pub(super) fm_phase: super::radio::FmPhase,
+    pub(super) fm_observed: Option<super::radio::FmObserved>,
     pub oem: OemControls,
     pub hud_tx: HudTxController,
     pub power: PowerSupervisor,
@@ -115,6 +116,7 @@ impl MzdCoreEngine {
             audio,
             tuner,
             fm_phase: super::radio::FmPhase::Released,
+            fm_observed: None,
             oem,
             hud_tx: HudTxController::default(),
             power,
@@ -361,7 +363,7 @@ impl MzdCoreEngine {
             self.bt.confirm_deadline_ms(),
             self.early_boot_back.hold_deadline_ms(),
             self.audio.tau_gate.next_deadline_ms(audio_allowed),
-            self.fm_phase.next_deadline_ms(now_ms),
+            self.fm_next_deadline_ms(now_ms),
             self.telem.dynamics_flush_deadline_ms(),
         ]
         .into_iter()

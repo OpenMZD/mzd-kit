@@ -1693,3 +1693,110 @@ fn utility_bt_info_handshake_never_arms_crash_loop_banner_with_zero_guests() {
     drop(srv);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn tuner_state_capability_gating_shields_legacy_guest_on_replay_and_live_transitions() {
+    use mzd_protocol::{RadioBand, TunerState, GUEST_CAP_TUNER_STATE};
+
+    let drain = |cli: &mut HalClient| -> Vec<HalFrame> {
+        let mut out = Vec::new();
+        while let Ok(Some(f)) = cli.try_recv() {
+            out.push(f);
+        }
+        out
+    };
+    let has_tuner_state = |frames: &[HalFrame]| {
+        frames
+            .iter()
+            .any(|f| matches!(f, HalFrame::Event(HalEvent::TunerState { .. })))
+    };
+
+    let base = unique_tmp_dir("tuner-state-cap-gate");
+    let run_dir = base.join("run");
+    fs::create_dir_all(&run_dir).unwrap();
+    let cfg = EngineConfig {
+        allow_sim_inject: true,
+        ..EngineConfig::default()
+    };
+    let eng = MzdCoreEngine::new(cfg, Arc::new(DualSourceReverse::new()));
+    let mut srv = MzdRuntimeServer::bind(&run_dir, base.join("guest"), eng).expect("bind server");
+
+    let mut legacy = HalClient::connect(&run_dir.join(HAL_SOCK_FILE)).unwrap();
+    let mut opt_in = HalClient::connect(&run_dir.join(HAL_SOCK_FILE)).unwrap();
+    let _ = srv.poll_sockets();
+    assert!(!has_tuner_state(&drain(&mut legacy)));
+    assert!(!has_tuner_state(&drain(&mut opt_in)));
+
+    // Legacy guest announces caps = 0; opt-in guest enables GUEST_CAP_TUNER_STATE (`1 << 4`).
+    legacy
+        .send_cmd(1, true, HalCommand::GuestReady { caps: 0 })
+        .unwrap();
+    opt_in
+        .send_cmd(
+            2,
+            true,
+            HalCommand::GuestReady {
+                caps: GUEST_CAP_TUNER_STATE,
+            },
+        )
+        .unwrap();
+    let _ = srv.poll_sockets();
+
+    let legacy_replay = drain(&mut legacy);
+    let opt_in_replay = drain(&mut opt_in);
+    assert!(legacy_replay
+        .iter()
+        .any(|f| matches!(f, HalFrame::Ack { id: 1, ack } if ack.status == AckStatus::Ok)));
+    assert!(
+        !has_tuner_state(&legacy_replay),
+        "legacy guest (caps=0) must receive ZERO EvtTunerState frames on replay"
+    );
+    assert!(opt_in_replay.iter().any(|f| matches!(
+        f,
+        HalFrame::Event(HalEvent::TunerState {
+            state: TunerState::Released,
+            freq_khz: 0,
+        })
+    )));
+
+    // Trigger live tuner transitions: TuneRadio -> Tuned, ReleaseTuner -> Released.
+    let mut agg = EngineStepOutput::default();
+    let (_, s1) = srv.engine.handle_command(
+        HalCommand::TuneRadio {
+            band: RadioBand::Fm,
+            freq_khz: 91_500,
+        },
+        1_000,
+    );
+    merge_step(&mut agg, s1);
+    let (_, s2) = srv.engine.handle_command(HalCommand::ReleaseTuner, 1_100);
+    merge_step(&mut agg, s2);
+    srv.dispatch_outputs(&mut agg);
+
+    let legacy_live = drain(&mut legacy);
+    let opt_in_live = drain(&mut opt_in);
+    assert!(legacy_live
+        .iter()
+        .any(|f| matches!(f, HalFrame::Event(HalEvent::Tuner { .. }))));
+    assert!(
+        !has_tuner_state(&legacy_live),
+        "legacy guest (caps=0) must receive ZERO EvtTunerState frames on live transitions"
+    );
+    assert!(opt_in_live.iter().any(|f| matches!(
+        f,
+        HalFrame::Event(HalEvent::TunerState {
+            state: TunerState::Tuned,
+            freq_khz: 91_500,
+        })
+    )));
+    assert!(opt_in_live.iter().any(|f| matches!(
+        f,
+        HalFrame::Event(HalEvent::TunerState {
+            state: TunerState::Released,
+            freq_khz: 0,
+        })
+    )));
+
+    drop(srv);
+    let _ = fs::remove_dir_all(&base);
+}

@@ -334,7 +334,9 @@ fn standard_amp_demotion_clears_station_flips_has_tuner_and_rejects_tune() {
         })],
         tuned_at + 50,
     );
+    assert!(demote_out.broadcast_hello);
     assert!(!eng.build_hello().has_tuner);
+    assert_eq!(eng.audio.tau_gate.media_input(), MediaInput::Cmu);
     assert_eq!(eng.tuner.freq_khz, 0);
     assert!(demote_out
         .hal_events
@@ -416,7 +418,7 @@ fn cancelled_media_route_switching_restores_previous_route_cleanly() {
     assert!(eng.tick(2_500).bus_tx.is_empty());
 
     // Case 2: From confirmed FM, start FM -> CMU release (EventMute ON at t0), then cancel with a
-    // new TuneRadio before SourceSelect(CMU) transmits — restores confirmed FM with no CMU select.
+    // new TuneRadio before SourceSelect(CMU) transmits: restores confirmed FM with no CMU select.
     let tuned_at = drive_fm_tune_to_tuned(&mut eng, 91_500, 3_000);
     let rel_t = tuned_at + 100;
     let (ack2, _) = eng.handle_command(HalCommand::ReleaseTuner, rel_t);
@@ -445,4 +447,258 @@ fn cancelled_media_route_switching_restores_previous_route_cleanly() {
     );
     assert_eq!(eng.audio.tau_gate.media_input(), MediaInput::Fm);
     assert!(eng.audio.tau_gate.is_route_confirmed());
+}
+
+#[test]
+fn same_frequency_resume_and_active_retune_skip_redundant_direct_tune() {
+    let mut eng = live_fm_engine();
+    let t0 = 2_000u64;
+
+    // 1. Resume FM from CMU onto TAU's already-parked station (91.5 MHz): 0x0198 arrives right
+    // after SourceSelect(FM) and before EventMute OFF / 0x01A1 dispatch.
+    let (ack, _) = eng.handle_command(
+        HalCommand::TuneRadio {
+            band: RadioBand::Fm,
+            freq_khz: 91_500,
+        },
+        t0,
+    );
+    assert_eq!(ack.status, AckStatus::Ok);
+    assert!(eng.tick(t0).bus_tx.contains(&HwBusCommand::TauMute {
+        muted: true,
+        mute_type: MUTE_TYPE_EVENT,
+    }));
+    assert!(eng
+        .tick(t0 + 60)
+        .bus_tx
+        .contains(&HwBusCommand::TauSourceSelect {
+            new_src: AUDIO_SRC_FM,
+            old_src: AUDIO_SRC_CMUMEDIA,
+        }));
+    let early = eng.on_bus_events(&[sound_select(AUDIO_SRC_FM), fm_channel(91_500)], t0 + 60);
+    // Still inside the EventMute bracket, so confirmation waits for EventMute OFF.
+    assert!(early
+        .hal_events
+        .iter()
+        .all(|e| !matches!(e, HalEvent::TunerState { .. })));
+
+    let unmute = eng.tick(t0 + 120);
+    assert_eq!(
+        unmute.bus_tx,
+        vec![HwBusCommand::TauMute {
+            muted: false,
+            mute_type: MUTE_TYPE_EVENT,
+        }]
+    );
+    assert!(unmute.hal_events.contains(&HalEvent::TunerState {
+        state: TunerState::Tuned,
+        freq_khz: 91_500,
+    }));
+    assert_eq!(eng.tuner.freq_khz, 91_500);
+    // Subsequent tick must not emit a redundant 0x01A1 direct-tune command.
+    assert!(eng.tick(t0 + 121).bus_tx.is_empty());
+
+    // 2. Re-tuning to the already-active FM frequency while Tuned confirms immediately with no 0x01A1.
+    let (retune_ack, retune_out) = eng.handle_command(
+        HalCommand::TuneRadio {
+            band: RadioBand::Fm,
+            freq_khz: 91_500,
+        },
+        t0 + 200,
+    );
+    assert_eq!(retune_ack.status, AckStatus::Ok);
+    assert!(retune_out.hal_events.contains(&HalEvent::TunerState {
+        state: TunerState::Tuned,
+        freq_khz: 91_500,
+    }));
+    assert!(eng.tick(t0 + 200).bus_tx.is_empty());
+    assert!(eng.tick(t0 + 300).bus_tx.is_empty());
+
+    // 3. An idle/non-FM 0x0198 clears the observed station so a subsequent re-tune dispatches 0x01A1.
+    let _ = eng.on_bus_events(
+        &[HwBusEvent::FmChannel(FmChannelSnapshot {
+            status: FmChannelStatus::OtherMode,
+            header: [0x07, 0x00, 0x00, 0x00, 0x00],
+            raw_len: 13,
+        })],
+        t0 + 350,
+    );
+    let (ack3, _) = eng.handle_command(
+        HalCommand::TuneRadio {
+            band: RadioBand::Fm,
+            freq_khz: 91_500,
+        },
+        t0 + 400,
+    );
+    assert_eq!(ack3.status, AckStatus::Ok);
+    assert!(eng
+        .tick(t0 + 460)
+        .bus_tx
+        .contains(&HwBusCommand::RadioDirectTune {
+            band: RadioBand::Fm,
+            freq_khz: 91_500,
+        }));
+}
+
+#[test]
+fn standard_amp_demotion_cancels_queued_fm_select_and_stops_fm_retries() {
+    // Subcase A: Demotion mid-switch (after EventMute ON, before SourceSelect(FM)).
+    let mut eng = live_fm_engine();
+    let (ack, _) = eng.handle_command(
+        HalCommand::TuneRadio {
+            band: RadioBand::Fm,
+            freq_khz: 91_500,
+        },
+        2_000,
+    );
+    assert_eq!(ack.status, AckStatus::Ok);
+    assert!(eng.tick(2_000).bus_tx.contains(&HwBusCommand::TauMute {
+        muted: true,
+        mute_type: MUTE_TYPE_EVENT,
+    }));
+
+    let demote = eng.on_bus_events(
+        &[HwBusEvent::AmpStatus1(AmpStatus1Snapshot {
+            bose_amp: Some(false),
+            ..Default::default()
+        })],
+        2_020,
+    );
+    assert!(demote.broadcast_hello);
+    assert_eq!(eng.audio.tau_gate.media_input(), MediaInput::Cmu);
+    assert!(demote.hal_events.contains(&HalEvent::TunerState {
+        state: TunerState::Unavailable,
+        freq_khz: 0,
+    }));
+    // Queued SourceSelect(FM) at t=2060 must be cancelled, while closing EventMute OFF at t=2120 is retained.
+    assert!(eng.tick(2_060).bus_tx.is_empty());
+    assert_eq!(
+        eng.tick(2_120).bus_tx,
+        vec![HwBusCommand::TauMute {
+            muted: false,
+            mute_type: MUTE_TYPE_EVENT,
+        }]
+    );
+    for t in [2_200u64, 3_000, 5_000, 7_000] {
+        let tx = eng.tick(t).bus_tx;
+        assert!(
+            !tx.iter().any(|c| matches!(
+                c,
+                HwBusCommand::TauSourceSelect {
+                    new_src: AUDIO_SRC_FM,
+                    ..
+                }
+            )),
+            "no FM SourceSelect permitted after Standard-amp demotion at t={t}: {tx:?}"
+        );
+    }
+
+    // Subcase B: Demotion after SourceSelect(FM) while awaiting ack (closed-loop retries armed).
+    let mut eng2 = live_fm_engine();
+    let (ack2, _) = eng2.handle_command(
+        HalCommand::TuneRadio {
+            band: RadioBand::Fm,
+            freq_khz: 91_500,
+        },
+        2_000,
+    );
+    assert_eq!(ack2.status, AckStatus::Ok);
+    let _ = eng2.tick(2_000);
+    let _ = eng2.tick(2_060);
+    let _ = eng2.tick(2_120);
+    let demote2 = eng2.on_bus_events(
+        &[HwBusEvent::AmpStatus1(AmpStatus1Snapshot {
+            bose_amp: Some(false),
+            ..Default::default()
+        })],
+        2_150,
+    );
+    assert!(demote2.broadcast_hello);
+    assert_eq!(eng2.audio.tau_gate.media_input(), MediaInput::Cmu);
+    for t in [2_600u64, 2_700, 3_400, 4_600, 6_200] {
+        let tx = eng2.tick(t).bus_tx;
+        assert!(
+            !tx.iter().any(|c| matches!(
+                c,
+                HwBusCommand::TauSourceSelect {
+                    new_src: AUDIO_SRC_FM,
+                    ..
+                }
+            )),
+            "no FM retry permitted after Standard-amp demotion at t={t}: {tx:?}"
+        );
+    }
+}
+
+#[test]
+fn release_tuner_is_idempotent_while_releasing_and_preserves_deadline() {
+    let mut eng = live_fm_engine();
+    let tuned_at = drive_fm_tune_to_tuned(&mut eng, 91_500, 2_000);
+
+    // First release enters ReleaseDeferred and emits TunerState::Releasing once.
+    let t_rel = tuned_at + 100;
+    let (ack1, out1) = eng.handle_command(HalCommand::ReleaseTuner, t_rel);
+    assert_eq!(ack1.status, AckStatus::Ok);
+    assert!(out1.hal_events.contains(&HalEvent::TunerState {
+        state: TunerState::Releasing,
+        freq_khz: 0,
+    }));
+
+    // Second release while still ReleaseDeferred is a no-op Ok with no duplicate Releasing event.
+    let (ack2, out2) = eng.handle_command(HalCommand::ReleaseTuner, t_rel + 10);
+    assert_eq!(ack2.status, AckStatus::Ok);
+    assert!(out2
+        .hal_events
+        .iter()
+        .all(|e| !matches!(e, HalEvent::TunerState { .. })));
+
+    // Tick transitions to Releasing { deadline_ms: t_start + 5_800 } and starts CMU switch.
+    let t_start = t_rel + 20;
+    let _ = eng.tick(t_start);
+    let _ = eng.tick(t_start + 60);
+    let _ = eng.tick(t_start + 120);
+
+    // Third release mid-Releasing must NOT reset to ReleaseDeferred, re-emit Releasing, or extend deadline.
+    let (ack3, out3) = eng.handle_command(HalCommand::ReleaseTuner, t_start + 2_000);
+    assert_eq!(ack3.status, AckStatus::Ok);
+    assert!(out3
+        .hal_events
+        .iter()
+        .all(|e| !matches!(e, HalEvent::TunerState { .. })));
+
+    for step in [t_start + 3_000, t_start + 5_000] {
+        let _ = eng.on_bus_alive(step);
+    }
+    assert!(eng
+        .tick(t_start + 5_799)
+        .hal_events
+        .iter()
+        .all(|e| !matches!(e, HalEvent::TunerState { .. })));
+    // Original 5.8 s deadline fires on schedule without extension.
+    let expired = eng.tick(t_start + 5_800);
+    assert!(expired.hal_events.contains(&HalEvent::TunerState {
+        state: TunerState::Lost,
+        freq_khz: 0,
+    }));
+}
+
+#[test]
+fn fm_next_poll_timeout_targets_immediate_dispatch_after_event_mute_off() {
+    let mut eng = live_fm_engine();
+    let t0 = 2_000u64;
+    let (ack, _) = eng.handle_command(
+        HalCommand::TuneRadio {
+            band: RadioBand::Fm,
+            freq_khz: 91_500,
+        },
+        t0,
+    );
+    assert_eq!(ack.status, AckStatus::Ok);
+    let _ = eng.tick(t0);
+    let _ = eng.tick(t0 + 60);
+    let _ = eng.on_bus_events(&[sound_select(AUDIO_SRC_FM)], t0 + 60);
+    let _ = eng.tick(t0 + 120);
+    // Right after EventMute OFF (send_after_ms == t0 + 60 <= t0 + 120, fm_confirmed == true),
+    // next_poll_timeout_ms must explicitly schedule 1 ms dispatch instead of 20 ms clamp.
+    assert_eq!(eng.next_poll_timeout_ms(t0 + 120), 1);
 }
