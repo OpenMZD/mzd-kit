@@ -793,8 +793,8 @@ jobs:
 
           cp -f "artifacts/pass-1-fastboot/${FB_NAME}" release-assets/
           cp -f "artifacts/pass-1-sd-only/${SD_NAME}" release-assets/
-          (cd release-assets && LC_ALL=C sha256sum "$FB_NAME" "$SD_NAME" > mzd-kit-SHA256SUMS.txt && sha256sum -c mzd-kit-SHA256SUMS.txt)
-          cat release-assets/mzd-kit-SHA256SUMS.txt
+          (cd release-assets && LC_ALL=C sha256sum "$FB_NAME" "$SD_NAME" > SHA256SUMS && sha256sum -c SHA256SUMS)
+          cat release-assets/SHA256SUMS
 
       - name: Upload Verified Release Assets
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -829,7 +829,7 @@ jobs:
         run: |
           set -euo pipefail
           cd release-assets
-          sha256sum -c mzd-kit-SHA256SUMS.txt
+          sha256sum -c SHA256SUMS
           if gh release view "$RELEASE_TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
             echo "ERROR: GitHub Release $RELEASE_TAG already exists" >&2
             exit 1
@@ -846,19 +846,19 @@ jobs:
           ### Verified Release Assets
           - \`${FB_NAME}\` (${FB_BYTES} bytes: canonical \`fastboot-emmc-boot1\` Two-Stage + Live-USB bundle: Linux ${LINUX_VERSION} LZ4 \`zImage\`, hard-RO guarded \`imx6q-mazda-cmu-fastboot.dtb\`, deterministic Zstd-19 CarPlay-free initramfs with \`mzdd\`, \`mzd-cam\`, \`mzd-vpu\`, \`mzd-persist\`, \`mzd-boot\`, \`mzdctl\`, plus Two-Stage \`mzd-stage1.bin\` \`v2.0.0\` \`MZB1 v2\`, \`stage2-overlay\`, and \`slot-initramfs\`)
           - \`${SD_NAME}\` (${SD_BYTES} bytes: strict \`sd-only\` bundle with internal eMMC \`&usdhc3\` permanently disabled)
-          - \`mzd-kit-SHA256SUMS.txt\`
+          - \`SHA256SUMS\`
 
           ### Reproducibility Attestation
           - Built twice across independent runners and clean directory paths inside pinned Debian 12 Bookworm Docker builders (\`bsp/docker/Dockerfile.rust-armhf\` Rust \`${RUST_TOOLCHAIN_VERSION}\`, \`bsp/docker/Dockerfile.kernel-builder\`, Linux \`${LINUX_VERSION}\` SHA-256 \`${LINUX_TARBALL_SHA256}\`, pinned U-Boot Stage 1 via \`boot/stage1/uboot-version.env\`, \`--locked --offline\`, \`SOURCE_DATE_EPOCH=0\`, \`cpio --reproducible\`, \`zstd -19 -T1\`) and verified byte-for-byte identical via \`cmp\`.
 
           \`\`\`text
-          $(cat mzd-kit-SHA256SUMS.txt)
+          $(cat SHA256SUMS)
           \`\`\`
           EOF
 
           GH_REL_ARGS=("$RELEASE_TAG" --repo "$GH_REPO" --verify-tag --title "mzd-kit ${RELEASE_TAG}" --notes-file ../release-notes.md)
           case "$RELEASE_VERSION" in *-*) GH_REL_ARGS+=(--prerelease) ;; esac
-          gh release create "${GH_REL_ARGS[@]}" "$FB_NAME" "$SD_NAME" mzd-kit-SHA256SUMS.txt
+          gh release create "${GH_REL_ARGS[@]}" "$FB_NAME" "$SD_NAME" SHA256SUMS
 
   publish-crates:
     name: Publish mzd-kit SDK & Host Tools to crates.io
