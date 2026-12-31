@@ -15,12 +15,67 @@ use mzd_pack::parse_all_newc_entries;
 use std::collections::{BTreeSet, VecDeque};
 use std::fs;
 use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub const WL128X_SR_FW_SHA256: &str =
     "b1981c5f9448a71ff9854b1057efb86eae56749cb69195a3506c6e74f7c00fa6";
 pub const WL128X_NVS_BYTES: usize = 1113;
+/// Byte offset of `struct wl128x_nvs_file.general_params.dual_mode_select`
+/// (`WL1271_INI_NVS_SECTION_SIZE` 468 + `offsetof(wl128x_ini_general_params, dual_mode_select)` 9 = 477),
+/// verified against Linux 7.3.7 `drivers/net/wireless/ti/wlcore/ini.h` (packed struct, zero NVS CRC).
+pub const WL128X_NVS_DUAL_MODE_SELECT_OFFSET: usize = 468 + 9;
+
+/// Enforce 2.4 GHz-only RF operation (`dual_mode_select = 0x00`, disabling dead 5 GHz `enable_11a`
+/// on Mazda Connect Gen-1's 2.4 GHz-only `WL1285Q` PCB) on a 1,113-byte `wl128x-nvs.bin` buffer.
+/// Preserves every other calibration byte verbatim (idempotent on factory `mtd5` NVS dumps).
+pub fn enforce_wl128x_nvs_24ghz_only(nvs: &mut [u8]) -> Result<bool, String> {
+    if nvs.len() != WL128X_NVS_BYTES {
+        return Err(format!(
+            "wl128x-nvs.bin size mismatch: got {} B, expected {WL128X_NVS_BYTES} B",
+            nvs.len()
+        ));
+    }
+    let prev = nvs[WL128X_NVS_DUAL_MODE_SELECT_OFFSET];
+    nvs[WL128X_NVS_DUAL_MODE_SELECT_OFFSET] = 0x00;
+    Ok(prev != 0x00)
+}
+
+/// Stage `src` to `dst` (`0o644`), enforcing exact `1,113 B` length and `dual_mode_select = 0x00`
+/// so `wlcore` boots with `enable_11a = 0` and zero dead 5 GHz scan channels on Mazda Gen-1.
+pub fn stage_wl128x_nvs_24ghz_only(src: &Path, dst: &Path) -> Result<bool, String> {
+    let mut data = fs::read(src).map_err(|e| format!("read {}: {e}", src.display()))?;
+    let patched = enforce_wl128x_nvs_24ghz_only(&mut data)?;
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+    }
+    let _ = fs::remove_file(dst);
+    fs::write(dst, &data).map_err(|e| format!("write {}: {e}", dst.display()))?;
+    fs::set_permissions(dst, fs::Permissions::from_mode(0o644))
+        .map_err(|e| format!("chmod {}: {e}", dst.display()))?;
+    Ok(patched)
+}
+
+/// Verify a staged `wl128x-nvs.bin` file is exactly `1,113 B` with `dual_mode_select == 0x00`.
+pub fn verify_wl128x_nvs_24ghz_only(path: &Path) -> Result<(), String> {
+    let data = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    if data.len() != WL128X_NVS_BYTES {
+        return Err(format!(
+            "{} size mismatch: got {} B, expected {WL128X_NVS_BYTES} B",
+            path.display(),
+            data.len()
+        ));
+    }
+    let dms = data[WL128X_NVS_DUAL_MODE_SELECT_OFFSET];
+    if dms != 0x00 {
+        return Err(format!(
+            "{} has dual_mode_select=0x{dms:02x} at offset {WL128X_NVS_DUAL_MODE_SELECT_OFFSET} (expected 0x00 for 2.4 GHz-only Mazda Gen-1 WL1285Q)",
+            path.display()
+        ));
+    }
+    Ok(())
+}
 
 /// Upstream linux-firmware release that [`USB_WIFI_FW`] is pinned to. Debian 12 predates several of
 /// these files.
@@ -435,18 +490,25 @@ fn stage_busybox_and_firmware(out_dir: &Path) -> Result<(), String> {
         0o644,
     )?;
 
-    for nvs in ["wl1271-nvs.bin", "wl128x-nvs.bin"] {
-        let rel = Path::new("lib/firmware/ti-connectivity").join(nvs);
-        let src = resolve_jailed_file(&fw_canon, &rel)
-            .ok_or_else(|| format!("{nvs} missing from firmware-ti-connectivity"))?;
-        copy_file_mode(
-            &src,
-            &out_dir
-                .join("cmu-bins/lib/firmware/ti-connectivity")
-                .join(nvs),
-            0o644,
-        )?;
-    }
+    let nvs1271_src = resolve_jailed_file(
+        &fw_canon,
+        Path::new("lib/firmware/ti-connectivity/wl1271-nvs.bin"),
+    )
+    .ok_or_else(|| "wl1271-nvs.bin missing from firmware-ti-connectivity".to_string())?;
+    copy_file_mode(
+        &nvs1271_src,
+        &out_dir.join("cmu-bins/lib/firmware/ti-connectivity/wl1271-nvs.bin"),
+        0o644,
+    )?;
+    let nvs128x_src = resolve_jailed_file(
+        &fw_canon,
+        Path::new("lib/firmware/ti-connectivity/wl128x-nvs.bin"),
+    )
+    .ok_or_else(|| "wl128x-nvs.bin missing from firmware-ti-connectivity".to_string())?;
+    stage_wl128x_nvs_24ghz_only(
+        &nvs128x_src,
+        &out_dir.join("cmu-bins/lib/firmware/ti-connectivity/wl128x-nvs.bin"),
+    )?;
     let sdma = resolve_jailed_file(&fw_canon, Path::new("lib/firmware/imx/sdma/sdma-imx6q.bin"))
         .ok_or_else(|| "sdma-imx6q.bin missing from firmware-misc-nonfree".to_string())?;
     copy_file_mode(&sdma, &out_dir.join("sdma-imx6q.bin"), 0o644)?;
@@ -650,15 +712,8 @@ fn verify_sysroot_outputs(
             "wl128x-fw-5-sr.bin SHA-256 mismatch: expected {WL128X_SR_FW_SHA256}, got {sr_sha}"
         ));
     }
-    let nvs_len =
-        fs::metadata(out_canon.join("cmu-bins/lib/firmware/ti-connectivity/wl128x-nvs.bin"))
-            .map_err(|e| format!("stat wl128x-nvs.bin: {e}"))?
-            .len() as usize;
-    if nvs_len != WL128X_NVS_BYTES {
-        return Err(format!(
-            "wl128x-nvs.bin size mismatch: got {nvs_len} B, expected {WL128X_NVS_BYTES} B"
-        ));
-    }
+    let nvs_path = out_canon.join("cmu-bins/lib/firmware/ti-connectivity/wl128x-nvs.bin");
+    verify_wl128x_nvs_24ghz_only(&nvs_path)?;
     verify_busybox_initramfs(&out_canon.join("initramfs.cpio.gz"))?;
 
     let rootfs_canon =
@@ -720,19 +775,8 @@ fn verify_sysroot_outputs(
         }
         let nvs = bdir.join("wl128x-nvs.bin");
         if nvs.is_file() {
-            let sz = fs::metadata(&nvs)
-                .map_err(|e| format!("stat custom nvs: {e}"))?
-                .len() as usize;
-            if sz != WL128X_NVS_BYTES {
-                return Err(format!(
-                    "custom wl128x-nvs.bin is {sz} B (expected {WL128X_NVS_BYTES} B)"
-                ));
-            }
-            copy_file_mode(
-                &nvs,
-                &out_canon.join("cmu-bins/lib/firmware/ti-connectivity/wl128x-nvs.bin"),
-                0o644,
-            )?;
+            stage_wl128x_nvs_24ghz_only(&nvs, &nvs_path)?;
+            verify_wl128x_nvs_24ghz_only(&nvs_path)?;
         }
     }
     Ok((ca_count, elf_count))

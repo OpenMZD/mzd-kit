@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Declarative mzd-init sidecar manifest for the optional cprxd layer.
+# Reference declarative mzd-init sidecar manifest for the optional cprxd layer.
 #
-# Installed into /etc/mzd/services.d/cprxd.toml ONLY when a Guest composes the
-# optional cprxd sidecar layer via mzd-pack (never bundled in mzd-kit-base).
+# Head-unit-agnostic `cprxd-layer-*.tar.zst` ships only the `cprxd` binary;
+# Guests compose their own `/etc/mzd/services.d/cprxd.toml` via `[guest] rootfs`
+# (never bundled in mzd-kit-base; enforced by `mzd-pack verify --strict-consumer`).
 
 [service]
 name = "cprxd"

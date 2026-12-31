@@ -288,9 +288,10 @@ fn verify_cprxd_elf_bytes(bytes: &[u8], label: &str) -> Result<(), PackError> {
     Ok(())
 }
 
-fn verify_cprxd_hook_if_present(
+fn verify_cprxd_manifest(
     files: &BTreeMap<String, Vec<u8>>,
     symlinks: &BTreeMap<String, String>,
+    require_manifest: bool,
 ) -> Result<(), PackError> {
     if files.contains_key(RETIRED_CPRXD_SH_PATH) || symlinks.contains_key(RETIRED_CPRXD_SH_PATH) {
         return Err(PackError::Safety(format!(
@@ -303,6 +304,11 @@ fn verify_cprxd_hook_if_present(
         )));
     }
     let Some(raw) = files.get(CPRXD_MANIFEST_PATH) else {
+        if require_manifest {
+            return Err(PackError::Safety(format!(
+                "initramfs contains cprxd ELF binary without regular /{CPRXD_MANIFEST_PATH} manifest; compose etc/mzd/services.d/cprxd.toml via [guest] rootfs so mzd-init starts cprxd"
+            )));
+        }
         return Ok(());
     };
     let text = std::str::from_utf8(raw).map_err(|_| {
@@ -433,7 +439,6 @@ pub fn verify_guest_initramfs_strict(ir_bytes: &[u8]) -> Result<(), PackError> {
     }
 
     verify_mesa_profile_if_drivers_present(&files, &symlinks)?;
-    verify_cprxd_hook_if_present(&files, &symlinks)?;
 
     let mut checked = BTreeSet::new();
     for &cpath in CPRXD_CANONICAL_PATHS {
@@ -450,8 +455,10 @@ pub fn verify_guest_initramfs_strict(ir_bytes: &[u8]) -> Result<(), PackError> {
             && blob.starts_with(b"\x7fELF")
         {
             verify_cprxd_elf_bytes(blob, &format!("initramfs:/{path}"))?;
+            checked.insert(path.clone());
         }
     }
+    verify_cprxd_manifest(&files, &symlinks, !checked.is_empty())?;
     Ok(())
 }
 
@@ -558,5 +565,133 @@ mod tests {
         }])
         .unwrap();
         assert!(verify_guest_initramfs_strict(&sr_without_nvs).is_err());
+    }
+
+    fn make_valid_cprxd_elf() -> Vec<u8> {
+        let dyn_off = 128u32;
+        let str_off = 192u32;
+        let mut strtab = vec![0u8];
+        let lib_off = strtab.len() as u32;
+        strtab.extend_from_slice(b"libdbus-1.so.3\0");
+        let total_len = (str_off as usize) + strtab.len() + 128;
+        let mut b = vec![0u8; total_len];
+        b[0..4].copy_from_slice(b"\x7fELF");
+        b[4] = 1; // ELFCLASS32
+        b[5] = 1; // ELFDATA2LSB
+        b[6] = 1; // EV_CURRENT
+        b[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+        b[18..20].copy_from_slice(&40u16.to_le_bytes()); // EM_ARM
+        b[20..24].copy_from_slice(&1u32.to_le_bytes());
+        b[28..32].copy_from_slice(&52u32.to_le_bytes());
+        b[40..42].copy_from_slice(&52u16.to_le_bytes());
+        b[42..44].copy_from_slice(&32u16.to_le_bytes());
+        b[44..46].copy_from_slice(&2u16.to_le_bytes());
+
+        let p0 = 52;
+        b[p0..p0 + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        b[p0 + 16..p0 + 20].copy_from_slice(&(total_len as u32).to_le_bytes());
+        b[p0 + 20..p0 + 24].copy_from_slice(&(total_len as u32).to_le_bytes());
+        b[p0 + 24..p0 + 28].copy_from_slice(&5u32.to_le_bytes());
+        b[p0 + 28..p0 + 32].copy_from_slice(&0x1000u32.to_le_bytes());
+
+        let p1 = 84;
+        b[p1..p1 + 4].copy_from_slice(&2u32.to_le_bytes()); // PT_DYNAMIC
+        b[p1 + 4..p1 + 8].copy_from_slice(&dyn_off.to_le_bytes());
+        b[p1 + 8..p1 + 12].copy_from_slice(&dyn_off.to_le_bytes());
+        b[p1 + 12..p1 + 16].copy_from_slice(&dyn_off.to_le_bytes());
+        b[p1 + 16..p1 + 20].copy_from_slice(&32u32.to_le_bytes());
+        b[p1 + 20..p1 + 24].copy_from_slice(&32u32.to_le_bytes());
+        b[p1 + 24..p1 + 28].copy_from_slice(&6u32.to_le_bytes());
+        b[p1 + 28..p1 + 32].copy_from_slice(&4u32.to_le_bytes());
+
+        let d = dyn_off as usize;
+        b[d..d + 4].copy_from_slice(&5u32.to_le_bytes());
+        b[d + 4..d + 8].copy_from_slice(&str_off.to_le_bytes());
+        b[d + 8..d + 12].copy_from_slice(&10u32.to_le_bytes());
+        b[d + 12..d + 16].copy_from_slice(&(strtab.len() as u32).to_le_bytes());
+        b[d + 16..d + 20].copy_from_slice(&1u32.to_le_bytes());
+        b[d + 20..d + 24].copy_from_slice(&lib_off.to_le_bytes());
+
+        let s = str_off as usize;
+        b[s..s + strtab.len()].copy_from_slice(&strtab);
+        b.extend_from_slice(b"ec884348-cd41-40a2-9727-575d50bf1fd3\0bluez_profiles_ready\0");
+        b
+    }
+
+    #[test]
+    fn cprxd_binary_requires_valid_regular_cprxd_toml_while_base_only_passes() {
+        let elf = make_valid_cprxd_elf();
+        let good_toml = b"[service]\nname = \"cprxd\"\nexec = \"/usr/bin/cprxd\"\n\n[env]\nCPRX_HOMEKIT = \"/var/lib/greenlight/carplay/homekit.bin\"\nCPRX_NAME = \"{bt_alias}\"\n";
+
+        // 1. Base-only image (neither cprxd ELF nor cprxd.toml) passes cleanly.
+        let base_only = build_newc_archive(&[CpioEntry {
+            name: "etc/hostname",
+            mode: 0o100_644,
+            data: b"mzd\n",
+        }])
+        .unwrap();
+        verify_guest_initramfs_strict(&base_only).unwrap();
+
+        // 2. cprxd ELF without etc/mzd/services.d/cprxd.toml MUST fail closed (#82).
+        for bin_path in ["usr/bin/cprxd", "opt/sidecar/cprxd"] {
+            let missing_manifest = build_newc_archive(&[CpioEntry {
+                name: bin_path,
+                mode: 0o100_755,
+                data: &elf,
+            }])
+            .unwrap();
+            let err = verify_guest_initramfs_strict(&missing_manifest).unwrap_err();
+            assert!(
+                err.to_string().contains("etc/mzd/services.d/cprxd.toml"),
+                "expected missing cprxd.toml error for {bin_path}, got: {err}"
+            );
+        }
+
+        // 3. cprxd ELF with symlinked or invalid cprxd.toml MUST fail closed.
+        let sym_manifest = build_newc_archive(&[
+            CpioEntry {
+                name: "usr/bin/cprxd",
+                mode: 0o100_755,
+                data: &elf,
+            },
+            CpioEntry {
+                name: "etc/mzd/services.d/cprxd.toml",
+                mode: 0o120_777,
+                data: b"/tmp/cprxd.toml",
+            },
+        ])
+        .unwrap();
+        assert!(verify_guest_initramfs_strict(&sym_manifest).is_err());
+
+        let invalid_manifest = build_newc_archive(&[
+            CpioEntry {
+                name: "usr/bin/cprxd",
+                mode: 0o100_755,
+                data: &elf,
+            },
+            CpioEntry {
+                name: "etc/mzd/services.d/cprxd.toml",
+                mode: 0o100_644,
+                data: b"[service\nbroken toml",
+            },
+        ])
+        .unwrap();
+        assert!(verify_guest_initramfs_strict(&invalid_manifest).is_err());
+
+        // 4. cprxd ELF + valid regular etc/mzd/services.d/cprxd.toml passes cleanly.
+        let valid_combo = build_newc_archive(&[
+            CpioEntry {
+                name: "usr/bin/cprxd",
+                mode: 0o100_755,
+                data: &elf,
+            },
+            CpioEntry {
+                name: "etc/mzd/services.d/cprxd.toml",
+                mode: 0o100_644,
+                data: good_toml,
+            },
+        ])
+        .unwrap();
+        verify_guest_initramfs_strict(&valid_combo).unwrap();
     }
 }

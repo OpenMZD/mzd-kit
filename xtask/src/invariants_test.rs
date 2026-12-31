@@ -707,6 +707,52 @@ fn slim_radio_profile_requires_schema7_and_hostapd_debug_file() {
 }
 
 #[test]
+fn wl128x_nvs_24ghz_only_patches_debian_generic_and_verifies_factory() {
+    use crate::bsp::sysroot::{
+        enforce_wl128x_nvs_24ghz_only, stage_wl128x_nvs_24ghz_only, verify_wl128x_nvs_24ghz_only,
+        WL128X_NVS_BYTES, WL128X_NVS_DUAL_MODE_SELECT_OFFSET,
+    };
+
+    assert_eq!(WL128X_NVS_DUAL_MODE_SELECT_OFFSET, 477);
+
+    // 1. Generic Debian wl128x-nvs.bin (dual_mode_select = 0x01) gets patched to 0x00 with
+    //    every other byte preserved verbatim.
+    let mut debian_nvs: Vec<u8> = (0..WL128X_NVS_BYTES).map(|i| (i % 251) as u8).collect();
+    debian_nvs[WL128X_NVS_DUAL_MODE_SELECT_OFFSET] = 0x01;
+    let orig = debian_nvs.clone();
+    assert!(enforce_wl128x_nvs_24ghz_only(&mut debian_nvs).unwrap());
+    assert_eq!(debian_nvs[WL128X_NVS_DUAL_MODE_SELECT_OFFSET], 0x00);
+    assert_eq!(
+        &debian_nvs[..WL128X_NVS_DUAL_MODE_SELECT_OFFSET],
+        &orig[..WL128X_NVS_DUAL_MODE_SELECT_OFFSET]
+    );
+    assert_eq!(
+        &debian_nvs[WL128X_NVS_DUAL_MODE_SELECT_OFFSET + 1..],
+        &orig[WL128X_NVS_DUAL_MODE_SELECT_OFFSET + 1..]
+    );
+
+    // 2. Factory mtd5 NVS (already 0x00) is an idempotent no-op.
+    assert!(!enforce_wl128x_nvs_24ghz_only(&mut debian_nvs).unwrap());
+
+    // 3. Wrong size (e.g. 912-byte wl1271-nvs.bin) fails closed.
+    let mut wrong_len = vec![0u8; 912];
+    assert!(enforce_wl128x_nvs_24ghz_only(&mut wrong_len).is_err());
+
+    // 4. File staging + verification roundtrip rejects unpatched dual_mode_select=0x01 and passes
+    //    after stage_wl128x_nvs_24ghz_only().
+    let dir = std::env::temp_dir().join(format!("mzd-wl128x-nvs-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let raw_src = dir.join("raw-debian-nvs.bin");
+    let staged_dst = dir.join("staged-nvs.bin");
+    fs::write(&raw_src, &orig).unwrap();
+    assert!(verify_wl128x_nvs_24ghz_only(&raw_src).is_err());
+    assert!(stage_wl128x_nvs_24ghz_only(&raw_src, &staged_dst).unwrap());
+    verify_wl128x_nvs_24ghz_only(&staged_dst).unwrap();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn docs_site_relative_assets_exist() {
     let root = repo_root();
     let site_dir = root.join("docs/site");
