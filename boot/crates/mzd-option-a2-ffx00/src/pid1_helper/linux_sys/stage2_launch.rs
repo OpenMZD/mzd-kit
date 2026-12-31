@@ -212,8 +212,9 @@ pub(in crate::pid1_helper) fn run_pid1_stage2_menu(
     }
 
     // Release initial bring-up VipKeepaliveGuard cleanly BEFORE handing `/dev/spidev1.0`
-    // to the interactive Stage 2 `/dev/fb0` menu loop (so there is zero SPI contention!).
-    stop_vip_and_log(vip_guard);
+    // to the interactive Stage 2 `/dev/fb0` menu loop (so there is zero SPI contention!),
+    // preserving any VIP `0x00E0`/`0x0118` illumination state observed during early bring-up.
+    let initial_vip_stats = stop_vip_and_log(vip_guard);
 
     let mut paths = LinuxStage2Paths {
         p3_dir,
@@ -262,6 +263,7 @@ pub(in crate::pid1_helper) fn run_pid1_stage2_menu(
         launch.raw_args,
         launch.resume_plan,
     );
+    hw.seed_illumination(initial_vip_stats.illumination);
     match run_stage2_session(&cfg, &mut store, &mut hw) {
         Ok(reason) => {
             mzd_boot_menu::diag_log::log_stdout(&format!("STAGE2_MENU_EXIT: {reason:?}"));
@@ -276,6 +278,6 @@ pub(in crate::pid1_helper) fn run_pid1_stage2_menu(
     umount_path("/tmp/mzd-p3");
     umount_path("/tmp/mzd-data");
     mzd_boot_menu::diag_log::flush_final_before_reboot_best_effort(None);
-    stop_vip_and_log(exit_vip);
+    let _ = stop_vip_and_log(exit_vip);
     sync_and_reboot_with_carrier(Some(&final_carrier));
 }

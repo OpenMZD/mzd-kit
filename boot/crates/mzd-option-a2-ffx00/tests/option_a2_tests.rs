@@ -1244,13 +1244,17 @@ fn pid1_gpio_aliases_cpufreq_and_lvds_wake_passes() {
         None
     );
 
+    assert_eq!(
+        option_a2_ffx00::pid1_helper::LVDS_BRIGHTNESS_WAKE_SAFE,
+        7_440
+    );
     let bright = option_a2_ffx00::pid1_helper::encode_lvds_brightness_cmd(
         option_a2_ffx00::pid1_helper::LVDS_BRIGHTNESS_WAKE_SAFE,
     );
     assert_eq!(
         bright,
         [
-            0x79, 0x04, 0x00, 0x06, 0x01, 0x01, 0x02, 0x00, 0x94, 0x11, 0x2c
+            0x79, 0x04, 0x00, 0x06, 0x01, 0x01, 0x02, 0x00, 0x10, 0x1d, 0xb4
         ]
     );
     assert_eq!(
@@ -1536,4 +1540,101 @@ fn mkfs_ext4_p4_uses_4m_journal_p3_keeps_small_default_and_forbids_p1_p2() {
             "must refuse mkfs.ext4 on {bad}"
         );
     }
+}
+
+#[test]
+fn pid1_vip_link_mini_tracks_real_car_00e0_0118_day_night_and_dimmer_curves() {
+    use option_a2_ffx00::pid1_helper::{
+        LVDS_BRIGHTNESS_DAY, LVDS_BRIGHTNESS_DAY_MIN, LVDS_BRIGHTNESS_NIGHT_DEFAULT,
+        LVDS_BRIGHTNESS_NIGHT_MAX, LVDS_BRIGHTNESS_NIGHT_MIN, LVDS_BRIGHTNESS_WAKE_SAFE,
+        STOCK_DAY_CURVE, STOCK_NIGHT_CURVE, VIP_MSG_CAN_DAY_MODE, VIP_MSG_HEC_ILLUMINATION_STATUS,
+        VipLinkMini, compute_lvds_brightness_level, encode_lvds_brightness_cmd, encode_vip_frame,
+    };
+
+    // Stock 74.00.324A tables match mzdd-core verbatim.
+    assert_eq!(STOCK_DAY_CURVE[0], 100);
+    assert_eq!(STOCK_DAY_CURVE[5], 5_000);
+    assert_eq!(STOCK_DAY_CURVE[10], 9_800);
+    assert_eq!(STOCK_NIGHT_CURVE[0], 10);
+    assert_eq!(STOCK_NIGHT_CURVE[5], 150);
+    assert_eq!(STOCK_NIGHT_CURVE[10], 1_500);
+
+    // Before first illumination frame, wake brightness uses daytime-readable default (7_440).
+    let mut link = VipLinkMini::new();
+    assert_eq!(link.illumination.desired_lvds_brightness, None);
+    assert_eq!(
+        link.illumination.wake_brightness(),
+        LVDS_BRIGHTNESS_WAKE_SAFE
+    );
+
+    // Real-car 11-byte 0x0118 (Night, headlights=1, dimmer=84% = 0x54, cancel=0, engine running).
+    let hec_night_84 = encode_vip_frame(
+        VIP_MSG_HEC_ILLUMINATION_STATUS,
+        &[
+            0x1f, 0x00, 0x00, 0x01, 0x54, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00,
+        ],
+    );
+    link.on_rx_frame(&hec_night_84, false);
+    let night_84 = compute_lvds_brightness_level(true, 84);
+    assert_eq!(link.illumination.desired_lvds_brightness, Some(night_84));
+    assert_eq!(link.illumination.wake_brightness(), night_84);
+    assert!(
+        (LVDS_BRIGHTNESS_NIGHT_MIN..=LVDS_BRIGHTNESS_NIGHT_MAX).contains(&night_84),
+        "night_84={night_84}"
+    );
+
+    // Real-car 0x0118 night dimmer sweep: 28 -> 10 (NM5), 64 -> 150 (NP0), 100 -> 1500 (NP5).
+    for (dimmer, expected) in [
+        (28u8, LVDS_BRIGHTNESS_NIGHT_MIN),
+        (64, LVDS_BRIGHTNESS_NIGHT_DEFAULT),
+        (100, LVDS_BRIGHTNESS_NIGHT_MAX),
+    ] {
+        let frame = encode_vip_frame(
+            VIP_MSG_HEC_ILLUMINATION_STATUS,
+            &[
+                0x1f, 0x00, 0x01, 0x01, dimmer, 0x00, 0x01, 0x00, 0x00, 0x04, 0x00,
+            ],
+        );
+        link.on_rx_frame(&frame, false);
+        assert_eq!(link.illumination.desired_lvds_brightness, Some(expected));
+    }
+
+    // Authoritative 0x00E0 Day [0x01] switches to Stock Day curve (100% -> 9_800 DP5), and
+    // subsequent 0x0118 with headlights=1, dimmer=28%, cancel=0 stays on Day curve (DP0 = 5_000).
+    let day_00e0 = encode_vip_frame(VIP_MSG_CAN_DAY_MODE, &[0x01]);
+    link.on_rx_frame(&day_00e0, false);
+    assert_eq!(
+        link.illumination.desired_lvds_brightness,
+        Some(LVDS_BRIGHTNESS_DAY)
+    );
+    let hec_hl_28 = encode_vip_frame(
+        VIP_MSG_HEC_ILLUMINATION_STATUS,
+        &[
+            0x1f, 0x00, 0x01, 0x01, 28, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00,
+        ],
+    );
+    link.on_rx_frame(&hec_hl_28, false);
+    assert_eq!(
+        link.illumination.desired_lvds_brightness,
+        Some(LVDS_BRIGHTNESS_DAY_MIN)
+    );
+
+    // Dimmer cancel (0x0118[5] = 1) restores full Stock DP5 daytime brightness (9_800).
+    let hec_cancel = encode_vip_frame(
+        VIP_MSG_HEC_ILLUMINATION_STATUS,
+        &[
+            0x1f, 0x00, 0x01, 0x01, 28, 0x01, 0x01, 0x00, 0x00, 0x04, 0x00,
+        ],
+    );
+    link.on_rx_frame(&hec_cancel, false);
+    assert_eq!(
+        link.illumination.desired_lvds_brightness,
+        Some(LVDS_BRIGHTNESS_DAY)
+    );
+
+    // Explicit PWM=0 blanking frame for kexec/shutdown stays bit-exact.
+    assert_eq!(
+        encode_lvds_brightness_cmd(0),
+        mzd_boot_menu::hw_linux::LVDS_BACKLIGHT_BLANK_CMD
+    );
 }

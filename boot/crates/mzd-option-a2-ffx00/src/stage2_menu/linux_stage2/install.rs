@@ -266,6 +266,7 @@ fn mount_install_partitions(
 
 fn run_path_a_install_and_cleanup(
     hw: &mut LinuxStage2Hardware,
+    vip_guard: &VipKeepaliveGuard,
     bundle: &UsbBundleInfo,
     scratch_dev_path: &Path,
     scratch_mnt: &Path,
@@ -298,8 +299,11 @@ fn run_path_a_install_and_cleanup(
         if fb_prog.is_active() {
             std::thread::sleep(Duration::from_millis(120));
         }
-        wake_lvds_display_best_effort();
+        let pwm = vip_guard.wake_brightness();
+        wake_lvds_display_best_effort(pwm);
+        vip_guard.enable_live_lvds_brightness(pwm);
         hw.lvds_awake = true;
+        hw.last_lvds_brightness = pwm;
     }
     let mut ops = Pid1PathAOps::new(
         Pid1PathAOpsConfig {
@@ -398,7 +402,7 @@ pub(super) fn execute_first_time_install(
     // Start VIP SPI keepalive BEFORE upfront RO p1 / boot1 checks and before releasing
     // `active_usb` (belt-and-suspenders alongside `umount2_rcu_safe` so Renesas VIP
     // `0x0030` heartbeats stay continuous across single-stick RO -> RW remount handoff!).
-    let vip_guard = match VipKeepaliveGuard::start() {
+    let vip_guard = match hw.start_vip_for_action() {
         Ok(g) => g,
         Err(e) => {
             return fail_install(
@@ -419,7 +423,7 @@ pub(super) fn execute_first_time_install(
     let mut p1_mounted_ro_upfront = false;
     if should_run_pre_mbr_upfront_check(single_stick, &old_ro_root) {
         if let Err(err) = verify_upfront_p1_and_boot1_guards(&hw.paths, &p1_str) {
-            let _ = vip_guard.stop_and_join();
+            hw.finish_vip_for_action(vip_guard);
             return fail_install(ERR_INS_PREFLIGHT, err, false);
         }
         p1_mounted_ro_upfront = true;
@@ -456,7 +460,7 @@ pub(super) fn execute_first_time_install(
                 umount_path(&p1_str);
             }
             umount_path(&scratch_str);
-            let _ = vip_guard.stop_and_join();
+            hw.finish_vip_for_action(vip_guard);
             return fail_install(ERR_INS_ROOTFS, err, false);
         }
     };
@@ -470,13 +474,19 @@ pub(super) fn execute_first_time_install(
     ) {
         umount_path(&p1_str);
         umount_path(&scratch_str);
-        let _ = vip_guard.stop_and_join();
+        hw.finish_vip_for_action(vip_guard);
         return fail_install(ERR_INS_MOUNT, err, rec);
     }
 
-    let (res, rec_in_prog) =
-        run_path_a_install_and_cleanup(hw, bundle, &scratch_dev_path, &scratch_mnt, prepared);
-    let _ = vip_guard.stop_and_join();
+    let (res, rec_in_prog) = run_path_a_install_and_cleanup(
+        hw,
+        &vip_guard,
+        bundle,
+        &scratch_dev_path,
+        &scratch_mnt,
+        prepared,
+    );
+    hw.finish_vip_for_action(vip_guard);
 
     match res {
         Ok(_) => Stage2ActionOutcome::Succeeded {

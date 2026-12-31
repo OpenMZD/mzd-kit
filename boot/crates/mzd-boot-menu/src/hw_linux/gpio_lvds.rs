@@ -23,13 +23,28 @@ pub const USB_OTG_PWR_GPIO: u32 = 111;
 /// Ordered `/sys/class/gpio/<name>` aliases for `USB_OTG_PWR_GPIO` (`gpio111`).
 pub const USB_OTG_PWR_ALIASES: [&str; 2] = ["DO_OTG_PWR", "gpio111"];
 
-/// Safe cold-wake LVDS brightness (~45%): readable in sun, never blinding at night before `0x0118`.
-pub const LVDS_BRIGHTNESS_WAKE_SAFE: u16 = 4500;
-/// Daytime LVDS brightness (~80%).
-pub const LVDS_BRIGHTNESS_DAY: u16 = 8000;
-/// Nighttime LVDS brightness floor (~18%) and ceiling (~30%) scaled by HEC dimmer `payload[4]`.
-pub const LVDS_BRIGHTNESS_NIGHT_MIN: u16 = 1800;
-pub const LVDS_BRIGHTNESS_NIGHT_MAX: u16 = 3000;
+/// Verbatim Stock Mazda `74.00.324A` 11-step (`-5..=+5`) Day LVDS PWM curve (`0..=10_000`).
+pub const STOCK_DAY_CURVE: [u16; 11] = [
+    100, 230, 500, 1140, 2430, 5000, 5890, 6670, 7440, 8450, 9800,
+];
+/// Verbatim Stock Mazda `74.00.324A` 11-step (`-5..=+5`) Night LVDS PWM curve (`0..=10_000`).
+pub const STOCK_NIGHT_CURVE: [u16; 11] = [10, 20, 30, 50, 90, 150, 250, 390, 620, 940, 1500];
+
+/// Daytime-readable initial cold-wake LVDS PWM (`DP3` = `7_440`) used strictly until the first
+/// VIP `0x00E0` / `0x0118` illumination frame arrives.
+pub const LVDS_BRIGHTNESS_WAKE_SAFE: u16 = STOCK_DAY_CURVE[8];
+/// Daytime boot LVDS PWM floor (`DP0` = `5_000`) and ceiling (`DP5` = `9_800`) on `STOCK_DAY_CURVE`.
+pub const LVDS_BRIGHTNESS_DAY_MIN: u16 = STOCK_DAY_CURVE[5];
+pub const LVDS_BRIGHTNESS_DAY: u16 = STOCK_DAY_CURVE[10];
+/// Nighttime LVDS PWM floor (`NM5` = `10`), Stock default (`NP0` = `150`), and ceiling
+/// (`NP5` = `1_500`) on `STOCK_NIGHT_CURVE`.
+pub const LVDS_BRIGHTNESS_NIGHT_MIN: u16 = STOCK_NIGHT_CURVE[0];
+pub const LVDS_BRIGHTNESS_NIGHT_DEFAULT: u16 = STOCK_NIGHT_CURVE[5];
+pub const LVDS_BRIGHTNESS_NIGHT_MAX: u16 = STOCK_NIGHT_CURVE[10];
+/// Mazda Gen-1 HEC `0x0118` cluster dimmer percentage bounds (`28..=100`, midpoint `64` -> `50%`).
+pub const HEC_DIMMER_MIN_PCT: u8 = 28;
+pub const HEC_DIMMER_DEFAULT_PCT: u8 = 64;
+pub const HEC_DIMMER_MAX_PCT: u8 = 100;
 /// MAX9259 GMSL pixel-clock lock settle delay after `DRM_IOCTL_MODE_SETCRTC` or `LVDS Powerdown`
 /// (`gpio148`) HIGH release before Pass 1 of the write-only LVDS HDCP-off / wake sequence
 /// (silicon-proven `100 ms` settle eliminates warm-kexec RGB HDCP confetti snow).
@@ -74,16 +89,61 @@ pub fn encode_lvds_brightness_cmd(level: u16) -> [u8; 11] {
     [0x79, 0x04, 0x00, 0x06, 0x01, 0x01, 0x02, 0x00, lo, hi, csum]
 }
 
-/// Compute LVDS backlight PWM (`0..=10000`) from Mazda CAN illumination (`0x0118` / `0x00e0`).
-/// Daytime returns ~80% (`8000`); nighttime scales HEC cluster dimmer `28..=100` into `1800..=3000`
-/// (~20–25% typical, with a safe readable floor of 18%).
+/// Interpolate normalized `0..=100` brightness onto a Stock `74.00.324A` 11-step curve
+/// (matching `mzdd-core::backlight::curves::percent_to_stock_pwm` verbatim, keeping `0` at step
+/// `-5` (`10` Night / `100` Day) so the active boot UI never drops to LED-off while awake).
+pub fn percent_to_stock_boot_pwm(percent: u8, night_mode: bool) -> u16 {
+    let pct = percent.min(100);
+    let curve = if night_mode {
+        &STOCK_NIGHT_CURVE
+    } else {
+        &STOCK_DAY_CURVE
+    };
+    let scaled = u32::from(pct) * 10; // 0..=1000 across 10 intervals
+    let idx = (scaled / 100).min(9) as usize;
+    let frac = scaled - (idx as u32 * 100);
+    let lo = u32::from(curve[idx]);
+    let hi = u32::from(curve[idx + 1]);
+    (lo + ((hi - lo) * frac + 50) / 100) as u16
+}
+
+/// Compute LVDS backlight PWM (`0..=10_000`) from Mazda CAN illumination (`0x00E0` / `0x0118`)
+/// using the verbatim Stock `74.00.324A` Day and Night curves:
+/// - **Night (`night_mode == true`):** scales HEC cluster dimmer `28..=100` -> `0..=100%` on
+///   `STOCK_NIGHT_CURVE` (`10..=1_500`, with midpoint `64` -> `NP0 = 150` and `100` -> `1_500`).
+/// - **Day (`night_mode == false`):** scales HEC cluster dimmer `28..=100` -> `50..=100%`
+///   (`DP0..=DP5`, `5_000..=9_800`) on `STOCK_DAY_CURVE` so daytime boot stays readable in direct
+///   sunlight even when the night dash dimmer stalk was left at `28%`.
 pub fn compute_lvds_brightness_level(night_mode: bool, dimmer_pct: u8) -> u16 {
-    if !night_mode {
-        return LVDS_BRIGHTNESS_DAY;
+    let d = u32::from(dimmer_pct.clamp(HEC_DIMMER_MIN_PCT, HEC_DIMMER_MAX_PCT));
+    let norm_pct = (((d - u32::from(HEC_DIMMER_MIN_PCT)) * 100) + 36) / 72;
+    let curve_pct = if night_mode {
+        norm_pct as u8
+    } else {
+        (50 + norm_pct.div_ceil(2)).min(100) as u8
+    };
+    percent_to_stock_boot_pwm(curve_pct, night_mode)
+}
+
+/// Compute the initial `last_sent_brightness` tracker value when entering a menu session:
+/// - When `wake_lvds == true`, Frame 1 actually woke the panel at `wake_brightness`.
+/// - When `wake_lvds == false` (`lvds_already_awake`), preserve the panel's last actually-sent
+///   PWM (`actual_panel_brightness`) when known, or `u16::MAX` when unknown, so tick 0
+///   reconciles whenever VIP illumination changed across a Menu <-> Progress handoff.
+#[inline]
+pub const fn initial_last_sent_brightness(
+    wake_lvds: bool,
+    wake_brightness: u16,
+    actual_panel_brightness: Option<u16>,
+) -> u16 {
+    if wake_lvds {
+        wake_brightness
+    } else {
+        match actual_panel_brightness {
+            Some(pwm) => pwm,
+            None => u16::MAX,
+        }
     }
-    let d = u32::from(dimmer_pct.clamp(28, 100));
-    let span = u32::from(LVDS_BRIGHTNESS_NIGHT_MAX - LVDS_BRIGHTNESS_NIGHT_MIN);
-    LVDS_BRIGHTNESS_NIGHT_MIN + (((d - 28) * span) / 72) as u16
 }
 
 /// Find an already-exported sysfs GPIO directory under `sys_gpio_root`, checking each named

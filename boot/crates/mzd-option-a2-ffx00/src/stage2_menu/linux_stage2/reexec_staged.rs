@@ -145,16 +145,18 @@ fn find_verified_bundle_subdir(root: &Path) -> Result<PathBuf, (&'static str, St
 /// Locate and SHA-256-verify `p4:/mzd-boot/staged-update/` (or `.../boot`) using the exact same
 /// `verify_os_bundle` pipeline used for USB sticks, holding VIP keepalive across full-bundle hash.
 pub(super) fn prepare_staged_update_bundle(
-    data_dir: &Path,
+    hw: &mut LinuxStage2Hardware,
 ) -> Result<UsbBundleInfo, (&'static str, String)> {
-    let vip = VipKeepaliveGuard::start().map_err(|e| {
-        (
-            ERR_UPD_VIP,
-            format!("failed to start VIP SPI keepalive before staged verification: {e}"),
-        )
-    })?;
+    let vip =
+        VipKeepaliveGuard::start_with_illumination(hw.illumination, false, hw.last_lvds_brightness)
+            .map_err(|e| {
+                (
+                    ERR_UPD_VIP,
+                    format!("failed to start VIP SPI keepalive before staged verification: {e}"),
+                )
+            })?;
     let res = (|| {
-        let staged_root = data_dir.join(STAGED_UPDATE_REL_PATH);
+        let staged_root = hw.paths.data_dir.join(STAGED_UPDATE_REL_PATH);
         let bundle_dir = find_verified_bundle_subdir(&staged_root)?;
         let rep = verify_os_bundle(&bundle_dir).map_err(|e| {
             (
@@ -164,7 +166,10 @@ pub(super) fn prepare_staged_update_bundle(
         })?;
         Ok(build_usb_bundle_info_from_report(bundle_dir, rep))
     })();
-    stop_vip_and_log(Some(vip));
+    let stats = stop_vip_and_log(Some(vip));
+    if stats.illumination.desired_lvds_brightness.is_some() {
+        hw.seed_illumination(stats.illumination);
+    }
     res
 }
 
@@ -244,12 +249,14 @@ pub(super) fn prepare_resumed_usb_bundle(
         ));
     }
 
-    let vip = VipKeepaliveGuard::start().map_err(|e| {
-        (
-            ERR_UPD_VIP,
-            format!("failed to start VIP SPI keepalive before USB resume verify: {e}"),
-        )
-    })?;
+    let vip =
+        VipKeepaliveGuard::start_with_illumination(hw.illumination, false, hw.last_lvds_brightness)
+            .map_err(|e| {
+                (
+                    ERR_UPD_VIP,
+                    format!("failed to start VIP SPI keepalive before USB resume verify: {e}"),
+                )
+            })?;
     let res = (|| {
         // Bounded wait for block device node after re-exec (kernel already enumerated it, so this
         // usually resolves on attempt 0; no `ro == 1` skip since bundle verification is strictly RO!).
@@ -291,7 +298,10 @@ pub(super) fn prepare_resumed_usb_bundle(
             PathBuf::from(dev),
         ))
     })();
-    stop_vip_and_log(Some(vip));
+    let stats = stop_vip_and_log(Some(vip));
+    if stats.illumination.desired_lvds_brightness.is_some() {
+        hw.seed_illumination(stats.illumination);
+    }
     res
 }
 

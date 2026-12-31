@@ -40,12 +40,12 @@ pub(super) fn apply_exit_display_state(
     };
     if keep_progress_display {
         render_menu(state, canvas);
-        let _ = disp.present(canvas, false);
+        let _ = disp.present(canvas, None);
         return false;
     }
     if let Some(ref title) = transition_title {
         let status_canvas = crate::render::render_standalone_status(title, None, &state.version);
-        let _ = disp.present(&status_canvas, false);
+        let _ = disp.present(&status_canvas, None);
         return false;
     }
     if should_blank_dark {

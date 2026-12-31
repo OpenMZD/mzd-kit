@@ -16,13 +16,20 @@ pub const VIP_SPI_MODE: u8 = 3;
 pub const VIP_IRQ_GPIO: u32 = 42;
 
 /// Single-source Mazda Gen-1 Stock `3.0.35` / Linux `7.x` board GPIO definitions, post-export
-/// alias resolver, and silicon-proven `100 ms` GMSL lock settle constant (all owned by
+/// alias resolver, write-only LVDS wake/brightness codecs, Stock `74.00.324A` Day/Night PWM
+/// curves, and VIP `0x00E0` / `0x0118` illumination tracker (all owned by
 /// `mzd-boot-menu::hw_linux`).
 pub use mzd_boot_menu::hw_linux::{
-    HW_WDI_ALIASES, HW_WDI_DISABLE_ALIASES, HW_WDI_DISABLE_GPIO, HW_WDI_GPIO, LVDS_GMSL_SETTLE_MS,
-    LVDS_PWRDWN_ALIASES, LVDS_PWRDWN_GPIO, USB_HOST1_PWR_ALIASES, USB_HOST1_PWR_GPIO,
-    USB_OTG_PWR_ALIASES, USB_OTG_PWR_GPIO, find_exported_sysfs_gpio_dir, set_lvds_pwrdwn_gpio,
-    set_sysfs_gpio_output, set_sysfs_gpio_output_at,
+    HW_WDI_ALIASES, HW_WDI_DISABLE_ALIASES, HW_WDI_DISABLE_GPIO, HW_WDI_GPIO, LVDS_BRIGHTNESS_DAY,
+    LVDS_BRIGHTNESS_DAY_MIN, LVDS_BRIGHTNESS_NIGHT_DEFAULT, LVDS_BRIGHTNESS_NIGHT_MAX,
+    LVDS_BRIGHTNESS_NIGHT_MIN, LVDS_BRIGHTNESS_WAKE_SAFE, LVDS_DESER_AUTO_RESET_CMD,
+    LVDS_DESER_HDCP_OFF_CMD, LVDS_GMSL_SETTLE_MS, LVDS_NORMAL_MODE_CMD, LVDS_PWRDWN_ALIASES,
+    LVDS_PWRDWN_GPIO, LVDS_SER_HDCP_OFF_CMD, STOCK_DAY_CURVE, STOCK_NIGHT_CURVE,
+    USB_HOST1_PWR_ALIASES, USB_HOST1_PWR_GPIO, USB_OTG_PWR_ALIASES, USB_OTG_PWR_GPIO,
+    VIP_MSG_CAN_DAY_MODE, VIP_MSG_HEC_ILLUMINATION_STATUS, VipIlluminationState,
+    compute_lvds_brightness_level, encode_lvds_brightness_cmd, find_exported_sysfs_gpio_dir,
+    percent_to_stock_boot_pwm, set_lvds_pwrdwn_gpio, set_sysfs_gpio_output,
+    set_sysfs_gpio_output_at,
 };
 
 /// Stock `3.0.35` pre-exported sysfs GPIO link name for `HW_WDI_GPIO` (`gpio84`).
@@ -37,15 +44,6 @@ pub const USB_OTG_PWR_ALIAS: &str = USB_OTG_PWR_ALIASES[0];
 /// `/sys/class/gpio/export` (with a space; verified from `/jci/lvds/lvds_service`).
 pub const LVDS_PWRDWN_ALIAS: &str = LVDS_PWRDWN_ALIASES[0];
 
-/// Verified 37-byte write-only Mazda Gen-1 LVDS cold-wake + ~45% safe brightness sequence
-/// (strictly TX-only on `/dev/ttymxc0`, `230400 8E1`, `CREAD=0`; zero touch RX!).
-pub const LVDS_SER_HDCP_OFF_CMD: [u8; 5] = [0x79, 0x80, 0x95, 0x01, 0x00];
-pub const LVDS_DESER_HDCP_OFF_CMD: [u8; 5] = [0x79, 0x90, 0x95, 0x01, 0x00];
-pub const LVDS_DESER_AUTO_RESET_CMD: [u8; 5] = [0x79, 0x90, 0x06, 0x01, 0x4f];
-pub const LVDS_NORMAL_MODE_CMD: [u8; 11] = [
-    0x79, 0x04, 0x00, 0x06, 0x01, 0x01, 0x01, 0x02, 0x00, 0x00, 0x88,
-];
-pub const LVDS_BRIGHTNESS_WAKE_SAFE: u16 = 4_500;
 /// Inter-frame delay between individual UART frames on `/dev/ttymxc0` (`230400 8E1`).
 pub const LVDS_FRAME_GAP_MS: u64 = 10;
 /// Retry delay between Pass 1 and Pass 2 of the HDCP-off wake sequence (matches `mzd-boot`'s
@@ -113,14 +111,6 @@ pub fn configure_cpufreq_at(cpufreq_dir: &Path) -> String {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => "none".to_string(),
         Err(e) => format!("warn={e}"),
     }
-}
-
-/// Encode the 11-byte Mazda Gen-1 write-only LVDS brightness frame (`0..=10_000`).
-pub fn encode_lvds_brightness_cmd(level: u16) -> [u8; 11] {
-    let clamped = level.min(10_000);
-    let [lo, hi] = clamped.to_le_bytes();
-    let csum = 0x87u8.wrapping_add(lo).wrapping_add(hi);
-    [0x79, 0x04, 0x00, 0x06, 0x01, 0x01, 0x02, 0x00, lo, hi, csum]
 }
 
 /// Execute the silicon-proven two-pass write-only MAX9259/MAX9260 LVDS HDCP-off + brightness
@@ -253,11 +243,16 @@ pub struct VipLinkMini {
     cs_fallback_done: bool,
     ok_held: bool,
     pub ok_presses: u64,
+    pub illumination: VipIlluminationState,
 }
 
 impl VipLinkMini {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn seed_illumination(&mut self, state: VipIlluminationState) {
+        self.illumination = state;
     }
 
     pub fn enqueue_frame(&mut self, frame: [u8; VIP_FRAME_LEN]) {
@@ -346,6 +341,9 @@ impl VipLinkMini {
                     } else {
                         self.ok_held = false;
                     }
+                } else {
+                    let payload = &raw[3..3 + usize::from(len)];
+                    let _ = self.illumination.on_vip_msg(msg_id, payload);
                 }
             }
         }
@@ -378,7 +376,7 @@ impl VipLinkMini {
     }
 }
 
-/// Summary counters logged when `VipKeepaliveGuard` joins cleanly before PID-1 reboot.
+/// Summary counters and latest VIP illumination state returned when `VipKeepaliveGuard` joins.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct VipKeepaliveStats {
     pub transfers: u64,
@@ -388,4 +386,6 @@ pub struct VipKeepaliveStats {
     pub hb_queued: u64,
     pub wdi_kicks: u64,
     pub cs_change: u8,
+    pub illumination: VipIlluminationState,
+    pub last_lvds_brightness: u16,
 }

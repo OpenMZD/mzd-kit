@@ -33,8 +33,8 @@ use mzd_boot_layout::two_stage_mbr::{
 };
 use mzd_boot_menu::fbdev::Fb0Display;
 use mzd_boot_menu::hw_linux::{
-    MenuDisplayBackend, StandaloneMenuConfig, block_disk_name_from_dev_path,
-    is_removable_disk_absent_or_empty, run_standalone_menu_with_fb0,
+    LVDS_BRIGHTNESS_WAKE_SAFE, MenuDisplayBackend, StandaloneMenuConfig, VipIlluminationState,
+    block_disk_name_from_dev_path, is_removable_disk_absent_or_empty, run_standalone_menu_with_fb0,
 };
 use mzd_boot_menu::state::{InitialScreen, MenuAction, MenuState, UsbBundleInfo};
 use std::fs;
@@ -123,6 +123,8 @@ pub struct LinuxStage2Hardware {
     pub(super) cfg: Stage2SessionConfig,
     pub(super) fb0: Option<Fb0Display>,
     pub(super) lvds_awake: bool,
+    pub(super) illumination: VipIlluminationState,
+    pub(super) last_lvds_brightness: u16,
     active_usb: Option<ActiveUsbMount>,
     cached_storage_state: Option<CmuStorageState>,
     pub(super) raw_args: Vec<String>,
@@ -153,11 +155,34 @@ impl LinuxStage2Hardware {
             cfg,
             fb0: initial_fb0,
             lvds_awake,
+            illumination: VipIlluminationState::default(),
+            last_lvds_brightness: LVDS_BRIGHTNESS_WAKE_SAFE,
             active_usb: None,
             cached_storage_state: initial_storage_state,
             raw_args,
             pending_reexec_resume,
         }
+    }
+
+    pub(crate) fn seed_illumination(&mut self, state: VipIlluminationState) {
+        self.illumination = state;
+        if !self.lvds_awake {
+            self.last_lvds_brightness = state.wake_brightness();
+        }
+    }
+
+    pub(super) fn start_vip_for_action(&self) -> Result<VipKeepaliveGuard, String> {
+        VipKeepaliveGuard::start_with_illumination(
+            self.illumination,
+            self.lvds_awake,
+            self.last_lvds_brightness,
+        )
+    }
+
+    pub(super) fn finish_vip_for_action(&mut self, guard: VipKeepaliveGuard) {
+        let stats = guard.stop_and_join();
+        self.illumination = stats.illumination;
+        self.last_lvds_brightness = stats.last_lvds_brightness;
     }
 
     pub(super) fn active_usb_ro_mount(&self) -> Option<(&str, &Path)> {
@@ -303,7 +328,7 @@ impl LinuxStage2Hardware {
         let existing_ro = self.active_usb_ro_mount();
         mzd_boot_menu::diag_log::flush_final_before_reboot_best_effort(existing_ro);
         sync_all_filesystems();
-        stop_vip_and_log(flush_vip);
+        let _ = stop_vip_and_log(flush_vip);
         let out = Command::new(&self.paths.carrier_bin)
             .args(args)
             .output()
@@ -362,6 +387,8 @@ impl Stage2HardwareOps for LinuxStage2Hardware {
             skip_initial_screen_override,
             display_backend: MenuDisplayBackend::Fb0,
             lvds_already_awake: self.lvds_awake,
+            initial_illumination: self.illumination,
+            initial_lvds_brightness: self.lvds_awake.then_some(self.last_lvds_brightness),
         };
         let existing_fb0 = self.fb0.take();
         let mut outcome = run_standalone_menu_with_fb0(state, &menu_cfg, existing_fb0, |c| {
@@ -371,6 +398,8 @@ impl Stage2HardwareOps for LinuxStage2Hardware {
         // Track whether `run_standalone_menu_with_fb0` already blanked `/dev/fb0` + LVDS dark
         // (instant blank on all exit/boot/restart actions) vs kept it awake for progress UI.
         self.lvds_awake = !outcome.lvds_blanked;
+        self.illumination = outcome.illumination;
+        self.last_lvds_brightness = outcome.last_lvds_brightness;
         let res = Stage2MenuRunResult {
             action: outcome.action.clone(),
             usb_dev: outcome.usb_dev.clone(),
@@ -543,7 +572,7 @@ impl Stage2HardwareOps for LinuxStage2Hardware {
         umount_path(&self.paths.p3_dir.to_string_lossy());
         mzd_boot_menu::diag_log::flush_final_before_reboot_best_effort(None);
         sync_all_filesystems();
-        stop_vip_and_log(reboot_vip);
+        let _ = stop_vip_and_log(reboot_vip);
         sync_and_reboot_with_carrier(Some(&self.paths.carrier_bin));
     }
 
@@ -563,7 +592,7 @@ impl Stage2HardwareOps for LinuxStage2Hardware {
     }
 
     fn prepare_staged_update_bundle(&mut self) -> Result<UsbBundleInfo, (&'static str, String)> {
-        reexec_staged::prepare_staged_update_bundle(&self.paths.data_dir)
+        reexec_staged::prepare_staged_update_bundle(self)
     }
 
     fn prepare_resumed_usb_bundle(

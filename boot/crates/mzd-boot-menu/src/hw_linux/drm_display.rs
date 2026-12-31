@@ -3,8 +3,7 @@
 //! DRM/`/dev/fb0` display lifecycle management.
 
 use super::gpio_lvds::{
-    release_lvds_pwrdwn_gpio_best_effort, wake_lvds_backlight_write_only,
-    LVDS_BRIGHTNESS_WAKE_SAFE, LVDS_GMSL_SETTLE_MS,
+    release_lvds_pwrdwn_gpio_best_effort, wake_lvds_backlight_write_only, LVDS_GMSL_SETTLE_MS,
 };
 #[cfg(target_env = "musl")]
 use super::linux_ffi::mmap;
@@ -345,7 +344,7 @@ impl DrmDumbDisplay {
     pub(super) fn present(
         &mut self,
         canvas: &Canvas,
-        wake_lvds_on_first_frame: bool,
+        wake_lvds_brightness: Option<u16>,
     ) -> Result<(), String> {
         let row_bytes = SCREEN_W * 4;
         for y in 0..SCREEN_H {
@@ -375,11 +374,11 @@ impl DrmDumbDisplay {
             }
             self.modeset_done = true;
             self.modeset_at = Some(Instant::now());
-            if wake_lvds_on_first_frame {
+            if let Some(brightness) = wake_lvds_brightness {
                 // Wait 100 ms for MAX9259 GMSL pixel-clock lock after IPU/LDB modeset reset
                 // before firing HDCP-off + wake (prevents warm-kexec RGB HDCP confetti snow).
                 thread::sleep(Duration::from_millis(LVDS_GMSL_SETTLE_MS));
-                wake_lvds_backlight_write_only(LVDS_BRIGHTNESS_WAKE_SAFE);
+                wake_lvds_backlight_write_only(brightness);
             }
         }
         Ok(())
@@ -463,24 +462,26 @@ impl StandaloneDisplay {
     pub(super) fn present(
         &mut self,
         canvas: &Canvas,
-        wake_lvds_on_first_frame: bool,
+        wake_lvds_brightness: Option<u16>,
     ) -> Result<(), String> {
         match self {
-            Self::Drm(d) => d.present(canvas, wake_lvds_on_first_frame),
+            Self::Drm(d) => d.present(canvas, wake_lvds_brightness),
             Self::Fb0 {
                 display,
                 modeset_at,
             } => {
                 display.present_canvas(canvas);
-                if wake_lvds_on_first_frame && modeset_at.is_none() {
-                    // Match silicon-proven Stock 3.0.35 IPU1/LDB clock settle + MAX9259
-                    // `LVDS Powerdown` (`gpio148`) HIGH release + 100 ms GMSL lock before
-                    // Pass 1 37 B wake.
-                    thread::sleep(Duration::from_millis(120));
-                    release_lvds_pwrdwn_gpio_best_effort();
-                    thread::sleep(Duration::from_millis(LVDS_GMSL_SETTLE_MS));
-                    wake_lvds_backlight_write_only(LVDS_BRIGHTNESS_WAKE_SAFE);
-                    *modeset_at = Some(Instant::now());
+                if let Some(brightness) = wake_lvds_brightness {
+                    if modeset_at.is_none() {
+                        // Match silicon-proven Stock 3.0.35 IPU1/LDB clock settle + MAX9259
+                        // `LVDS Powerdown` (`gpio148`) HIGH release + 100 ms GMSL lock before
+                        // Pass 1 37 B wake.
+                        thread::sleep(Duration::from_millis(120));
+                        release_lvds_pwrdwn_gpio_best_effort();
+                        thread::sleep(Duration::from_millis(LVDS_GMSL_SETTLE_MS));
+                        wake_lvds_backlight_write_only(brightness);
+                        *modeset_at = Some(Instant::now());
+                    }
                 }
                 Ok(())
             }

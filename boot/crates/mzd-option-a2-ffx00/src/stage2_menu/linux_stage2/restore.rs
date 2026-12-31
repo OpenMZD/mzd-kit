@@ -5,8 +5,8 @@ use super::LinuxStage2Hardware;
 use crate::fb_progress::FbProgressKind;
 use crate::path_a::{PathAUninstallOptions, execute_path_a_uninstall_or_resume};
 use crate::pid1_helper::linux_sys::{
-    MS_NOATIME, MS_RDONLY, Pid1PathAOps, Pid1PathAOpsConfig, VipKeepaliveGuard, mount_fs,
-    sync_all_filesystems, umount_path, wait_block_dev,
+    MS_NOATIME, MS_RDONLY, Pid1PathAOps, Pid1PathAOpsConfig, mount_fs, sync_all_filesystems,
+    umount_path, wait_block_dev,
 };
 use crate::scratch::{MIN_SCRATCH_FREE_BYTES, ScratchMediaKind};
 use crate::stage2_menu::Stage2ActionOutcome;
@@ -90,7 +90,7 @@ pub(super) fn execute_restore_factory(
         };
     };
 
-    let vip_guard = match VipKeepaliveGuard::start() {
+    let vip_guard = match hw.start_vip_for_action() {
         Ok(g) => g,
         Err(e) => {
             return Stage2ActionOutcome::Failed {
@@ -106,7 +106,7 @@ pub(super) fn execute_restore_factory(
     let scratch_str = scratch_mnt.to_string_lossy().to_string();
     let dev_str = scratch_dev_path.to_string_lossy().to_string();
     if let Err(err) = LinuxStage2Hardware::mount_scratch_rw(&dev_str, &scratch_str) {
-        let _ = vip_guard.stop_and_join();
+        hw.finish_vip_for_action(vip_guard);
         return Stage2ActionOutcome::Failed {
             code: ERR_RST_SCRATCH,
             err,
@@ -126,7 +126,7 @@ pub(super) fn execute_restore_factory(
     if let Err((err, rec)) = mount_restore_source_partitions(&scratch_mnt, &p1_str, &p3_str) {
         umount_path(&scratch_str);
         hw.remount_stage2_partitions_best_effort(false);
-        let _ = vip_guard.stop_and_join();
+        hw.finish_vip_for_action(vip_guard);
         return Stage2ActionOutcome::Failed {
             code: ERR_RST_MOUNT,
             err,
@@ -177,7 +177,7 @@ pub(super) fn execute_restore_factory(
         // Pre-write failure returns to MainMenu: restore Stage 2 mounts so Boot/★/Update stay usable!
         hw.remount_stage2_partitions_best_effort(false);
     }
-    let _ = vip_guard.stop_and_join();
+    hw.finish_vip_for_action(vip_guard);
 
     match res {
         Ok(_) => Stage2ActionOutcome::Succeeded {
