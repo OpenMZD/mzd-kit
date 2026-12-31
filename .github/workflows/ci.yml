@@ -130,11 +130,6 @@ jobs:
               -o "${TMP_BIN}/${test_name}"
             "${TMP_BIN}/${test_name}"
           done
-          g++ -std=c++17 -O2 -Wall -Wextra -Werror \
-            -I bsp/daemons/mzd-vpu \
-            bsp/daemons/mzd-vpu/test_sps_policy.cpp \
-            -o "${TMP_BIN}/test_sps_policy"
-          "${TMP_BIN}/test_sps_policy"
 
       - name: Verify Crates.io Packaging & Topological Dependency Closure (Dry-Run)
         run: >-

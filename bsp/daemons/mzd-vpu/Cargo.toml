@@ -1,0 +1,16 @@
+[package]
+name = "mzd-vpu"
+version.workspace = true
+edition = "2024"
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+description = "Hardware CODA960 VPU H.264 decoder to zero-copy Linux imx-drm DMABUF daemon"
+
+[dependencies]
+libc.workspace = true
+mzd-protocol = { path = "../../../sdk/crates/mzd-protocol" }
+thiserror.workspace = true
+
+[lints]
+workspace = true

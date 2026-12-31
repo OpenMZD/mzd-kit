@@ -233,17 +233,16 @@ fn build_one_target_in_container(
     max_glibc: GlibcVersion,
 ) -> Result<(), String> {
     match target {
-        "mzdd" | "mzdctl" | "mzd-persist" | "mzd-init" | "mzd-net" | "mzd-diag" | "mzd-check" => {
-            build_cargo_armhf_bin(
-                repo,
-                out_root,
-                target_dir,
-                "armv7-unknown-linux-gnueabihf",
-                target,
-                target,
-                offline,
-            )?
-        }
+        "mzdd" | "mzdctl" | "mzd-persist" | "mzd-init" | "mzd-net" | "mzd-diag" | "mzd-vpu"
+        | "mzd-check" => build_cargo_armhf_bin(
+            repo,
+            out_root,
+            target_dir,
+            "armv7-unknown-linux-gnueabihf",
+            target,
+            target,
+            offline,
+        )?,
         "mzd-boot" => build_cargo_armhf_bin(
             repo,
             out_root,
@@ -293,31 +292,6 @@ fn build_one_target_in_container(
                 ])
                 .arg(out_root.join("mzd-cam")),
             "arm-linux-gnueabihf-gcc mzd-cam",
-        )?,
-        "mzd-vpu" => run_status(
-            Command::new("arm-linux-gnueabihf-g++")
-                .current_dir(repo)
-                .args([
-                    "-Os",
-                    "-mcpu=cortex-a9",
-                    "-mfpu=neon",
-                    "-mfloat-abi=hard",
-                    &format!("-ffile-prefix-map={}=/mzd-kit", repo.display()),
-                    "-Wl,--build-id=none",
-                    "-fno-exceptions",
-                    "-fno-rtti",
-                    "-ffunction-sections",
-                    "-fdata-sections",
-                    "-Wl,--gc-sections",
-                    "-Wall",
-                    "-Wextra",
-                    "-Werror",
-                    "bsp/daemons/mzd-vpu/mzd_vpu.cpp",
-                    "-o",
-                ])
-                .arg(out_root.join("mzd-vpu"))
-                .arg("-lpthread"),
-            "arm-linux-gnueabihf-g++ mzd-vpu",
         )?,
         other => return Err(format!("unknown target `{other}`")),
     }

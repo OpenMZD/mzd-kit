@@ -2001,6 +2001,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "mzd-vpu"
+version = "0.4.9"
+dependencies = [
+ "libc",
+ "mzd-protocol",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "mzdctl"
 version = "0.4.9"
 dependencies = [

@@ -11,6 +11,7 @@ members = [
     "bsp/daemons/mzd-init",
     "bsp/daemons/mzd-net",
     "bsp/daemons/mzd-persist",
+    "bsp/daemons/mzd-vpu",
     "sdk/crates/mzd-protocol",
     "sdk/crates/mzd-dmabuf-egl",
     "sdk/crates/mzd-display",
