@@ -245,6 +245,9 @@ impl H264RingWriter {
         put_u32(hdr, 36, DST_H as u32);
         put_u32(hdr, 40, 0);
         fence(Ordering::SeqCst);
+        self.write_pos = 0;
+        self.write_epoch = 0;
+        self.total_frames = 0;
         self.map = Some(map);
         self._fd = Some(fd);
         Ok(())

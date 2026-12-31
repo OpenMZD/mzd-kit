@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Asynchronous CODA960 H.264 decoder state, format/IPC registration, and buffer queue helpers.
 
-use crate::coda_dev::{CaptureGeom, CapturePixFmt, CodaDevice, N_CAP, ZeroLagMode};
+use crate::coda_dev::{CaptureGeom, CapturePixFmt, CodaDevice, ZeroLagMode};
 use crate::ipc::VideoIpcServer;
 use crate::prewarm::{FILLER_BYTES, make_filler_nal};
 use crate::sps_policy::ActiveSpsOrigin;
@@ -322,15 +322,7 @@ impl Coda960AsyncDecoder {
     }
 
     pub fn reclaim_released_buffers(&mut self, ipc: &mut VideoIpcServer) {
-        let mut released = [0u32; N_CAP * 2];
-        let mut n = 0usize;
         ipc.drain_releases(|idx| {
-            if n < released.len() {
-                released[n] = idx;
-                n += 1;
-            }
-        });
-        for &idx in &released[..n] {
             if self
                 .dev
                 .as_ref()
@@ -339,7 +331,7 @@ impl Coda960AsyncDecoder {
             {
                 self.qbuf_capture(idx);
             }
-        }
+        });
         if self.dmabuf_registered && !ipc.has_client() {
             self.dmabuf_registered = false;
             self.requeue_all_display_bufs();

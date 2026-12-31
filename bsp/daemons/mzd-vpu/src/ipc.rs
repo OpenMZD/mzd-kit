@@ -299,14 +299,20 @@ impl VideoIpcServer {
             fps_x10,
             meta_word: right_edge_luma,
         };
-        // SAFETY: Valid socket and 20-byte `#[repr(C)]` `DmabufPresent`.
-        let r = unsafe {
-            libc::send(
-                fd,
-                (&raw const m).cast(),
-                size_of::<DmabufPresent>(),
-                SEND_FLAGS,
-            )
+        let r = loop {
+            // SAFETY: Valid socket and 20-byte `#[repr(C)]` `DmabufPresent`.
+            let rc = unsafe {
+                libc::send(
+                    fd,
+                    (&raw const m).cast(),
+                    size_of::<DmabufPresent>(),
+                    SEND_FLAGS,
+                )
+            };
+            if rc < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            break rc;
         };
         if r != size_of::<DmabufPresent>() as isize {
             let e = io::Error::last_os_error().raw_os_error();
@@ -339,8 +345,10 @@ impl VideoIpcServer {
                 break;
             } else if r < 0 {
                 let e = io::Error::last_os_error().raw_os_error();
-                if e != Some(libc::EAGAIN) && e != Some(libc::EWOULDBLOCK) && e != Some(libc::EINTR)
-                {
+                if e == Some(libc::EINTR) {
+                    continue;
+                }
+                if e != Some(libc::EAGAIN) && e != Some(libc::EWOULDBLOCK) {
                     self.close_client();
                 }
                 break;

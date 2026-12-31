@@ -280,11 +280,29 @@ fn shm_surface_and_h264_ring_raii_headers() {
         &PREWARM_800X480_H264[..32],
         &PREWARM_800X480_H264[32..],
     );
+    let first_write_pos = {
+        let bytes = fs::read(&ring_path).unwrap();
+        u32::from_ne_bytes(bytes[12..16].try_into().unwrap())
+    };
+    assert!(first_write_pos > 0);
+    // Re-opening on the same instance must reset internal write cursors to match the zeroed header.
+    ring.open_at(&ring_path).unwrap();
+    ring.update_sps(&PREWARM_800X480_H264[4..24]);
+    ring.push_frame(
+        2,
+        3,
+        &PREWARM_800X480_H264[..32],
+        &PREWARM_800X480_H264[32..],
+    );
     drop(ring);
     let ring_bytes = fs::read(&ring_path).unwrap();
     assert_eq!(
         u32::from_ne_bytes(ring_bytes[0..4].try_into().unwrap()),
         H264RingWriter::RING_MAGIC
+    );
+    assert_eq!(
+        u32::from_ne_bytes(ring_bytes[12..16].try_into().unwrap()),
+        first_write_pos
     );
     assert_eq!(
         u32::from_ne_bytes(ring_bytes[40..44].try_into().unwrap()),
@@ -294,6 +312,39 @@ fn shm_surface_and_h264_ring_raii_headers() {
         u64::from_ne_bytes(ring_bytes[24..32].try_into().unwrap()),
         1
     );
+}
+
+#[test]
+fn video_ipc_server_drains_large_release_burst_without_truncation() {
+    let dir = TempDir::new("ipc-burst");
+    let sock_path = dir.0.join("video.sock").to_string_lossy().into_owned();
+
+    let mut srv = VideoIpcServer::new(sock_path.clone());
+    assert!(srv.bind_listener());
+    let client = connect_video_client(&sock_path);
+    assert!(srv.accept_pending(|_| {}));
+
+    // Queue 24 release packets (> 16, exceeding 2 * N_CAP) in one burst before draining.
+    let expected: Vec<u32> = (0u32..24)
+        .map(|i| if i % 5 == 0 { 99 } else { i % 8 })
+        .collect();
+    for &idx in &expected {
+        let rel = DmabufRelease::new(idx);
+        let sr = unsafe {
+            libc::send(
+                client.as_raw_fd(),
+                (&raw const rel).cast(),
+                size_of::<DmabufRelease>(),
+                0,
+            )
+        };
+        assert_eq!(sr, size_of::<DmabufRelease>() as isize);
+    }
+
+    let mut got = Vec::new();
+    srv.drain_releases(|idx| got.push(idx));
+    assert_eq!(got, expected);
+    assert!(srv.has_client());
 }
 
 #[test]

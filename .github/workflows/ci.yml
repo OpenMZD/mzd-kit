@@ -76,7 +76,7 @@ jobs:
           fi
 
   rust-ci:
-    name: Rust fmt, Clippy, Workspace Tests, Docs SSOT & C/C++ Unit Tests (Linux)
+    name: Rust fmt, Clippy, Workspace Tests, Docs SSOT & C Unit Tests (Linux)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -96,13 +96,12 @@ jobs:
         with:
           shared-key: ci
 
-      - name: Install D-Bus & Host C/C++ Toolchains
+      - name: Install D-Bus & Host C Toolchain
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             dbus \
-            gcc \
-            g++
+            gcc
           test -x /usr/bin/dbus-daemon
 
       - name: Format, Clippy, Workspace Tests & Docs SSOT
@@ -114,7 +113,7 @@ jobs:
           cargo test --locked --workspace
           cargo run --locked -p xtask -- docs --check
 
-      - name: Run Host C/C++ Daemon Unit Tests (mzd-cam & mzd-vpu)
+      - name: Run Host C Daemon Unit Tests (mzd-cam)
         run: |
           set -euo pipefail
           TMP_BIN="$(mktemp -d /tmp/mzd-daemon-tests.XXXXXX)"
