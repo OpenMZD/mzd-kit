@@ -4,7 +4,10 @@
 
 #![forbid(unsafe_code)]
 
-use super::gpio_lvds::compute_lvds_brightness_level;
+use super::gpio_lvds::{
+    compute_lvds_brightness_level, HEC_DIMMER_DEFAULT_PCT, HEC_DIMMER_MAX_PCT,
+    LVDS_BRIGHTNESS_WAKE_SAFE,
+};
 use crate::state::MenuInput;
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -111,6 +114,86 @@ pub fn validate_vip_spi_dev(path: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Shared pure-safe VIP illumination tracker decoded from `0x00E0` (`MSG_CAN_DAY_MODE`) and
+/// `0x0118` (`MSG_HEC_ILLUMINATION_STATUS`) across `mzd-boot-menu` and `mzd-option-a2-ffx00`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VipIlluminationState {
+    /// Authoritative CAN Day/Night state (`Some(true)` = Night, `Some(false)` = Day) latched from
+    /// `0x00e0` (`VIP_MSG_CAN_DAY_MODE`, active-high Day bit 0) so `0x00e0` and `0x0118` never
+    /// fight or oscillate UART1 brightness frames.
+    pub can_day_mode_night: Option<bool>,
+    /// Latest HEC cluster dimmer percentage (`0..=100`; `None` until `0x0118` or 2-byte `0x00e0`).
+    pub last_dimmer_pct: Option<u8>,
+    /// Latest computed Stock `74.00.324A` LVDS PWM target (`None` until first illumination frame).
+    pub desired_lvds_brightness: Option<u16>,
+}
+
+impl VipIlluminationState {
+    /// Decode Mazda VIP `0x00E0` (`MSG_CAN_DAY_MODE`, active-high Day bit 0: `0x01 = Day`,
+    /// `0x00 = Night`) with optional dimmer byte `payload[1]`.
+    pub fn on_can_day_mode(&mut self, payload: &[u8]) -> Option<u16> {
+        let b0 = *payload.first()?;
+        let night_mode = (b0 & 0x01) == 0;
+        self.can_day_mode_night = Some(night_mode);
+        let dimmer = match payload.get(1).copied() {
+            Some(d) => {
+                let clamped = d.min(HEC_DIMMER_MAX_PCT);
+                self.last_dimmer_pct = Some(clamped);
+                clamped
+            }
+            None => self.last_dimmer_pct.unwrap_or(HEC_DIMMER_DEFAULT_PCT),
+        };
+        let pwm = compute_lvds_brightness_level(night_mode, dimmer);
+        self.desired_lvds_brightness = Some(pwm);
+        Some(pwm)
+    }
+
+    /// Decode Mazda HEC `0x0118` (`MSG_HEC_ILLUMINATION_STATUS`, 11 bytes, `payload[0] & 0x01 != 0`):
+    /// `[3]=headlights`, `[4]=dimmer_pct (28..=100)`, `[5]=dimmer_cancel`.
+    /// Honors authoritative `0x00E0` Day/Night when latched; before first `0x00E0` falls back to
+    /// `headlights && !dimmer_cancel`. When `dimmer_cancel` is active in Day mode, uses full
+    /// daytime brightness (`100%` -> `DP5 = 9_800`).
+    pub fn on_hec_illumination(&mut self, payload: &[u8]) -> Option<u16> {
+        if payload.len() < 11 || (payload[0] & 0x01) == 0 {
+            return None;
+        }
+        let headlights = payload[3] != 0;
+        let dimmer_pct = payload[4].min(HEC_DIMMER_MAX_PCT);
+        let dimmer_cancel = payload[5] != 0;
+        self.last_dimmer_pct = Some(dimmer_pct);
+        let night_mode = self
+            .can_day_mode_night
+            .unwrap_or(headlights && !dimmer_cancel);
+        let effective_dimmer = if !night_mode && dimmer_cancel {
+            HEC_DIMMER_MAX_PCT
+        } else {
+            dimmer_pct
+        };
+        let pwm = compute_lvds_brightness_level(night_mode, effective_dimmer);
+        self.desired_lvds_brightness = Some(pwm);
+        Some(pwm)
+    }
+
+    /// Dispatch a VIP RX `(msg_id, payload)` if it is `0x00E0` or `0x0118`.
+    pub fn on_vip_msg(&mut self, msg_id: u16, payload: &[u8]) -> Option<u16> {
+        match msg_id {
+            VIP_MSG_CAN_DAY_MODE => self.on_can_day_mode(payload),
+            VIP_MSG_HEC_ILLUMINATION_STATUS => self.on_hec_illumination(payload),
+            _ => None,
+        }
+    }
+
+    /// Effective cold-wake PWM (`desired_lvds_brightness` if observed, otherwise daytime-readable
+    /// `LVDS_BRIGHTNESS_WAKE_SAFE`).
+    #[inline]
+    pub const fn wake_brightness(self) -> u16 {
+        match self.desired_lvds_brightness {
+            Some(pwm) => pwm,
+            None => LVDS_BRIGHTNESS_WAKE_SAFE,
+        }
+    }
+}
+
 /// Pure-safe Renesas VIP SPI stop-and-wait link + Commander-only input decoder.
 #[derive(Debug, Default)]
 pub struct VipMenuLink {
@@ -121,12 +204,9 @@ pub struct VipMenuLink {
     tx_ctrl_kind: u8,
     pressed_msg_ids: Vec<u16>,
     logged_unknown_sw: Vec<u16>,
-    /// Authoritative CAN Day/Night state (`Some(true)` = Night, `Some(false)` = Day) latched from
-    /// `0x00e0` (`VIP_MSG_CAN_DAY_MODE`, active-high Day bit 0) so `0x00e0` and `0x0118` never
-    /// fight or oscillate UART1 brightness frames.
-    can_day_mode_night: Option<bool>,
     last_rx_bad_checksum: bool,
     pub back_pressed_seen: bool,
+    pub illumination: VipIlluminationState,
     pub last_dimmer_pct: u8,
     pub desired_lvds_brightness: Option<u16>,
     /// Latest calibrated 12 V automotive battery rail reading (`mV`) decoded from VIP `0x0081`.
@@ -141,6 +221,13 @@ pub struct VipMenuLink {
 impl VipMenuLink {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Seed illumination state already observed before menu entry (e.g. during PID-1 VIP keepalive).
+    pub fn seed_illumination(&mut self, state: VipIlluminationState) {
+        self.illumination = state;
+        self.last_dimmer_pct = state.last_dimmer_pct.unwrap_or(0);
+        self.desired_lvds_brightness = state.desired_lvds_brightness;
     }
 
     #[cfg(test)]
@@ -288,44 +375,10 @@ impl VipMenuLink {
                     self.last_battery_mv = Some(mv);
                 }
             }
-            // Mazda CAN Day/Night illumination (`0x00e0`: payload[0] bit0 = active-high DAY mode:
-            // `0x01 = Day`, `0x00 = Night`; verified 173/173 on car + Stock 74.00.324A disassembly!).
-            // Optional payload[1] carries dimmer pct; 1-byte frames preserve `last_dimmer_pct`
-            // (defaulting to 50 only until `0x0118` / 2-byte `0x00e0` sets a real value, never
-            // clamping a <50% cluster dimmer back up to 50).
-            VIP_MSG_CAN_DAY_MODE => {
-                if let Some(&b0) = payload.first() {
-                    let night_mode = (b0 & 0x01) == 0;
-                    self.can_day_mode_night = Some(night_mode);
-                    let dimmer = match payload.get(1).copied() {
-                        Some(d) => {
-                            self.last_dimmer_pct = d;
-                            d
-                        }
-                        None if self.last_dimmer_pct == 0 => 50,
-                        None => self.last_dimmer_pct,
-                    };
-                    self.desired_lvds_brightness =
-                        Some(compute_lvds_brightness_level(night_mode, dimmer));
-                }
-            }
-            // Mazda HEC cluster illumination (`0x0118`, 11 B real frame: [0] bit0 valid,
-            // [3]=headlights, [4]=dimmer 28..=100, [5]=dimmer_cancel).
-            // Aligned with `mzdd`: once authoritative `0x00e0` (`MSG_CAN_DAY_MODE`) has arrived,
-            // `0x0118` updates `dimmer_pct` only and honors `0x00e0`'s `night_mode` so the two
-            // messages never fight or oscillate UART1 brightness frames; before the first `0x00e0`,
-            // fall back to `headlights && !dimmer_cancel`.
-            VIP_MSG_HEC_ILLUMINATION_STATUS => {
-                if payload.len() >= 11 && (payload[0] & 0x01) != 0 {
-                    let headlights = payload[3] != 0;
-                    let dimmer_pct = payload[4];
-                    let dimmer_cancel = payload[5] != 0;
-                    self.last_dimmer_pct = dimmer_pct;
-                    let night_mode = self
-                        .can_day_mode_night
-                        .unwrap_or(headlights && !dimmer_cancel);
-                    self.desired_lvds_brightness =
-                        Some(compute_lvds_brightness_level(night_mode, dimmer_pct));
+            VIP_MSG_CAN_DAY_MODE | VIP_MSG_HEC_ILLUMINATION_STATUS => {
+                if self.illumination.on_vip_msg(msg_id, payload).is_some() {
+                    self.last_dimmer_pct = self.illumination.last_dimmer_pct.unwrap_or(0);
+                    self.desired_lvds_brightness = self.illumination.desired_lvds_brightness;
                 }
             }
             // Verified-on-car Commander Rotary CW / CCW (`payload[0]` = step count 1..=16)

@@ -8,7 +8,7 @@ use super::exit_handoff::{apply_exit_display_state, finalize_display_handoff};
 use super::gpio_lvds::{
     authorize_usb_devices_best_effort, ensure_gpio_input,
     ensure_stock_wdi_disable_high_best_effort, send_lvds_brightness_write_only,
-    wake_lvds_backlight_write_only, LvdsWakeRetry, LVDS_BRIGHTNESS_WAKE_SAFE, REVERSE_GPIO,
+    wake_lvds_backlight_write_only, LvdsWakeRetry, REVERSE_GPIO,
 };
 use super::scratch_scanner::LiveScratchScanner;
 use super::sysfs::{block_disk_name_from_dev_path, is_removable_disk_absent_or_empty};
@@ -76,6 +76,7 @@ impl StandaloneMenuSession {
     ) -> Result<Self, String> {
         crate::diag_log::init_session("mzd-boot-menu");
         let mut vip = VipKeepalive::open();
+        vip.link.seed_illumination(cfg.initial_illumination);
         ensure_gpio_input(REVERSE_GPIO, &["Reverse"]);
         if cfg.display_backend == MenuDisplayBackend::Fb0 {
             ensure_stock_wdi_disable_high_best_effort();
@@ -120,7 +121,8 @@ impl StandaloneMenuSession {
         let mut canvas = Canvas::new();
         render_menu(state, &mut canvas);
         let wake_lvds = !cfg.lvds_already_awake;
-        disp.present(&canvas, wake_lvds)?;
+        let initial_brightness = vip.link.illumination.wake_brightness();
+        disp.present(&canvas, wake_lvds.then_some(initial_brightness))?;
         vip.pump_discard();
 
         let mut lvds_wake_retry = LvdsWakeRetry::new();
@@ -154,7 +156,7 @@ impl StandaloneMenuSession {
             watched_media_removed,
             disp,
             canvas,
-            last_sent_brightness: LVDS_BRIGHTNESS_WAKE_SAFE,
+            last_sent_brightness: initial_brightness,
             lvds_wake_retry,
             bench_stdin,
             last_sec: now,
@@ -241,9 +243,10 @@ impl StandaloneMenuSession {
         now: Instant,
         events: &mut Vec<MenuInput>,
     ) {
-        // Dynamically apply Day/Night LVDS brightness whenever VIP `0x0118` / `0x00e0` updates!
+        // Dynamically apply Stock 74.00.324A Day/Night + dimmer LVDS PWM on every change from
+        // VIP `0x00e0` / `0x0118` (no coarse deadband that would swallow 10..=1500 night steps).
         if let Some(target_lvl) = self.vip.link.desired_lvds_brightness {
-            if target_lvl.abs_diff(self.last_sent_brightness) >= 150 {
+            if target_lvl != self.last_sent_brightness {
                 send_lvds_brightness_write_only(target_lvl);
                 self.last_sent_brightness = target_lvl;
             }
@@ -496,6 +499,8 @@ impl StandaloneMenuSession {
             recovered_stock_toob: self.recovered_stock_toob,
             last_battery_mv: self.vip.link.last_battery_mv,
             lvds_blanked,
+            illumination: self.vip.link.illumination,
+            last_lvds_brightness: self.last_sent_brightness,
             _guard: StandaloneMenuGuard {
                 usb_mount_dir,
                 _drm_display: drm_guard,
@@ -536,7 +541,7 @@ where
 
         if dirty {
             render_menu(state, &mut session.canvas);
-            session.disp.present(&session.canvas, false)?;
+            session.disp.present(&session.canvas, None)?;
         }
         if !dirty && !vip_stats.is_busy() {
             thread::sleep(Duration::from_millis(VIP_MENU_IDLE_SLEEP_MS));

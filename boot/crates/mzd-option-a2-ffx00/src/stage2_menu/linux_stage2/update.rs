@@ -283,6 +283,7 @@ fn cleanup_staged_update_dir_best_effort(data_dir: &Path) {
 
 fn start_update_progress_emitter(
     hw: &mut LinuxStage2Hardware,
+    vip_guard: &VipKeepaliveGuard,
     bundle: &UsbBundleInfo,
     store: &mut dyn BootControlStore,
 ) -> UpdateProgressEmitter {
@@ -305,8 +306,11 @@ fn start_update_progress_emitter(
         if emitter.fb_prog.is_active() {
             std::thread::sleep(Duration::from_millis(120));
         }
-        wake_lvds_display_best_effort();
+        let pwm = vip_guard.wake_brightness();
+        wake_lvds_display_best_effort(pwm);
+        vip_guard.enable_live_lvds_brightness(pwm);
         hw.lvds_awake = true;
+        hw.last_lvds_brightness = pwm;
     }
     emitter
 }
@@ -320,7 +324,7 @@ fn fail_update_early(
 ) -> Stage2ActionOutcome {
     hw.reclaim_fb0_presenter(emitter.into_presenter());
     hw.active_usb = None;
-    let _ = vip.stop_and_join();
+    hw.finish_vip_for_action(vip);
     Stage2ActionOutcome::Failed {
         code,
         err: err.into(),
@@ -345,7 +349,7 @@ pub(super) fn execute_os_update(
             };
         }
     };
-    let vip_guard = match VipKeepaliveGuard::start() {
+    let vip_guard = match hw.start_vip_for_action() {
         Ok(g) => g,
         Err(e) => {
             return Stage2ActionOutcome::Failed {
@@ -356,7 +360,7 @@ pub(super) fn execute_os_update(
         }
     };
 
-    let mut emitter = start_update_progress_emitter(hw, bundle, store);
+    let mut emitter = start_update_progress_emitter(hw, &vip_guard, bundle, store);
 
     if !store.has_valid_or_legacy_v1_mzb1() {
         return fail_update_early(
@@ -423,7 +427,7 @@ pub(super) fn execute_os_update(
     }
     hw.reclaim_fb0_presenter(emitter.into_presenter());
     hw.active_usb = None;
-    let _ = vip_guard.stop_and_join();
+    hw.finish_vip_for_action(vip_guard);
 
     match res {
         Ok(_) => Stage2ActionOutcome::Succeeded {

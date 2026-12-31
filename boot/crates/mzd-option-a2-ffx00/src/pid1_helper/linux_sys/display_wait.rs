@@ -11,8 +11,9 @@ use super::{
 use crate::fb_progress::{Fb0ProgressPresenter, FbProgressKind};
 use crate::pid1_helper::{
     LVDS_BRIGHTNESS_WAKE_SAFE, LVDS_PWRDWN_RESET_PULSE_MS, LVDS_WAKE_PASSES, USB_HOST1_PWR_ALIASES,
-    USB_HOST1_PWR_GPIO, USB_OTG_PWR_ALIASES, USB_OTG_PWR_GPIO, configure_cpufreq_at,
-    encode_lvds_brightness_cmd, run_lvds_wake_passes, set_lvds_pwrdwn_gpio, set_sysfs_gpio_output,
+    USB_HOST1_PWR_GPIO, USB_OTG_PWR_ALIASES, USB_OTG_PWR_GPIO, VipKeepaliveStats,
+    configure_cpufreq_at, encode_lvds_brightness_cmd, run_lvds_wake_passes, set_lvds_pwrdwn_gpio,
+    set_sysfs_gpio_output,
 };
 use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
@@ -79,13 +80,36 @@ fn configure_lvds_uart_tx_only(tty: &File) {
     }
 }
 
+/// Send an 11-byte write-only LVDS brightness adjustment frame (`0x00E0` / `0x0118` day/night +
+/// dash dimmer) on `/dev/ttymxc0` (`230400 8E1`, `CREAD=0`, zero touch RX!).
+pub(super) fn send_lvds_brightness_best_effort(level: u16) -> bool {
+    let mut tty = match OpenOptions::new()
+        .write(true)
+        .custom_flags(O_NOCTTY | crate::os_o_nofollow() | crate::os_o_cloexec())
+        .open("/dev/ttymxc0")
+    {
+        Ok(f) => f,
+        Err(e) => {
+            println!("GL_FLASH_HELPER_LVDS_BRIGHT: warn=open_ttymxc0({e})");
+            return false;
+        }
+    };
+    configure_lvds_uart_tx_only(&tty);
+    let cmd = encode_lvds_brightness_cmd(level);
+    if let Err(e) = tty.write_all(&cmd) {
+        println!("GL_FLASH_HELPER_LVDS_BRIGHT: warn=write({e})");
+        return false;
+    }
+    true
+}
+
 /// Best-effort MAX9259 LVDS wake (`gpio148` / `LVDS Powerdown` clean LOW->HIGH hardware reset
 /// edge + `100 ms` GMSL lock settle + two-pass verified 37-byte write-only HDCP-off &
 /// brightness sequence separated by `150 ms` on `/dev/ttymxc0` `230400 8E1`, `CREAD=0`, zero
 /// touch RX!). Mirrors `mzd-boot`'s silicon-proven warm-kexec settle + retry so direct
 /// `mzd_boot.stock_pid1=1` / Stage 2 from running Stock `74.00.324A` (`HdcpModeStatus = 1`)
 /// hardware-resets MAX9259 out of Stock's HDCP cipher latch and never exhibits HDCP snow.
-pub(crate) fn wake_lvds_display_best_effort() {
+pub(crate) fn wake_lvds_display_best_effort(brightness: u16) {
     let was_held_low = LVDS_PWRDWN_HELD_LOW.swap(false, Ordering::Relaxed);
     if !was_held_low {
         if let Err(e) = set_lvds_pwrdwn_gpio(false) {
@@ -125,13 +149,13 @@ pub(crate) fn wake_lvds_display_best_effort() {
     };
     configure_lvds_uart_tx_only(&tty);
     let ok = run_lvds_wake_passes(
-        LVDS_BRIGHTNESS_WAKE_SAFE,
+        brightness,
         |frame| tty.write_all(frame).is_ok(),
         |ms| std::thread::sleep(Duration::from_millis(ms)),
     );
     if ok {
         mzd_boot_menu::diag_log::log_stdout(&format!(
-            "GL_FLASH_HELPER_LVDS_WAKE: ok (passes={LVDS_WAKE_PASSES})"
+            "GL_FLASH_HELPER_LVDS_WAKE: ok (passes={LVDS_WAKE_PASSES} pwm={brightness})"
         ));
     } else {
         mzd_boot_menu::diag_log::log_stdout("GL_FLASH_HELPER_LVDS_WAKE: warn=write");
@@ -234,19 +258,23 @@ fn scratch_disk_sysfs_path(dev_path: &str) -> Option<PathBuf> {
     }
 }
 
-pub(crate) fn stop_vip_and_log(vip_guard: Option<VipKeepaliveGuard>) {
+pub(crate) fn stop_vip_and_log(vip_guard: Option<VipKeepaliveGuard>) -> VipKeepaliveStats {
     if let Some(guard) = vip_guard {
         let stats = guard.stop_and_join();
         mzd_boot_menu::diag_log::log_stdout(&format!(
-            "GL_FLASH_HELPER_VIP: transfers={} acks={} valid={} nacks={} hb={} wdi={} cs_change={}",
+            "GL_FLASH_HELPER_VIP: transfers={} acks={} valid={} nacks={} hb={} wdi={} cs_change={} pwm={:?}",
             stats.transfers,
             stats.rx_acks,
             stats.rx_valid,
             stats.rx_nacks,
             stats.hb_queued,
             stats.wdi_kicks,
-            stats.cs_change
+            stats.cs_change,
+            stats.illumination.desired_lvds_brightness
         ));
+        stats
+    } else {
+        VipKeepaliveStats::default()
     }
 }
 
@@ -398,9 +426,11 @@ pub(in crate::pid1_helper) fn wait_complete_and_reboot(
         }
     }
 
+    // Stop VIP keepalive BEFORE blanking LVDS to PWM=0 so the background VIP thread can never
+    // race a live brightness adjustment frame after blanking.
+    let _ = stop_vip_and_log(vip_guard);
     fb_prog.blank_black();
     blank_lvds_display_best_effort();
-    stop_vip_and_log(vip_guard);
     mzd_boot_menu::diag_log::flush_final_before_reboot_best_effort(None);
     sync_and_reboot();
 }
@@ -421,7 +451,14 @@ pub(in crate::pid1_helper) fn wait_error_and_reboot(
         if fb_prog.is_active() {
             std::thread::sleep(Duration::from_millis(120));
         }
-        wake_lvds_display_best_effort();
+        let wake_pwm = vip_guard.as_ref().map_or(
+            LVDS_BRIGHTNESS_WAKE_SAFE,
+            VipKeepaliveGuard::wake_brightness,
+        );
+        wake_lvds_display_best_effort(wake_pwm);
+        if let Some(ref guard) = vip_guard {
+            guard.enable_live_lvds_brightness(wake_pwm);
+        }
     }
     mzd_boot_menu::diag_log::log_stdout(&format!(
         "GL_FLASH_HELPER_WAIT_CONFIRM: kind=error title=\"{}\"",
@@ -449,9 +486,9 @@ pub(in crate::pid1_helper) fn wait_error_and_reboot(
         }
     }
 
+    let _ = stop_vip_and_log(vip_guard);
     fb_prog.blank_black();
     blank_lvds_display_best_effort();
-    stop_vip_and_log(vip_guard);
     mzd_boot_menu::diag_log::flush_final_before_reboot_best_effort(None);
     sync_and_reboot();
 }

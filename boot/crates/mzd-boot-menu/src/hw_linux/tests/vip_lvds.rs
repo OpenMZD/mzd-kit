@@ -68,29 +68,50 @@ fn vip_menu_link_decodes_commander_keys_and_rejects_bad_spidev() {
     assert_eq!(out, vec![MenuInput::Favorite]);
     out.clear();
 
-    // Day/Night LVDS brightness via HEC `0x0118` (11-byte Mazda frame)
+    // Day/Night LVDS brightness via HEC `0x0118` (11-byte Mazda frame) on Stock 74.00.324A curves.
+    assert_eq!(
+        link.illumination.wake_brightness(),
+        LVDS_BRIGHTNESS_WAKE_SAFE
+    );
     let f_trunc = encode_vip_frame(VIP_MSG_HEC_ILLUMINATION_STATUS, &[0x1f, 0, 1, 1, 50, 0]);
     link.on_rx_frame(&f_trunc, false, &mut out);
     assert_eq!(link.desired_lvds_brightness, None);
     let f_day = encode_vip_frame(
         VIP_MSG_HEC_ILLUMINATION_STATUS,
-        &[0x1f, 0, 1, 0, 60, 0, 0, 0, 0, 0, 0],
+        &[0x1f, 0, 1, 0, 100, 0, 0, 0, 0, 0, 0],
     );
     link.on_rx_frame(&f_day, false, &mut out);
     assert_eq!(link.desired_lvds_brightness, Some(LVDS_BRIGHTNESS_DAY));
-    let f_night = encode_vip_frame(
+    let f_night_mid = encode_vip_frame(
         VIP_MSG_HEC_ILLUMINATION_STATUS,
-        &[0x1f, 0, 1, 1, 50, 0, 0, 0, 0, 0, 0],
+        &[0x1f, 0, 1, 1, 64, 0, 0, 0, 0, 0, 0],
     );
-    link.on_rx_frame(&f_night, false, &mut out);
-    let night_lvl = link.desired_lvds_brightness.unwrap();
-    assert!((2000..=2500).contains(&night_lvl), "night_lvl={night_lvl}");
+    link.on_rx_frame(&f_night_mid, false, &mut out);
+    assert_eq!(
+        link.desired_lvds_brightness,
+        Some(LVDS_BRIGHTNESS_NIGHT_DEFAULT),
+        "night midpoint dimmer (64%) must hit exact Stock 74.00.324A NP0 (150)"
+    );
+    let f_night_max = encode_vip_frame(
+        VIP_MSG_HEC_ILLUMINATION_STATUS,
+        &[0x1f, 0, 1, 1, 100, 0, 0, 0, 0, 0, 0],
+    );
+    link.on_rx_frame(&f_night_max, false, &mut out);
+    assert_eq!(
+        link.desired_lvds_brightness,
+        Some(LVDS_BRIGHTNESS_NIGHT_MAX),
+        "night max dimmer (100%) must hit exact Stock 74.00.324A NP5 (1500)"
+    );
     let f_cancel = encode_vip_frame(
         VIP_MSG_HEC_ILLUMINATION_STATUS,
         &[0x1f, 0, 1, 1, 28, 1, 0, 0, 0, 0, 0],
     );
     link.on_rx_frame(&f_cancel, false, &mut out);
-    assert_eq!(link.desired_lvds_brightness, Some(LVDS_BRIGHTNESS_DAY));
+    assert_eq!(
+        link.desired_lvds_brightness,
+        Some(LVDS_BRIGHTNESS_DAY),
+        "dimmer cancel must restore full Stock DP5 daytime brightness (9800)"
+    );
 }
 
 #[test]
@@ -840,65 +861,98 @@ fn pump_vip_burst_handles_hw_irq_cap_flush_and_noisy_bus() {
 }
 
 #[test]
+fn stock_74_00_324a_day_night_curves_and_dimmer_sweep() {
+    assert_eq!(LVDS_BRIGHTNESS_WAKE_SAFE, 7_440);
+    assert_eq!(compute_lvds_brightness_level(false, 28), 5_000);
+    assert_eq!(compute_lvds_brightness_level(false, 100), 9_800);
+    assert_eq!(compute_lvds_brightness_level(true, 28), 10);
+    assert_eq!(compute_lvds_brightness_level(true, 64), 150);
+    assert_eq!(compute_lvds_brightness_level(true, 100), 1_500);
+
+    // Live night dimmer sweep across real-car HEC steps (28..=100) is monotonic within 10..=1500.
+    let mut prev_night = 0u16;
+    let mut prev_day = 0u16;
+    for pct in [28u8, 40, 50, 64, 75, 84, 92, 100] {
+        let n = compute_lvds_brightness_level(true, pct);
+        let d = compute_lvds_brightness_level(false, pct);
+        assert!(n >= prev_night && (10..=1_500).contains(&n));
+        assert!(d >= prev_day && (5_000..=9_800).contains(&d));
+        prev_night = n;
+        prev_day = d;
+    }
+}
+
+#[test]
 fn vip_0x00e0_active_high_day_polarity_and_zero_0x0118_oscillation() {
     let mut link = VipMenuLink::new();
     let mut out = Vec::new();
 
+    // 1-byte Day 0x00e0 before 0x0118 defaults dimmer to midpoint (64 -> 7_055 on Stock Day curve).
+    let expected_day_mid = compute_lvds_brightness_level(false, HEC_DIMMER_DEFAULT_PCT);
     let f_day_00e0 = encode_vip_frame(VIP_MSG_CAN_DAY_MODE, &[0x01]);
     assert!(link.on_rx_frame(&f_day_00e0, false, &mut out));
     assert_eq!(
         link.desired_lvds_brightness,
-        Some(LVDS_BRIGHTNESS_DAY),
-        "0x00e0 [0x01] MUST decode as DAY (8000)"
+        Some(expected_day_mid),
+        "0x00e0 [0x01] MUST decode as daytime Stock curve"
     );
 
+    // Once 0x0118 reports headlights=1, dimmer=28% while 0x00e0 stays Day, Day mode wins at
+    // DP0 (5_000) and alternating 0x0118 + 0x00e0 produces ZERO UART brightness oscillation!
     let f_hec_hl_on = encode_vip_frame(
         VIP_MSG_HEC_ILLUMINATION_STATUS,
         &[0x1f, 0, 1, 1, 28, 0, 0, 0, 0, 0, 0],
     );
-    let mut last_sent = LVDS_BRIGHTNESS_DAY;
+    link.on_rx_frame(&f_hec_hl_on, false, &mut out);
+    assert_eq!(link.desired_lvds_brightness, Some(LVDS_BRIGHTNESS_DAY_MIN));
+    assert_eq!(link.last_dimmer_pct, 28);
+    let mut last_sent = LVDS_BRIGHTNESS_DAY_MIN;
     let mut uart_writes = 0usize;
     for _ in 0..8 {
-        link.on_rx_frame(&f_hec_hl_on, false, &mut out);
-        let lvl = link.desired_lvds_brightness.unwrap();
-        assert_eq!(lvl, LVDS_BRIGHTNESS_DAY);
-        if lvl.abs_diff(last_sent) >= 150 {
-            uart_writes += 1;
-            last_sent = lvl;
-        }
         link.on_rx_frame(&f_day_00e0, false, &mut out);
-        let lvl = link.desired_lvds_brightness.unwrap();
-        assert_eq!(lvl, LVDS_BRIGHTNESS_DAY);
-        if lvl.abs_diff(last_sent) >= 150 {
+        if link.desired_lvds_brightness.unwrap() != last_sent {
             uart_writes += 1;
-            last_sent = lvl;
+            last_sent = link.desired_lvds_brightness.unwrap();
+        }
+        link.on_rx_frame(&f_hec_hl_on, false, &mut out);
+        if link.desired_lvds_brightness.unwrap() != last_sent {
+            uart_writes += 1;
+            last_sent = link.desired_lvds_brightness.unwrap();
         }
     }
     assert_eq!(uart_writes, 0);
-    assert_eq!(link.last_dimmer_pct, 28);
 
+    // Switching 0x00e0 to Night [0x00] drops immediately to Stock Night curve (28% -> NM5 = 10)
+    // with zero oscillation across alternating 0x0118 + 0x00e0 frames.
     let f_night_00e0 = encode_vip_frame(VIP_MSG_CAN_DAY_MODE, &[0x00]);
     link.on_rx_frame(&f_night_00e0, false, &mut out);
     assert_eq!(
         link.desired_lvds_brightness,
         Some(LVDS_BRIGHTNESS_NIGHT_MIN)
     );
-    assert_eq!(link.last_dimmer_pct, 28);
-    last_sent = LVDS_BRIGHTNESS_NIGHT_MIN;
     for _ in 0..8 {
         link.on_rx_frame(&f_hec_hl_on, false, &mut out);
         assert_eq!(
             link.desired_lvds_brightness,
             Some(LVDS_BRIGHTNESS_NIGHT_MIN)
         );
-        assert!(link.desired_lvds_brightness.unwrap().abs_diff(last_sent) < 150);
         link.on_rx_frame(&f_night_00e0, false, &mut out);
         assert_eq!(
             link.desired_lvds_brightness,
             Some(LVDS_BRIGHTNESS_NIGHT_MIN)
         );
-        assert!(link.desired_lvds_brightness.unwrap().abs_diff(last_sent) < 150);
     }
+
+    // Live night dimmer adjustment (28 -> 64 -> 84) updates accurately without deadband loss.
+    let f_night_64 = encode_vip_frame(
+        VIP_MSG_HEC_ILLUMINATION_STATUS,
+        &[0x1f, 0, 1, 1, 64, 0, 0, 0, 0, 0, 0],
+    );
+    link.on_rx_frame(&f_night_64, false, &mut out);
+    assert_eq!(
+        link.desired_lvds_brightness,
+        Some(LVDS_BRIGHTNESS_NIGHT_DEFAULT)
+    );
 
     let f_night_84 = encode_vip_frame(VIP_MSG_CAN_DAY_MODE, &[0x00, 84]);
     link.on_rx_frame(&f_night_84, false, &mut out);

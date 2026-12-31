@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Background Renesas VIP SPI (`/dev/spidev1.0`) + `DO_WDI` keepalive guard thread.
 
+use super::display_wait::send_lvds_brightness_best_effort;
 use super::{
     POLLERR, POLLPRI, PollFd, SPI_IOC_MESSAGE_1, SPI_IOC_WR_BITS_PER_WORD, SPI_IOC_WR_MAX_SPEED_HZ,
     SPI_IOC_WR_MODE, SpiIocTransfer, ioctl, poll,
 };
 use crate::pid1_helper::{
-    HW_WDI_ALIASES, HW_WDI_DISABLE_ALIASES, HW_WDI_DISABLE_GPIO, HW_WDI_GPIO, VIP_FRAME_LEN,
-    VIP_IRQ_GPIO, VIP_SPI_DEV, VIP_SPI_MODE, VIP_SPI_SPEED_HZ, VipKeepaliveStats, VipLinkMini,
+    HW_WDI_ALIASES, HW_WDI_DISABLE_ALIASES, HW_WDI_DISABLE_GPIO, HW_WDI_GPIO,
+    LVDS_BRIGHTNESS_WAKE_SAFE, VIP_FRAME_LEN, VIP_IRQ_GPIO, VIP_SPI_DEV, VIP_SPI_MODE,
+    VIP_SPI_SPEED_HZ, VipIlluminationState, VipKeepaliveStats, VipLinkMini,
     find_exported_sysfs_gpio_dir, set_sysfs_gpio_output, validate_vip_spi_dev,
 };
 use std::ffi::c_int;
@@ -17,8 +19,10 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
+
+const BRIGHTNESS_UNSET: u16 = u16::MAX;
 
 fn kick_hw_wdi_dir(wdi_dir: &Path) -> std::io::Result<()> {
     let val_path = wdi_dir.join("value");
@@ -172,14 +176,38 @@ fn init_vip_gpio_pins() -> (PathBuf, Option<File>) {
     (wdi_dir, irq_gpio)
 }
 
+struct VipLoopShared {
+    stop: Arc<AtomicBool>,
+    ok_presses: Arc<AtomicU32>,
+    lvds_live: Arc<AtomicBool>,
+    desired_brightness: Arc<AtomicU16>,
+    last_sent_brightness: Arc<AtomicU16>,
+}
+
+fn sync_live_lvds_brightness(link: &VipLinkMini, shared: &VipLoopShared) {
+    let Some(target) = link.illumination.desired_lvds_brightness else {
+        return;
+    };
+    shared.desired_brightness.store(target, Ordering::Release);
+    if !shared.lvds_live.load(Ordering::Acquire) {
+        return;
+    }
+    if target != shared.last_sent_brightness.load(Ordering::Acquire)
+        && send_lvds_brightness_best_effort(target)
+    {
+        shared.last_sent_brightness.store(target, Ordering::Release);
+    }
+}
+
 fn run_vip_keepalive_loop(
     spi: &File,
     wdi_dir: &Path,
     mut irq_gpio: Option<File>,
-    stop_bg: &AtomicBool,
-    ok_presses_bg: &AtomicU32,
+    initial_illumination: VipIlluminationState,
+    shared: &VipLoopShared,
 ) -> VipKeepaliveStats {
     let mut link = VipLinkMini::new();
+    link.seed_illumination(initial_illumination);
     link.enqueue_startup_handshake();
     let mut last_hb = Instant::now();
     let mut last_wdi: Option<Instant> = None;
@@ -188,7 +216,7 @@ fn run_vip_keepalive_loop(
     let mut logged_cs_fallback = false;
     let mut last_ok_seen: u64 = 0;
 
-    while !stop_bg.load(Ordering::Acquire) {
+    while !shared.stop.load(Ordering::Acquire) {
         let now = Instant::now();
         let wdi_due = last_wdi
             .is_none_or(|prev| now.saturating_duration_since(prev) >= Duration::from_millis(400));
@@ -202,6 +230,7 @@ fn run_vip_keepalive_loop(
             link.enqueue_heartbeat();
             last_hb = now;
         }
+        sync_live_lvds_brightness(&link, shared);
 
         let ready = if initial_pending {
             initial_pending = false;
@@ -216,8 +245,11 @@ fn run_vip_keepalive_loop(
                 link.on_rx_frame(&rx, sent_data);
                 if link.ok_presses > last_ok_seen {
                     last_ok_seen = link.ok_presses;
-                    ok_presses_bg.store(last_ok_seen as u32, Ordering::Release);
+                    shared
+                        .ok_presses
+                        .store(last_ok_seen as u32, Ordering::Release);
                 }
+                sync_live_lvds_brightness(&link, shared);
                 if link.cs_change == 1 && !logged_cs_fallback {
                     logged_cs_fallback = true;
                     println!(
@@ -237,15 +269,21 @@ fn run_vip_keepalive_loop(
         hb_queued: link.hb_queued,
         wdi_kicks,
         cs_change: link.cs_change,
+        illumination: link.illumination,
+        last_lvds_brightness: shared.last_sent_brightness.load(Ordering::Acquire),
     }
 }
 
 /// Background Renesas VIP SPI + `DO_WDI` keepalive guard (joined cleanly before reboot).
-/// Also tracks Commander `OK` (`0x009e`/`0x00ab`) edge presses so post-install Complete and
-/// Error screens wait safely for user confirmation without starving the 20 s VIP watchdog.
+/// Also tracks Commander `OK` (`0x009e`/`0x00ab`) edge presses and live CAN Day/Night + dimmer
+/// illumination (`0x00E0`/`0x0118`) so Progress, Complete, and Error screens obey dash brightness
+/// without starving the 20 s VIP watchdog.
 pub(crate) struct VipKeepaliveGuard {
     stop: Arc<AtomicBool>,
     ok_presses: Arc<AtomicU32>,
+    lvds_live: Arc<AtomicBool>,
+    desired_brightness: Arc<AtomicU16>,
+    last_sent_brightness: Arc<AtomicU16>,
     handle: Option<std::thread::JoinHandle<VipKeepaliveStats>>,
 }
 
@@ -254,26 +292,70 @@ impl VipKeepaliveGuard {
         self.ok_presses.load(Ordering::Acquire)
     }
 
+    /// Return the latest VIP-decoded LVDS PWM target, falling back to daytime-readable
+    /// [`LVDS_BRIGHTNESS_WAKE_SAFE`] if no `0x00E0` / `0x0118` frame has arrived yet.
+    pub(crate) fn wake_brightness(&self) -> u16 {
+        match self.desired_brightness.load(Ordering::Acquire) {
+            BRIGHTNESS_UNSET => LVDS_BRIGHTNESS_WAKE_SAFE,
+            pwm => pwm,
+        }
+    }
+
+    /// Arm live LVDS UART1 brightness updates on the background VIP thread immediately after
+    /// waking the panel at `current_pwm`.
+    pub(crate) fn enable_live_lvds_brightness(&self, current_pwm: u16) {
+        self.last_sent_brightness
+            .store(current_pwm, Ordering::Release);
+        self.lvds_live.store(true, Ordering::Release);
+    }
+
     pub(crate) fn start() -> Result<Self, String> {
+        Self::start_with_illumination(
+            VipIlluminationState::default(),
+            false,
+            LVDS_BRIGHTNESS_WAKE_SAFE,
+        )
+    }
+
+    pub(crate) fn start_with_illumination(
+        initial_illumination: VipIlluminationState,
+        lvds_live_init: bool,
+        current_pwm: u16,
+    ) -> Result<Self, String> {
         let spi = open_and_configure_vip_spi()?;
         let (wdi_dir, irq_gpio) = init_vip_gpio_pins();
 
         let stop = Arc::new(AtomicBool::new(false));
-        let stop_bg = Arc::clone(&stop);
         let ok_presses = Arc::new(AtomicU32::new(0));
-        let ok_presses_bg = Arc::clone(&ok_presses);
+        let lvds_live = Arc::new(AtomicBool::new(lvds_live_init));
+        let desired_brightness = Arc::new(AtomicU16::new(
+            initial_illumination
+                .desired_lvds_brightness
+                .unwrap_or(BRIGHTNESS_UNSET),
+        ));
+        let last_sent_brightness = Arc::new(AtomicU16::new(current_pwm));
+        let shared = VipLoopShared {
+            stop: Arc::clone(&stop),
+            ok_presses: Arc::clone(&ok_presses),
+            lvds_live: Arc::clone(&lvds_live),
+            desired_brightness: Arc::clone(&desired_brightness),
+            last_sent_brightness: Arc::clone(&last_sent_brightness),
+        };
 
         let handle = std::thread::Builder::new()
             .name("gl-vip-hb".to_string())
             .stack_size(128 * 1024)
             .spawn(move || {
-                run_vip_keepalive_loop(&spi, &wdi_dir, irq_gpio, &stop_bg, &ok_presses_bg)
+                run_vip_keepalive_loop(&spi, &wdi_dir, irq_gpio, initial_illumination, &shared)
             })
             .map_err(|e| format!("spawn gl-vip-hb thread failed: {e}"))?;
 
         Ok(Self {
             stop,
             ok_presses,
+            lvds_live,
+            desired_brightness,
+            last_sent_brightness,
             handle: Some(handle),
         })
     }

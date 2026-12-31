@@ -49,13 +49,16 @@ pub use bundle_staging::{
 };
 pub use gpio_lvds::{
     compute_lvds_brightness_level, encode_lvds_brightness_cmd, find_exported_sysfs_gpio_dir,
-    kick_hw_wdi_at, set_lvds_pwrdwn_gpio, set_sysfs_gpio_output, set_sysfs_gpio_output_at,
-    LvdsWakeRetry, HW_WDI_ALIASES, HW_WDI_DISABLE_ALIASES, HW_WDI_DISABLE_GPIO, HW_WDI_GPIO,
-    LVDS_BACKLIGHT_BLANK_CMD, LVDS_BRIGHTNESS_DAY, LVDS_BRIGHTNESS_NIGHT_MAX,
-    LVDS_BRIGHTNESS_NIGHT_MIN, LVDS_BRIGHTNESS_WAKE_SAFE, LVDS_DESER_AUTO_RESET_CMD,
-    LVDS_DESER_HDCP_OFF_CMD, LVDS_GMSL_SETTLE_MS, LVDS_NORMAL_MODE_CMD, LVDS_PWRDWN_ALIASES,
-    LVDS_PWRDWN_GPIO, LVDS_SER_HDCP_OFF_CMD, LVDS_SLEEP_MODE_CMD, LVDS_WAKE_RETRY_DELAY_MS,
-    REVERSE_GPIO, USB_HOST1_PWR_ALIASES, USB_HOST1_PWR_GPIO, USB_OTG_PWR_ALIASES, USB_OTG_PWR_GPIO,
+    kick_hw_wdi_at, percent_to_stock_boot_pwm, set_lvds_pwrdwn_gpio, set_sysfs_gpio_output,
+    set_sysfs_gpio_output_at, LvdsWakeRetry, HEC_DIMMER_DEFAULT_PCT, HEC_DIMMER_MAX_PCT,
+    HEC_DIMMER_MIN_PCT, HW_WDI_ALIASES, HW_WDI_DISABLE_ALIASES, HW_WDI_DISABLE_GPIO, HW_WDI_GPIO,
+    LVDS_BACKLIGHT_BLANK_CMD, LVDS_BRIGHTNESS_DAY, LVDS_BRIGHTNESS_DAY_MIN,
+    LVDS_BRIGHTNESS_NIGHT_DEFAULT, LVDS_BRIGHTNESS_NIGHT_MAX, LVDS_BRIGHTNESS_NIGHT_MIN,
+    LVDS_BRIGHTNESS_WAKE_SAFE, LVDS_DESER_AUTO_RESET_CMD, LVDS_DESER_HDCP_OFF_CMD,
+    LVDS_GMSL_SETTLE_MS, LVDS_NORMAL_MODE_CMD, LVDS_PWRDWN_ALIASES, LVDS_PWRDWN_GPIO,
+    LVDS_SER_HDCP_OFF_CMD, LVDS_SLEEP_MODE_CMD, LVDS_WAKE_RETRY_DELAY_MS, REVERSE_GPIO,
+    STOCK_DAY_CURVE, STOCK_NIGHT_CURVE, USB_HOST1_PWR_ALIASES, USB_HOST1_PWR_GPIO,
+    USB_OTG_PWR_ALIASES, USB_OTG_PWR_GPIO,
 };
 pub use jobs::{run_with_keepalive, NonBlockingJob};
 #[cfg(target_os = "linux")]
@@ -72,14 +75,14 @@ pub use sysfs::{
 pub use vip_io::VipIrqPin;
 pub use vip_protocol::{
     decode_vip_atod_battery_mv, encode_vip_frame, pump_vip_burst, validate_vip_spi_dev,
-    vip_blind_poll_inter_frame_delay, vip_checksum, VipMenuLink, VipPumpStats,
-    VIP_ATOD_BATTERY_CHANNEL, VIP_BLIND_POLL_INTER_FRAME_DELAY_MS, VIP_FRAME_ACK, VIP_FRAME_IDLE,
-    VIP_FRAME_LEN, VIP_FRAME_NACK, VIP_IRQ_ALIASES, VIP_IRQ_GPIO, VIP_MENU_IDLE_SLEEP_MS,
-    VIP_MSG_ATOD_REQUEST_1, VIP_MSG_ATOD_RESPONSE_1, VIP_MSG_CAN_DAY_MODE, VIP_MSG_FAVORITES_BTN,
-    VIP_MSG_FAVORITES_BTN_LEGACY, VIP_MSG_HB_REQ, VIP_MSG_HB_RESP, VIP_MSG_HEC_ILLUMINATION_STATUS,
-    VIP_MSG_MAP_NORMAL_MODE, VIP_MSG_MAP_POWERDOWN_READY, VIP_MSG_POWER_HOLD,
-    VIP_MSG_SPI_COMM_READY, VIP_MSG_SYS_HELLO, VIP_PUMP_MAX_BURST, VIP_SPI_DEV, VIP_SPI_MODE,
-    VIP_SPI_SPEED_HZ,
+    vip_blind_poll_inter_frame_delay, vip_checksum, VipIlluminationState, VipMenuLink,
+    VipPumpStats, VIP_ATOD_BATTERY_CHANNEL, VIP_BLIND_POLL_INTER_FRAME_DELAY_MS, VIP_FRAME_ACK,
+    VIP_FRAME_IDLE, VIP_FRAME_LEN, VIP_FRAME_NACK, VIP_IRQ_ALIASES, VIP_IRQ_GPIO,
+    VIP_MENU_IDLE_SLEEP_MS, VIP_MSG_ATOD_REQUEST_1, VIP_MSG_ATOD_RESPONSE_1, VIP_MSG_CAN_DAY_MODE,
+    VIP_MSG_FAVORITES_BTN, VIP_MSG_FAVORITES_BTN_LEGACY, VIP_MSG_HB_REQ, VIP_MSG_HB_RESP,
+    VIP_MSG_HEC_ILLUMINATION_STATUS, VIP_MSG_MAP_NORMAL_MODE, VIP_MSG_MAP_POWERDOWN_READY,
+    VIP_MSG_POWER_HOLD, VIP_MSG_SPI_COMM_READY, VIP_MSG_SYS_HELLO, VIP_PUMP_MAX_BURST, VIP_SPI_DEV,
+    VIP_SPI_MODE, VIP_SPI_SPEED_HZ,
 };
 
 use crate::render::{render_menu, Canvas};
@@ -256,6 +259,9 @@ pub struct StandaloneMenuConfig {
     /// When `true`, skip initial LVDS cold-wake & Pass 2 retry (used when re-entering Stage 2
     /// menu on an already-awake continuous `/dev/fb0` session with zero flicker).
     pub lvds_already_awake: bool,
+    /// Optional VIP illumination state already decoded before menu entry (e.g. during PID-1
+    /// `VipKeepaliveGuard` bring-up) so first paint wakes directly at the real Day/Night PWM.
+    pub initial_illumination: VipIlluminationState,
 }
 
 impl Default for StandaloneMenuConfig {
@@ -272,6 +278,7 @@ impl Default for StandaloneMenuConfig {
             skip_initial_screen_override: false,
             display_backend: MenuDisplayBackend::Drm,
             lvds_already_awake: false,
+            initial_illumination: VipIlluminationState::default(),
         }
     }
 }
@@ -294,6 +301,11 @@ pub struct StandaloneMenuOutcome {
     /// True iff `run_standalone_menu_linux` already blanked `/dev/fb0` / LVDS dark (`PWM = 0` +
     /// `LVDS_SLEEP_MODE_CMD` + `LVDS Powerdown LOW`) immediately upon exit (e.g. `Restart` / `BootStock`).
     pub lvds_blanked: bool,
+    /// Latest VIP Day/Night + dimmer state observed while in the menu (handed back to Stage 2
+    /// Progress/Complete/Error screens so live brightness tracking continues uninterrupted).
+    pub illumination: VipIlluminationState,
+    /// Last LVDS PWM level written to UART1 while in the menu.
+    pub last_lvds_brightness: u16,
     #[cfg(target_os = "linux")]
     _guard: drm_display::StandaloneMenuGuard,
 }

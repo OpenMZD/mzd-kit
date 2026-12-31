@@ -16,9 +16,9 @@ use super::{
 use crate::WriteSafetyAuth;
 use crate::fb_progress::{Fb0ProgressPresenter, FbProgressKind};
 use crate::pid1_helper::{
-    DEFAULT_ACTION_ENV_PATH, FlashHelperConfig, REEXEC_RESUME_PATH, ReexecResumePlan,
-    USB_REEXEC_SENTINEL_PATH, consume_reexec_resume, is_usb_reexec_active, load_action_env,
-    needs_mmc_modules, requires_vip_keepalive, resolve_flashfx_module_paths,
+    DEFAULT_ACTION_ENV_PATH, FlashHelperConfig, LVDS_BRIGHTNESS_WAKE_SAFE, REEXEC_RESUME_PATH,
+    ReexecResumePlan, USB_REEXEC_SENTINEL_PATH, consume_reexec_resume, is_usb_reexec_active,
+    load_action_env, needs_mmc_modules, requires_vip_keepalive, resolve_flashfx_module_paths,
 };
 use mzd_boot_menu::diag_log::PRE_REEXEC_LOG_PATH;
 use std::os::unix::fs::FileTypeExt;
@@ -139,7 +139,7 @@ fn init_pid1_early_hardware_and_fb(
         if fb_prog.is_active() {
             std::thread::sleep(Duration::from_millis(120));
         }
-        wake_lvds_display_best_effort();
+        wake_lvds_display_best_effort(LVDS_BRIGHTNESS_WAKE_SAFE);
     }
     fb_prog
 }
@@ -253,6 +253,10 @@ pub fn run_as_pid1() -> ! {
             wait_error_and_reboot(&mut fb_prog, maybe_guard, &copy, wake_lvds_on_err);
         }
     };
+
+    if !is_stage2_menu && let Some(ref g) = vip_guard {
+        g.enable_live_lvds_brightness(LVDS_BRIGHTNESS_WAKE_SAFE);
+    }
 
     if let FlashHelperConfig::Stage2Menu {
         initial_screen,
