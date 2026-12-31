@@ -13,7 +13,7 @@ categories = ["embedded", "hardware-support", "os::linux-apis"]
 
 [dependencies]
 crc32fast.workspace = true
-mzd-boot-kexec = { path = "../mzd-boot-kexec", version = "0.5.1" }
+mzd-boot-kexec = { path = "../mzd-boot-kexec", version = "0.5.2" }
 
 [lints]
 workspace = true
