@@ -166,7 +166,9 @@ impl LinuxStage2Hardware {
 
     pub(crate) fn seed_illumination(&mut self, state: VipIlluminationState) {
         self.illumination = state;
-        self.last_lvds_brightness = state.wake_brightness();
+        if !self.lvds_awake {
+            self.last_lvds_brightness = state.wake_brightness();
+        }
     }
 
     pub(super) fn start_vip_for_action(&self) -> Result<VipKeepaliveGuard, String> {
@@ -386,6 +388,7 @@ impl Stage2HardwareOps for LinuxStage2Hardware {
             display_backend: MenuDisplayBackend::Fb0,
             lvds_already_awake: self.lvds_awake,
             initial_illumination: self.illumination,
+            initial_lvds_brightness: self.lvds_awake.then_some(self.last_lvds_brightness),
         };
         let existing_fb0 = self.fb0.take();
         let mut outcome = run_standalone_menu_with_fb0(state, &menu_cfg, existing_fb0, |c| {
@@ -589,7 +592,7 @@ impl Stage2HardwareOps for LinuxStage2Hardware {
     }
 
     fn prepare_staged_update_bundle(&mut self) -> Result<UsbBundleInfo, (&'static str, String)> {
-        reexec_staged::prepare_staged_update_bundle(&self.paths.data_dir)
+        reexec_staged::prepare_staged_update_bundle(self)
     }
 
     fn prepare_resumed_usb_bundle(

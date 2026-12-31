@@ -125,6 +125,27 @@ pub fn compute_lvds_brightness_level(night_mode: bool, dimmer_pct: u8) -> u16 {
     percent_to_stock_boot_pwm(curve_pct, night_mode)
 }
 
+/// Compute the initial `last_sent_brightness` tracker value when entering a menu session:
+/// - When `wake_lvds == true`, Frame 1 actually woke the panel at `wake_brightness`.
+/// - When `wake_lvds == false` (`lvds_already_awake`), preserve the panel's last actually-sent
+///   PWM (`actual_panel_brightness`) when known, or `u16::MAX` when unknown, so tick 0
+///   reconciles whenever VIP illumination changed across a Menu <-> Progress handoff.
+#[inline]
+pub const fn initial_last_sent_brightness(
+    wake_lvds: bool,
+    wake_brightness: u16,
+    actual_panel_brightness: Option<u16>,
+) -> u16 {
+    if wake_lvds {
+        wake_brightness
+    } else {
+        match actual_panel_brightness {
+            Some(pwm) => pwm,
+            None => u16::MAX,
+        }
+    }
+}
+
 /// Find an already-exported sysfs GPIO directory under `sys_gpio_root`, checking each named
 /// alias in order and falling back to numeric `gpio{gpio}`.
 pub fn find_exported_sysfs_gpio_dir(

@@ -880,6 +880,13 @@ fn stock_74_00_324a_day_night_curves_and_dimmer_sweep() {
         prev_night = n;
         prev_day = d;
     }
+
+    // Re-entering menu with LVDS already awake must track actual panel PWM (never silently
+    // swallowing illumination changes that arrived during open() or across Progress handoff).
+    assert_eq!(initial_last_sent_brightness(true, 150, Some(7_440)), 150);
+    assert_eq!(initial_last_sent_brightness(false, 574, Some(150)), 150);
+    assert_ne!(initial_last_sent_brightness(false, 574, Some(150)), 574);
+    assert_eq!(initial_last_sent_brightness(false, 150, None), u16::MAX);
 }
 
 #[test]

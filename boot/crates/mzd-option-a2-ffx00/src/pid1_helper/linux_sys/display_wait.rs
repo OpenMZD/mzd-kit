@@ -90,14 +90,18 @@ pub(super) fn send_lvds_brightness_best_effort(level: u16) -> bool {
     {
         Ok(f) => f,
         Err(e) => {
-            println!("GL_FLASH_HELPER_LVDS_BRIGHT: warn=open_ttymxc0({e})");
+            mzd_boot_menu::diag_log::log_stderr(&format!(
+                "GL_FLASH_HELPER_LVDS_BRIGHT: warn=open_ttymxc0({e})"
+            ));
             return false;
         }
     };
     configure_lvds_uart_tx_only(&tty);
     let cmd = encode_lvds_brightness_cmd(level);
     if let Err(e) = tty.write_all(&cmd) {
-        println!("GL_FLASH_HELPER_LVDS_BRIGHT: warn=write({e})");
+        mzd_boot_menu::diag_log::log_stderr(&format!(
+            "GL_FLASH_HELPER_LVDS_BRIGHT: warn=write({e})"
+        ));
         return false;
     }
     true

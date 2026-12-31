@@ -7,8 +7,8 @@ use super::drm_display::{StandaloneDisplay, StandaloneMenuGuard};
 use super::exit_handoff::{apply_exit_display_state, finalize_display_handoff};
 use super::gpio_lvds::{
     authorize_usb_devices_best_effort, ensure_gpio_input,
-    ensure_stock_wdi_disable_high_best_effort, send_lvds_brightness_write_only,
-    wake_lvds_backlight_write_only, LvdsWakeRetry, REVERSE_GPIO,
+    ensure_stock_wdi_disable_high_best_effort, initial_last_sent_brightness,
+    send_lvds_brightness_write_only, wake_lvds_backlight_write_only, LvdsWakeRetry, REVERSE_GPIO,
 };
 use super::scratch_scanner::LiveScratchScanner;
 use super::sysfs::{block_disk_name_from_dev_path, is_removable_disk_absent_or_empty};
@@ -145,6 +145,11 @@ impl StandaloneMenuSession {
             None
         };
 
+        let last_sent_brightness = initial_last_sent_brightness(
+            wake_lvds,
+            initial_brightness,
+            cfg.initial_lvds_brightness,
+        );
         let now = Instant::now();
         Ok(Self {
             vip,
@@ -156,7 +161,7 @@ impl StandaloneMenuSession {
             watched_media_removed,
             disp,
             canvas,
-            last_sent_brightness: initial_brightness,
+            last_sent_brightness,
             lvds_wake_retry,
             bench_stdin,
             last_sec: now,
