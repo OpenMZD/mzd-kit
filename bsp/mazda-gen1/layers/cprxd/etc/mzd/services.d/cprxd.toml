@@ -1,0 +1,60 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Declarative mzd-init sidecar manifest for the optional cprxd layer.
+#
+# Installed into /etc/mzd/services.d/cprxd.toml ONLY when a Guest composes the
+# optional cprxd sidecar layer via mzd-pack (never bundled in mzd-kit-base).
+
+[service]
+name = "cprxd"
+exec = "/usr/bin/cprxd"
+fallback_exec = ["/bin/cprxd"]
+args = [
+    "--run-dir",
+    "/run/cprxd",
+    "--vpu-sock",
+    "/run/mzd/vpu-stream.sock",
+    "--bt-coex-path=none",
+    "--name",
+    "{bt_alias}",
+]
+log_file = "/tmp/cprxd.log"
+max_log_bytes = 4194304
+restart = "always"
+wait_for = ["wlan_mac", "wifi_channel", "wifi_psk", "bt_alias"]
+
+[[dirs]]
+path = "/run/cprxd"
+mode = "0750"
+
+[[dirs]]
+path = "/var/lib/greenlight/carplay"
+mode = "0700"
+skip_if_mode_matches = true
+
+[early_radio]
+enabled = true
+require_bluez_bonded = true
+require_json_store = "/var/lib/greenlight/carplay/homekit.bin"
+
+[wifi_ap]
+# 802.11 vendor-specific IE injected into hostapd beacon and assoc-resp frames
+# when this sidecar layer is installed.
+vendor_ie = "dd4400a0400000020022010b477265656e6c6967687400020b477265656e6c6967687400030b477265656e6c69676874000403{wlan_oui_hex}0606{bt_mac_hex}0706{wlan_mac_hex}"
+
+[env]
+CPRX_RUN_DIR = "/run/cprxd"
+CPRX_CONTROL_SOCK = "/run/cprxd/control.sock"
+CPRX_HID_SOCK = "/run/cprxd/hid.sock"
+CPRX_VPU_SOCK = "/run/mzd/vpu-stream.sock"
+CPRX_HOMEKIT = "/var/lib/greenlight/carplay/homekit.bin"
+CPRX_BT_CACHE = "/var/lib/greenlight/carplay/bt-last.txt"
+CPRX_NAME = "{bt_alias}"
+CPRX_BT_ALIAS = "{bt_alias}"
+CPRX_BSSID = "{wlan_mac}"
+CPRX_BT_MAC = "{bt_adapter_mac}"
+CPRX_CHANNEL = "{wifi_channel}"
+CPRX_IFACE = "wlan0"
+CPRX_SSID = "{wifi_ssid}"
+CPRX_PASS = "{wifi_psk}"
+CPRX_PRIMARY_INPUT = "knob"
+CPRX_OEM_RETURN_TAKE_SCREEN = "0"

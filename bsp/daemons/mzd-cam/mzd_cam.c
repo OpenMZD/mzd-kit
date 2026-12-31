@@ -475,7 +475,7 @@ static void assert_vdic_high_motion(void) {
 }
 
 /* Runtime fail-safe fallback: switch the media-controller graph back to the proven Drive #6..#9a
- * weave_30i pipeline via fixed-argv execv("/bin/sh", ...) (zero user input, zero system()).
+ * weave_30i pipeline via fixed-argv execv("/init", ...) (zero shell, zero user input, zero system()).
  * Caller MUST close /dev/video6 BEFORE calling so media-ctl never hits -EBUSY. */
 static void trigger_vdic_weave_fallback(const char *reason, char **restart_argv) {
     cam_log("V4L2_CAM_VDIC_FALLBACK: reason=%s -> switching media graph to weave_30i\n",
@@ -485,24 +485,24 @@ static void trigger_vdic_weave_fallback(const char *reason, char **restart_argv)
         cam_log("V4L2_CAM_WARN: automatic fallback explicitly disabled\n");
         return;
     }
-    char cmd_mzd[] =
-        ". /etc/mzd/init/lib-runtime.sh && configure_camera_media_pipeline weave /usr/bin/media-ctl /run/mzd-init/camera-pipeline-mode";
-    if (access("/etc/mzd/init/lib-runtime.sh", R_OK) != 0) {
-        cam_log("V4L2_CAM_ERR: fallback library unavailable (%s)\n", strerror(errno));
+    if (access("/init", X_OK) != 0) {
+        cam_log("V4L2_CAM_ERR: /init fallback helper unavailable (%s)\n", strerror(errno));
         return;
     }
-    char *fallback_cmd = cmd_mzd;
     pid_t pid = fork();
     if (pid == 0) {
-        char sh_path[] = "/bin/sh";
-        char sh_flag[] = "-c";
-        char *const sh_argv[] = {
-            sh_path,
-            sh_flag,
-            fallback_cmd,
+        char init_path[] = "/init";
+        char subcmd[] = "camera-pipeline";
+        char mode_flag[] = "--mode";
+        char mode_val[] = "weave";
+        char *const init_argv[] = {
+            init_path,
+            subcmd,
+            mode_flag,
+            mode_val,
             NULL
         };
-        execv("/bin/sh", sh_argv);
+        execv("/init", init_argv);
         _exit(127);
     }
     if (pid < 0) {

@@ -1,0 +1,17 @@
+[package]
+name = "mzd-net"
+version.workspace = true
+edition = "2024"
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+description = "Standalone ARMv7 Wi-Fi SoftAP (mzd-wifi-ap), DHCP lease sync, and BT identity helper"
+
+[dependencies]
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"
+
+[lints]
+workspace = true

@@ -1,0 +1,17 @@
+[package]
+name = "mzd-diag"
+version.workspace = true
+edition = "2024"
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+description = "Standalone ARMv7 MZD_DRIVE_DIAG and dev-diag-ram flight diagnostic collector"
+
+[dependencies]
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+
+[lints]
+workspace = true

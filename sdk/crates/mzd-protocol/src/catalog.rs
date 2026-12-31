@@ -457,7 +457,7 @@ const EV_LIFECYCLE_REVERT: VerificationEvidence = VerificationEvidence {
 };
 
 const EV_CPRXD_LAYER: VerificationEvidence = VerificationEvidence {
-    file: "bsp/mazda-gen1/layers/cprxd/etc/mzd/services.d/cprxd.sh",
+    file: "bsp/mazda-gen1/layers/cprxd/etc/mzd/services.d/cprxd.toml",
     symbol: "CPRX_RUN_DIR",
 };
 
