@@ -3741,8 +3741,8 @@ cargo run --release --bin mzd-pack -- pack \
             <p>Live-USB Try writes 0 internal bytes; Stage&nbsp;2 runs install/rescue/Restore on the car&rsquo;s <em>own native</em> Stock <code>3.0.35</code> kernel + car-specific backups in RO <code>p3:/mzd-boot/factory/</code>.</p>
           </div>
           <div class="card">
-            <h4><span class="badge b-purple">MITIGATION</span> 7-Stage Cryptographic USB Gate</h4>
-            <p><code>verify-consumer-stick.sh</code> audits <code>SHA256SUMS</code>, <code>MZD1 abi_ver &ge; 2</code>, zero bench flags in TOML &amp; raw DTB, static ARMv7 ELF ABI, <code>cprxd</code> BlueZ-DBus, and retired-key bans.</p>
+            <h4><span class="badge b-purple">MITIGATION</span> Strict Cryptographic USB Gate</h4>
+            <p><code>mzd-pack verify --strict-consumer</code> audits <code>SHA256SUMS</code>, <code>MZD1 abi_ver &ge; 2</code>, zero bench flags in TOML &amp; raw DTB, inner Stage&nbsp;2/slot static ARMv7 ELF ABI + firmware, <code>cprxd</code> BlueZ-DBus, and retired-key bans.</p>
           </div>
         </div>
 
@@ -4500,8 +4500,9 @@ mzdctl inject touch down <span class="c-num">400</span> <span class="c-num">240<
               <span>SDK workflow: static ABI/GLSL checks, virtual CMU, &amp; ~239 ms Live-USB packing</span>
               <button class="copy-btn" data-copy>Copy</button>
             </div>
-            <pre><span class="c-com"># Run workspace tests, clippy -D warnings, and strict 20-check zero-brick safety gate</span>
-./scripts/check-safety-invariants.sh --strict
+            <pre><span class="c-com"># Run workspace fmt, clippy -D warnings, hardware invariant tests, and docs check</span>
+cargo fmt --all -- --check &amp;&amp; cargo clippy --locked --workspace --all-targets -- -D warnings &amp;&amp; cargo test --locked --workspace
+cargo run --locked -p xtask -- docs --check
 
 <span class="c-com"># Verify ARMv7 hard-float ELF ABI (glibc &lt;= 2.34, zero banned hardware paths)</span>
 mzd-check elf target/armv7-unknown-linux-gnueabihf/release/hello-cmu --max-glibc <span class="c-num">2.34</span>
@@ -4597,7 +4598,7 @@ hal.send_cmd(<span class="c-num">3</span>, <span class="c-kw">true</span>, HalCo
       <!-- 10. DUAL-BOOT & ZERO-BRICK -->
       <section id="zero-brick">
         <h2>Dual-Boot &amp; Zero-Brick Guarantees</h2>
-        <p>Hardware zero-brick invariants are enforced at the boot/USB and kernel boundary and verified on every commit by <code>./scripts/check-safety-invariants.sh --strict</code> (20/20 checks), with full Linux root freedom everywhere above it (no Guest sandbox).</p>
+        <p>Hardware zero-brick invariants are enforced at the boot/USB and kernel boundary and verified on every commit by native <code>cargo test --workspace</code>, <code>cargo clippy --workspace --all-targets -- -D warnings</code>, and ARMv7 ABI / compiled-DTB build checks, with full Linux root freedom everywhere above it (no Guest sandbox).</p>
 
         <div class="grid-2">
           <div class="card">

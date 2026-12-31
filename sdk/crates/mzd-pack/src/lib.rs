@@ -20,13 +20,15 @@ pub mod manifest;
 mod overlay;
 mod pack;
 mod verify;
+mod verify_strict;
 
 pub use base::{
     check_lock_bundle_compatibility, write_lock_for_bundle, write_lock_for_bundle_and_layers,
 };
 pub use bsp::{
-    ArtifactReport, BaseBundleOptions, SlotInitramfsOptions, Stage1Report, pack_base_bundle,
-    pack_layer_tarball, pack_slot_initramfs, pack_stage1_bin, pack_stage2_overlay,
+    ArtifactReport, BaseBundleOptions, OwnedCpioEntry, SlotInitramfsOptions, Stage1PackOptions,
+    Stage1Report, decode_initramfs_stream, pack_base_bundle, pack_layer_tarball,
+    pack_slot_initramfs, pack_stage1_bin, pack_stage2_overlay, parse_all_newc_entries,
     verify_stage1_bin, verify_static_arm32_elf,
 };
 pub use overlay::{

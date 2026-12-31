@@ -2,12 +2,27 @@
 //! `cargo xtask build-slim-radio`: lean ARMv7 dbus, bluez, hostapd, static-OpenSSL
 //! wpa_supplicant, and static-OpenSSL OpenSSH cross-builder & pure-Rust ELF verifier.
 
-use crate::bsp::{elf_imports_dynsym, ensure_safe_out_dir, host_uid_gid, run_status};
+use crate::bsp::{
+    chown_from_env, copy_file_mode, elf_imports_dynsym, ensure_container_xtask,
+    ensure_safe_out_dir, fetch_verified_tarball, host_uid_gid, nproc_str, run_capture, run_status,
+};
 use clap::Args;
 use mzd_check::{check_elf_file_abi_only, GlibcVersion};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+const DBUS_VER: &str = "1.14.10";
+const BLUEZ_VER: &str = "5.66";
+const OPENSSL_VER: &str = "3.5.10";
+const WPA_VER: &str = "2.11";
+const OPENSSH_VER: &str = "10.7p2";
+
+const COMMON_CFLAGS: &str =
+    "-Os -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -ffunction-sections -fdata-sections";
+const COMMON_LDFLAGS: &str = "-Wl,--gc-sections -Wl,--build-id=none";
+const PKG_LIBDIR: &str =
+    "/tmp/prefix/usr/lib/arm-linux-gnueabihf/pkgconfig:/usr/lib/arm-linux-gnueabihf/pkgconfig:/usr/share/pkgconfig";
 
 #[derive(Args)]
 pub struct BuildSlimRadioArgs {
@@ -17,191 +32,555 @@ pub struct BuildSlimRadioArgs {
     /// Docker builder image
     #[arg(long, default_value = "mzd-kernel-builder:release")]
     pub image: String,
+    /// Optional Bookworm Rust builder image used to compile container xtask binary
+    #[arg(long)]
+    pub rust_image: Option<String>,
     /// Optional make job count
     #[arg(long)]
     pub jobs: Option<usize>,
+    /// Execute directly inside the Linux kernel-builder container
+    #[arg(long)]
+    pub in_container: bool,
 }
 
-const SLIM_RADIO_CONTAINER_SH: &str = r#"
-set -euo pipefail
-export DEBIAN_FRONTEND=noninteractive TZ=UTC LC_ALL=C SOURCE_DATE_EPOCH=0
-NPROC="${JOBS:-$(nproc)}"
-
-DBUS_VER=1.14.10
-BLUEZ_VER=5.66
-OPENSSL_VER=3.5.10
-WPA_VER=2.11
-OPENSSH_VER=10.7p2
-
-dpkg --add-architecture armhf
-apt-get -o Acquire::ForceIPv4=true update -qq
-apt-get -o Acquire::ForceIPv4=true install -y -qq --no-install-recommends \
-  ca-certificates curl perl xz-utils pkg-config autoconf automake libtool \
-  libexpat1-dev:armhf libglib2.0-dev:armhf libnl-3-dev:armhf libnl-genl-3-dev:armhf >/dev/null
-
-mkdir -p /tmp/src /tmp/prefix/usr/lib/arm-linux-gnueabihf/pkgconfig
-cat > /usr/local/bin/armhf-pkg-config << 'PKGEOF'
-#!/bin/sh
-export PKG_CONFIG_LIBDIR=/tmp/prefix/usr/lib/arm-linux-gnueabihf/pkgconfig:/usr/lib/arm-linux-gnueabihf/pkgconfig:/usr/share/pkgconfig
-export PKG_CONFIG_PATH=
-exec /usr/bin/pkg-config "$@"
-PKGEOF
-chmod +x /usr/local/bin/armhf-pkg-config
-
-export CC=arm-linux-gnueabihf-gcc AR=arm-linux-gnueabihf-ar RANLIB=arm-linux-gnueabihf-ranlib STRIP=arm-linux-gnueabihf-strip
-export PKG_CONFIG=/usr/local/bin/armhf-pkg-config
-export COMMON_CFLAGS="-Os -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -ffunction-sections -fdata-sections"
-export COMMON_LDFLAGS="-Wl,--gc-sections -Wl,--build-id=none"
-
-fetch_tarball() {
-  local dest="$1" sha="$2"; shift 2
-  for url in "$@"; do
-    rm -f "$dest"
-    if curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 180 --retry 2 --retry-delay 2 --retry-connrefused "$url" -o "$dest"; then
-      printf '%s  %s\n' "$sha" "$dest" | sha256sum -c - >/dev/null && return 0
-      rm -f "$dest"; return 1
-    fi
-  done
-  return 1
+fn armhf_cmd(program: &str, cwd: &Path) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.current_dir(cwd)
+        .env("TZ", "UTC")
+        .env("LC_ALL", "C")
+        .env("SOURCE_DATE_EPOCH", "0")
+        .env("CC", "arm-linux-gnueabihf-gcc")
+        .env("AR", "arm-linux-gnueabihf-ar")
+        .env("RANLIB", "arm-linux-gnueabihf-ranlib")
+        .env("STRIP", "arm-linux-gnueabihf-strip")
+        .env("PKG_CONFIG", "/usr/bin/pkg-config")
+        .env("PKG_CONFIG_LIBDIR", PKG_LIBDIR)
+        .env("PKG_CONFIG_PATH", "");
+    cmd
 }
 
-fetch_tarball /tmp/src/dbus.tar.xz ba1f21d2bd9d339da2d4aa8780c09df32fea87998b73da24f49ab9df1e36a50f \
-  "https://deb.debian.org/debian/pool/main/d/dbus/dbus_${DBUS_VER}.orig.tar.xz"
-mkdir -p /tmp/src/dbus && tar -xf /tmp/src/dbus.tar.xz -C /tmp/src/dbus --strip-components=1
-(cd /tmp/src/dbus && CFLAGS="$COMMON_CFLAGS" LDFLAGS="$COMMON_LDFLAGS" ./configure \
-  --host=arm-linux-gnueabihf --prefix=/usr --sysconfdir=/etc --localstatedir=/var --runstatedir=/run \
-  --libdir=/usr/lib/arm-linux-gnueabihf --with-system-socket=/run/dbus/system_bus_socket \
-  --with-system-pid-file=/run/dbus/pid --with-dbus-user=messagebus \
-  --disable-systemd --disable-selinux --disable-apparmor --disable-libaudit --disable-x11-autolaunch \
-  --disable-xml-docs --disable-doxygen-docs --disable-ducktype-docs --disable-tests \
-  --disable-modular-tests --disable-installed-tests --disable-verbose-mode --disable-asserts \
-  --disable-static --enable-shared --without-x >/dev/null && make -j"$NPROC" >/dev/null && make DESTDIR=/tmp/prefix install >/dev/null)
-sed -i 's|^prefix=/usr|prefix=/tmp/prefix/usr|g; s|^exec_prefix=/usr|exec_prefix=/tmp/prefix/usr|g; s|^libdir=/usr/|libdir=/tmp/prefix/usr/|g; s|^includedir=/usr/|includedir=/tmp/prefix/usr/|g' \
-  /tmp/prefix/usr/lib/arm-linux-gnueabihf/pkgconfig/dbus-1.pc
+fn pkg_config_query(flag: &str) -> Result<String, String> {
+    run_capture(
+        Command::new("/usr/bin/pkg-config")
+            .args([flag, "libnl-3.0", "libnl-genl-3.0"])
+            .env("PKG_CONFIG_LIBDIR", PKG_LIBDIR)
+            .env("PKG_CONFIG_PATH", ""),
+        &format!("pkg-config {flag}"),
+    )
+}
 
-fetch_tarball /tmp/src/bluez.tar.xz 39fea64b590c9492984a0c27a89fc203e1cdc74866086efb8f4698677ab2b574 \
-  "https://www.kernel.org/pub/linux/bluetooth/bluez-${BLUEZ_VER}.tar.xz"
-mkdir -p /tmp/src/bluez && tar -xf /tmp/src/bluez.tar.xz -C /tmp/src/bluez --strip-components=1
-(cd /tmp/src/bluez && [ -x ./configure ] || autoreconf -fi >/dev/null
-  DBUS_CFLAGS="-I/tmp/prefix/usr/include/dbus-1.0 -I/tmp/prefix/usr/lib/arm-linux-gnueabihf/dbus-1.0/include" \
-  DBUS_LIBS="-L/tmp/prefix/usr/lib/arm-linux-gnueabihf -ldbus-1" \
-  CFLAGS="$COMMON_CFLAGS -I/tmp/prefix/usr/include/dbus-1.0 -I/tmp/prefix/usr/lib/arm-linux-gnueabihf/dbus-1.0/include" \
-  LDFLAGS="$COMMON_LDFLAGS -L/tmp/prefix/usr/lib/arm-linux-gnueabihf" \
-  ./configure --host=arm-linux-gnueabihf --prefix=/usr --sysconfdir=/etc --localstatedir=/var --libexecdir=/usr/libexec \
-    --disable-systemd --disable-udev --disable-client --disable-monitor --disable-tools --disable-cups \
-    --disable-obex --disable-a2dp --disable-avrcp --disable-hid --disable-hog --disable-health --disable-network \
-    --disable-mesh --disable-midi --disable-sap --disable-sixaxis --disable-bap --disable-mcp --disable-vcp \
-    --disable-testing --disable-manpages --disable-datafiles --disable-experimental --disable-deprecated \
-    --disable-nfc --disable-backtrace >/dev/null && make -j"$NPROC" >/dev/null)
+fn fetch_and_unpack(
+    name: &str,
+    tar_path: &Path,
+    sha: &str,
+    urls: &[&str],
+    dst: &Path,
+) -> Result<(), String> {
+    fetch_verified_tarball(tar_path, sha, urls)?;
+    let _ = fs::remove_dir_all(dst);
+    fs::create_dir_all(dst).map_err(|e| format!("mkdir {}: {e}", dst.display()))?;
+    run_status(
+        Command::new("tar")
+            .arg("-xf")
+            .arg(tar_path)
+            .arg("-C")
+            .arg(dst)
+            .arg("--strip-components=1"),
+        &format!("extract {name}"),
+    )
+}
 
-fetch_tarball /tmp/src/openssl.tar.gz 809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03 \
-  "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VER}/openssl-${OPENSSL_VER}.tar.gz"
-mkdir -p /tmp/src/openssl && tar -xf /tmp/src/openssl.tar.gz -C /tmp/src/openssl --strip-components=1
-(cd /tmp/src/openssl && unset CC AR RANLIB STRIP
-  ./Configure linux-armv4 --cross-compile-prefix=arm-linux-gnueabihf- --prefix=/tmp/ossl-static --openssldir=/etc/ssl \
-    no-shared no-module no-dso no-engine no-dynamic-engine no-apps no-docs no-tests \
-    no-ssl3 no-ssl3-method no-tls1 no-tls1-method no-tls1_1 no-tls1_1-method \
-    no-dtls no-dtls1 no-dtls1-method no-dtls1_2 no-dtls1_2-method no-quic \
-    no-aria no-bf no-blake2 no-camellia no-cast no-dsa no-ec2m no-idea no-mdc2 no-ocb no-rc4 no-rc5 \
-    no-rmd160 no-scrypt no-seed no-siphash no-siv no-sm2 no-sm3 no-sm4 no-whirlpool no-gost \
-    no-cms no-ts no-ct no-srp no-psk no-nextprotoneg no-srtp no-comp no-zlib \
-    no-async no-ui-console no-cmp no-multiblock no-ssl-trace no-filenames \
-    no-ml-dsa no-ml-kem no-slh-dsa no-argon2 enable-legacy ${COMMON_CFLAGS} >/dev/null
-  make -j"$NPROC" build_libs >/dev/null && make install_dev >/dev/null)
+fn build_dbus(jobs: &str) -> Result<(), String> {
+    let dbus_dir = Path::new("/tmp/src/dbus");
+    fetch_and_unpack(
+        "dbus",
+        Path::new("/tmp/src/dbus.tar.xz"),
+        "ba1f21d2bd9d339da2d4aa8780c09df32fea87998b73da24f49ab9df1e36a50f",
+        &[&format!(
+            "https://deb.debian.org/debian/pool/main/d/dbus/dbus_{DBUS_VER}.orig.tar.xz"
+        )],
+        dbus_dir,
+    )?;
+    run_status(
+        armhf_cmd("./configure", dbus_dir)
+            .env("CFLAGS", COMMON_CFLAGS)
+            .env("LDFLAGS", COMMON_LDFLAGS)
+            .args([
+                "--host=arm-linux-gnueabihf",
+                "--prefix=/usr",
+                "--sysconfdir=/etc",
+                "--localstatedir=/var",
+                "--runstatedir=/run",
+                "--libdir=/usr/lib/arm-linux-gnueabihf",
+                "--with-system-socket=/run/dbus/system_bus_socket",
+                "--with-system-pid-file=/run/dbus/pid",
+                "--with-dbus-user=messagebus",
+                "--disable-systemd",
+                "--disable-selinux",
+                "--disable-apparmor",
+                "--disable-libaudit",
+                "--disable-x11-autolaunch",
+                "--disable-xml-docs",
+                "--disable-doxygen-docs",
+                "--disable-ducktype-docs",
+                "--disable-tests",
+                "--disable-modular-tests",
+                "--disable-installed-tests",
+                "--disable-verbose-mode",
+                "--disable-asserts",
+                "--disable-static",
+                "--enable-shared",
+                "--without-x",
+            ]),
+        "dbus configure",
+    )?;
+    run_status(
+        armhf_cmd("make", dbus_dir).arg(format!("-j{jobs}")),
+        "dbus make",
+    )?;
+    run_status(
+        armhf_cmd("make", dbus_dir).args(["DESTDIR=/tmp/prefix", "install"]),
+        "dbus install",
+    )?;
 
-fetch_tarball /tmp/src/wpa.tar.xz 4bc22d37533b53f0e9dfc4788cd7798457908dfb57e08ab5894a721061e66247 \
-  "https://deb.debian.org/debian/pool/main/w/wpa/wpa_${WPA_VER}.orig.tar.xz"
-mkdir -p /tmp/src/wpa && tar -xf /tmp/src/wpa.tar.xz -C /tmp/src/wpa --strip-components=1
-(cd /tmp/src/wpa/hostapd && cat > .config << 'HCFG'
-CONFIG_DRIVER_NL80211=y
-CONFIG_LIBNL32=y
-CONFIG_IEEE80211N=y
-CONFIG_INTERWORKING=y
-CONFIG_TLS=internal
-CONFIG_INTERNAL_LIBTOMMATH=y
-CONFIG_INTERNAL_LIBTOMMATH_FAST=y
-CONFIG_NO_RADIUS=y
-CONFIG_NO_ACCOUNTING=y
-CONFIG_NO_VLAN=y
-CONFIG_NO_DUMP_STATE=y
-CONFIG_NO_RANDOM_POOL=y
-HCFG
-  CFLAGS="$COMMON_CFLAGS $(/usr/local/bin/armhf-pkg-config --cflags libnl-3.0 libnl-genl-3.0)" \
-  LDFLAGS="$COMMON_LDFLAGS" LIBS="$(/usr/local/bin/armhf-pkg-config --libs libnl-3.0 libnl-genl-3.0) -lm -lpthread" \
-  make -j"$NPROC" CC=arm-linux-gnueabihf-gcc PKG_CONFIG=/usr/local/bin/armhf-pkg-config hostapd >/dev/null)
-(cd /tmp/src/wpa/wpa_supplicant && cat > .config << 'WCFG'
-CONFIG_DRIVER_NL80211=y
-CONFIG_LIBNL32=y
-CONFIG_TLS=openssl
-CONFIG_EAP_TLS=y
-CONFIG_EAP_TLSV1_3=y
-CONFIG_EAP_PEAP=y
-CONFIG_EAP_MSCHAPV2=y
-CONFIG_PKCS12=y
-CONFIG_SAE=y
-CONFIG_IEEE80211W=y
-CONFIG_BACKEND=file
-CONFIG_NO_RANDOM_POOL=y
-CONFIG_NO_VLAN=y
-CONFIG_NO_RADIUS=y
-CONFIG_NO_ROAMING=y
-WCFG
-  CFLAGS="$COMMON_CFLAGS -I/tmp/ossl-static/include $(/usr/local/bin/armhf-pkg-config --cflags libnl-3.0 libnl-genl-3.0)" \
-  LDFLAGS="$COMMON_LDFLAGS -L/tmp/ossl-static/lib" \
-  LIBS="/tmp/ossl-static/lib/libssl.a /tmp/ossl-static/lib/libcrypto.a $(/usr/local/bin/armhf-pkg-config --libs libnl-3.0 libnl-genl-3.0) -lpthread -ldl" \
-  make -j"$NPROC" CC=arm-linux-gnueabihf-gcc PKG_CONFIG=/usr/local/bin/armhf-pkg-config wpa_supplicant >/dev/null)
+    let pc_path = Path::new("/tmp/prefix/usr/lib/arm-linux-gnueabihf/pkgconfig/dbus-1.pc");
+    let pc = fs::read_to_string(pc_path).map_err(|e| format!("read dbus-1.pc: {e}"))?;
+    let rewritten: String = pc
+        .lines()
+        .map(|l| {
+            if let Some(rest) = l.strip_prefix("prefix=/usr") {
+                format!("prefix=/tmp/prefix/usr{rest}")
+            } else if let Some(rest) = l.strip_prefix("exec_prefix=/usr") {
+                format!("exec_prefix=/tmp/prefix/usr{rest}")
+            } else if let Some(rest) = l.strip_prefix("libdir=/usr/") {
+                format!("libdir=/tmp/prefix/usr/{rest}")
+            } else if let Some(rest) = l.strip_prefix("includedir=/usr/") {
+                format!("includedir=/tmp/prefix/usr/{rest}")
+            } else {
+                l.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    fs::write(pc_path, rewritten).map_err(|e| format!("write dbus-1.pc: {e}"))
+}
 
-fetch_tarball /tmp/src/openssh.tar.gz 16f91007ae0b9730bafaa2d5f2ecf085e03e815d2c4283c325b4bfbb20d12460 \
-  "https://cdn.openbsd.org/pub/OpenBSD/OpenSSH/portable/openssh-${OPENSSH_VER}.tar.gz" \
-  "https://ftp.openbsd.org/pub/OpenBSD/OpenSSH/portable/openssh-${OPENSSH_VER}.tar.gz"
-mkdir -p /tmp/src/openssh && tar -xf /tmp/src/openssh.tar.gz -C /tmp/src/openssh --strip-components=1
-(cd /tmp/src/openssh && CFLAGS="$COMMON_CFLAGS" LDFLAGS="$COMMON_LDFLAGS" LIBS="-lpthread -ldl" ac_cv_have_decl_O_NONBLOCK=yes \
-  ./configure --host=arm-linux-gnueabihf --prefix=/usr --sysconfdir=/etc/ssh --libexecdir=/usr/libexec/openssh \
-    --with-ssl-dir=/tmp/ossl-static --without-ssl-engine --without-zlib --without-pam --without-selinux \
-    --without-kerberos5 --without-audit --with-sandbox=no --disable-utmp --disable-utmpx --disable-wtmp \
-    --disable-wtmpx --disable-lastlog --disable-strip \
-    --with-default-path=/usr/sbin:/usr/bin:/sbin:/bin --with-superuser-path=/usr/sbin:/usr/bin:/sbin:/bin \
-    --with-pid-dir=/run --with-privsep-path=/run/sshd --with-privsep-user=sshd >/dev/null
-  make -j"$NPROC" sshd sshd-session sshd-auth ssh-keygen sftp-server scp >/dev/null)
+fn build_bluez(jobs: &str) -> Result<(), String> {
+    let bluez_dir = Path::new("/tmp/src/bluez");
+    fetch_and_unpack(
+        "bluez",
+        Path::new("/tmp/src/bluez.tar.xz"),
+        "39fea64b590c9492984a0c27a89fc203e1cdc74866086efb8f4698677ab2b574",
+        &[&format!(
+            "https://www.kernel.org/pub/linux/bluetooth/bluez-{BLUEZ_VER}.tar.xz"
+        )],
+        bluez_dir,
+    )?;
+    if !bluez_dir.join("configure").is_file() {
+        run_status(
+            armhf_cmd("autoreconf", bluez_dir).arg("-fi"),
+            "bluez autoreconf",
+        )?;
+    }
+    let dbus_inc =
+        "-I/tmp/prefix/usr/include/dbus-1.0 -I/tmp/prefix/usr/lib/arm-linux-gnueabihf/dbus-1.0/include";
+    run_status(
+        armhf_cmd("./configure", bluez_dir)
+            .env("DBUS_CFLAGS", dbus_inc)
+            .env(
+                "DBUS_LIBS",
+                "-L/tmp/prefix/usr/lib/arm-linux-gnueabihf -ldbus-1",
+            )
+            .env("CFLAGS", format!("{COMMON_CFLAGS} {dbus_inc}"))
+            .env(
+                "LDFLAGS",
+                format!("{COMMON_LDFLAGS} -L/tmp/prefix/usr/lib/arm-linux-gnueabihf"),
+            )
+            .args([
+                "--host=arm-linux-gnueabihf",
+                "--prefix=/usr",
+                "--sysconfdir=/etc",
+                "--localstatedir=/var",
+                "--libexecdir=/usr/libexec",
+                "--disable-systemd",
+                "--disable-udev",
+                "--disable-client",
+                "--disable-monitor",
+                "--disable-tools",
+                "--disable-cups",
+                "--disable-obex",
+                "--disable-a2dp",
+                "--disable-avrcp",
+                "--disable-hid",
+                "--disable-hog",
+                "--disable-health",
+                "--disable-network",
+                "--disable-mesh",
+                "--disable-midi",
+                "--disable-sap",
+                "--disable-sixaxis",
+                "--disable-bap",
+                "--disable-mcp",
+                "--disable-vcp",
+                "--disable-testing",
+                "--disable-manpages",
+                "--disable-datafiles",
+                "--disable-experimental",
+                "--disable-deprecated",
+                "--disable-nfc",
+                "--disable-backtrace",
+            ]),
+        "bluez configure",
+    )?;
+    run_status(
+        armhf_cmd("make", bluez_dir).arg(format!("-j{jobs}")),
+        "bluez make",
+    )
+}
 
-rm -rf /out/usr/bin /out/usr/sbin /out/usr/libexec /out/lib/arm-linux-gnueabihf /out/usr/share/greenlight
-mkdir -p /out/usr/bin /out/usr/sbin /out/usr/libexec/bluetooth /out/usr/libexec/openssh /out/lib/arm-linux-gnueabihf /out/usr/share/greenlight
-cp -L /tmp/prefix/usr/bin/dbus-daemon /out/usr/bin/dbus-daemon
-cp -L /tmp/prefix/usr/lib/arm-linux-gnueabihf/libdbus-1.so.3 /out/lib/arm-linux-gnueabihf/libdbus-1.so.3
-cp -f /tmp/src/bluez/src/bluetoothd /out/usr/libexec/bluetooth/bluetoothd
-cp -f /tmp/src/wpa/hostapd/hostapd /out/usr/sbin/hostapd
-cp -f /tmp/src/wpa/wpa_supplicant/wpa_supplicant /out/usr/sbin/wpa_supplicant
-cp -f /tmp/src/openssh/sshd /out/usr/sbin/sshd
-cp -f /tmp/src/openssh/sshd-session /out/usr/libexec/openssh/sshd-session
-cp -f /tmp/src/openssh/sshd-auth /out/usr/libexec/openssh/sshd-auth
-cp -f /tmp/src/openssh/sftp-server /out/usr/libexec/openssh/sftp-server
-cp -f /tmp/src/openssh/ssh-keygen /out/usr/bin/ssh-keygen
-cp -f /tmp/src/openssh/scp /out/usr/bin/scp
+fn build_openssl_static(jobs: &str) -> Result<(), String> {
+    let ossl_dir = Path::new("/tmp/src/openssl");
+    fetch_and_unpack(
+        "openssl",
+        Path::new("/tmp/src/openssl.tar.gz"),
+        "809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03",
+        &[&format!(
+            "https://github.com/openssl/openssl/releases/download/openssl-{OPENSSL_VER}/openssl-{OPENSSL_VER}.tar.gz"
+        )],
+        ossl_dir,
+    )?;
+    let mut cfg = Command::new("./Configure");
+    cfg.current_dir(ossl_dir)
+        .env("TZ", "UTC")
+        .env("LC_ALL", "C")
+        .env("SOURCE_DATE_EPOCH", "0")
+        .env_remove("CC")
+        .env_remove("AR")
+        .env_remove("RANLIB")
+        .env_remove("STRIP")
+        .args([
+            "linux-armv4",
+            "--cross-compile-prefix=arm-linux-gnueabihf-",
+            "--prefix=/tmp/ossl-static",
+            "--openssldir=/etc/ssl",
+            "no-shared",
+            "no-module",
+            "no-dso",
+            "no-engine",
+            "no-dynamic-engine",
+            "no-apps",
+            "no-docs",
+            "no-tests",
+            "no-ssl3",
+            "no-ssl3-method",
+            "no-tls1",
+            "no-tls1-method",
+            "no-tls1_1",
+            "no-tls1_1-method",
+            "no-dtls",
+            "no-dtls1",
+            "no-dtls1-method",
+            "no-dtls1_2",
+            "no-dtls1_2-method",
+            "no-quic",
+            "no-aria",
+            "no-bf",
+            "no-blake2",
+            "no-camellia",
+            "no-cast",
+            "no-dsa",
+            "no-ec2m",
+            "no-idea",
+            "no-mdc2",
+            "no-ocb",
+            "no-rc4",
+            "no-rc5",
+            "no-rmd160",
+            "no-scrypt",
+            "no-seed",
+            "no-siphash",
+            "no-siv",
+            "no-sm2",
+            "no-sm3",
+            "no-sm4",
+            "no-whirlpool",
+            "no-gost",
+            "no-cms",
+            "no-ts",
+            "no-ct",
+            "no-srp",
+            "no-psk",
+            "no-nextprotoneg",
+            "no-srtp",
+            "no-comp",
+            "no-zlib",
+            "no-async",
+            "no-ui-console",
+            "no-cmp",
+            "no-multiblock",
+            "no-ssl-trace",
+            "no-filenames",
+            "no-ml-dsa",
+            "no-ml-kem",
+            "no-slh-dsa",
+            "no-argon2",
+            "enable-legacy",
+        ])
+        .args(COMMON_CFLAGS.split_whitespace());
+    run_status(&mut cfg, "openssl Configure")?;
+    run_status(
+        Command::new("make")
+            .current_dir(ossl_dir)
+            .env("TZ", "UTC")
+            .env("LC_ALL", "C")
+            .env("SOURCE_DATE_EPOCH", "0")
+            .args([&format!("-j{jobs}"), "build_libs"]),
+        "openssl build_libs",
+    )?;
+    run_status(
+        Command::new("make")
+            .current_dir(ossl_dir)
+            .env("TZ", "UTC")
+            .env("LC_ALL", "C")
+            .env("SOURCE_DATE_EPOCH", "0")
+            .arg("install_dev"),
+        "openssl install_dev",
+    )
+}
 
-for b in /out/usr/bin/dbus-daemon /out/lib/arm-linux-gnueabihf/libdbus-1.so.3 \
-         /out/usr/libexec/bluetooth/bluetoothd /out/usr/sbin/hostapd /out/usr/sbin/wpa_supplicant \
-         /out/usr/sbin/sshd /out/usr/libexec/openssh/sshd-session /out/usr/libexec/openssh/sshd-auth \
-         /out/usr/libexec/openssh/sftp-server /out/usr/bin/ssh-keygen /out/usr/bin/scp; do
-  chmod 755 "$b" && arm-linux-gnueabihf-strip --strip-unneeded "$b"
-done
+fn build_wpa_and_openssh(jobs: &str) -> Result<(), String> {
+    let wpa_dir = Path::new("/tmp/src/wpa");
+    fetch_and_unpack(
+        "wpa",
+        Path::new("/tmp/src/wpa.tar.xz"),
+        "4bc22d37533b53f0e9dfc4788cd7798457908dfb57e08ab5894a721061e66247",
+        &[&format!(
+            "https://deb.debian.org/debian/pool/main/w/wpa/wpa_{WPA_VER}.orig.tar.xz"
+        )],
+        wpa_dir,
+    )?;
+    let libnl_cflags = pkg_config_query("--cflags")?;
+    let libnl_libs = pkg_config_query("--libs")?;
 
-cat > /out/usr/share/greenlight/slim-radio-profile.txt << PROFEOF
-schema=6
-dbus=${DBUS_VER}
-bluez=${BLUEZ_VER}
-hostapd=${WPA_VER}
-hostapd_tls=internal
-wpa_supplicant=${WPA_VER}
-wpa_supplicant_tls=openssl-${OPENSSL_VER}-static
-wpa_supplicant_features=wpa2-psk,wpa3-sae,ieee80211w,eap-tls,eap-tlsv1.3,pkcs12,eap-peap,eap-mschapv2,domain-suffix-match
-openssh=${OPENSSH_VER}
-openssh_openssl=${OPENSSL_VER}
-openssh_zlib=no
-openssh_sandbox=no
-PROFEOF
-chmod 644 /out/usr/share/greenlight/slim-radio-profile.txt
-chown -R "${HOST_UID}:${HOST_GID}" /out/usr /out/lib 2>/dev/null || true
-"#;
+    let hostapd_dir = wpa_dir.join("hostapd");
+    fs::write(
+        hostapd_dir.join(".config"),
+        "CONFIG_DRIVER_NL80211=y\nCONFIG_LIBNL32=y\nCONFIG_IEEE80211N=y\nCONFIG_INTERWORKING=y\nCONFIG_TLS=internal\nCONFIG_INTERNAL_LIBTOMMATH=y\nCONFIG_INTERNAL_LIBTOMMATH_FAST=y\nCONFIG_NO_RADIUS=y\nCONFIG_NO_ACCOUNTING=y\nCONFIG_NO_VLAN=y\nCONFIG_NO_DUMP_STATE=y\nCONFIG_NO_RANDOM_POOL=y\n",
+    )
+    .map_err(|e| format!("write hostapd .config: {e}"))?;
+    run_status(
+        armhf_cmd("make", &hostapd_dir)
+            .env("CFLAGS", format!("{COMMON_CFLAGS} {libnl_cflags}"))
+            .env("LDFLAGS", COMMON_LDFLAGS)
+            .env("LIBS", format!("{libnl_libs} -lm -lpthread"))
+            .args([
+                &format!("-j{jobs}"),
+                "CC=arm-linux-gnueabihf-gcc",
+                "PKG_CONFIG=/usr/bin/pkg-config",
+                "hostapd",
+            ]),
+        "hostapd make",
+    )?;
+
+    let sup_dir = wpa_dir.join("wpa_supplicant");
+    fs::write(
+        sup_dir.join(".config"),
+        "CONFIG_DRIVER_NL80211=y\nCONFIG_LIBNL32=y\nCONFIG_TLS=openssl\nCONFIG_EAP_TLS=y\nCONFIG_EAP_TLSV1_3=y\nCONFIG_EAP_PEAP=y\nCONFIG_EAP_MSCHAPV2=y\nCONFIG_PKCS12=y\nCONFIG_SAE=y\nCONFIG_IEEE80211W=y\nCONFIG_BACKEND=file\nCONFIG_NO_RANDOM_POOL=y\nCONFIG_NO_VLAN=y\nCONFIG_NO_RADIUS=y\nCONFIG_NO_ROAMING=y\n",
+    )
+    .map_err(|e| format!("write wpa_supplicant .config: {e}"))?;
+    run_status(
+        armhf_cmd("make", &sup_dir)
+            .env(
+                "CFLAGS",
+                format!("{COMMON_CFLAGS} -I/tmp/ossl-static/include {libnl_cflags}"),
+            )
+            .env("LDFLAGS", format!("{COMMON_LDFLAGS} -L/tmp/ossl-static/lib"))
+            .env(
+                "LIBS",
+                format!(
+                    "/tmp/ossl-static/lib/libssl.a /tmp/ossl-static/lib/libcrypto.a {libnl_libs} -lpthread -ldl"
+                ),
+            )
+            .args([
+                &format!("-j{jobs}"),
+                "CC=arm-linux-gnueabihf-gcc",
+                "PKG_CONFIG=/usr/bin/pkg-config",
+                "wpa_supplicant",
+            ]),
+        "wpa_supplicant make",
+    )?;
+
+    let ssh_dir = Path::new("/tmp/src/openssh");
+    fetch_and_unpack(
+        "openssh",
+        Path::new("/tmp/src/openssh.tar.gz"),
+        "16f91007ae0b9730bafaa2d5f2ecf085e03e815d2c4283c325b4bfbb20d12460",
+        &[
+            &format!(
+                "https://cdn.openbsd.org/pub/OpenBSD/OpenSSH/portable/openssh-{OPENSSH_VER}.tar.gz"
+            ),
+            &format!(
+                "https://ftp.openbsd.org/pub/OpenBSD/OpenSSH/portable/openssh-{OPENSSH_VER}.tar.gz"
+            ),
+        ],
+        ssh_dir,
+    )?;
+    run_status(
+        armhf_cmd("./configure", ssh_dir)
+            .env("CFLAGS", COMMON_CFLAGS)
+            .env("LDFLAGS", COMMON_LDFLAGS)
+            .env("LIBS", "-lpthread -ldl")
+            .env("ac_cv_have_decl_O_NONBLOCK", "yes")
+            .args([
+                "--host=arm-linux-gnueabihf",
+                "--prefix=/usr",
+                "--sysconfdir=/etc/ssh",
+                "--libexecdir=/usr/libexec/openssh",
+                "--with-ssl-dir=/tmp/ossl-static",
+                "--without-ssl-engine",
+                "--without-zlib",
+                "--without-pam",
+                "--without-selinux",
+                "--without-kerberos5",
+                "--without-audit",
+                "--with-sandbox=no",
+                "--disable-utmp",
+                "--disable-utmpx",
+                "--disable-wtmp",
+                "--disable-wtmpx",
+                "--disable-lastlog",
+                "--disable-strip",
+                "--with-default-path=/usr/sbin:/usr/bin:/sbin:/bin",
+                "--with-superuser-path=/usr/sbin:/usr/bin:/sbin:/bin",
+                "--with-pid-dir=/run",
+                "--with-privsep-path=/run/sshd",
+                "--with-privsep-user=sshd",
+            ]),
+        "openssh configure",
+    )?;
+    run_status(
+        armhf_cmd("make", ssh_dir).args([
+            &format!("-j{jobs}"),
+            "sshd",
+            "sshd-session",
+            "sshd-auth",
+            "ssh-keygen",
+            "sftp-server",
+            "scp",
+        ]),
+        "openssh make",
+    )
+}
+
+fn build_slim_radio_inner(out_dir: &Path, jobs_opt: Option<usize>) -> Result<(), String> {
+    let jobs = nproc_str(jobs_opt);
+    run_status(
+        Command::new("dpkg").args(["--add-architecture", "armhf"]),
+        "dpkg --add-architecture armhf",
+    )?;
+    run_status(
+        Command::new("apt-get")
+            .args(["-o", "Acquire::ForceIPv4=true", "update", "-qq"])
+            .env("DEBIAN_FRONTEND", "noninteractive"),
+        "apt-get update",
+    )?;
+    run_status(
+        Command::new("apt-get")
+            .args([
+                "-o",
+                "Acquire::ForceIPv4=true",
+                "install",
+                "-y",
+                "-qq",
+                "--no-install-recommends",
+                "ca-certificates",
+                "curl",
+                "perl",
+                "xz-utils",
+                "pkg-config",
+                "autoconf",
+                "automake",
+                "libtool",
+                "libexpat1-dev:armhf",
+                "libglib2.0-dev:armhf",
+                "libnl-3-dev:armhf",
+                "libnl-genl-3-dev:armhf",
+            ])
+            .env("DEBIAN_FRONTEND", "noninteractive"),
+        "apt-get install slim-radio deps",
+    )?;
+
+    fs::create_dir_all("/tmp/src").map_err(|e| format!("mkdir /tmp/src: {e}"))?;
+    fs::create_dir_all("/tmp/prefix/usr/lib/arm-linux-gnueabihf/pkgconfig")
+        .map_err(|e| format!("mkdir /tmp/prefix: {e}"))?;
+
+    build_dbus(&jobs)?;
+    build_bluez(&jobs)?;
+    build_openssl_static(&jobs)?;
+    build_wpa_and_openssh(&jobs)?;
+
+    for sub in [
+        "usr/bin",
+        "usr/sbin",
+        "usr/libexec",
+        "lib/arm-linux-gnueabihf",
+        "usr/share/greenlight",
+    ] {
+        let _ = fs::remove_dir_all(out_dir.join(sub));
+    }
+    let stage_pairs: &[(&str, &str)] = &[
+        ("/tmp/prefix/usr/bin/dbus-daemon", "usr/bin/dbus-daemon"),
+        (
+            "/tmp/prefix/usr/lib/arm-linux-gnueabihf/libdbus-1.so.3",
+            "lib/arm-linux-gnueabihf/libdbus-1.so.3",
+        ),
+        (
+            "/tmp/src/bluez/src/bluetoothd",
+            "usr/libexec/bluetooth/bluetoothd",
+        ),
+        ("/tmp/src/wpa/hostapd/hostapd", "usr/sbin/hostapd"),
+        (
+            "/tmp/src/wpa/wpa_supplicant/wpa_supplicant",
+            "usr/sbin/wpa_supplicant",
+        ),
+        ("/tmp/src/openssh/sshd", "usr/sbin/sshd"),
+        (
+            "/tmp/src/openssh/sshd-session",
+            "usr/libexec/openssh/sshd-session",
+        ),
+        (
+            "/tmp/src/openssh/sshd-auth",
+            "usr/libexec/openssh/sshd-auth",
+        ),
+        (
+            "/tmp/src/openssh/sftp-server",
+            "usr/libexec/openssh/sftp-server",
+        ),
+        ("/tmp/src/openssh/ssh-keygen", "usr/bin/ssh-keygen"),
+        ("/tmp/src/openssh/scp", "usr/bin/scp"),
+    ];
+    for &(src, dst_rel) in stage_pairs {
+        let dst = out_dir.join(dst_rel);
+        copy_file_mode(Path::new(src), &dst, 0o755)?;
+        run_status(
+            Command::new("arm-linux-gnueabihf-strip")
+                .arg("--strip-unneeded")
+                .arg(&dst),
+            &format!("strip {dst_rel}"),
+        )?;
+    }
+
+    let profile_path = out_dir.join("usr/share/greenlight/slim-radio-profile.txt");
+    fs::create_dir_all(profile_path.parent().unwrap())
+        .map_err(|e| format!("mkdir greenlight: {e}"))?;
+    let profile = format!(
+        "schema=6\ndbus={DBUS_VER}\nbluez={BLUEZ_VER}\nhostapd={WPA_VER}\nhostapd_tls=internal\nwpa_supplicant={WPA_VER}\nwpa_supplicant_tls=openssl-{OPENSSL_VER}-static\nwpa_supplicant_features=wpa2-psk,wpa3-sae,ieee80211w,eap-tls,eap-tlsv1.3,pkcs12,eap-peap,eap-mschapv2,domain-suffix-match\nopenssh={OPENSSH_VER}\nopenssh_openssl={OPENSSL_VER}\nopenssh_zlib=no\nopenssh_sandbox=no\n"
+    );
+    fs::write(&profile_path, profile).map_err(|e| format!("write slim-radio-profile.txt: {e}"))?;
+    chown_from_env(&[&out_dir.join("usr"), &out_dir.join("lib")]);
+    Ok(())
+}
 
 fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
@@ -234,12 +613,14 @@ fn require_tokens(
 }
 
 fn verify_slim_radio_outputs(out: &Path) -> Result<(), String> {
-    const BINS: &[&str] = &[
+    const NON_OPENSSH_BINS: &[&str] = &[
         "usr/bin/dbus-daemon",
         "lib/arm-linux-gnueabihf/libdbus-1.so.3",
         "usr/libexec/bluetooth/bluetoothd",
         "usr/sbin/hostapd",
         "usr/sbin/wpa_supplicant",
+    ];
+    const OPENSSH_BINS: &[&str] = &[
         "usr/sbin/sshd",
         "usr/libexec/openssh/sshd-session",
         "usr/libexec/openssh/sshd-auth",
@@ -262,15 +643,23 @@ fn verify_slim_radio_outputs(out: &Path) -> Result<(), String> {
         "libatomic",
         "libnl-route",
     ];
-    for rel in BINS {
-        let p = out.join(rel);
-        let rep = check_elf_file_abi_only(&p, GlibcVersion(2, 36, 0))?;
-        if !rep.is_ok() {
-            return Err(format!("{rel} ELF ABI check failed: {:?}", rep.violations));
-        }
-        for dep in &rep.needed_libs {
-            if FORBIDDEN_NEEDED.iter().any(|bad| dep.starts_with(bad)) {
-                return Err(format!("{rel} has forbidden DT_NEEDED `{dep}`"));
+    for (bins, cap) in [
+        (NON_OPENSSH_BINS, GlibcVersion(2, 34, 0)),
+        (OPENSSH_BINS, GlibcVersion(2, 36, 0)),
+    ] {
+        for &rel in bins {
+            let p = out.join(rel);
+            let rep = check_elf_file_abi_only(&p, cap)?;
+            if !rep.is_ok() {
+                return Err(format!(
+                    "{rel} ELF ABI check failed (cap {cap:?}): {:?}",
+                    rep.violations
+                ));
+            }
+            for dep in &rep.needed_libs {
+                if FORBIDDEN_NEEDED.iter().any(|bad| dep.starts_with(bad)) {
+                    return Err(format!("{rel} has forbidden DT_NEEDED `{dep}`"));
+                }
             }
         }
     }
@@ -342,24 +731,44 @@ fn verify_slim_radio_outputs(out: &Path) -> Result<(), String> {
 }
 
 pub fn run(repo: &Path, args: &BuildSlimRadioArgs) -> Result<(), String> {
+    if args.in_container {
+        let out_dir = args.out.clone().unwrap_or_else(|| PathBuf::from("/out"));
+        return build_slim_radio_inner(&out_dir, args.jobs);
+    }
+
     let out_dir = args
         .out
         .clone()
         .unwrap_or_else(|| repo.join("build/slim-radio-overlay"));
     let out_canon = ensure_safe_out_dir(&out_dir, "--out", true)?;
     let (uid, gid) = host_uid_gid();
+    let xtask_bin = ensure_container_xtask(repo, args.rust_image.as_deref(), false)?;
 
-    let mut cmd = Command::new("docker");
-    cmd.args(["run", "--rm", "-v"])
-        .arg(format!("{}:/out", out_canon.display()))
-        .args(["-e", &format!("HOST_UID={uid}")])
-        .args(["-e", &format!("HOST_GID={gid}")]);
+    let mut inner: Vec<String> = vec![
+        "/usr/local/bin/xtask".into(),
+        "build-slim-radio".into(),
+        "--in-container".into(),
+        "--out".into(),
+        "/out".into(),
+    ];
     if let Some(j) = args.jobs {
-        cmd.args(["-e", &format!("JOBS={j}")]);
+        inner.push("--jobs".into());
+        inner.push(j.to_string());
     }
-    cmd.arg(&args.image)
-        .args(["bash", "-c", SLIM_RADIO_CONTAINER_SH]);
-    run_status(&mut cmd, "build-slim-radio docker")?;
+    run_status(
+        Command::new("docker")
+            .args(["run", "--rm"])
+            .args(["-v", &format!("{}:/out", out_canon.display())])
+            .args([
+                "-v",
+                &format!("{}:/usr/local/bin/xtask:ro", xtask_bin.display()),
+            ])
+            .args(["-e", &format!("HOST_UID={uid}")])
+            .args(["-e", &format!("HOST_GID={gid}")])
+            .arg(&args.image)
+            .args(&inner),
+        "build-slim-radio docker",
+    )?;
     verify_slim_radio_outputs(&out_canon)?;
     println!("SLIM_RADIO_OVERLAY_OK: {}", out_canon.display());
     Ok(())

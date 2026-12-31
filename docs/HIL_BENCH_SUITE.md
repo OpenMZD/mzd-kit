@@ -1,6 +1,6 @@
 # Automated HIL Bench Suite for Release Candidates (`mzd-kit#19`)
 
-`scripts/mzd-hil-suite.py` turns the manual Mazda Connect Gen-1 silicon verification battery into a repeatable, fail-closed hardware-in-the-loop (HIL) runner emitting machine-readable `report.json` (schema v1) and a self-contained `index.html` summary.
+The Mazda Connect Gen-1 hardware-in-the-loop (HIL) verification specification defines the repeatable, fail-closed silicon battery, adapter contract, and machine-readable `report.json` (schema v1) / `index.html` summary format for release-candidate bench validation.
 
 ---
 
@@ -66,18 +66,17 @@ Phase 5c waits up to seven seconds before releasing Reverse for a fresh frame lo
 
 ---
 
-## 5. Offline Verification & Usage Examples
+## 5. Offline Verification & Usage Notes
+
+All host verification and hardware Zero-Brick invariants run natively through Cargo and `mzd-check` / `mzd-pack` (the legacy Python `scripts/mzd-hil-suite.py` prototype was retired as part of the zero-Python host tooling migration):
 
 ```bash
-# 1. Run full offline self-test & POSIX BusyBox lint (CI gate, zero hardware)
-./scripts/test-hil-suite.sh
+# 1. Run full Rust workspace & hardware invariant tests (zero hardware required)
+cargo test --locked --workspace
 
-# 2. Dry-run script generation for a release candidate
-python3 scripts/mzd-hil-suite.py --dry-run --mode rc --out-dir ./dist/hil-dry
+# 2. Verify live PROTOCOL_V1 conformance & SimInject interlocks on bench or simulator
+mzd-check live --require-healthy --test-sim-interlocks
 
-# 3. Live bench execution (single image or full RC with deploy adapter)
-python3 scripts/mzd-hil-suite.py --live --config .bench-local/hil.json --mode composed --out-dir ./dist/hil-rc1
-
-# 4. Re-render HTML summary from an archived report.json
-python3 scripts/mzd-hil-suite.py --render-report ./dist/hil-rc1/report.json
+# 3. Verify a packed release-candidate FAT32 Live-USB stick strictly before flashing
+mzd-pack verify --dir ./dist/live-usb --strict-consumer
 ```

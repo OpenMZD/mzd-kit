@@ -1,0 +1,404 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Inner archive and ELF verifiers for `mzd-pack verify --strict-consumer`:
+//! - `stage2-overlay.cpio.gz`: valid gzip+CPIO, static ARM32 `/mzd-boot` + `/bin/mzd-carrier`,
+//!   and `/lib/mzd-boot/oc_kexec_jump.ko`.
+//! - `slot-initramfs`: valid non-XZ stream, static ARM32 `/init`, and required early-probe
+//!   firmware (including exact 1,113-byte `wl128x-nvs.bin`).
+//! - Guest `initramfs`: valid multi-frame stream, WL128x radio NVS/firmware sanity, Mesa
+//!   `shader_cache=enabled` profile, vaulted `cprxd.sh`, and `cprxd` BlueZ D-Bus non-lobotomy.
+
+#![forbid(unsafe_code)]
+
+use crate::PackError;
+use crate::archive::decompress_gzip_bounded;
+use crate::bsp::{
+    OwnedCpioEntry, decode_initramfs_stream, parse_all_newc_entries, verify_static_arm32_elf,
+};
+use goblin::elf::Elf;
+use goblin::elf::header::{EM_ARM, ET_REL};
+use option_a2_ffx00::cpio::{CPIO_CRC_MAGIC, CPIO_NEWC_MAGIC};
+use std::collections::{BTreeMap, BTreeSet};
+
+const MAX_DECOMPRESSED_BYTES: usize = 512 * 1024 * 1024;
+const WL128X_NVS: &str = "lib/firmware/ti-connectivity/wl128x-nvs.bin";
+const WL128X_FW_MR: &str = "lib/firmware/ti-connectivity/wl128x-fw-5-mr.bin";
+const WL128X_FW_SR: &str = "lib/firmware/ti-connectivity/wl128x-fw-5-sr.bin";
+const WL128X_NVS_BYTES: usize = 1113;
+
+const SLOT_INITRAMFS_REQUIRED_FW: &[&str] = &[
+    WL128X_NVS,
+    "lib/firmware/ti-connectivity/TIInit_10.6.15.bts",
+    "lib/firmware/v4l-coda960-imx6q.bin",
+    "lib/firmware/regulatory.db",
+];
+
+const CPRXD_CANONICAL_PATHS: &[&str] = &[
+    "usr/bin/cprxd",
+    "bin/cprxd",
+    "usr/local/bin/cprxd",
+    "usr/sbin/cprxd",
+    "sbin/cprxd",
+];
+
+const MESA_PROFILE_PATHS: &[&str] = &[
+    "usr/share/mzd/mesa-profile.txt",
+    "usr/share/greenlight/mesa-profile.txt",
+];
+
+const CPRXD_HOOK_PATH: &str = "etc/mzd/services.d/cprxd.sh";
+
+fn norm_rel(raw: &str) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in raw.trim_start_matches('/').split('/') {
+        match seg {
+            "" | "." => continue,
+            ".." => {
+                parts.pop()?;
+            }
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+type CpioFileMap = BTreeMap<String, Vec<u8>>;
+type CpioLinkMap = BTreeMap<String, String>;
+
+fn index_cpio_entries(
+    entries: Vec<OwnedCpioEntry>,
+) -> Result<(CpioFileMap, CpioLinkMap), PackError> {
+    let mut files = BTreeMap::new();
+    let mut symlinks = BTreeMap::new();
+    for e in entries {
+        let Some(rel) = norm_rel(&e.name) else {
+            continue;
+        };
+        let ftype = e.mode & 0o170_000;
+        if ftype == 0o100_000 {
+            files.insert(rel.clone(), e.data);
+            symlinks.remove(&rel);
+        } else if ftype == 0o120_000 {
+            let tgt = std::str::from_utf8(&e.data)
+                .map_err(|_| PackError::Integrity(format!("non-UTF-8 CPIO symlink `{rel}`")))?
+                .to_string();
+            symlinks.insert(rel.clone(), tgt);
+            files.remove(&rel);
+        }
+    }
+    Ok((files, symlinks))
+}
+
+fn resolve_confined_link<'a>(
+    start: &str,
+    prefix: &str,
+    files: &'a BTreeMap<String, Vec<u8>>,
+    symlinks: &BTreeMap<String, String>,
+) -> Result<(String, &'a [u8]), String> {
+    let mut cur = start.to_string();
+    let mut seen = BTreeSet::new();
+    for _ in 0..8 {
+        if !prefix.is_empty() && !cur.starts_with(prefix) {
+            return Err(format!("/{start} escapes /{prefix}"));
+        }
+        if let Some(blob) = files.get(&cur) {
+            return Ok((cur, blob.as_slice()));
+        }
+        let Some(tgt) = symlinks.get(&cur) else {
+            return if symlinks.contains_key(start) {
+                Err(format!("/{start} is a dangling symlink"))
+            } else {
+                Err(format!("/{start} missing"))
+            };
+        };
+        if !seen.insert(cur.clone()) {
+            return Err(format!("/{start} symlink cycle"));
+        }
+        let joined = if tgt.starts_with('/') {
+            tgt.clone()
+        } else {
+            let dir = cur.rsplit_once('/').map_or("", |(d, _)| d);
+            format!("{dir}/{tgt}")
+        };
+        cur = norm_rel(&joined).ok_or_else(|| format!("/{start} escapes root -> `{tgt}`"))?;
+    }
+    Err(format!("/{start} symlink chain > 8 hops"))
+}
+
+fn verify_required_firmware(
+    files: &BTreeMap<String, Vec<u8>>,
+    symlinks: &BTreeMap<String, String>,
+    required: &[&str],
+    label: &str,
+) -> Result<(), PackError> {
+    for &req in required {
+        let (tgt, blob) = resolve_confined_link(req, "lib/firmware/", files, symlinks)
+            .map_err(|e| PackError::Safety(format!("{label}: firmware check failed: {e}")))?;
+        if blob.is_empty() {
+            return Err(PackError::Safety(format!(
+                "{label}: firmware /{req} resolved to empty /{tgt}"
+            )));
+        }
+        if req == WL128X_NVS && blob.len() != WL128X_NVS_BYTES {
+            return Err(PackError::Safety(format!(
+                "{label}: /{req} resolved to /{tgt} ({} B, expected {WL128X_NVS_BYTES} B)",
+                blob.len()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Strictly verify `stage2-overlay.cpio.gz` (or raw CPIO): valid archive, static ARM32
+/// `/mzd-boot` + `/bin/mzd-carrier`, and ARM32 relocatable `/lib/mzd-boot/oc_kexec_jump.ko`.
+pub fn verify_stage2_overlay_strict(ov_bytes: &[u8]) -> Result<(), PackError> {
+    let cpio_buf;
+    let cpio: &[u8] = if ov_bytes.starts_with(&[0x1F, 0x8B]) {
+        cpio_buf = decompress_gzip_bounded(ov_bytes, MAX_DECOMPRESSED_BYTES)?;
+        &cpio_buf
+    } else if ov_bytes.starts_with(CPIO_NEWC_MAGIC) || ov_bytes.starts_with(CPIO_CRC_MAGIC) {
+        ov_bytes
+    } else {
+        return Err(PackError::Integrity(
+            "stage2_overlay must be gzip or SVR4 newc CPIO".to_string(),
+        ));
+    };
+
+    let entries = parse_all_newc_entries(cpio)?;
+    let (files, symlinks) = index_cpio_entries(entries)?;
+
+    if symlinks.contains_key("mzd-boot") {
+        return Err(PackError::Safety(
+            "stage2_overlay:/mzd-boot must be a regular static ARM32 ELF, not a symlink"
+                .to_string(),
+        ));
+    }
+    let mzd_boot = files.get("mzd-boot").ok_or_else(|| {
+        PackError::Safety("stage2_overlay missing required /mzd-boot PID-1 binary".to_string())
+    })?;
+    verify_static_arm32_elf(mzd_boot, "stage2_overlay:/mzd-boot")?;
+
+    if symlinks.contains_key("bin/mzd-carrier") {
+        return Err(PackError::Safety(
+            "stage2_overlay:/bin/mzd-carrier must be a regular static ARM32 ELF, not a symlink"
+                .to_string(),
+        ));
+    }
+    if let Some(carrier) = files.get("bin/mzd-carrier") {
+        verify_static_arm32_elf(carrier, "stage2_overlay:/bin/mzd-carrier")?;
+    }
+
+    if symlinks.contains_key("lib/mzd-boot/oc_kexec_jump.ko") {
+        return Err(PackError::Safety(
+            "stage2_overlay:/lib/mzd-boot/oc_kexec_jump.ko must not be a symlink".to_string(),
+        ));
+    }
+    let ko = files.get("lib/mzd-boot/oc_kexec_jump.ko").ok_or_else(|| {
+        PackError::Safety(
+            "stage2_overlay missing required /lib/mzd-boot/oc_kexec_jump.ko".to_string(),
+        )
+    })?;
+    let ko_elf = Elf::parse(ko).map_err(|e| {
+        PackError::Integrity(format!(
+            "stage2_overlay:/lib/mzd-boot/oc_kexec_jump.ko invalid ELF: {e}"
+        ))
+    })?;
+    if ko_elf.is_64
+        || !ko_elf.little_endian
+        || ko_elf.header.e_machine != EM_ARM
+        || ko_elf.header.e_type != ET_REL
+    {
+        return Err(PackError::Safety(
+            "stage2_overlay:/lib/mzd-boot/oc_kexec_jump.ko must be an ARM32 LE ET_REL object"
+                .to_string(),
+        ));
+    }
+    if !contains_bytes(ko, b"glkx_abi=v2_cached") || !contains_bytes(ko, b"glkx_stock_pid1=1") {
+        return Err(PackError::Safety(
+            "stage2_overlay:/lib/mzd-boot/oc_kexec_jump.ko missing required ABI markers"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Strictly verify `slot-initramfs`: non-XZ stream, regular static ARM32 `/init`, and all 4
+/// required early-probe `/lib/firmware/` blobs including 1,113-byte `wl128x-nvs.bin`.
+pub fn verify_slot_initramfs_strict(si_bytes: &[u8]) -> Result<(), PackError> {
+    let entries = decode_initramfs_stream(si_bytes, MAX_DECOMPRESSED_BYTES, true)?;
+    let (files, symlinks) = index_cpio_entries(entries)?;
+
+    if symlinks.contains_key("init") {
+        return Err(PackError::Safety(
+            "slot_initramfs:/init must not be a symlink".to_string(),
+        ));
+    }
+    let init = files.get("init").ok_or_else(|| {
+        PackError::Safety("slot_initramfs missing required /init binary".to_string())
+    })?;
+    if init.is_empty() {
+        return Err(PackError::Safety(
+            "slot_initramfs:/init is empty".to_string(),
+        ));
+    }
+    if init.starts_with(b"\x7fELF") {
+        verify_static_arm32_elf(init, "slot_initramfs:/init")?;
+    }
+    verify_required_firmware(
+        &files,
+        &symlinks,
+        SLOT_INITRAMFS_REQUIRED_FW,
+        "slot_initramfs",
+    )
+}
+
+fn verify_cprxd_elf_bytes(bytes: &[u8], label: &str) -> Result<(), PackError> {
+    let elf = Elf::parse(bytes)
+        .map_err(|e| PackError::Integrity(format!("{label}: invalid ELF: {e}")))?;
+    if elf.is_64 || !elf.little_endian || elf.header.e_machine != EM_ARM {
+        return Err(PackError::Safety(format!(
+            "{label}: expected 32-bit little-endian ARM ELF"
+        )));
+    }
+    if !elf.libraries.contains(&"libdbus-1.so.3") {
+        return Err(PackError::Safety(format!(
+            "{label}: missing DT_NEEDED libdbus-1.so.3 (BlueZ D-Bus support required)"
+        )));
+    }
+    const EIR_UUID: &[u8] = b"ec884348-cd41-40a2-9727-575d50bf1fd3";
+    const STAGE_TOK: &[u8] = b"bluez_profiles_ready";
+    if !contains_bytes(bytes, EIR_UUID) {
+        return Err(PackError::Safety(format!(
+            "{label}: missing CarPlay EIR UUID marker"
+        )));
+    }
+    if !contains_bytes(bytes, STAGE_TOK) {
+        return Err(PackError::Safety(format!(
+            "{label}: missing bluez_profiles_ready marker"
+        )));
+    }
+    Ok(())
+}
+
+fn verify_cprxd_hook_if_present(
+    files: &BTreeMap<String, Vec<u8>>,
+    symlinks: &BTreeMap<String, String>,
+) -> Result<(), PackError> {
+    if symlinks.contains_key(CPRXD_HOOK_PATH) {
+        return Err(PackError::Safety(format!(
+            "initramfs:/{CPRXD_HOOK_PATH} must be a regular file, not a symlink"
+        )));
+    }
+    let Some(raw) = files.get(CPRXD_HOOK_PATH) else {
+        return Ok(());
+    };
+    let text = std::str::from_utf8(raw)
+        .map_err(|_| PackError::Safety(format!("initramfs:/{CPRXD_HOOK_PATH} invalid UTF-8")))?;
+    let active: String = text
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if active.contains("/var/lib/mzd/cprxd") {
+        return Err(PackError::Safety(format!(
+            "initramfs:/{CPRXD_HOOK_PATH} references retired unpersisted /var/lib/mzd/cprxd"
+        )));
+    }
+    if !active.contains("/var/lib/greenlight/carplay") || !active.contains("CPRX_HOMEKIT") {
+        return Err(PackError::Safety(format!(
+            "initramfs:/{CPRXD_HOOK_PATH} must point CPRX_HOMEKIT into /var/lib/greenlight/carplay"
+        )));
+    }
+    if !active.contains("CPRX_NAME=") {
+        return Err(PackError::Safety(format!(
+            "initramfs:/{CPRXD_HOOK_PATH} missing CPRX_NAME export"
+        )));
+    }
+    Ok(())
+}
+
+fn verify_mesa_profile_if_drivers_present(
+    files: &BTreeMap<String, Vec<u8>>,
+    symlinks: &BTreeMap<String, String>,
+) -> Result<(), PackError> {
+    let has_mesa = files.keys().chain(symlinks.keys()).any(|p| {
+        let base = p.rsplit('/').next().unwrap_or(p);
+        base == "etnaviv_dri.so" || (base.starts_with("libgallium-") && base.contains(".so"))
+    });
+    if !has_mesa {
+        return Ok(());
+    }
+    for &p in MESA_PROFILE_PATHS {
+        if symlinks.contains_key(p) {
+            return Err(PackError::Safety(format!(
+                "initramfs:/{p} must be a regular file, not a symlink"
+            )));
+        }
+    }
+    let present: Vec<&str> = MESA_PROFILE_PATHS
+        .iter()
+        .copied()
+        .filter(|p| files.contains_key(*p))
+        .collect();
+    if present.is_empty() {
+        return Err(PackError::Safety(
+            "initramfs contains Mesa drivers but is missing /usr/share/{mzd,greenlight}/mesa-profile.txt"
+                .to_string(),
+        ));
+    }
+    for p in present {
+        let txt = std::str::from_utf8(&files[p]).unwrap_or("");
+        if !txt.lines().any(|l| l.trim() == "shader_cache=enabled") {
+            return Err(PackError::Safety(format!(
+                "initramfs:/{p} missing shader_cache=enabled"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Strictly verify guest `initramfs`: valid multi-frame stream, WL128x radio firmware/NVS,
+/// Mesa `shader_cache=enabled` profile, vaulted `cprxd.sh`, and `cprxd` BlueZ D-Bus ELF check.
+pub fn verify_guest_initramfs_strict(ir_bytes: &[u8]) -> Result<(), PackError> {
+    let entries = decode_initramfs_stream(ir_bytes, MAX_DECOMPRESSED_BYTES, false)?;
+    let (files, symlinks) = index_cpio_entries(entries)?;
+
+    let has_wl = [WL128X_NVS, WL128X_FW_MR, WL128X_FW_SR]
+        .iter()
+        .any(|p| files.contains_key(*p) || symlinks.contains_key(*p));
+    if has_wl {
+        verify_required_firmware(&files, &symlinks, &[WL128X_NVS], "initramfs")?;
+        if files.contains_key(WL128X_FW_MR) || symlinks.contains_key(WL128X_FW_MR) {
+            verify_required_firmware(&files, &symlinks, &[WL128X_FW_MR], "initramfs")?;
+        }
+    }
+
+    verify_mesa_profile_if_drivers_present(&files, &symlinks)?;
+    verify_cprxd_hook_if_present(&files, &symlinks)?;
+
+    let mut checked = BTreeSet::new();
+    for &cpath in CPRXD_CANONICAL_PATHS {
+        if files.contains_key(cpath) || symlinks.contains_key(cpath) {
+            let (tgt, blob) = resolve_confined_link(cpath, "", &files, &symlinks)
+                .map_err(|e| PackError::Safety(format!("initramfs cprxd symlink invalid: {e}")))?;
+            verify_cprxd_elf_bytes(blob, &format!("initramfs:/{cpath}"))?;
+            checked.insert(tgt);
+        }
+    }
+    for (path, blob) in &files {
+        if !checked.contains(path)
+            && path.rsplit('/').next() == Some("cprxd")
+            && blob.starts_with(b"\x7fELF")
+        {
+            verify_cprxd_elf_bytes(blob, &format!("initramfs:/{path}"))?;
+        }
+    }
+    Ok(())
+}

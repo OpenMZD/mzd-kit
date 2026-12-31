@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! `cargo xtask build-etnaviv`: lean Bookworm ARMv7 Mesa 24.0.9 etnaviv + kmsro GLES2 builder.
 
+use crate::bsp::cpio_pack::write_reproducible_newc_cpio;
 use crate::bsp::{
-    elf_needed_libs, ensure_safe_out_dir, has_sha1_gnu_build_id, host_uid_gid, run_status,
+    chown_from_env, copy_file_mode, elf_needed_libs, ensure_container_xtask, ensure_safe_out_dir,
+    fetch_verified_tarball, has_sha1_gnu_build_id, host_uid_gid, nproc_str, run_status,
 };
 use clap::Args;
+use mzd_pack::archive::compress_gzip_deterministic;
 use std::collections::BTreeSet;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use walkdir::WalkDir;
@@ -14,54 +18,14 @@ const MESA_VER: &str = "24.0.9";
 const MESA_URL: &str = "https://archive.mesa3d.org/mesa-24.0.9.tar.xz";
 const MESA_SHA256: &str = "51aa686ca4060e38711a9e8f60c8f1efaa516baf411946ed7f2c265cd582ca4c";
 
-#[derive(Args)]
-pub struct BuildEtnavivArgs {
-    /// Output overlay directory (default: build/etnaviv-overlay-lean)
-    #[arg(long)]
-    pub out: Option<PathBuf>,
-    /// Optional output .cpio.gz path
-    #[arg(long)]
-    pub cpio: Option<PathBuf>,
-    /// Docker builder image
-    #[arg(long, default_value = "mzd-kernel-builder:release")]
-    pub image: String,
-    /// Optional ninja job count
-    #[arg(long)]
-    pub jobs: Option<usize>,
-}
-
-const ETNAVIV_CONTAINER_SH: &str = r#"
-set -euo pipefail
-export DEBIAN_FRONTEND=noninteractive TZ=UTC LC_ALL=C SOURCE_DATE_EPOCH=0
-NPROC="${JOBS:-$(nproc)}"
-
-apt-get update -qq
-apt-get install -y -qq --no-install-recommends \
-  ca-certificates curl xz-utils meson ninja-build python3-mako python3-yaml pkg-config \
-  gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf \
-  libdrm-dev:armhf libdrm2:armhf zlib1g-dev:armhf >/dev/null
-
-mkdir -p /tmp/mesa-src /tmp/mesa-build /tmp/mesa-install
-curl -fsSL --proto '=https' --proto-redir '=https' "${MESA_TARBALL_URL}" -o /tmp/mesa.tar.xz
-printf '%s  /tmp/mesa.tar.xz\n' "${MESA_TARBALL_SHA256}" | sha256sum -c -
-tar -xf /tmp/mesa.tar.xz -C /tmp/mesa-src --strip-components=1
-
-cat > /usr/local/bin/armhf-pkg-config << 'PKGEOF'
-#!/bin/sh
-export PKG_CONFIG_LIBDIR=/usr/lib/arm-linux-gnueabihf/pkgconfig:/usr/share/pkgconfig
-export PKG_CONFIG_PATH=
-exec /usr/bin/pkg-config "$@"
-PKGEOF
-chmod +x /usr/local/bin/armhf-pkg-config
-
-cat > /tmp/armhf-cross.ini << 'CROSS'
+const ARMHF_CROSS_INI: &str = "\
 [binaries]
 c = 'arm-linux-gnueabihf-gcc'
 cpp = 'arm-linux-gnueabihf-g++'
 ar = 'arm-linux-gnueabihf-ar'
 strip = 'arm-linux-gnueabihf-strip'
-pkgconfig = '/usr/local/bin/armhf-pkg-config'
-pkg-config = '/usr/local/bin/armhf-pkg-config'
+pkgconfig = '/usr/bin/pkg-config'
+pkg-config = '/usr/bin/pkg-config'
 
 [properties]
 needs_exe_wrapper = true
@@ -78,108 +42,271 @@ system = 'linux'
 cpu_family = 'arm'
 cpu = 'armv7l'
 endian = 'little'
-CROSS
+";
 
-MESON_EXTRA=()
-OPT_FILE="/tmp/mesa-src/meson.options"
-[ -f "$OPT_FILE" ] || OPT_FILE="/tmp/mesa-src/meson_options.txt"
-grep -Fq "'xmlconfig'" "$OPT_FILE" && MESON_EXTRA+=("-Dxmlconfig=disabled")
-grep -Fq "'expat'" "$OPT_FILE" && MESON_EXTRA+=("-Dexpat=disabled")
-grep -Fq "'gallium-rusticl'" "$OPT_FILE" && MESON_EXTRA+=("-Dgallium-rusticl=false")
-grep -Fq "'video-codecs'" "$OPT_FILE" && MESON_EXTRA+=("-Dvideo-codecs=")
+#[derive(Args)]
+pub struct BuildEtnavivArgs {
+    /// Output overlay directory (default: build/etnaviv-overlay-lean)
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+    /// Optional output .cpio.gz path
+    #[arg(long)]
+    pub cpio: Option<PathBuf>,
+    /// Docker builder image
+    #[arg(long, default_value = "mzd-kernel-builder:release")]
+    pub image: String,
+    /// Optional Bookworm Rust builder image used to compile container xtask binary
+    #[arg(long)]
+    pub rust_image: Option<String>,
+    /// Optional ninja job count
+    #[arg(long)]
+    pub jobs: Option<usize>,
+    /// Execute directly inside the Linux kernel-builder container
+    #[arg(long)]
+    pub in_container: bool,
+}
 
-PKG_CONFIG_LIBDIR=/usr/lib/arm-linux-gnueabihf/pkgconfig:/usr/share/pkgconfig \
-meson setup /tmp/mesa-build /tmp/mesa-src \
-  --cross-file /tmp/armhf-cross.ini --prefix=/usr --libdir=lib/arm-linux-gnueabihf \
-  --buildtype=minsize -Dstrip=true -Dplatforms= -Degl-native-platform=drm \
-  -Dgallium-drivers=etnaviv,kmsro -Dvulkan-drivers= -Dglx=disabled -Dopengl=false \
-  -Dgles1=disabled -Dgles2=enabled -Degl=enabled -Dgbm=enabled -Dglvnd=false \
-  -Dshared-glapi=enabled -Dllvm=disabled -Dshared-llvm=disabled -Ddraw-use-llvm=false \
-  -Dlibunwind=disabled -Dlmsensors=disabled -Dzstd=disabled -Dshader-cache=enabled \
-  -Dgallium-vdpau=disabled -Dgallium-va=disabled -Dgallium-omx=disabled \
-  -Dgallium-xa=disabled -Dgallium-nine=false -Dgallium-opencl=disabled \
-  -Dosmesa=false -Dperfetto=false -Dvalgrind=disabled -Dbuild-tests=false "${MESON_EXTRA[@]}"
+fn strip_armhf_elf(path: &Path) {
+    let _ = Command::new("arm-linux-gnueabihf-strip")
+        .args(["--strip-unneeded"])
+        .arg(path)
+        .status();
+}
 
-ninja -C /tmp/mesa-build -j"${NPROC}"
-DESTDIR=/tmp/mesa-install ninja -C /tmp/mesa-build install >/dev/null
-
-rm -rf /out/*
-mkdir -p /out/usr/lib/arm-linux-gnueabihf/dri /out/usr/share/greenlight
-
-for sys_so in libdrm.so.2 libz.so.1; do
-  found=""
-  for d in /usr/lib/arm-linux-gnueabihf /lib/arm-linux-gnueabihf; do
-    [ -e "${d}/${sys_so}" ] && { found="${d}/${sys_so}"; break; }
-  done
-  [ -n "$found" ] || { echo "ERROR: missing ${sys_so}" >&2; exit 1; }
-  cp -L "$found" "/out/usr/lib/arm-linux-gnueabihf/${sys_so}"
-  arm-linux-gnueabihf-strip --strip-unneeded "/out/usr/lib/arm-linux-gnueabihf/${sys_so}" 2>/dev/null || true
-done
-
-for so in libgbm.so.1 libEGL.so.1 libGLESv2.so.2 libglapi.so.0; do
-  cp -L "/tmp/mesa-install/usr/lib/arm-linux-gnueabihf/${so}" "/out/usr/lib/arm-linux-gnueabihf/${so}"
-  arm-linux-gnueabihf-strip --strip-unneeded "/out/usr/lib/arm-linux-gnueabihf/${so}" 2>/dev/null || true
-done
-
-DRI_SRC="/tmp/mesa-install/usr/lib/arm-linux-gnueabihf/dri"
-cp -L "${DRI_SRC}/etnaviv_dri.so" /out/usr/lib/arm-linux-gnueabihf/dri/etnaviv_dri.so
-arm-linux-gnueabihf-strip --strip-unneeded /out/usr/lib/arm-linux-gnueabihf/dri/etnaviv_dri.so 2>/dev/null || true
-ln -f /out/usr/lib/arm-linux-gnueabihf/dri/etnaviv_dri.so /out/usr/lib/arm-linux-gnueabihf/dri/imx-drm_dri.so
-chmod 755 /out/usr/lib/arm-linux-gnueabihf/*.so* /out/usr/lib/arm-linux-gnueabihf/dri/*.so
-
-cat > /out/usr/share/greenlight/mesa-profile.txt << MEOF
-profile=bookworm
-mesa_ver=${MESA_VER}
-layout=dri-megadriver
-opengl=false
-xmlconfig=disabled
-shader_cache=enabled
-MEOF
-
-if [ -n "${CPIO_NAME:-}" ]; then
-  (cd /out && LC_ALL=C find . -mindepth 1 -print0 | LC_ALL=C sort -z | cpio --null --reproducible -R 0:0 -o -H newc 2>/dev/null | gzip -n -9 -c > "/cpio_out/${CPIO_NAME}")
-fi
-chown -R "${HOST_UID}:${HOST_GID}" /out ${CPIO_NAME:+/cpio_out/"$CPIO_NAME"} 2>/dev/null || true
-"#;
-
-pub fn run(repo: &Path, args: &BuildEtnavivArgs) -> Result<(), String> {
-    let out_dir = args
-        .out
-        .clone()
-        .unwrap_or_else(|| repo.join("build/etnaviv-overlay-lean"));
-    let out_canon = ensure_safe_out_dir(&out_dir, "--out", true)?;
-    let (uid, gid) = host_uid_gid();
-
-    let mut cmd = Command::new("docker");
-    cmd.args(["run", "--rm", "-v"])
-        .arg(format!("{}:/out", out_canon.display()))
-        .args(["-e", &format!("MESA_VER={MESA_VER}")])
-        .args(["-e", &format!("MESA_TARBALL_URL={MESA_URL}")])
-        .args(["-e", &format!("MESA_TARBALL_SHA256={MESA_SHA256}")])
-        .args(["-e", &format!("HOST_UID={uid}")])
-        .args(["-e", &format!("HOST_GID={gid}")]);
-    if let Some(j) = args.jobs {
-        cmd.args(["-e", &format!("JOBS={j}")]);
+fn stage_etnaviv_libs(
+    mesa_install: &Path,
+    out_dir: &Path,
+    cpio_out: Option<&Path>,
+) -> Result<(), String> {
+    if out_dir.is_dir() {
+        for ent in fs::read_dir(out_dir).map_err(|e| format!("read_dir /out: {e}"))? {
+            let ent = ent.map_err(|e| format!("read_dir ent: {e}"))?;
+            let p = ent.path();
+            if p.is_dir() {
+                fs::remove_dir_all(&p).map_err(|e| format!("rm {}: {e}", p.display()))?;
+            } else {
+                fs::remove_file(&p).map_err(|e| format!("rm {}: {e}", p.display()))?;
+            }
+        }
     }
-    if let Some(ref cpio_path) = args.cpio {
-        let parent = cpio_path.parent().unwrap_or_else(|| Path::new("."));
-        let parent_canon = ensure_safe_out_dir(parent, "--cpio parent", true)?;
-        let fname = cpio_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .ok_or_else(|| format!("invalid --cpio path: {}", cpio_path.display()))?;
-        cmd.args(["-v", &format!("{}:/cpio_out", parent_canon.display())])
-            .args(["-e", &format!("CPIO_NAME={fname}")]);
-    }
-    cmd.arg(&args.image)
-        .args(["bash", "-c", ETNAVIV_CONTAINER_SH]);
-    run_status(&mut cmd, "build-etnaviv docker")?;
+    let out_lib = out_dir.join("usr/lib/arm-linux-gnueabihf");
+    let out_dri = out_lib.join("dri");
+    let out_share = out_dir.join("usr/share/greenlight");
+    fs::create_dir_all(&out_dri).map_err(|e| format!("mkdir dri: {e}"))?;
+    fs::create_dir_all(&out_share).map_err(|e| format!("mkdir share: {e}"))?;
 
-    // Pure-Rust verification via goblin: 20-byte SHA-1 NT_GNU_BUILD_ID + zero expat/LLVM/X11/Wayland
+    for sys_so in ["libdrm.so.2", "libz.so.1"] {
+        let found = ["/usr/lib/arm-linux-gnueabihf", "/lib/arm-linux-gnueabihf"]
+            .iter()
+            .map(|d| Path::new(d).join(sys_so))
+            .find(|p| p.exists())
+            .ok_or_else(|| format!("missing system armhf lib {sys_so}"))?;
+        let dst = out_lib.join(sys_so);
+        copy_file_mode(&found, &dst, 0o755)?;
+        strip_armhf_elf(&dst);
+    }
+
+    let inst_lib = mesa_install.join("usr/lib/arm-linux-gnueabihf");
+    for so in [
+        "libgbm.so.1",
+        "libEGL.so.1",
+        "libGLESv2.so.2",
+        "libglapi.so.0",
+    ] {
+        let dst = out_lib.join(so);
+        copy_file_mode(&inst_lib.join(so), &dst, 0o755)?;
+        strip_armhf_elf(&dst);
+    }
+
+    let dri_dst = out_dri.join("etnaviv_dri.so");
+    copy_file_mode(&inst_lib.join("dri/etnaviv_dri.so"), &dri_dst, 0o755)?;
+    strip_armhf_elf(&dri_dst);
+    let imx_dri = out_dri.join("imx-drm_dri.so");
+    let _ = fs::remove_file(&imx_dri);
+    fs::hard_link(&dri_dst, &imx_dri).map_err(|e| format!("hard_link imx-drm_dri.so: {e}"))?;
+
+    let profile = format!(
+        "profile=bookworm\nmesa_ver={MESA_VER}\nlayout=dri-megadriver\nopengl=false\nxmlconfig=disabled\nshader_cache=enabled\n"
+    );
+    fs::write(out_share.join("mesa-profile.txt"), profile)
+        .map_err(|e| format!("write mesa-profile.txt: {e}"))?;
+
+    if let Some(cpio_path) = cpio_out {
+        let cpio = write_reproducible_newc_cpio(out_dir, &[])?;
+        let gz =
+            compress_gzip_deterministic(&cpio).map_err(|e| format!("gzip etnaviv cpio: {e}"))?;
+        fs::write(cpio_path, gz).map_err(|e| format!("write {}: {e}", cpio_path.display()))?;
+        chown_from_env(&[out_dir, cpio_path]);
+    } else {
+        chown_from_env(&[out_dir]);
+    }
+    Ok(())
+}
+
+fn run_mesa_meson_and_ninja(mesa_src: &Path, jobs: &str) -> Result<(), String> {
+    let opt_file = if mesa_src.join("meson.options").is_file() {
+        mesa_src.join("meson.options")
+    } else {
+        mesa_src.join("meson_options.txt")
+    };
+    let opt_text = fs::read_to_string(&opt_file).unwrap_or_default();
+    let mut meson = Command::new("meson");
+    meson
+        .args([
+            "setup",
+            "/tmp/mesa-build",
+            "/tmp/mesa-src",
+            "--cross-file",
+            "/tmp/armhf-cross.ini",
+            "--prefix=/usr",
+            "--libdir=lib/arm-linux-gnueabihf",
+            "--buildtype=minsize",
+            "-Dstrip=true",
+            "-Dplatforms=",
+            "-Degl-native-platform=drm",
+            "-Dgallium-drivers=etnaviv,kmsro",
+            "-Dvulkan-drivers=",
+            "-Dglx=disabled",
+            "-Dopengl=false",
+            "-Dgles1=disabled",
+            "-Dgles2=enabled",
+            "-Degl=enabled",
+            "-Dgbm=enabled",
+            "-Dglvnd=false",
+            "-Dshared-glapi=enabled",
+            "-Dllvm=disabled",
+            "-Dshared-llvm=disabled",
+            "-Ddraw-use-llvm=false",
+            "-Dlibunwind=disabled",
+            "-Dlmsensors=disabled",
+            "-Dzstd=disabled",
+            "-Dshader-cache=enabled",
+            "-Dgallium-vdpau=disabled",
+            "-Dgallium-va=disabled",
+            "-Dgallium-omx=disabled",
+            "-Dgallium-xa=disabled",
+            "-Dgallium-nine=false",
+            "-Dgallium-opencl=disabled",
+            "-Dosmesa=false",
+            "-Dperfetto=false",
+            "-Dvalgrind=disabled",
+            "-Dbuild-tests=false",
+        ])
+        .env(
+            "PKG_CONFIG_LIBDIR",
+            "/usr/lib/arm-linux-gnueabihf/pkgconfig:/usr/share/pkgconfig",
+        )
+        .env("PKG_CONFIG_PATH", "")
+        .env("LC_ALL", "C")
+        .env("TZ", "UTC")
+        .env("SOURCE_DATE_EPOCH", "0");
+    for (needle, flag) in [
+        ("'xmlconfig'", "-Dxmlconfig=disabled"),
+        ("'expat'", "-Dexpat=disabled"),
+        ("'gallium-rusticl'", "-Dgallium-rusticl=false"),
+        ("'video-codecs'", "-Dvideo-codecs="),
+    ] {
+        if opt_text.contains(needle) {
+            meson.arg(flag);
+        }
+    }
+    run_status(&mut meson, "meson setup mesa")?;
+    run_status(
+        Command::new("ninja")
+            .args(["-C", "/tmp/mesa-build", &format!("-j{jobs}")])
+            .env("LC_ALL", "C")
+            .env("TZ", "UTC")
+            .env("SOURCE_DATE_EPOCH", "0"),
+        "ninja build mesa",
+    )?;
+    run_status(
+        Command::new("ninja")
+            .args(["-C", "/tmp/mesa-build", "install"])
+            .env("DESTDIR", "/tmp/mesa-install")
+            .env("LC_ALL", "C")
+            .env("TZ", "UTC")
+            .env("SOURCE_DATE_EPOCH", "0"),
+        "ninja install mesa",
+    )
+}
+
+fn build_etnaviv_inner(
+    out_dir: &Path,
+    cpio_out: Option<&Path>,
+    jobs_opt: Option<usize>,
+) -> Result<(), String> {
+    let jobs = nproc_str(jobs_opt);
+    run_status(
+        Command::new("apt-get")
+            .args(["update", "-qq"])
+            .env("DEBIAN_FRONTEND", "noninteractive"),
+        "apt-get update",
+    )?;
+    run_status(
+        Command::new("apt-get")
+            .args([
+                "install",
+                "-y",
+                "-qq",
+                "--no-install-recommends",
+                "ca-certificates",
+                "curl",
+                "xz-utils",
+                "meson",
+                "ninja-build",
+                "python3-mako",
+                "python3-yaml",
+                "pkg-config",
+                "gcc-arm-linux-gnueabihf",
+                "g++-arm-linux-gnueabihf",
+                "libdrm-dev:armhf",
+                "libdrm2:armhf",
+                "zlib1g-dev:armhf",
+            ])
+            .env("DEBIAN_FRONTEND", "noninteractive"),
+        "apt-get install mesa deps",
+    )?;
+
+    let mesa_src = Path::new("/tmp/mesa-src");
+    let mesa_build = Path::new("/tmp/mesa-build");
+    let mesa_install = Path::new("/tmp/mesa-install");
+    for d in [mesa_src, mesa_build, mesa_install] {
+        let _ = fs::remove_dir_all(d);
+        fs::create_dir_all(d).map_err(|e| format!("mkdir {}: {e}", d.display()))?;
+    }
+    let tarball = Path::new("/tmp/mesa.tar.xz");
+    fetch_verified_tarball(tarball, MESA_SHA256, &[MESA_URL])?;
+    run_status(
+        Command::new("tar")
+            .args(["-xf"])
+            .arg(tarball)
+            .arg("-C")
+            .arg(mesa_src)
+            .arg("--strip-components=1"),
+        "extract mesa tarball",
+    )?;
+    let cross_ini = Path::new("/tmp/armhf-cross.ini");
+    fs::write(cross_ini, ARMHF_CROSS_INI).map_err(|e| format!("write cross.ini: {e}"))?;
+
+    run_mesa_meson_and_ninja(mesa_src, &jobs)?;
+    stage_etnaviv_libs(mesa_install, out_dir, cpio_out)
+}
+
+fn verify_etnaviv_outputs(out_canon: &Path) -> Result<usize, String> {
     let dri_path = out_canon.join("usr/lib/arm-linux-gnueabihf/dri/etnaviv_dri.so");
     if !has_sha1_gnu_build_id(&dri_path)? {
         return Err("etnaviv_dri.so missing 20-byte SHA-1 NT_GNU_BUILD_ID".to_string());
     }
+    let profile_path = out_canon.join("usr/share/greenlight/mesa-profile.txt");
+    let profile_txt =
+        fs::read_to_string(&profile_path).map_err(|e| format!("read mesa-profile.txt: {e}"))?;
+    if !profile_txt
+        .lines()
+        .any(|l| l.trim() == "shader_cache=enabled")
+    {
+        return Err("mesa-profile.txt missing shader_cache=enabled".to_string());
+    }
+
     let lib_root = out_canon.join("usr/lib/arm-linux-gnueabihf");
     let mut staged_sonames = BTreeSet::new();
     let mut elfs = Vec::new();
@@ -225,10 +352,61 @@ pub fn run(repo: &Path, args: &BuildEtnavivArgs) -> Result<(), String> {
             }
         }
     }
+    Ok(elfs.len())
+}
+
+pub fn run(repo: &Path, args: &BuildEtnavivArgs) -> Result<(), String> {
+    if args.in_container {
+        let out_dir = args.out.clone().unwrap_or_else(|| PathBuf::from("/out"));
+        return build_etnaviv_inner(&out_dir, args.cpio.as_deref(), args.jobs);
+    }
+
+    let out_dir = args
+        .out
+        .clone()
+        .unwrap_or_else(|| repo.join("build/etnaviv-overlay-lean"));
+    let out_canon = ensure_safe_out_dir(&out_dir, "--out", true)?;
+    let (uid, gid) = host_uid_gid();
+    let xtask_bin = ensure_container_xtask(repo, args.rust_image.as_deref(), false)?;
+
+    let mut cmd = Command::new("docker");
+    cmd.args(["run", "--rm"])
+        .args(["-v", &format!("{}:/out", out_canon.display())])
+        .args([
+            "-v",
+            &format!("{}:/usr/local/bin/xtask:ro", xtask_bin.display()),
+        ])
+        .args(["-e", &format!("HOST_UID={uid}")])
+        .args(["-e", &format!("HOST_GID={gid}")]);
+    let mut inner: Vec<String> = vec![
+        "/usr/local/bin/xtask".into(),
+        "build-etnaviv".into(),
+        "--in-container".into(),
+        "--out".into(),
+        "/out".into(),
+    ];
+    if let Some(j) = args.jobs {
+        inner.push("--jobs".into());
+        inner.push(j.to_string());
+    }
+    if let Some(ref cpio_path) = args.cpio {
+        let parent = cpio_path.parent().unwrap_or_else(|| Path::new("."));
+        let parent_canon = ensure_safe_out_dir(parent, "--cpio parent", true)?;
+        let fname = cpio_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| format!("invalid --cpio path: {}", cpio_path.display()))?;
+        cmd.args(["-v", &format!("{}:/cpio_out", parent_canon.display())]);
+        inner.push("--cpio".into());
+        inner.push(format!("/cpio_out/{fname}"));
+    }
+    cmd.arg(&args.image).args(&inner);
+    run_status(&mut cmd, "build-etnaviv docker")?;
+
+    let count = verify_etnaviv_outputs(&out_canon)?;
     println!(
-        "ETNAVIV_OVERLAY_OK: {} (Mesa {MESA_VER}, {} libs verified, SHA-1 build-id OK)",
-        out_canon.display(),
-        elfs.len()
+        "ETNAVIV_OVERLAY_OK: {} (Mesa {MESA_VER}, {count} libs verified, SHA-1 build-id OK)",
+        out_canon.display()
     );
     Ok(())
 }

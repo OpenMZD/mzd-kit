@@ -139,10 +139,10 @@ Stage 1 (`boot/stage1/`, pinned mainline U-Boot `v2025.01`, `STAGE1_SEMVER = 2.0
 
 - **Compile-time `.config` Zero-Brick locks (`mazda_cmu_stage1_defconfig`):**
   `CONFIG_NAND=n`, `CONFIG_SPI=n`, `CONFIG_DM_SPI=n`, `CONFIG_SPI_FLASH=n`, `CONFIG_MTD=n`, `CONFIG_MXC_OCOTP=n`, `CONFIG_FSL_CAAM=n`, `CONFIG_EXT4_WRITE=n`, `CONFIG_MMC_HW_PARTITIONING=n`, `CONFIG_MMC_IO_VOLTAGE=n`, `CONFIG_MMC_UHS_SUPPORT=n`, `CONFIG_MMC_HS200_SUPPORT=n`, `CONFIG_MMC_HS400_SUPPORT=n`, `CONFIG_USB=n`, `CONFIG_VIDEO=n`, `CONFIG_NET=n`, `CONFIG_CMDLINE=n`, `CONFIG_EFI_LOADER=n`.
-- **Automated 4-gate build audit (`bsp/scripts/build-stage1-uboot.sh`):**
+- **Automated 4-gate build audit (`cargo xtask build-stage1`):**
   1. **`.config` audit:** Fails the build if any forbidden option is `=y` or any required lock (`CONFIG_POSITION_INDEPENDENT`, `CONFIG_NO_NET`, `CONFIG_SILENT_CONSOLE`) is missing.
-  2. **ELF `nm` forbidden-symbol gate + C11 `MZB1 v2` truth-table parity:** Runs `arm-linux-gnueabihf-nm` against the linked `u-boot` ELF and rejects any symbol matching `(^|_)(gpmi|nand|spi_flash|mtd|ocotp|fuse|ext4fs_write|usb|eth|fec|arp|mmc_erase|mmc_hwpart|mmc_boot_wp)` (after self-testing the regex against 10 synthetic dangerous symbols!), plus compiles and runs `boot/stage1/tests/mzb1_v2_test.c` verifying all 21 `_Static_assert`s, golden IEEE CRC-32 (`0xDCDC286A`), and the full 12-case single-slot state-machine truth table matching Rust `mzd-boot-layout::mzb1` 1:1.
-  3. **PIC relocation audit:** `readelf -r` asserts `R_ARM_RELATIVE` relocations only (load-address independent).
+  2. **ELF symbol gate + C11 `MZB1 v2` truth-table parity:** Inspects the linked `u-boot` ELF symbol table via `goblin` and rejects any symbol matching `(^|_)(gpmi|nand|spi_flash|mtd|ocotp|fuse|ext4fs_write|usb|eth|fec|arp|mmc_erase|mmc_hwpart|mmc_boot_wp)`, plus compiles and runs `boot/stage1/tests/mzb1_v2_test.c` verifying all 21 `_Static_assert`s, golden IEEE CRC-32 (`0xDCDC286A`), and the full 12-case single-slot state-machine truth table matching Rust `mzd-boot-layout::mzb1` 1:1.
+  3. **PIC relocation audit:** Inspects ELF relocations via `goblin` and asserts `R_ARM_RELATIVE` relocations only (load-address independent).
   4. **Size ceiling, `MZD1` CRC-32 & dual-address QEMU smoke:** Enforces `<= 96 KiB` (`98,304 B`) and optionally boots `mzd-stage1.bin` in QEMU `sabrelite` at both `0x10008000` and `0x12000000`.
 - **Double-fenced runtime eMMC write barrier:**
   - *Fence A (`board/mazda/cmu_gen1/cmu_gen1.c::mzb1_write_sector`):* Verifies `MZB1 v2` magic/CRC-32, permits ONLY `hwpart == 2` (`mmcblk0boot1`) and ONLY logical sector `1` or `5`, verifies byte-for-byte readback, and unconditionally restores `hwpart 0` (`USER`).
@@ -211,10 +211,10 @@ Rather than hoping unseen firmware trims or hardware revisions look like a North
 
    *(OS authors targeting worldwide Gen-1 compatibility should keep their installed OS `<= 192 MiB` so both live `os/` and atomic-update staging `os.next/` fit cleanly on EU units as well as NA/4A.)*
 
-7. **Car-Specific Stock Backups, Pure-Stock-`3.0.35` Stage 2 & `verify-consumer-stick.sh`:**
+7. **Car-Specific Stock Backups, Pure-Stock-`3.0.35` Stage 2 & `mzd-pack verify --strict-consumer`:**
    - Extracts each car's *own* Stock `3.0.35` `stock-zimage`, `stock-initrd`, `stock-cmdline`, `mbr-factory.bin`, and `ffx00-sector0.bin` into both synced USB `MZD_RECOVERY/` and kernel-RO `mmcblk0p3:/mzd-boot/factory/` (plus mirrored write-once `MZF1` anchors in `mmcblk0boot1`).
    - Runs Stage 2 install, rescue, and Restore Factory on the car's **own native Stock `3.0.35` kernel & OEM drivers** (with RCU-safe `umount2` kicker `957537f`), eliminating Linux-7 eMMC/NAND/RelFS driver mismatch risk on unseen cars.
-   - `scripts/verify-consumer-stick.sh` runs a read-only 7-stage cryptographic gate enforcing `cmu-boot.toml` + `SHA256SUMS`, `MZD1 abi_ver >= 2`, rejection of retired `mzd_boot_initramfs`, zero bench/telnet cmdline tokens in BOTH TOML and raw DTB, stripped static ARMv7 LE ELF ABI (`0 PT_INTERP`, `0 DT_NEEDED`, `0 __atomic_*_8`), Kenatia `.up` trigger integrity, `cprxd` BlueZ-DBus readiness, and `mzd-pack verify` + `mzd-boot verify-bundle`.
+   - `mzd-pack verify --dir <usb> --strict-consumer` runs a read-only pure-Rust cryptographic gate enforcing `cmu-boot.toml` + `SHA256SUMS`, `MZD1 abi_ver >= 2`, rejection of retired `mzd_boot_initramfs`, zero bench/telnet cmdline tokens in BOTH TOML and raw DTB, inner `stage2-overlay.cpio.gz` and `slot-initramfs` static ARMv7 LE ELF ABI + early firmware (`1,113 B` `wl128x-nvs.bin`), guest `initramfs` Mesa `shader_cache=enabled` + `cprxd` BlueZ D-Bus readiness, and Stage 2 `mzd-boot-kexec` manifest verification.
 
 ---
 

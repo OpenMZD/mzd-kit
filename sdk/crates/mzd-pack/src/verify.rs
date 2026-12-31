@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Fail-closed Live-USB directory & Two-Stage `rootfs.tar` bundle verifier (`mzd-pack verify`).
 
+use crate::verify_strict::{
+    verify_guest_initramfs_strict, verify_slot_initramfs_strict, verify_stage2_overlay_strict,
+};
 use crate::{
     INSTALL_TIPS_REL_PATH, MAX_INSTALL_TIPS_FILE_BYTES, MAX_SLOT_INITRAMFS_BYTES,
     MAX_STAGE2_OVERLAY_BYTES, PackError, lookup_sha256sums_digest, manifest,
@@ -217,6 +220,68 @@ fn verify_verified_payload(
     Ok(bytes)
 }
 
+fn verify_two_stage_payloads(
+    dir: &Path,
+    manifest: &LiveUsbManifest,
+    strict_consumer: bool,
+) -> Result<(), PackError> {
+    if manifest.stage1_bin.is_some() != manifest.stage2_overlay.is_some() {
+        return Err(PackError::Integrity(
+            "cmu-boot.toml must pair stage1_bin and stage2_overlay together".to_string(),
+        ));
+    }
+    if let (Some(s1_path), Some(expected)) = (&manifest.stage1_bin, manifest.stage1_bin_sha256) {
+        let s1_bytes = verify_verified_payload(
+            dir,
+            s1_path,
+            expected,
+            MZD1_MAX_BYTES,
+            "stage1_bin",
+            strict_consumer,
+        )?;
+        parse_and_verify_mzd1(&s1_bytes).map_err(|e| {
+            PackError::Integrity(format!("stage1_bin failed MZD1 verification: {e}"))
+        })?;
+    }
+    if let (Some(ov_path), Some(expected)) =
+        (&manifest.stage2_overlay, manifest.stage2_overlay_sha256)
+    {
+        let ov_bytes = verify_verified_payload(
+            dir,
+            ov_path,
+            expected,
+            MAX_STAGE2_OVERLAY_BYTES,
+            "stage2_overlay",
+            strict_consumer,
+        )?;
+        if strict_consumer {
+            verify_stage2_overlay_strict(&ov_bytes)?;
+        }
+    }
+    if let (Some(si_path), Some(expected)) =
+        (&manifest.slot_initramfs, manifest.slot_initramfs_sha256)
+    {
+        let si_bytes = verify_verified_payload(
+            dir,
+            si_path,
+            expected,
+            MAX_SLOT_INITRAMFS_BYTES,
+            "slot_initramfs",
+            strict_consumer,
+        )?;
+        if mzd_boot_layout::SlotInitramfsFormat::classify_magic(&si_bytes).is_none() {
+            return Err(PackError::Integrity(
+                "slot_initramfs must be an lz4-legacy/zstd/gzip compressed or uncompressed SVR4 newc CPIO archive (xz is unsupported by Stage 1)"
+                    .to_string(),
+            ));
+        }
+        if strict_consumer {
+            verify_slot_initramfs_strict(&si_bytes)?;
+        }
+    }
+    Ok(())
+}
+
 /// Verify an already-packed FAT32 Live-USB directory directly via Stage 2 `mzd-boot-kexec`,
 /// `mzd-boot-layout::mzd1`, and `option-a2-ffx00::tar_stream`, with optional strict consumer
 /// stick checks (production cmdline/DTB gate, Two-Stage payload caps, `SHA256SUMS` coverage).
@@ -274,7 +339,7 @@ pub fn verify_live_usb_dir_strict(
         }
     }
     if let (Some(ir_path), Some(expected)) = (&manifest.initramfs, manifest.initramfs_sha256) {
-        let _ = verify_verified_payload(
+        let ir_bytes = verify_verified_payload(
             dir,
             ir_path,
             expected,
@@ -282,6 +347,9 @@ pub fn verify_live_usb_dir_strict(
             "initramfs",
             strict_consumer,
         )?;
+        if strict_consumer {
+            verify_guest_initramfs_strict(&ir_bytes)?;
+        }
     }
     if let (Some(ko_path), Some(expected)) = (&manifest.kexec_module, manifest.kexec_module_sha256)
     {
@@ -294,54 +362,7 @@ pub fn verify_live_usb_dir_strict(
             strict_consumer,
         )?;
     }
-    if manifest.stage1_bin.is_some() != manifest.stage2_overlay.is_some() {
-        return Err(PackError::Integrity(
-            "cmu-boot.toml must pair stage1_bin and stage2_overlay together".to_string(),
-        ));
-    }
-    if let (Some(s1_path), Some(expected)) = (&manifest.stage1_bin, manifest.stage1_bin_sha256) {
-        let s1_bytes = verify_verified_payload(
-            dir,
-            s1_path,
-            expected,
-            MZD1_MAX_BYTES,
-            "stage1_bin",
-            strict_consumer,
-        )?;
-        parse_and_verify_mzd1(&s1_bytes).map_err(|e| {
-            PackError::Integrity(format!("stage1_bin failed MZD1 verification: {e}"))
-        })?;
-    }
-    if let (Some(ov_path), Some(expected)) =
-        (&manifest.stage2_overlay, manifest.stage2_overlay_sha256)
-    {
-        let _ = verify_verified_payload(
-            dir,
-            ov_path,
-            expected,
-            MAX_STAGE2_OVERLAY_BYTES,
-            "stage2_overlay",
-            strict_consumer,
-        )?;
-    }
-    if let (Some(si_path), Some(expected)) =
-        (&manifest.slot_initramfs, manifest.slot_initramfs_sha256)
-    {
-        let si_bytes = verify_verified_payload(
-            dir,
-            si_path,
-            expected,
-            MAX_SLOT_INITRAMFS_BYTES,
-            "slot_initramfs",
-            strict_consumer,
-        )?;
-        if mzd_boot_layout::SlotInitramfsFormat::classify_magic(&si_bytes).is_none() {
-            return Err(PackError::Integrity(
-                "slot_initramfs must be an lz4-legacy/zstd/gzip compressed or uncompressed SVR4 newc CPIO archive (xz is unsupported by Stage 1)"
-                    .to_string(),
-            ));
-        }
-    }
+    verify_two_stage_payloads(dir, &manifest, strict_consumer)?;
     verify_rootfs_tar_in_live_usb(dir, &manifest, allow_no_rootfs)?;
     verify_install_tips_in_live_usb(dir)?;
     Ok(manifest)

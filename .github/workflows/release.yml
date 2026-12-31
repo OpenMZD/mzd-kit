@@ -107,9 +107,9 @@ jobs:
         id: keys
         env:
           DOCKER_HASH: ${{ hashFiles('bsp/docker/Dockerfile.rust-armhf', 'bsp/docker/Dockerfile.kernel-builder') }}
-          SYSROOT_HASH: ${{ hashFiles('xtask/src/bsp/sysroot.rs', 'bsp/docker/Dockerfile.kernel-builder') }}
-          ETNAVIV_HASH: ${{ hashFiles('xtask/src/bsp/etnaviv.rs', 'bsp/docker/Dockerfile.kernel-builder') }}
-          SLIM_RADIO_HASH: ${{ hashFiles('xtask/src/bsp/slim_radio.rs', 'bsp/docker/Dockerfile.kernel-builder') }}
+          SYSROOT_HASH: ${{ hashFiles('xtask/src/bsp/sysroot.rs', 'xtask/src/bsp/mod.rs', 'xtask/src/bsp/cpio_pack.rs', 'bsp/docker/Dockerfile.kernel-builder') }}
+          ETNAVIV_HASH: ${{ hashFiles('xtask/src/bsp/etnaviv.rs', 'xtask/src/bsp/mod.rs', 'xtask/src/bsp/cpio_pack.rs', 'bsp/docker/Dockerfile.kernel-builder') }}
+          SLIM_RADIO_HASH: ${{ hashFiles('xtask/src/bsp/slim_radio.rs', 'xtask/src/bsp/mod.rs', 'bsp/docker/Dockerfile.kernel-builder') }}
         run: |
           set -euo pipefail
           for pair in \
@@ -253,21 +253,33 @@ jobs:
           cargo build --locked -p xtask
           XTASK="./target/debug/xtask"
 
+          mkdir -p "${WORK_ROOT}/xtask-target"
+          docker run --rm \
+            -v "${GITHUB_WORKSPACE}:/src:ro" \
+            -v "${WORK_ROOT}/xtask-target:/cargo-target" \
+            -e CARGO_TARGET_DIR=/cargo-target \
+            -w /src \
+            mzd-rust-armhf:release \
+            cargo build --locked -p xtask --bin xtask
+          cp -f "${WORK_ROOT}/xtask-target/debug/xtask" "${WORK_ROOT}/xtask-container"
+          chmod 755 "${WORK_ROOT}/xtask-container"
+          export MZD_CONTAINER_XTASK="${WORK_ROOT}/xtask-container"
+
           PID_SYSROOT=""; PID_ETNAVIV=""; PID_SLIM_RADIO=""
           if [ "$NEED_SYSROOT" = "true" ]; then
-            "$XTASK" build-sysroot --image mzd-kernel-builder:release --out "${WORK_ROOT}/sysroot" \
+            "$XTASK" build-sysroot --image mzd-kernel-builder:release --rust-image mzd-rust-armhf:release --out "${WORK_ROOT}/sysroot" \
               >"${LOG_DIR}/sysroot.log" 2>&1 &
             PID_SYSROOT=$!
           fi
           if [ "$NEED_ETNAVIV" = "true" ]; then
-            "$XTASK" build-etnaviv --image mzd-kernel-builder:release \
+            "$XTASK" build-etnaviv --image mzd-kernel-builder:release --rust-image mzd-rust-armhf:release \
               --out "${WORK_ROOT}/etnaviv-overlay" \
               --cpio "${WORK_ROOT}/etnaviv-cpio/greenlight-etnaviv-overlay-lean.cpio.gz" \
               >"${LOG_DIR}/etnaviv.log" 2>&1 &
             PID_ETNAVIV=$!
           fi
           if [ "$NEED_SLIM_RADIO" = "true" ]; then
-            "$XTASK" build-slim-radio --image mzd-kernel-builder:release --out "${WORK_ROOT}/slim-radio-overlay" \
+            "$XTASK" build-slim-radio --image mzd-kernel-builder:release --rust-image mzd-rust-armhf:release --out "${WORK_ROOT}/slim-radio-overlay" \
               >"${LOG_DIR}/slim-radio.log" 2>&1 &
             PID_SLIM_RADIO=$!
           fi
@@ -610,6 +622,19 @@ jobs:
           export GREENLIGHT_CARGO_GIT_VOL="${WORK_ROOT}/cargo-git"
           export MZD_CARGO_TARGET_DIR="${PASS_DIR}/cargo-target"
 
+          docker run --rm \
+            -v "${PASS_DIR}/src:/src:ro" \
+            -v "${GREENLIGHT_CARGO_REG_VOL}:/usr/local/cargo/registry" \
+            -v "${GREENLIGHT_CARGO_GIT_VOL}:/usr/local/cargo/git" \
+            -v "${MZD_CARGO_TARGET_DIR}:/cargo-target" \
+            -e CARGO_TARGET_DIR=/cargo-target \
+            -w /src \
+            mzd-rust-armhf:release \
+            cargo build --locked --offline -p xtask --bin xtask
+          cp -f "${PASS_DIR}/cargo-target/debug/xtask" "${PASS_DIR}/xtask-container"
+          chmod 755 "${PASS_DIR}/xtask-container"
+          export MZD_CONTAINER_XTASK="${PASS_DIR}/xtask-container"
+
           fw_args=()
           [ -n "${FW_DIR:-}" ] && fw_args+=(--blobs-dir "$FW_DIR")
           [ "$NO_PROP_FW" = "1" ] && fw_args+=(--allow-no-proprietary-firmware)
@@ -618,6 +643,7 @@ jobs:
             source "${PASS_DIR}/src/boot/stage1/uboot-version.env"
             (cd "${PASS_DIR}/src" && "$XTASK" build-stage1 \
               --docker-image mzd-kernel-builder:release \
+              --rust-image mzd-rust-armhf:release \
               --tarball "${WORK_ROOT}/${UBOOT_TARBALL_NAME}" \
               --out "${PASS_DIR}/stage1")
             cp -f "${PASS_DIR}/stage1/mzd-stage1.bin" "${DIST_DIR}/mzd-stage1.bin"

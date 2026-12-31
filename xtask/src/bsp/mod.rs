@@ -7,15 +7,19 @@
 
 pub mod armhf;
 pub mod base_image;
+pub mod base_verify;
+pub mod cpio_pack;
 pub mod etnaviv;
 pub mod slim_radio;
 pub mod stage1;
 pub mod sysroot;
 
 use goblin::elf::Elf;
+use mzd_check::check_static_arm32_elf_bytes;
 use sha2::{Digest as _, Sha256};
 use std::collections::BTreeSet;
 use std::fs;
+use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -265,4 +269,277 @@ pub fn verify_elf_dt_needed_closure(
         }
     }
     Ok(visited.len())
+}
+
+/// Ensure a Linux Bookworm native-arch `xtask` binary exists for `--in-container` execution
+/// inside `mzd-kernel-builder:release`. Honors `MZD_CONTAINER_XTASK` when prebuilt; otherwise
+/// compiles `xtask` inside the Bookworm `rust:1.100.1` builder image and caches it atomically.
+pub fn ensure_container_xtask(
+    repo: &Path,
+    rust_image_override: Option<&str>,
+    offline: bool,
+) -> Result<PathBuf, String> {
+    if let Ok(prebuilt) = std::env::var("MZD_CONTAINER_XTASK") {
+        if !prebuilt.is_empty() {
+            let p = PathBuf::from(&prebuilt);
+            if p.is_file() {
+                return fs::canonicalize(&p)
+                    .map_err(|e| format!("canonicalize MZD_CONTAINER_XTASK {}: {e}", p.display()));
+            }
+            return Err(format!(
+                "MZD_CONTAINER_XTASK does not point to an existing file: {prebuilt}"
+            ));
+        }
+    }
+
+    let dockerfile = repo.join("bsp/docker/Dockerfile.rust-armhf");
+    let df_hash = sha256_file(&dockerfile)?;
+    let image_tag = rust_image_override
+        .map(String::from)
+        .or_else(|| {
+            std::env::var("GREENLIGHT_RUST_IMAGE")
+                .ok()
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            std::env::var("MZD_ARMHF_IMAGE")
+                .ok()
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| format!("mzd-kit-armhf:{}", &df_hash[..12]));
+    ensure_docker_image(&image_tag, &dockerfile, &repo.join("bsp/docker"))?;
+
+    let reg_vol = std::env::var("GREENLIGHT_CARGO_REG_VOL")
+        .unwrap_or_else(|_| "mzd-cargo-registry".to_string());
+    let git_vol =
+        std::env::var("GREENLIGHT_CARGO_GIT_VOL").unwrap_or_else(|_| "mzd-cargo-git".to_string());
+    let target_vol = std::env::var("MZD_CARGO_TARGET_DIR")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "mzd-kit-cargo-target-armhf".to_string());
+
+    let out_dir = repo.join("target/xtask-container");
+    fs::create_dir_all(&out_dir).map_err(|e| format!("mkdir {}: {e}", out_dir.display()))?;
+    let dest = out_dir.join("xtask");
+    let tmp = out_dir.join(format!(".xtask.tmp.{}", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+
+    let mut inner: Vec<&str> = vec!["cargo", "build", "--locked"];
+    if offline {
+        inner.push("--offline");
+    }
+    inner.extend(["-p", "xtask", "--bin", "xtask"]);
+
+    let cid = run_capture(
+        Command::new("docker")
+            .args(["create", "-v"])
+            .arg(format!("{}:/src:ro", repo.display()))
+            .args(["-v", &format!("{reg_vol}:/usr/local/cargo/registry")])
+            .args(["-v", &format!("{git_vol}:/usr/local/cargo/git")])
+            .args(["-v", &format!("{target_vol}:/cargo-target")])
+            .args([
+                "-e",
+                "CARGO_TARGET_DIR=/cargo-target",
+                "-w",
+                "/src",
+                &image_tag,
+            ])
+            .args(&inner),
+        "docker create xtask-container",
+    )?;
+
+    let res = (|| -> Result<PathBuf, String> {
+        run_status(
+            Command::new("docker").args(["start", "-a", &cid]),
+            "build container xtask binary",
+        )?;
+        run_status(
+            Command::new("docker")
+                .args(["cp", &format!("{cid}:/cargo-target/debug/xtask")])
+                .arg(&tmp),
+            "docker cp xtask binary",
+        )?;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("chmod xtask: {e}"))?;
+        fs::rename(&tmp, &dest).map_err(|e| format!("rename xtask: {e}"))?;
+        fs::canonicalize(&dest).map_err(|e| format!("canonicalize {}: {e}", dest.display()))
+    })();
+    let _ = Command::new("docker").args(["rm", "-f", &cid]).status();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
+}
+
+/// Download a tarball strictly over HTTPS with bounded retries/timeouts and fail-closed SHA-256.
+pub fn fetch_verified_tarball(
+    dest: &Path,
+    expected_sha256: &str,
+    urls: &[&str],
+) -> Result<(), String> {
+    if dest.is_file() && sha256_file(dest).ok().as_deref() == Some(expected_sha256) {
+        return Ok(());
+    }
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+    }
+    let mut last_err = String::from("no download URLs provided");
+    for &url in urls {
+        let _ = fs::remove_file(dest);
+        let status = Command::new("curl")
+            .args([
+                "-fsSL",
+                "--proto",
+                "=https",
+                "--proto-redir",
+                "=https",
+                "--connect-timeout",
+                "15",
+                "--max-time",
+                "180",
+                "--retry",
+                "2",
+                "--retry-delay",
+                "2",
+                "--retry-connrefused",
+                url,
+                "-o",
+            ])
+            .arg(dest)
+            .status();
+        match status {
+            Ok(st) if st.success() => {
+                let actual = sha256_file(dest)?;
+                if actual == expected_sha256 {
+                    return Ok(());
+                }
+                let _ = fs::remove_file(dest);
+                return Err(format!(
+                    "SHA-256 mismatch for {url}: expected {expected_sha256}, got {actual}"
+                ));
+            }
+            Ok(st) => last_err = format!("curl `{url}` exited {:?}", st.code()),
+            Err(e) => last_err = format!("spawn curl for `{url}`: {e}"),
+        }
+    }
+    Err(format!(
+        "failed to fetch verified tarball {}: {last_err}",
+        dest.display()
+    ))
+}
+
+/// Return all GNU symbol version definitions (`SHT_GNU_VERDEF`) exported by an ELF library.
+pub fn elf_verdefs(path: &Path) -> Result<BTreeSet<String>, String> {
+    let data = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let elf = Elf::parse(&data).map_err(|e| format!("parse ELF {}: {e}", path.display()))?;
+    let mut out = BTreeSet::new();
+    if let Some(ref vd_sec) = elf.verdef {
+        for vd in vd_sec.iter() {
+            for aux in vd.iter() {
+                if let Some(name) = elf.dynstrtab.get_at(aux.vda_name) {
+                    if !name.is_empty() {
+                        out.insert(name.to_string());
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Return all GNU symbol version requirements `(soname, version)` (`SHT_GNU_VERNEED`) in an ELF.
+pub fn elf_verneeds(path: &Path) -> Result<Vec<(String, String)>, String> {
+    let data = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let elf = Elf::parse(&data).map_err(|e| format!("parse ELF {}: {e}", path.display()))?;
+    let mut out = Vec::new();
+    if let Some(ref vn_sec) = elf.verneed {
+        for vn in vn_sec.iter() {
+            let lib = elf.dynstrtab.get_at(vn.vn_file).unwrap_or("").to_string();
+            for aux in vn.iter() {
+                if let Some(ver) = elf.dynstrtab.get_at(aux.vna_name) {
+                    if !lib.is_empty() && !ver.is_empty() {
+                        out.push((lib.clone(), ver.to_string()));
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Verify a static ARM32 BusyBox ELF binary and assert all required applets exist in `applet_names`.
+pub fn verify_busybox_elf_and_applets(
+    bb_bytes: &[u8],
+    required_applets: &[&str],
+) -> Result<(), String> {
+    if bb_bytes.len() < 100 * 1024 {
+        return Err(format!("BusyBox ELF too small ({} B)", bb_bytes.len()));
+    }
+    let rep = check_static_arm32_elf_bytes(bb_bytes, false, None);
+    if !rep.is_ok() {
+        return Err(format!(
+            "BusyBox static ARM32 check failed: {:?}",
+            rep.violations
+        ));
+    }
+    for &app in required_applets {
+        let mut needle = Vec::with_capacity(app.len() + 2);
+        needle.push(0);
+        needle.extend_from_slice(app.as_bytes());
+        needle.push(0);
+        if !bb_bytes
+            .windows(needle.len())
+            .any(|w| w == needle.as_slice())
+        {
+            return Err(format!("BusyBox missing required applet `{app}`"));
+        }
+    }
+    Ok(())
+}
+
+/// Copy a regular file to `dst` (creating parent dirs and removing any existing symlink) with `mode`.
+pub fn copy_file_mode(src: &Path, dst: &Path, mode: u32) -> Result<(), String> {
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+    }
+    let _ = fs::remove_file(dst);
+    fs::copy(src, dst).map_err(|e| format!("copy {} -> {}: {e}", src.display(), dst.display()))?;
+    fs::set_permissions(dst, fs::Permissions::from_mode(mode))
+        .map_err(|e| format!("chmod {:o} {}: {e}", mode, dst.display()))
+}
+
+/// Create/replace a POSIX symlink at `link_path` pointing to `target`.
+pub fn symlink_force(target: &str, link_path: &Path) -> Result<(), String> {
+    if let Some(parent) = link_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+    }
+    let _ = fs::remove_file(link_path);
+    symlink(target, link_path)
+        .map_err(|e| format!("symlink {} -> {target}: {e}", link_path.display()))
+}
+
+/// Return host CPU count as a string (defaulting to `"4"`).
+pub fn nproc_str(override_jobs: Option<usize>) -> String {
+    if let Some(j) = override_jobs {
+        return j.max(1).to_string();
+    }
+    std::thread::available_parallelism()
+        .map(|n| n.get().to_string())
+        .unwrap_or_else(|_| "4".to_string())
+}
+
+/// Apply `chown -R HOST_UID:HOST_GID` on container output paths when both env vars are set.
+pub fn chown_from_env(paths: &[&Path]) {
+    let uid = std::env::var("HOST_UID").ok().filter(|s| !s.is_empty());
+    let gid = std::env::var("HOST_GID").ok().filter(|s| !s.is_empty());
+    if let (Some(u), Some(g)) = (uid, gid) {
+        let mut cmd = Command::new("chown");
+        cmd.arg("-R").arg(format!("{u}:{g}"));
+        for p in paths {
+            if p.exists() {
+                cmd.arg(p);
+            }
+        }
+        let _ = cmd.status();
+    }
 }

@@ -26,7 +26,7 @@ use mzd_boot_layout::mzd1::{
 };
 use option_a2_ffx00::cpio::{
     CPIO_CRC_MAGIC, CPIO_MODE_DIR, CPIO_MODE_REG_EXEC, CPIO_NEWC_MAGIC, CPIO_TRAILER_NAME,
-    append_newc_entry, parse_newc_entries,
+    append_newc_entry,
 };
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
@@ -146,27 +146,30 @@ fn parse_semver_u16(raw: &str) -> Result<(u16, u16, u16), PackError> {
     Ok((maj, min, pat))
 }
 
+/// Options for packing a 512-byte ARM32 `stage1_stub.bin` + `u-boot.bin` into a verified `MZD1` image.
+#[derive(Debug, Clone, Copy)]
+pub struct Stage1PackOptions<'a> {
+    pub stub_path: &'a Path,
+    pub uboot_path: &'a Path,
+    pub out_path: &'a Path,
+    pub semver: &'a str,
+    pub abi_ver: u16,
+    pub caps: u32,
+    pub max_bytes: usize,
+    pub epoch_s: u64,
+}
+
 /// Pack a 512-byte ARM32 `stage1_stub.bin` + `u-boot.bin` into a verified `MZD1` `mzd-stage1.bin`.
-#[allow(clippy::too_many_arguments)]
-pub fn pack_stage1_bin(
-    stub_path: &Path,
-    uboot_path: &Path,
-    out_path: &Path,
-    semver: &str,
-    abi_ver: u16,
-    caps: u32,
-    max_bytes: usize,
-    epoch_s: u64,
-) -> Result<Stage1Report, PackError> {
-    let (ver_maj, ver_min, ver_pat) = parse_semver_u16(semver)?;
-    let mut stub = read_regular_no_symlink(stub_path, MZD1_PREAMBLE_LEN)?;
+pub fn pack_stage1_bin(opts: &Stage1PackOptions<'_>) -> Result<Stage1Report, PackError> {
+    let (ver_maj, ver_min, ver_pat) = parse_semver_u16(opts.semver)?;
+    let mut stub = read_regular_no_symlink(opts.stub_path, MZD1_PREAMBLE_LEN)?;
     if stub.len() != MZD1_PREAMBLE_LEN {
         return Err(PackError::Safety(format!(
             "stage1 preamble must be exactly {MZD1_PREAMBLE_LEN} bytes (got {})",
             stub.len()
         )));
     }
-    let mut uboot = read_regular_no_symlink(uboot_path, MZD1_MAX_BYTES)?;
+    let mut uboot = read_regular_no_symlink(opts.uboot_path, MZD1_MAX_BYTES)?;
     while !uboot.len().is_multiple_of(4) {
         uboot.push(0);
     }
@@ -184,24 +187,24 @@ pub fn pack_stage1_bin(
 
     let mut hdr = [0u8; MZD1_HDR_LEN];
     hdr[0..4].copy_from_slice(&MZD1_MAGIC);
-    hdr[4..6].copy_from_slice(&abi_ver.to_le_bytes());
+    hdr[4..6].copy_from_slice(&opts.abi_ver.to_le_bytes());
     hdr[6..8].copy_from_slice(&(MZD1_HDR_LEN as u16).to_le_bytes());
     hdr[8..10].copy_from_slice(&ver_maj.to_le_bytes());
     hdr[10..12].copy_from_slice(&ver_min.to_le_bytes());
     hdr[12..14].copy_from_slice(&ver_pat.to_le_bytes());
     hdr[14..16].copy_from_slice(&MZD1_BACKEND_UBOOT.to_le_bytes());
-    hdr[16..20].copy_from_slice(&caps.to_le_bytes());
+    hdr[16..20].copy_from_slice(&opts.caps.to_le_bytes());
     hdr[20..24].copy_from_slice(&(total_len as u32).to_le_bytes());
     hdr[24..28].copy_from_slice(&payload_crc.to_le_bytes());
     hdr[28..44].copy_from_slice(&uboot_sha[..16]);
-    hdr[44..52].copy_from_slice(&epoch_s.to_le_bytes());
+    hdr[44..52].copy_from_slice(&opts.epoch_s.to_le_bytes());
     let hdr_crc = crc32fast::hash(&hdr[..60]);
     hdr[60..64].copy_from_slice(&hdr_crc.to_le_bytes());
     image[MZD1_HDR_OFF..MZD1_HDR_OFF + MZD1_HDR_LEN].copy_from_slice(&hdr);
 
-    let verified = parse_and_verify_mzd1_with_max(&image, max_bytes)
+    let verified = parse_and_verify_mzd1_with_max(&image, opts.max_bytes)
         .map_err(|e| PackError::Integrity(format!("packed mzd-stage1.bin invalid: {e}")))?;
-    write_file_strict(out_path, &image)?;
+    write_file_strict(opts.out_path, &image)?;
     Ok(Stage1Report {
         total_bytes: image.len(),
         header: verified,
@@ -324,60 +327,232 @@ fn want_slot_src_rel(rel: &str) -> bool {
         || rel.starts_with("lib/firmware/")
 }
 
-fn extract_cpio_stream_into_maps(
-    stream: &[u8],
-    files: &mut BTreeMap<String, (u32, Vec<u8>)>,
-    symlinks: &mut BTreeMap<String, String>,
-) -> Result<(), PackError> {
+/// Owned entry extracted from an uncompressed or multi-frame SVR4 `newc`/`crc` CPIO stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnedCpioEntry {
+    pub name: String,
+    pub mode: u32,
+    pub data: Vec<u8>,
+}
+
+fn align4(n: usize) -> usize {
+    (n + 3) & !3
+}
+
+fn parse_one_newc_archive_exact(
+    archive: &[u8],
+    start: usize,
+    out: &mut Vec<OwnedCpioEntry>,
+) -> Result<usize, PackError> {
+    let mut pos = start;
+    while pos < archive.len() {
+        let hdr_end = pos
+            .checked_add(110)
+            .ok_or_else(|| PackError::Integrity("CPIO header offset overflow".to_string()))?;
+        if hdr_end > archive.len() {
+            return Err(PackError::Integrity(
+                "truncated SVR4 newc CPIO header".to_string(),
+            ));
+        }
+        let magic = &archive[pos..pos + 6];
+        if magic != CPIO_NEWC_MAGIC && magic != CPIO_CRC_MAGIC {
+            return Err(PackError::Integrity(format!(
+                "invalid SVR4 newc CPIO magic at offset {pos}: {:02x?}",
+                magic
+            )));
+        }
+        let parse_hex = |off: usize| -> Result<u32, PackError> {
+            let s = std::str::from_utf8(&archive[pos + off..pos + off + 8]).map_err(|_| {
+                PackError::Integrity(format!("non-ASCII CPIO header field at {pos}+{off}"))
+            })?;
+            u32::from_str_radix(s, 16)
+                .map_err(|_| PackError::Integrity(format!("invalid hex CPIO header `{s}`")))
+        };
+        let mode = parse_hex(14)?;
+        let filesize = parse_hex(54)? as usize;
+        let namesize = parse_hex(94)? as usize;
+        if namesize == 0 {
+            return Err(PackError::Integrity(
+                "CPIO entry has zero namesize".to_string(),
+            ));
+        }
+        let name_end = hdr_end
+            .checked_add(namesize)
+            .ok_or_else(|| PackError::Integrity("CPIO namesize overflow".to_string()))?;
+        if name_end > archive.len() {
+            return Err(PackError::Integrity(
+                "CPIO entry name extends past archive EOF".to_string(),
+            ));
+        }
+        let raw_name = &archive[hdr_end..name_end];
+        let trimmed = raw_name.strip_suffix(&[0]).unwrap_or(raw_name);
+        let name = std::str::from_utf8(trimmed)
+            .map_err(|_| PackError::Integrity("non-UTF-8 CPIO entry name".to_string()))?
+            .to_string();
+        let data_start = align4(name_end);
+        let data_end = data_start
+            .checked_add(filesize)
+            .ok_or_else(|| PackError::Integrity("CPIO filesize overflow".to_string()))?;
+        if data_end > archive.len() {
+            return Err(PackError::Integrity(format!(
+                "CPIO entry `{name}` data extends past archive EOF"
+            )));
+        }
+        if name == CPIO_TRAILER_NAME {
+            return Ok(align4(data_end));
+        }
+        out.push(OwnedCpioEntry {
+            name,
+            mode,
+            data: archive[data_start..data_end].to_vec(),
+        });
+        pos = align4(data_end);
+    }
+    Err(PackError::Integrity(
+        "CPIO archive missing TRAILER!!!".to_string(),
+    ))
+}
+
+/// Parse an entire uncompressed SVR4 `newc`/`crc` CPIO stream including NUL-padded concatenated
+/// archives, walking exact 110-byte headers and failing closed on non-zero trailing garbage.
+pub fn parse_all_newc_entries(stream: &[u8]) -> Result<Vec<OwnedCpioEntry>, PackError> {
+    let mut out = Vec::new();
     let mut pos = 0usize;
-    while pos < stream.len() {
+    while pos < stream.len() && stream[pos] == 0 {
+        pos += 1;
+    }
+    if pos >= stream.len() {
+        return Err(PackError::Integrity("empty CPIO stream".to_string()));
+    }
+    loop {
+        pos = parse_one_newc_archive_exact(stream, pos, &mut out)?;
         while pos < stream.len() && stream[pos] == 0 {
             pos += 1;
         }
         if pos >= stream.len() {
+            return Ok(out);
+        }
+    }
+}
+
+/// Decode a single- or multi-frame Linux initramfs stream (Zstd, gzip, LZ4-legacy, or raw SVR4
+/// `newc`/`crc` CPIO, with optional NUL padding between frames) into exact parsed CPIO entries.
+/// Fails closed on XZ (when `forbid_xz` is true), size cap overflow, or non-zero trailing garbage.
+pub fn decode_initramfs_stream(
+    raw: &[u8],
+    max_bytes: usize,
+    forbid_xz: bool,
+) -> Result<Vec<OwnedCpioEntry>, PackError> {
+    const XZ_MAGIC: &[u8] = b"\xfd7zXZ\0";
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    let mut total_uncompressed = 0usize;
+    let mut frames = 0usize;
+    while pos < raw.len() {
+        while pos < raw.len() && raw[pos] == 0 {
+            pos += 1;
+        }
+        if pos >= raw.len() {
             break;
         }
-        if stream[pos..].starts_with(CPIO_NEWC_MAGIC) || stream[pos..].starts_with(CPIO_CRC_MAGIC) {
-            let entries = parse_newc_entries(&stream[pos..])
-                .map_err(|e| PackError::Integrity(format!("slot base CPIO parse failed: {e}")))?;
-            for e in entries {
-                let Some(rel) = norm_rel_posix(&e.name) else {
-                    continue;
-                };
-                if !want_slot_src_rel(&rel) {
-                    continue;
-                }
-                let ftype = e.mode & 0o170_000;
-                if ftype == 0o100_000 && (rel == "bin/busybox" || rel.starts_with("lib/firmware/"))
-                {
-                    let perm = match e.mode & 0o777 {
-                        0 => 0o644,
-                        p => p,
-                    };
-                    files.insert(rel.clone(), (perm, e.data.to_vec()));
-                    symlinks.remove(&rel);
-                } else if ftype == 0o120_000 {
-                    let tgt = std::str::from_utf8(e.data)
-                        .map_err(|_| PackError::Integrity("non-UTF-8 CPIO symlink".to_string()))?
-                        .to_string();
-                    if (rel.starts_with("bin/") && tgt == "busybox")
-                        || rel.starts_with("lib/firmware/")
-                    {
-                        symlinks.insert(rel.clone(), tgt);
-                        files.remove(&rel);
-                    }
-                }
+        let rem = &raw[pos..];
+        let budget = max_bytes.saturating_sub(total_uncompressed);
+        if rem.starts_with(CPIO_NEWC_MAGIC) || rem.starts_with(CPIO_CRC_MAGIC) {
+            let next = parse_one_newc_archive_exact(raw, pos, &mut out)?;
+            total_uncompressed = total_uncompressed.saturating_add(next - pos);
+            pos = next;
+        } else if rem.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]) {
+            let mut dec = zstd::stream::read::Decoder::with_buffer(Cursor::new(rem))
+                .map_err(|e| PackError::Integrity(format!("zstd frame init failed: {e}")))?
+                .single_frame();
+            let mut buf = Vec::new();
+            dec.by_ref()
+                .take((budget + 1) as u64)
+                .read_to_end(&mut buf)
+                .map_err(|e| PackError::Integrity(format!("zstd frame decode failed: {e}")))?;
+            if buf.len() > budget {
+                return Err(PackError::Integrity(format!(
+                    "initramfs decompressed payload exceeds {max_bytes} B cap"
+                )));
             }
-            if let Some(tpos) = stream[pos..]
-                .windows(b"TRAILER!!!\0".len())
-                .position(|w| w == b"TRAILER!!!\0")
-            {
-                pos = ((pos + tpos + b"TRAILER!!!\0".len()) + 3) & !3;
+            let consumed = dec.finish().position() as usize;
+            if consumed == 0 {
+                return Err(PackError::Integrity("zero-length zstd frame".to_string()));
+            }
+            total_uncompressed = total_uncompressed.saturating_add(buf.len());
+            out.extend(parse_all_newc_entries(&buf)?);
+            pos += consumed;
+        } else if rem.starts_with(&[0x1F, 0x8B]) {
+            let mut dec = flate2::bufread::GzDecoder::new(Cursor::new(rem));
+            let mut buf = Vec::new();
+            dec.by_ref()
+                .take((budget + 1) as u64)
+                .read_to_end(&mut buf)
+                .map_err(|e| PackError::Integrity(format!("gzip frame decode failed: {e}")))?;
+            if buf.len() > budget {
+                return Err(PackError::Integrity(format!(
+                    "initramfs decompressed payload exceeds {max_bytes} B cap"
+                )));
+            }
+            let consumed = dec.into_inner().position() as usize;
+            if consumed == 0 {
+                return Err(PackError::Integrity("zero-length gzip frame".to_string()));
+            }
+            total_uncompressed = total_uncompressed.saturating_add(buf.len());
+            out.extend(parse_all_newc_entries(&buf)?);
+            pos += consumed;
+        } else if rem.starts_with(&crate::archive::LZ4_LEGACY_MAGIC) {
+            let (buf, consumed) = decompress_lz4_legacy_bounded(rem, budget)?;
+            total_uncompressed = total_uncompressed.saturating_add(buf.len());
+            out.extend(parse_all_newc_entries(&buf)?);
+            pos += consumed;
+        } else if rem.starts_with(XZ_MAGIC) {
+            return Err(PackError::Integrity(if forbid_xz {
+                "xz initramfs frame is unsupported by Stage 1".to_string()
             } else {
-                break;
-            }
+                "xz initramfs frame is unsupported by mzd-pack verifier".to_string()
+            }));
         } else {
-            break;
+            return Err(PackError::Integrity(format!(
+                "unrecognized initramfs frame or trailing garbage at offset {pos}"
+            )));
+        }
+        frames += 1;
+    }
+    if frames == 0 {
+        return Err(PackError::Integrity("empty initramfs stream".to_string()));
+    }
+    Ok(out)
+}
+
+fn collect_slot_entries_into_maps(
+    entries: Vec<OwnedCpioEntry>,
+    files: &mut BTreeMap<String, (u32, Vec<u8>)>,
+    symlinks: &mut BTreeMap<String, String>,
+) -> Result<(), PackError> {
+    for e in entries {
+        let Some(rel) = norm_rel_posix(&e.name) else {
+            continue;
+        };
+        if !want_slot_src_rel(&rel) {
+            continue;
+        }
+        let ftype = e.mode & 0o170_000;
+        if ftype == 0o100_000 && (rel == "bin/busybox" || rel.starts_with("lib/firmware/")) {
+            let perm = match e.mode & 0o777 {
+                0 => 0o644,
+                p => p,
+            };
+            files.insert(rel.clone(), (perm, e.data));
+            symlinks.remove(&rel);
+        } else if ftype == 0o120_000 {
+            let tgt = std::str::from_utf8(&e.data)
+                .map_err(|_| PackError::Integrity("non-UTF-8 CPIO symlink".to_string()))?
+                .to_string();
+            if (rel.starts_with("bin/") && tgt == "busybox") || rel.starts_with("lib/firmware/") {
+                symlinks.insert(rel.clone(), tgt);
+                files.remove(&rel);
+            }
         }
     }
     Ok(())
@@ -389,6 +564,16 @@ fn load_slot_base_archive(
     symlinks: &mut BTreeMap<String, String>,
 ) -> Result<(), PackError> {
     let raw = read_regular_no_symlink(path, MAX_BASE_TAR_BYTES)?;
+    let is_cpio_or_compressed = raw.starts_with(CPIO_NEWC_MAGIC)
+        || raw.starts_with(CPIO_CRC_MAGIC)
+        || raw.starts_with(&[0x28, 0xB5, 0x2F, 0xFD])
+        || raw.starts_with(&[0x1F, 0x8B])
+        || raw.starts_with(&crate::archive::LZ4_LEGACY_MAGIC);
+    if is_cpio_or_compressed
+        && let Ok(entries) = decode_initramfs_stream(&raw, MAX_BASE_TAR_BYTES, false)
+    {
+        return collect_slot_entries_into_maps(entries, files, symlinks);
+    }
     let decompressed;
     let payload: &[u8] = if raw.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]) {
         decompressed = decompress_zstd_bounded(&raw, MAX_BASE_TAR_BYTES)?;
@@ -396,57 +581,49 @@ fn load_slot_base_archive(
     } else if raw.starts_with(&[0x1F, 0x8B]) {
         decompressed = decompress_gzip_bounded(&raw, MAX_BASE_TAR_BYTES)?;
         &decompressed
-    } else if raw.starts_with(&crate::archive::LZ4_LEGACY_MAGIC) {
-        decompressed = decompress_lz4_legacy_bounded(&raw, MAX_BASE_TAR_BYTES)?.0;
-        &decompressed
     } else {
         &raw
     };
-
-    if payload.starts_with(CPIO_NEWC_MAGIC) || payload.starts_with(CPIO_CRC_MAGIC) {
-        extract_cpio_stream_into_maps(payload, files, symlinks)
-    } else {
-        let mut archive = Archive::new(Cursor::new(payload));
-        for entry in archive
-            .entries()
-            .map_err(|e| PackError::Integrity(format!("slot base tar open failed: {e}")))?
-        {
-            let mut entry =
-                entry.map_err(|e| PackError::Integrity(format!("slot base tar entry: {e}")))?;
-            let raw_p = entry
-                .path()
-                .map_err(|e| PackError::Integrity(format!("slot base tar path: {e}")))?;
-            let Some(rel) = raw_p.to_str().and_then(norm_rel_posix) else {
-                continue;
-            };
-            if !want_slot_src_rel(&rel) {
-                continue;
-            }
-            match entry.header().entry_type() {
-                EntryType::Regular if rel == "bin/busybox" || rel.starts_with("lib/firmware/") => {
-                    let perm = entry.header().mode().unwrap_or(0o644) & 0o777;
-                    let mut buf = Vec::new();
-                    entry
-                        .read_to_end(&mut buf)
-                        .map_err(|e| PackError::Io(format!("read tar `{rel}`: {e}")))?;
-                    files.insert(rel.clone(), (if perm == 0 { 0o644 } else { perm }, buf));
-                    symlinks.remove(&rel);
-                }
-                EntryType::Symlink => {
-                    if let Ok(Some(link)) = entry.link_name()
-                        && let Some(tgt) = link.to_str()
-                        && ((rel.starts_with("bin/") && tgt == "busybox")
-                            || rel.starts_with("lib/firmware/"))
-                    {
-                        symlinks.insert(rel.clone(), tgt.to_string());
-                        files.remove(&rel);
-                    }
-                }
-                _ => {}
-            }
+    let mut archive = Archive::new(Cursor::new(payload));
+    for entry in archive
+        .entries()
+        .map_err(|e| PackError::Integrity(format!("slot base tar open failed: {e}")))?
+    {
+        let mut entry =
+            entry.map_err(|e| PackError::Integrity(format!("slot base tar entry: {e}")))?;
+        let raw_p = entry
+            .path()
+            .map_err(|e| PackError::Integrity(format!("slot base tar path: {e}")))?;
+        let Some(rel) = raw_p.to_str().and_then(norm_rel_posix) else {
+            continue;
+        };
+        if !want_slot_src_rel(&rel) {
+            continue;
         }
-        Ok(())
+        match entry.header().entry_type() {
+            EntryType::Regular if rel == "bin/busybox" || rel.starts_with("lib/firmware/") => {
+                let perm = entry.header().mode().unwrap_or(0o644) & 0o777;
+                let mut buf = Vec::new();
+                entry
+                    .read_to_end(&mut buf)
+                    .map_err(|e| PackError::Io(format!("read tar `{rel}`: {e}")))?;
+                files.insert(rel.clone(), (if perm == 0 { 0o644 } else { perm }, buf));
+                symlinks.remove(&rel);
+            }
+            EntryType::Symlink => {
+                if let Ok(Some(link)) = entry.link_name()
+                    && let Some(tgt) = link.to_str()
+                    && ((rel.starts_with("bin/") && tgt == "busybox")
+                        || rel.starts_with("lib/firmware/"))
+                {
+                    symlinks.insert(rel.clone(), tgt.to_string());
+                    files.remove(&rel);
+                }
+            }
+            _ => {}
+        }
     }
+    Ok(())
 }
 
 fn resolve_slot_fw<'a>(

@@ -436,6 +436,27 @@ fn run_repro_in_container(
     res
 }
 
+fn clean_active_cargo_target(target_vol: &str) -> Result<(), String> {
+    if target_vol.contains('/') {
+        let safe = ensure_safe_out_dir(Path::new(target_vol), "MZD_CARGO_TARGET_DIR", false)?;
+        for ent in fs::read_dir(&safe).map_err(|e| format!("read_dir {}: {e}", safe.display()))? {
+            let ent = ent.map_err(|e| format!("read_dir entry: {e}"))?;
+            let p = ent.path();
+            if p.is_dir() {
+                fs::remove_dir_all(&p)
+                    .map_err(|e| format!("remove_dir_all {}: {e}", p.display()))?;
+            } else {
+                fs::remove_file(&p).map_err(|e| format!("remove_file {}: {e}", p.display()))?;
+            }
+        }
+    } else {
+        let _ = Command::new("docker")
+            .args(["volume", "rm", "-f", target_vol])
+            .status();
+    }
+    Ok(())
+}
+
 pub fn run(repo: &Path, args: &BuildArmhfArgs) -> Result<(), String> {
     let targets = parse_targets(&args.targets)?;
     let max_glibc = parse_glibc(&args.max_glibc)?;
@@ -479,18 +500,18 @@ pub fn run(repo: &Path, args: &BuildArmhfArgs) -> Result<(), String> {
         .unwrap_or_else(|| format!("mzd-kit-armhf:{}", &df_hash[..12]));
     ensure_docker_image(&image_tag, &dockerfile, &repo.join("bsp/docker"))?;
 
-    if args.mode.clean && !args.mode.repro {
-        let _ = Command::new("docker")
-            .args(["volume", "rm", "-f", "mzd-kit-cargo-target-armhf"])
-            .status();
-    }
-
     let reg_vol = std::env::var("GREENLIGHT_CARGO_REG_VOL")
         .unwrap_or_else(|_| "mzd-cargo-registry".to_string());
     let git_vol =
         std::env::var("GREENLIGHT_CARGO_GIT_VOL").unwrap_or_else(|_| "mzd-cargo-git".to_string());
     let target_vol = std::env::var("MZD_CARGO_TARGET_DIR")
-        .unwrap_or_else(|_| "mzd-kit-cargo-target-armhf".to_string());
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "mzd-kit-cargo-target-armhf".to_string());
+
+    if args.mode.clean && !args.mode.repro {
+        clean_active_cargo_target(&target_vol)?;
+    }
 
     let mut inner: Vec<String> = vec!["cargo".into(), "run".into(), "--locked".into()];
     if args.offline {

@@ -44,7 +44,7 @@ sha2 = "0.10"
 tar = { version = "0.4", default-features = false }
 toml = "0.8"
 walkdir = "2"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "2", default-features = false, features = ["deflate-flate2", "flate2"] }
 zstd = { version = "0.13", default-features = false }
 
 [workspace.lints.clippy]

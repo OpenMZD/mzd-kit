@@ -8,9 +8,9 @@ use mzd_boot_layout::mzd1::{MZD1_CAPS_DEFAULT, MZD1_STAGE1_BUDGET_BYTES};
 use mzd_pack::manifest::parse_kit_lock;
 use mzd_pack::{
     BaseBundleOptions, OutputFormat, PackExtras, PackOptions, SlotInitramfsOptions,
-    check_lock_bundle_compatibility, pack_base_bundle, pack_guest_with_extras, pack_layer_tarball,
-    pack_slot_initramfs, pack_stage1_bin, pack_stage2_overlay, verify_live_usb_dir_strict,
-    verify_stage1_bin, write_lock_for_bundle_and_layers,
+    Stage1PackOptions, check_lock_bundle_compatibility, pack_base_bundle, pack_guest_with_extras,
+    pack_layer_tarball, pack_slot_initramfs, pack_stage1_bin, pack_stage2_overlay,
+    verify_live_usb_dir_strict, verify_stage1_bin, write_lock_for_bundle_and_layers,
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -448,16 +448,16 @@ fn run_stage1(a: Stage1Args) -> i32 {
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(0)
     });
-    match pack_stage1_bin(
-        &stub,
-        &uboot,
-        &out,
-        &a.semver,
-        a.abi,
-        a.caps,
-        a.max_bytes,
-        epoch,
-    ) {
+    match pack_stage1_bin(&Stage1PackOptions {
+        stub_path: &stub,
+        uboot_path: &uboot,
+        out_path: &out,
+        semver: &a.semver,
+        abi_ver: a.abi,
+        caps: a.caps,
+        max_bytes: a.max_bytes,
+        epoch_s: epoch,
+    }) {
         Ok(rep) => {
             println!(
                 "MZD1_PACKED_OK: out={} bytes={} semver={} abi={} hdr_crc=0x{:08x} pay_crc=0x{:08x} sha256={}",

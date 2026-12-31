@@ -3,9 +3,69 @@
 //! executed automatically by standard `cargo test --workspace`.
 
 use crate::repo_root;
+use mzd_check::check_static_arm32_elf_file;
 use std::fs;
+use std::os::unix::fs::{symlink, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use walkdir::WalkDir;
+
+static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct ScratchDir(PathBuf);
+impl ScratchDir {
+    fn new(tag: &str) -> Self {
+        let id = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let p =
+            std::env::temp_dir().join(format!("mzd-xtask-inv-{tag}-{}-{id}", std::process::id()));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        Self(p)
+    }
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn find_host_cc() -> Option<&'static str> {
+    ["cc", "gcc", "clang"]
+        .into_iter()
+        .find(|&cand| Command::new(cand).arg("--version").output().is_ok())
+}
+
+fn host_cc_supports_sanitizers(cc: &str, tmp: &Path) -> bool {
+    let src = tmp.join("san_probe.c");
+    let bin = tmp.join("san_probe");
+    if fs::write(&src, "int main(void) { return 0; }\n").is_err() {
+        return false;
+    }
+    let ok = Command::new(cc)
+        .args([
+            "-std=c11",
+            "-O2",
+            "-fsanitize=address,undefined",
+            "-fno-omit-frame-pointer",
+        ])
+        .arg(&src)
+        .arg("-o")
+        .arg(&bin)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+        && Command::new(&bin)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+    let _ = fs::remove_file(&src);
+    let _ = fs::remove_file(&bin);
+    ok
+}
 
 #[test]
 fn dts_and_kconfig_enforce_zero_brick_hardware_locks() {
@@ -97,26 +157,375 @@ fn repo_has_zero_host_shell_or_python_scripts() {
 #[test]
 fn stage1_mzb1_v2_c11_host_test_passes() {
     let root = repo_root();
-    let cc = if Command::new("cc").arg("--version").output().is_ok() {
-        "cc"
-    } else if Command::new("gcc").arg("--version").output().is_ok() {
-        "gcc"
-    } else {
-        return;
+    let Some(cc) = find_host_cc() else {
+        panic!("host C compiler (cc/gcc/clang) required for mzb1_v2_test.c");
     };
-    let bin = std::env::temp_dir().join(format!("mzd-mzb1-v2-test-{}", std::process::id()));
+    let tmp = ScratchDir::new("mzb1");
+    let inc = root.join("boot/stage1/board/mazda/cmu_gen1");
+    let src = root.join("boot/stage1/tests/mzb1_v2_test.c");
+
+    let bin = tmp.path().join("mzb1_v2_test");
     let status = Command::new(cc)
         .args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-I"])
-        .arg(root.join("boot/stage1/board/mazda/cmu_gen1"))
-        .arg(root.join("boot/stage1/tests/mzb1_v2_test.c"))
+        .arg(&inc)
+        .arg(&src)
         .arg("-o")
         .arg(&bin)
         .status()
         .unwrap();
     assert!(status.success(), "mzb1_v2_test.c compile failed");
-    let run = Command::new(&bin).status().unwrap();
-    let _ = fs::remove_file(&bin);
-    assert!(run.success(), "mzb1_v2_test execution failed");
+    let out = Command::new(&bin).output().unwrap();
+    assert!(out.status.success(), "mzb1_v2_test execution failed");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains(
+            "MZB1_V2_C11_TESTS_OK: golden_crc=0xdcdc286a cases=12 legacy_v1=PASS bt_mac_le=PASS"
+        ),
+        "unexpected mzb1_v2_test output: {stdout}"
+    );
+
+    if host_cc_supports_sanitizers(cc, tmp.path()) {
+        let san_bin = tmp.path().join("mzb1_v2_test_asan");
+        let san_status = Command::new(cc)
+            .args([
+                "-std=c11",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-fsanitize=address,undefined",
+                "-fno-omit-frame-pointer",
+                "-I",
+            ])
+            .arg(&inc)
+            .arg(&src)
+            .arg("-o")
+            .arg(&san_bin)
+            .status()
+            .unwrap();
+        assert!(
+            san_status.success(),
+            "mzb1_v2_test.c ASan/UBSan compile failed"
+        );
+        let san_out = Command::new(&san_bin).output().unwrap();
+        assert!(
+            san_out.status.success(),
+            "mzb1_v2_test ASan/UBSan run failed"
+        );
+        assert!(
+            String::from_utf8_lossy(&san_out.stdout).contains("bt_mac_le=PASS"),
+            "mzb1_v2_test ASan/UBSan missing bt_mac_le=PASS"
+        );
+    }
+}
+
+fn run_slot_init_case(
+    slot_bin: &Path,
+    cmdline: &Path,
+    p4_dev: &Path,
+    run_boot: &Path,
+    p4_mnt: &Path,
+    wait_ticks: Option<&str>,
+) -> std::process::Output {
+    let mut cmd = Command::new(slot_bin);
+    cmd.env("MZD_SLOT_INIT_TEST_MODE", "1")
+        .env("MZD_SLOT_PROC_CMDLINE", cmdline)
+        .env("MZD_SLOT_P4_DEV", p4_dev)
+        .env("MZD_SLOT_RUN_BOOT", run_boot)
+        .env("MZD_SLOT_P4_MNT", p4_mnt);
+    if let Some(ticks) = wait_ticks {
+        cmd.env("MZD_SLOT_WAIT_TICKS", ticks);
+    }
+    cmd.output().unwrap()
+}
+
+fn assert_slot_init_functional_harness(slot_bin: &Path, tmp: &Path) {
+    let td = tmp.join("harness");
+    let rootfs = td.join("p4/mzd-boot/os/rootfs");
+    let run_dir = td.join("run");
+    fs::create_dir_all(rootfs.join("sbin")).unwrap();
+    fs::create_dir_all(&run_dir).unwrap();
+    let sbin_init = rootfs.join("sbin/init");
+    fs::write(&sbin_init, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&sbin_init, fs::Permissions::from_mode(0o755)).unwrap();
+    let meta_toml = td.join("p4/mzd-boot/os/meta.toml");
+    fs::write(
+        &meta_toml,
+        "# Sample OS metadata\nid = \"greenlight\"\nname = \"Greenlight\"\nversion = \"2.0.0\" # inline\nrootfs_tar_sha256 = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\n",
+    )
+    .unwrap();
+    let cmdline = td.join("cmdline");
+    fs::write(
+        &cmdline,
+        "console=ttymxc1,115200 mzd_boot.target=os mzd_boot.stage1_ver=2.0.0 quiet\n",
+    )
+    .unwrap();
+    let p4_dev = td.join("fake-p4-dev");
+    fs::write(&p4_dev, b"").unwrap();
+    let p4_mnt = td.join("p4");
+
+    // 3a. Happy path (/sbin/init + atomic p3-booted)
+    let out_3a = run_slot_init_case(slot_bin, &cmdline, &p4_dev, &run_dir, &p4_mnt, None);
+    assert!(out_3a.status.success(), "case 3a failed");
+    let stdout_3a = String::from_utf8_lossy(&out_3a.stdout);
+    let expected_3a = format!(
+        "PATH_A_DISPATCH: action=stage1_boot_os target=os stage1_ver=2.0.0 mode=switch_root rootfs={} init=/sbin/init os=Greenlight",
+        rootfs.display()
+    );
+    assert!(stdout_3a.contains(&expected_3a), "3a stdout: {stdout_3a}");
+    let booted = fs::read_to_string(run_dir.join("p3-booted")).unwrap();
+    for line in [
+        "target=os",
+        "OS_ID=greenlight",
+        "OS_VERSION=2.0.0",
+        "ROOTFS_TAR_SHA256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    ] {
+        assert!(
+            booted.lines().any(|l| l == line),
+            "3a p3-booted missing `{line}`"
+        );
+    }
+    assert!(!run_dir.join("p3-booted.tmp").exists());
+
+    // 3b. Symlinked /sbin/init skipped -> falls back cleanly to regular /init
+    fs::remove_file(&sbin_init).unwrap();
+    let root_init = rootfs.join("init");
+    fs::write(&root_init, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&root_init, fs::Permissions::from_mode(0o755)).unwrap();
+    symlink("../init", &sbin_init).unwrap();
+    let out_3b = run_slot_init_case(slot_bin, &cmdline, &p4_dev, &run_dir, &p4_mnt, None);
+    assert!(out_3b.status.success(), "case 3b failed");
+    assert!(String::from_utf8_lossy(&out_3b.stdout).contains("init=/init "));
+
+    // 3c. Symlinked p4_dev rejected fail-closed
+    let p4_link = td.join("fake-p4-link");
+    symlink(&p4_dev, &p4_link).unwrap();
+    let out_3c = run_slot_init_case(slot_bin, &cmdline, &p4_link, &run_dir, &p4_mnt, Some("2"));
+    assert!(
+        !out_3c.status.success(),
+        "case 3c must reject symlinked p4_dev"
+    );
+
+    // 3d. Symlinked rootfs directory rejected fail-closed
+    let rootfs_real = td.join("p4/mzd-boot/os/rootfs-real");
+    fs::rename(&rootfs, &rootfs_real).unwrap();
+    symlink("rootfs-real", &rootfs).unwrap();
+    let out_3d = run_slot_init_case(slot_bin, &cmdline, &p4_dev, &run_dir, &p4_mnt, None);
+    assert!(
+        !out_3d.status.success(),
+        "case 3d must reject symlinked rootfs"
+    );
+    fs::remove_file(&rootfs).unwrap();
+    fs::rename(&rootfs_real, &rootfs).unwrap();
+
+    // 3e. Non-executable /init rejected fail-closed
+    fs::set_permissions(&root_init, fs::Permissions::from_mode(0o644)).unwrap();
+    let out_3e = run_slot_init_case(slot_bin, &cmdline, &p4_dev, &run_dir, &p4_mnt, None);
+    assert!(
+        !out_3e.status.success(),
+        "case 3e must reject non-executable /init"
+    );
+    fs::set_permissions(&root_init, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 3f. Symlinked meta.toml ignored cleanly (empty OS metadata)
+    let meta_real = td.join("p4/mzd-boot/os/meta-real.toml");
+    fs::rename(&meta_toml, &meta_real).unwrap();
+    symlink("meta-real.toml", &meta_toml).unwrap();
+    let out_3f = run_slot_init_case(slot_bin, &cmdline, &p4_dev, &run_dir, &p4_mnt, None);
+    assert!(out_3f.status.success(), "case 3f failed");
+    assert!(String::from_utf8_lossy(&out_3f.stdout).contains("os="));
+    let booted_3f = fs::read_to_string(run_dir.join("p3-booted")).unwrap();
+    assert!(
+        !booted_3f.contains("OS_ID="),
+        "3f must ignore symlinked meta.toml"
+    );
+
+    // 3g. Missing p4_dev fails closed after bounded MZD_SLOT_WAIT_TICKS
+    let out_3g = run_slot_init_case(
+        slot_bin,
+        &cmdline,
+        &td.join("nonexistent-p4"),
+        &run_dir,
+        &p4_mnt,
+        Some("2"),
+    );
+    assert!(
+        !out_3g.status.success(),
+        "case 3g must fail closed when p4_dev absent"
+    );
+}
+
+#[test]
+fn slot_init_c_host_functional_and_sanitizer_tests() {
+    let root = repo_root();
+    let Some(cc) = find_host_cc() else {
+        panic!("host C compiler (cc/gcc/clang) required for slot-init.c");
+    };
+    let tmp = ScratchDir::new("slot-init");
+    let slot_c = root.join("bsp/mazda-gen1/init/slot-init-c/slot-init.c");
+
+    let doc_bin = tmp.path().join("slot-init-doc");
+    assert!(
+        Command::new(cc)
+            .args(["-O2", "-Wall", "-Wextra", "-Werror", "-o"])
+            .arg(&doc_bin)
+            .arg(&slot_c)
+            .status()
+            .unwrap()
+            .success(),
+        "slot-init.c failed documented host build command"
+    );
+
+    let slot_bin = tmp.path().join("slot-init-host");
+    let mut build = Command::new(cc);
+    build.args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror"]);
+    if host_cc_supports_sanitizers(cc, tmp.path()) {
+        build.args(["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]);
+    }
+    assert!(
+        build
+            .arg("-o")
+            .arg(&slot_bin)
+            .arg(&slot_c)
+            .status()
+            .unwrap()
+            .success(),
+        "slot-init.c failed strict C11 / sanitizer build"
+    );
+
+    assert_slot_init_functional_harness(&slot_bin, tmp.path());
+
+    if Command::new("arm-linux-gnueabihf-gcc")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
+        let arm_elf = tmp.path().join("slot-init.elf");
+        let cc_arm = Command::new("arm-linux-gnueabihf-gcc")
+            .args([
+                "-DMZD_SLOT_INIT_FREESTANDING",
+                "-static",
+                "-no-pie",
+                "-nostdlib",
+                "-ffreestanding",
+                "-fno-builtin",
+                "-Os",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-fno-stack-protector",
+                "-fno-asynchronous-unwind-tables",
+                "-ffunction-sections",
+                "-fdata-sections",
+                "-Wl,--gc-sections,-z,noexecstack,-z,max-page-size=4096,--build-id=none",
+                "-s",
+                "-o",
+            ])
+            .arg(&arm_elf)
+            .arg(&slot_c)
+            .status()
+            .unwrap();
+        assert!(
+            cc_arm.success(),
+            "ARMv7 freestanding slot-init.elf compile failed"
+        );
+        let rep = check_static_arm32_elf_file(&arm_elf, true, Some(16_384)).unwrap();
+        assert!(
+            rep.is_ok(),
+            "ARMv7 slot-init.elf gate failed: {:?}",
+            rep.violations
+        );
+    }
+}
+
+#[test]
+fn slot_init_c_post_pivot_cleanup_ordering_locked() {
+    let root = repo_root();
+    let src = fs::read_to_string(root.join("bsp/mazda-gen1/init/slot-init-c/slot-init.c")).unwrap();
+    let open_old = src
+        .find("old_root_fd = (int)sys_open(\"/\", O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);")
+        .expect("missing open(/) anchor");
+    let pivot = src
+        .find("sys_mount(\".\", \"/\", NULL, MS_MOVE, NULL)")
+        .expect("missing MS_MOVE pivot anchor");
+    let chroot = src
+        .find("sys_chroot(\".\")")
+        .expect("missing chroot(.) anchor");
+    let clean = src
+        .find("clean_initramfs_dir(old_root_fd,")
+        .expect("missing clean_initramfs_dir(old_root_fd) call");
+    let close = src
+        .rfind("sys_close(old_root_fd);")
+        .expect("missing sys_close(old_root_fd) anchor");
+    let exec = src
+        .find("sys_execve(init_rel,")
+        .expect("missing sys_execve anchor");
+    assert!(
+        open_old < pivot && pivot < chroot && chroot < clean && clean < close && close < exec,
+        "invalid pivot/cleanup ordering: open={open_old} pivot={pivot} chroot={chroot} clean={clean} close={close} exec={exec}"
+    );
+    let body_start = src
+        .find("static void clean_initramfs_dir(")
+        .expect("missing clean_initramfs_dir definition");
+    let body_end = body_start + src[body_start..].find("\n}\n").expect("missing body end");
+    let between = &src[body_end..pivot];
+    assert!(
+        !between.contains("clean_initramfs_dir("),
+        "clean_initramfs_dir() called BEFORE MS_MOVE pivot"
+    );
+}
+
+#[test]
+fn reproducible_newc_cpio_preserves_hardlinks_symlinks_and_char_devs() {
+    let tmp = ScratchDir::new("cpio-pack");
+    let stage = tmp.path().join("stage");
+    let dri = stage.join("usr/lib/arm-linux-gnueabihf/dri");
+    fs::create_dir_all(&dri).unwrap();
+    let payload = b"\x7fELF-mesa-etnaviv-shared-blob";
+    let etna = dri.join("etnaviv_dri.so");
+    let imx = dri.join("imx-drm_dri.so");
+    fs::write(&etna, payload).unwrap();
+    fs::hard_link(&etna, &imx).unwrap();
+    symlink("etnaviv_dri.so", dri.join("alias_dri.so")).unwrap();
+
+    let cpio_a = crate::bsp::cpio_pack::write_reproducible_newc_cpio(
+        &stage,
+        &[
+            ("dev/console", 0o020_600, 5, 1),
+            ("dev/null", 0o020_666, 1, 3),
+        ],
+    )
+    .unwrap();
+    let cpio_b = crate::bsp::cpio_pack::write_reproducible_newc_cpio(
+        &stage,
+        &[
+            ("dev/console", 0o020_600, 5, 1),
+            ("dev/null", 0o020_666, 1, 3),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        cpio_a, cpio_b,
+        "CPIO output must be bit-for-bit reproducible"
+    );
+
+    let entries = mzd_pack::parse_all_newc_entries(&cpio_a).unwrap();
+    let find = |name: &str| entries.iter().find(|e| e.name == name).unwrap();
+    // Under LC_ALL=C sort, etnaviv_dri.so precedes imx-drm_dri.so, so GNU cpio rule emits
+    // 0 bytes on etnaviv_dri.so and full payload on the final hardlink imx-drm_dri.so.
+    assert!(find("usr/lib/arm-linux-gnueabihf/dri/etnaviv_dri.so")
+        .data
+        .is_empty());
+    assert_eq!(
+        find("usr/lib/arm-linux-gnueabihf/dri/imx-drm_dri.so").data,
+        payload
+    );
+    assert_eq!(
+        find("usr/lib/arm-linux-gnueabihf/dri/alias_dri.so").data,
+        b"etnaviv_dri.so"
+    );
+    assert_eq!(find("dev/console").mode, 0o020_600);
+    assert_eq!(find("dev/null").mode, 0o020_666);
 }
 
 #[test]
