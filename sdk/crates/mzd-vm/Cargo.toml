@@ -27,8 +27,8 @@ gui = ["dep:iced"]
 ab_glyph = { version = "0.2", default-features = false, features = ["std"] }
 crc32fast.workspace = true
 libc.workspace = true
-mzd-protocol = { path = "../mzd-protocol", version = "0.5.1" }
-mzdd-core = { path = "../../../mzdd/crates/mzdd-core", version = "0.5.1" }
+mzd-protocol = { path = "../mzd-protocol", version = "0.5.2" }
+mzdd-core = { path = "../../../mzdd/crates/mzdd-core", version = "0.5.2" }
 # Strictly greenfield zero-X11, zero-wgpu HiDPI native desktop UI:
 # Cocoa (macOS), Wayland-only (Linux / COSMIC / WSLg).
 iced = { version = "0.14", default-features = false, features = ["advanced", "tiny-skia", "wayland", "canvas", "image-without-codecs", "crisp", "linux-theme-detection", "thread-pool"], optional = true }

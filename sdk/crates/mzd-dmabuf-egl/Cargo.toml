@@ -13,7 +13,7 @@ readme = "README.md"
 
 [dependencies]
 libc.workspace = true
-mzd-protocol = { path = "../mzd-protocol", version = "0.5.1" }
+mzd-protocol = { path = "../mzd-protocol", version = "0.5.2" }
 thiserror.workspace = true
 
 [lints]

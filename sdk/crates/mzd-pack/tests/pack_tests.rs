@@ -1828,17 +1828,18 @@ fn version_compatibility_050_matrix() {
         BaseManifestMeta, CargoSdkDeps, CompatCheckInput, SemVer, check_compatibility,
     };
 
-    // 0.5.1 tool + 0.5.x/0.4.9 base + 0.5.x/0.4.9 crates -> 0 warnings!
+    // 0.5.2 tool + 0.5.x/0.4.9 base + 0.5.x/0.4.9 crates -> 0 warnings!
     for (base_ver, crate_ver) in [
+        ("0.5.2", "0.5.2"),
+        ("0.5.2", "0.5.1"),
+        ("0.5.1", "0.5.2"),
         ("0.5.1", "0.5.1"),
-        ("0.5.1", "0.5.0"),
-        ("0.5.0", "0.5.1"),
         ("0.5.0", "0.5.0"),
         ("0.5.0", "0.4.9"),
         ("0.4.9", "0.5.0"),
     ] {
         let ok_05x = check_compatibility(&CompatCheckInput {
-            tool_version: SemVer::new(0, 5, 1),
+            tool_version: SemVer::new(0, 5, 2),
             guest: None,
             lock: None,
             base_meta: Some(&BaseManifestMeta {
@@ -1854,7 +1855,7 @@ fn version_compatibility_050_matrix() {
         });
         assert!(
             ok_05x.is_empty(),
-            "expected 0 warnings for base {base_ver} + crate {crate_ver} under tool 0.5.1: {ok_05x:?}"
+            "expected 0 warnings for base {base_ver} + crate {crate_ver} under tool 0.5.2: {ok_05x:?}"
         );
     }
 
