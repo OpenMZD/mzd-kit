@@ -68,6 +68,7 @@ pub struct WifiSample {
     pub tx_failed: u64,
     pub signal_dbm: Option<i32>,
     pub tx_bitrate: Option<String>,
+    pub rx_bitrate: Option<String>,
     pub wlcore_recovery: u64,
     pub wlcore_sleep_auth: Option<String>,
     pub tx_queue_stopped: bool,
@@ -186,7 +187,15 @@ pub fn parse_iw_station_dump(raw: &str, sample: &mut WifiSample) {
         {
             sample.signal_dbm = Some(v);
         } else if let Some(v) = t.strip_prefix("tx bitrate:") {
-            sample.tx_bitrate = Some(v.trim().to_owned());
+            let v = v.trim();
+            if !v.is_empty() {
+                sample.tx_bitrate = Some(v.to_owned());
+            }
+        } else if let Some(v) = t.strip_prefix("rx bitrate:") {
+            let v = v.trim();
+            if !v.is_empty() {
+                sample.rx_bitrate = Some(v.to_owned());
+            }
         }
     }
 }
@@ -325,58 +334,141 @@ pub fn capture_wlcore_post90(out_path: &Path) {
     ) {
         body.push_str(&format!("=== station_dump ===\n{st}\n"));
     }
+    if let Some(sv) = capture(
+        Path::new("/usr/bin/iw"),
+        &["dev", "wlan0", "survey", "dump"],
+    ) {
+        body.push_str(&format!("=== survey_dump ===\n{sv}\n"));
+    }
     if !body.is_empty() {
         let _ = fs::write(out_path, body);
     }
 }
 
-/// Strictly removable writable `/dev/sd[a-z][0-9]*` FAT partition candidates with sysfs sector counts.
-pub fn list_removable_fat_sd_devs(dev_dir: &Path, sys_block: &Path) -> Vec<(PathBuf, u64)> {
+/// Reason a removable `/dev/sd*` node was skipped during diagnostic target discovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DevSkipReason {
+    WriteProtected,
+    NonFat,
+}
+
+impl DevSkipReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::WriteProtected => "write_protected",
+            Self::NonFat => "non_fat",
+        }
+    }
+}
+
+/// Result of scanning removable `/dev/sd*` nodes: writable FAT candidates plus skipped reasons.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct RemovableSdScan {
+    pub candidates: Vec<(PathBuf, u64)>,
+    pub skipped: Vec<(PathBuf, DevSkipReason)>,
+}
+
+fn read_sysfs_u64(path: &Path) -> u64 {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+fn is_sd_node_name(base: &str) -> bool {
+    let b = base.as_bytes();
+    b.len() >= 3
+        && &b[..2] == b"sd"
+        && b[2].is_ascii_lowercase()
+        && b[3..].iter().all(u8::is_ascii_digit)
+}
+
+/// Scan `dev_dir` + `sys_block` with a caller-supplied metadata predicate (strictly non-symlink
+/// block device in production; regular fixture files in host unit tests).
+pub fn scan_removable_sd_devs_with(
+    dev_dir: &Path,
+    sys_block: &Path,
+    node_allowed: fn(&fs::Metadata) -> bool,
+) -> RemovableSdScan {
     let Ok(rd) = fs::read_dir(dev_dir) else {
-        return Vec::new();
+        return RemovableSdScan::default();
     };
-    let mut out: Vec<(PathBuf, u64)> = rd
+    let mut nodes: Vec<(PathBuf, String)> = rd
         .flatten()
         .filter_map(|e| {
             let p = e.path();
-            let base = p.file_name()?.to_str()?;
-            let b = base.as_bytes();
-            if b.len() < 3
-                || &b[..2] != b"sd"
-                || !b[2].is_ascii_lowercase()
-                || !b[3..].iter().all(u8::is_ascii_digit)
-            {
+            let base = p.file_name()?.to_str()?.to_owned();
+            if !is_sd_node_name(&base) {
                 return None;
             }
-            if !fs::symlink_metadata(&p)
-                .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_block_device())
-            {
+            if !fs::symlink_metadata(&p).is_ok_and(|m| node_allowed(&m)) {
                 return None;
             }
-            let disk = &base[..3];
-            let d = sys_block.join(disk);
-            if !fs::read_to_string(d.join("removable")).is_ok_and(|s| s.trim() == "1")
-                || fs::read_to_string(d.join("ro")).is_ok_and(|s| s.trim() == "1")
-            {
-                return None;
-            }
-            let size_path = if base != disk {
-                d.join(base).join("size")
-            } else {
-                d.join("size")
-            };
-            let sectors = fs::read_to_string(size_path)
-                .ok()
-                .and_then(|s| s.trim().parse::<u64>().ok())
-                .unwrap_or(0);
-            if sectors == 0 || !has_fat_boot_sector(&p) {
-                return None;
-            }
-            Some((p, sectors))
+            Some((p, base))
         })
         .collect();
-    out.sort_by(|a, b| a.0.cmp(&b.0));
-    out
+    nodes.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let disks_with_parts: HashSet<&str> = nodes
+        .iter()
+        .filter(|(_, base)| base.len() > 3)
+        .map(|(_, base)| &base[..3])
+        .collect();
+
+    let mut scan = RemovableSdScan::default();
+    let mut ro_disks_reported: HashSet<String> = HashSet::new();
+    for (p, base) in &nodes {
+        let disk = &base[..3];
+        let d = sys_block.join(disk);
+        if !fs::read_to_string(d.join("removable")).is_ok_and(|s| s.trim() == "1") {
+            continue;
+        }
+        let disk_sectors = read_sysfs_u64(&d.join("size"));
+        if fs::read_to_string(d.join("ro")).is_ok_and(|s| s.trim() == "1") {
+            if disk_sectors > 0 && ro_disks_reported.insert(disk.to_owned()) {
+                scan.skipped
+                    .push((dev_dir.join(disk), DevSkipReason::WriteProtected));
+            }
+            continue;
+        }
+        if base.as_str() == disk && disks_with_parts.contains(disk) {
+            continue;
+        }
+        let is_part = base.as_str() != disk;
+        if is_part && fs::read_to_string(d.join(base).join("ro")).is_ok_and(|s| s.trim() == "1") {
+            if read_sysfs_u64(&d.join(base).join("size")) > 0 {
+                scan.skipped
+                    .push((p.clone(), DevSkipReason::WriteProtected));
+            }
+            continue;
+        }
+        let sectors = if is_part {
+            read_sysfs_u64(&d.join(base).join("size"))
+        } else {
+            disk_sectors
+        };
+        if sectors == 0 {
+            continue;
+        }
+        if has_fat_boot_sector(p) {
+            scan.candidates.push((p.clone(), sectors));
+        } else {
+            scan.skipped.push((p.clone(), DevSkipReason::NonFat));
+        }
+    }
+    scan
+}
+
+/// Strictly removable `/dev/sd[a-z][0-9]*` scan separating writable FAT candidates from skips.
+pub fn scan_removable_sd_devs(dev_dir: &Path, sys_block: &Path) -> RemovableSdScan {
+    scan_removable_sd_devs_with(dev_dir, sys_block, |m| {
+        !m.file_type().is_symlink() && m.file_type().is_block_device()
+    })
+}
+
+/// Strictly removable writable `/dev/sd[a-z][0-9]*` FAT partition candidates with sysfs sector counts.
+pub fn list_removable_fat_sd_devs(dev_dir: &Path, sys_block: &Path) -> Vec<(PathBuf, u64)> {
+    scan_removable_sd_devs(dev_dir, sys_block).candidates
 }
 
 pub fn has_fat_boot_sector(dev: &Path) -> bool {
