@@ -401,6 +401,9 @@ pub fn fetch_verified_tarball(
                 "2",
                 "--retry-delay",
                 "2",
+                // A long Retry-After (GitLab rate limit) moves on to the next mirror instead of waiting.
+                "--retry-max-time",
+                "300",
                 "--retry-connrefused",
                 url,
                 "-o",

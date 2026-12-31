@@ -1,0 +1,65 @@
+From: mzd-kit <mzd-kit@local>
+Subject: [PATCH] wifi: mac80211: keep wlan0 for the built-in radio on Mazda Gen-1
+
+mac80211 names each radio's default interface "wlan%d", so the first radio
+to register becomes wlan0. The built-in WL1285Q (SDIO) and USB Wi-Fi dongles
+both probe asynchronously, so a dongle that is powered at boot can register
+first, take wlan0 and push the built-in radio to wlan1. hostapd, udhcpd,
+the BD_ADDR derivation and mzdd all address the built-in radio as wlan0.
+
+On `mazda,cmu-gen1`, name the default interface of a USB radio from wlan1
+upwards. wlan0 is never given to a dongle, even when the built-in radio is
+late or absent. Other machines and non-USB radios keep the upstream names.
+---
+diff --git a/net/mac80211/main.c b/net/mac80211/main.c
+--- a/net/mac80211/main.c
++++ b/net/mac80211/main.c
+@@ -10,6 +10,7 @@
+ 
+ #include <net/mac80211.h>
+ #include <linux/module.h>
++#include <linux/of.h>
+ #include <linux/fips.h>
+ #include <linux/init.h>
+ #include <linux/netdevice.h>
+@@ -1133,6 +1134,28 @@
+ 	};
+ }
+ 
++/*
++ * Mazda Gen-1: wlan0 belongs to the built-in SDIO WL1285Q. A USB dongle can
++ * register first, so name its default interface from wlan1 upwards.
++ * Caller must hold the RTNL.
++ */
++static void ieee80211_default_ifname(struct ieee80211_hw *hw, char *name)
++{
++	struct device *dev = wiphy_dev(hw->wiphy);
++	int i;
++
++	strscpy(name, "wlan%d", IFNAMSIZ);
++	if (!dev || strcmp(dev_bus_name(dev), "usb") ||
++	    !of_machine_is_compatible("mazda,cmu-gen1"))
++		return;
++
++	for (i = 1; i < 100; i++) {
++		snprintf(name, IFNAMSIZ, "wlan%d", i);
++		if (!netdev_name_in_use(wiphy_net(hw->wiphy), name))
++			return;
++	}
++}
++
+ int ieee80211_register_hw(struct ieee80211_hw *hw)
+ {
+ 	struct ieee80211_local *local = hw_to_local(hw);
+@@ -1642,8 +1665,10 @@
+ 	if (local->hw.wiphy->interface_modes & BIT(NL80211_IFTYPE_STATION) &&
+ 	    !ieee80211_hw_check(hw, NO_AUTO_VIF)) {
+ 		struct vif_params params = {0};
++		char ifname[IFNAMSIZ];
+ 
+-		result = ieee80211_if_add(local, "wlan%d", NET_NAME_ENUM, NULL,
++		ieee80211_default_ifname(hw, ifname);
++		result = ieee80211_if_add(local, ifname, NET_NAME_ENUM, NULL,
+ 					  NL80211_IFTYPE_STATION, &params);
+ 		if (result)
+ 			wiphy_warn(local->hw.wiphy,

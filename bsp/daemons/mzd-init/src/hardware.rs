@@ -203,6 +203,58 @@ pub fn bring_up_loopback() -> io::Result<()> {
     bring_up_interface("lo")
 }
 
+fn is_usb_wifi_driver(name: &str) -> bool {
+    name.starts_with("rtw88_")
+        || name.starts_with("rtw89_")
+        || ["mt76x0u", "mt76x2u", "mt7921u", "mt7925u"].contains(&name)
+}
+
+/// Installed boots only: a USB Wi-Fi dongle plugged in at power-on can enumerate while `/` is still
+/// the Stage 1 `slot-initramfs`, so its driver finds no firmware. `/lib/firmware` is complete by now,
+/// so probe such interfaces once more. Live-USB boots don't need it (the kernel's firmware loader
+/// waits for the initramfs). A dongle that already has a network device is probed again too: rtw88
+/// loads firmware in the background and keeps `wlan1` registered, but unusable, when that fails.
+/// Touches only vendor-class interfaces that have a dongle driver, or no driver and no network
+/// device. Returns the interfaces it probed.
+pub fn reprobe_early_usb_wifi(usb_root: &Path, p3_booted: &Path) -> Vec<String> {
+    let mut probed = Vec::new();
+    if !is_regular(p3_booted) {
+        return probed;
+    }
+    let Ok(rd) = fs::read_dir(usb_root.join("devices")) else {
+        return probed;
+    };
+    for e in rd.flatten() {
+        let (dev, name) = (e.path(), e.file_name().to_string_lossy().into_owned());
+        if !name.contains(':')
+            || read_first_line(&dev.join("bInterfaceClass"), 8).as_deref() != Some("ff")
+        {
+            continue;
+        }
+        let driver = fs::read_link(dev.join("driver"))
+            .ok()
+            .and_then(|t| Some(t.file_name()?.to_string_lossy().into_owned()));
+        match driver.as_deref() {
+            Some(d) if is_usb_wifi_driver(d) => {
+                let _ = write_sysctl(&dev.join("driver/unbind"), &name);
+            }
+            Some(_) => continue,
+            None if dev.join("net").is_dir() => continue,
+            None => {}
+        }
+        let _ = write_sysctl(&usb_root.join("drivers_probe"), &name);
+        // A wired iPhone also has driverless vendor-class interfaces: stay quiet about those.
+        if driver.is_some() || dev.join("driver").exists() {
+            init_log(&format!(
+                "USB_WIFI_REPROBE: interface={name} previous_driver={}",
+                driver.as_deref().unwrap_or("none")
+            ));
+        }
+        probed.push(name);
+    }
+    probed
+}
+
 pub fn apply_irq_affinity(proc_root: &Path) {
     if let Ok(irqs) = fs::read_to_string(proc_root.join("interrupts")) {
         for line in irqs.lines() {

@@ -4,9 +4,9 @@
 
 use crate::bsp::cpio_pack::write_reproducible_newc_cpio;
 use crate::bsp::{
-    chown_from_env, copy_file_mode, ensure_container_xtask, ensure_safe_out_dir, host_uid_gid,
-    resolve_jailed_file, run_capture, run_status, sha256_file, symlink_force,
-    verify_busybox_elf_and_applets, verify_elf_dt_needed_closure,
+    chown_from_env, copy_file_mode, ensure_container_xtask, ensure_safe_out_dir,
+    fetch_verified_tarball, host_uid_gid, resolve_jailed_file, run_capture, run_status,
+    sha256_file, symlink_force, verify_busybox_elf_and_applets, verify_elf_dt_needed_closure,
 };
 use clap::Args;
 use flate2::read::GzDecoder;
@@ -21,6 +21,130 @@ use std::process::Command;
 pub const WL128X_SR_FW_SHA256: &str =
     "b1981c5f9448a71ff9854b1057efb86eae56749cb69195a3506c6e74f7c00fa6";
 pub const WL128X_NVS_BYTES: usize = 1113;
+
+/// Upstream linux-firmware release that [`USB_WIFI_FW`] is pinned to. Debian 12 predates several of
+/// these files.
+const LINUX_FIRMWARE_TAG: &str = "20261224";
+
+/// USB Wi-Fi dongle firmware (#60): `(SHA-256, path in linux-firmware, path under /lib/firmware)`.
+pub const USB_WIFI_FW: &[(&str, &str, &str)] = &[
+    // Realtek rtw88 (802.11ac)
+    (
+        "abdcca4e8bf76ebfba23d433de310ffefebd0ff9d01990639d4cd9602b32b71a",
+        "rtw88/rtw8812a_fw.bin",
+        "rtw88/rtw8812a_fw.bin",
+    ),
+    (
+        "aa6bf9d62b2d2d8a37254fd6d917ba2839888cdedc21850d4481874cb1d3d7cb",
+        "rtw88/rtw8814a_fw.bin",
+        "rtw88/rtw8814a_fw.bin",
+    ),
+    (
+        "4693ece655044d96f81bd3f3e8db14dc352b493219c4fd0a75788a6fbd9eac3c",
+        "rtw88/rtw8821a_fw.bin",
+        "rtw88/rtw8821a_fw.bin",
+    ),
+    (
+        "2ef409bc418549fcf294061dd0cae1fc22fd9da79b60524950b25de18732f3f0",
+        "rtw88/rtw8821c_fw.bin",
+        "rtw88/rtw8821c_fw.bin",
+    ),
+    (
+        "a72da690597bfa99d8eb6fc2ab090d18d8ad92ac2befd35db1c9e3662d8d8418",
+        "rtw88/rtw8822b_fw.bin",
+        "rtw88/rtw8822b_fw.bin",
+    ),
+    (
+        "3deecb31210986d98cdbfb000391e08d602a6eee4ffc883969faa2b907ab03ba",
+        "rtw88/rtw8822c_fw.bin",
+        "rtw88/rtw8822c_fw.bin",
+    ),
+    // With CONFIG_PM=y the RTL8822C driver refuses to bring the link up without this one too.
+    (
+        "6717fc6ff426a74571ac4f04cd9698fb2f356012c05c58aa64cf21ceb6b958a2",
+        "rtw88/rtw8822c_wow_fw.bin",
+        "rtw88/rtw8822c_wow_fw.bin",
+    ),
+    // Realtek rtw89 (802.11ax/be), newest format Linux 7.3.7 loads
+    (
+        "1c4ccb5fa06bf5649146025e95993db66876a1fbc0bd766ec05686587f69c1b7",
+        "rtw89/rtw8851b_fw-1.bin",
+        "rtw89/rtw8851b_fw-1.bin",
+    ),
+    (
+        "fdb5513cf7372440d7980a61aa4b753b192b056734a978458ae4a4ef7f4b2c1e",
+        "rtw89/rtw8852a_fw-1.bin",
+        "rtw89/rtw8852a_fw-1.bin",
+    ),
+    (
+        "24b336d8fba537487748d2504e951dcb6da18854de61e265ec893e00d200a678",
+        "rtw89/rtw8852b_fw-2.bin",
+        "rtw89/rtw8852b_fw-2.bin",
+    ),
+    (
+        "e988277807b3b5e7e9c695bad12c5c6a08488f3d787091208c680813585845f3",
+        "rtw89/rtw8852c_fw-2.bin",
+        "rtw89/rtw8852c_fw-2.bin",
+    ),
+    (
+        "d11927f593c82879bd0437435475d7915a60932374747984b3dc906a23009dea",
+        "rtw89/rtw8922a_fw-4.bin",
+        "rtw89/rtw8922a_fw-4.bin",
+    ),
+    // MediaTek mt76x0u / mt7921u / mt7925u
+    (
+        "538d08c08f8fb5aa05cacf34e49aeb307e8b2dc094407fc655fbf3580c893953",
+        "mediatek/mt7610e.bin",
+        "mediatek/mt7610e.bin",
+    ),
+    (
+        "66adf9aef58a44ae8d3b572f81eb8d9c7ca7a67e72d2367ae9c2972a080d7935",
+        "mediatek/WIFI_MT7961_patch_mcu_1_2_hdr.bin",
+        "mediatek/WIFI_MT7961_patch_mcu_1_2_hdr.bin",
+    ),
+    (
+        "2a4718927c29a557463a42b7cb79172dac985bf4a2d9889c61c8c1defece48b8",
+        "mediatek/WIFI_RAM_CODE_MT7961_1.bin",
+        "mediatek/WIFI_RAM_CODE_MT7961_1.bin",
+    ),
+    (
+        "c880a125a2928087fe3ac8a57798aff22a26ea2c57cf55f8c8cea4f1410354e5",
+        "mediatek/mt7925/WIFI_MT7925_PATCH_MCU_1_1_hdr.bin",
+        "mediatek/mt7925/WIFI_MT7925_PATCH_MCU_1_1_hdr.bin",
+    ),
+    (
+        "968a760775503fdc695b8e62b8a82251feb3fa791b9feda38486b6c6a6c24a07",
+        "mediatek/mt7925/WIFI_RAM_CODE_MT7925_1_1.bin",
+        "mediatek/mt7925/WIFI_RAM_CODE_MT7925_1_1.bin",
+    ),
+    // MediaTek mt76x2u (loaded without the mediatek/ prefix)
+    (
+        "f7e52492f58088cae50e51a54cca68e4abc5b74f7d0b6b731dbb4c04465a94b6",
+        "mediatek/mt7662.bin",
+        "mt7662.bin",
+    ),
+    (
+        "6f0e871268f6e4d99196d90d89bcc09fe493d010366260a2cfcaa5dd66095f8c",
+        "mediatek/mt7662_rom_patch.bin",
+        "mt7662_rom_patch.bin",
+    ),
+    // License texts that must travel with the binaries
+    (
+        "a61351665b4f264f6c631364f85b907d8f8f41f8b369533ef4021765f9f3b62e",
+        "LICENSES/LICENCE.rtlwifi-firmware.txt",
+        "LICENCE.rtlwifi-firmware.txt",
+    ),
+    (
+        "a90d3f66704d85889945fec5525ea77622549da83aced1aac99828383f8f1805",
+        "LICENSES/LICENCE.mediatek",
+        "LICENCE.mediatek",
+    ),
+    (
+        "8568352b57f3574f9d5b2753cdb7c6e5eb2b79e82fbb9c9ba6566947467ef508",
+        "LICENSES/LICENCE.ralink-a-mediatek-company-firmware",
+        "LICENCE.ralink-a-mediatek-company-firmware",
+    ),
+];
 
 pub const REQUIRED_BUSYBOX_APPLETS: &[&str] = &[
     "ash",
@@ -350,6 +474,20 @@ fn stage_busybox_and_firmware(out_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn fetch_usb_wifi_firmware(fw_dir: &Path) -> Result<(), String> {
+    for &(sha, src, dst) in USB_WIFI_FW {
+        fetch_verified_tarball(
+            &fw_dir.join(dst),
+            sha,
+            &[
+                &format!("https://gitlab.com/kernel-firmware/linux-firmware/-/raw/{LINUX_FIRMWARE_TAG}/{src}"),
+                &format!("https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/{src}?h={LINUX_FIRMWARE_TAG}"),
+            ],
+        )?;
+    }
+    Ok(())
+}
+
 fn build_sysroot_inner(out_dir: &Path) -> Result<(), String> {
     enable_debian_nonfree_apt_sources()?;
     run_status(
@@ -406,6 +544,7 @@ fn build_sysroot_inner(out_dir: &Path) -> Result<(), String> {
     }
 
     stage_busybox_and_firmware(out_dir)?;
+    fetch_usb_wifi_firmware(&out_dir.join("usb-wifi-fw"))?;
 
     fs::create_dir_all(stage_root.join("etc")).map_err(|e| format!("mkdir etc: {e}"))?;
     fs::write(
@@ -430,6 +569,7 @@ fn build_sysroot_inner(out_dir: &Path) -> Result<(), String> {
         &out_dir.join("sdma-imx6q.bin"),
         &out_dir.join("regulatory.db"),
         &out_dir.join("regulatory.db.p7s"),
+        &out_dir.join("usb-wifi-fw"),
     ]);
     Ok(())
 }

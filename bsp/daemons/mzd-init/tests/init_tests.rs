@@ -6,7 +6,7 @@
 use mzd_init::hardware::{
     CameraPipelineMode, bring_up_interface, bring_up_loopback, configure_camera_pipeline,
     discover_imx_drm_node, init_gnss_board_gpio, parse_camera_boot_mode_token,
-    verify_vdic_topology,
+    reprobe_early_usb_wifi, verify_vdic_topology,
 };
 use mzd_init::mounts::{stage_mesa_shader_cache, sync_mesa_shader_cache};
 use mzd_init::services::{GuestManifest, ServiceManifest, TemplateVars};
@@ -103,6 +103,54 @@ fn gnss_strap_selection_and_failsafe() {
 
     fs::write(d.join("gpio115/value"), "invalid\n").unwrap();
     assert!(init_gnss_board_gpio(&d).contains("skipped"));
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn usb_wifi_reprobe_touches_only_dongles_on_installed_boots() {
+    let d = tmp_dir("usb-wifi");
+    let usb = d.join("usb");
+    for drv in ["rtw88_8821au", "mt7921u", "asix"] {
+        let dir = usb.join("drivers").join(drv);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("unbind"), "").unwrap();
+    }
+    fs::write(usb.join("drivers_probe"), "").unwrap();
+    for (name, class, driver, has_net) in [
+        ("1-1.1:1.0", "ff", None, false),
+        ("1-1.2:1.0", "ff", Some("mt7921u"), false),
+        ("1-1.3:1.0", "ff", Some("rtw88_8821au"), true),
+        ("1-1.4:1.0", "ff", Some("asix"), true),
+        ("1-1.5:1.0", "08", None, false),
+        ("1-1.6", "ff", None, false),
+        ("1-1.7:1.0", "ff", None, true),
+    ] {
+        let dev = usb.join("devices").join(name);
+        fs::create_dir_all(&dev).unwrap();
+        fs::write(dev.join("bInterfaceClass"), format!("{class}\n")).unwrap();
+        if let Some(drv) = driver {
+            symlink(format!("../../drivers/{drv}"), dev.join("driver")).unwrap();
+        }
+        if has_net {
+            fs::create_dir(dev.join("net")).unwrap();
+        }
+    }
+    let read = |p: &str| fs::read_to_string(usb.join(p)).unwrap();
+
+    // Live-USB boots have no p3-booted stamp: nothing is touched.
+    let stamp = d.join("p3-booted");
+    assert!(reprobe_early_usb_wifi(&usb, &stamp).is_empty());
+    assert_eq!(read("drivers_probe"), "");
+
+    fs::write(&stamp, "").unwrap();
+    let mut probed = reprobe_early_usb_wifi(&usb, &stamp);
+    probed.sort();
+    // rtw88 keeps its network device when firmware loading fails, so `net/` must not hide it.
+    assert_eq!(probed, ["1-1.1:1.0", "1-1.2:1.0", "1-1.3:1.0"]);
+    assert_eq!(read("drivers/mt7921u/unbind"), "1-1.2:1.0\n");
+    assert!(read("drivers_probe").contains(":1.0\n"));
+    assert_eq!(read("drivers/rtw88_8821au/unbind"), "1-1.3:1.0\n");
+    assert_eq!(read("drivers/asix/unbind"), "");
     let _ = fs::remove_dir_all(&d);
 }
 

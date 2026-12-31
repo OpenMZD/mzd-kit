@@ -327,6 +327,14 @@ fn want_slot_src_rel(rel: &str) -> bool {
         || rel.starts_with("lib/firmware/")
 }
 
+/// USB Wi-Fi dongle firmware (~12 MiB) stays out of the Stage 1 `slot-initramfs`; dongle drivers load
+/// it from the mounted OS rootfs. `rel` is relative to `/lib/firmware`.
+pub fn is_usb_wifi_firmware(rel: &str) -> bool {
+    ["rtw88/", "rtw89/", "mediatek/", "mt7662", "LICENCE."]
+        .iter()
+        .any(|p| rel.starts_with(p))
+}
+
 /// Owned entry extracted from an uncompressed or multi-frame SVR4 `newc`/`crc` CPIO stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnedCpioEntry {
@@ -903,6 +911,12 @@ pub fn pack_slot_initramfs(opts: &SlotInitramfsOptions) -> Result<ArtifactReport
     if let Some(ref fw_dir) = opts.firmware_dir {
         stage_slot_firmware_dir(fw_dir, &mut files, &mut symlinks)?;
     }
+    let is_dongle_fw = |k: &str| {
+        k.strip_prefix("lib/firmware/")
+            .is_some_and(is_usb_wifi_firmware)
+    };
+    files.retain(|k, _| !is_dongle_fw(k));
+    symlinks.retain(|k, _| !is_dongle_fw(k));
 
     if init_is_elf {
         verify_static_arm32_elf(&init_bytes, "init")?;

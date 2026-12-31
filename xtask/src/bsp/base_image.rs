@@ -8,7 +8,9 @@ use crate::bsp::base_verify::{
 };
 use crate::bsp::cpio_pack::write_reproducible_newc_cpio;
 use crate::bsp::slim_radio::verify_slim_radio_profile;
-use crate::bsp::sysroot::{verify_busybox_initramfs, WL128X_NVS_BYTES, WL128X_SR_FW_SHA256};
+use crate::bsp::sysroot::{
+    verify_busybox_initramfs, USB_WIFI_FW, WL128X_NVS_BYTES, WL128X_SR_FW_SHA256,
+};
 use crate::bsp::{
     chown_from_env, copy_file_mode, ensure_container_xtask, ensure_safe_out_dir, host_uid_gid,
     nproc_str, resolve_jailed_file, run_capture, run_status, sha256_file, symlink_force,
@@ -550,6 +552,19 @@ fn stage_initramfs_dirs_and_bins(
     Ok(())
 }
 
+fn stage_usb_wifi_firmware(src_dir: &Path, fw_dst: &Path) -> Result<(), String> {
+    for &(sha, _, rel) in USB_WIFI_FW {
+        let dst = fw_dst.join(rel);
+        copy_file_mode(&src_dir.join(rel), &dst, 0o644)
+            .map_err(|e| format!("{e} (rebuild the sysroot with `cargo xtask build-sysroot`)"))?;
+        let got = sha256_file(&dst)?;
+        if got != sha {
+            return Err(format!("{rel} SHA-256 mismatch: got {got}, expected {sha}"));
+        }
+    }
+    Ok(())
+}
+
 fn stage_runtime_firmware(stage: &Path, allow_no_fw: bool) -> Result<(), String> {
     let ti_fw = stage.join("lib/firmware/ti-connectivity");
     let sr_dst = ti_fw.join("wl128x-fw-5-sr.bin");
@@ -625,6 +640,10 @@ fn stage_runtime_firmware(stage: &Path, allow_no_fw: bool) -> Result<(), String>
         Path::new("/scratch/regulatory.db.p7s"),
         &stage.join("lib/firmware/regulatory.db.p7s"),
         0o644,
+    )?;
+    stage_usb_wifi_firmware(
+        Path::new("/scratch/usb-wifi-fw"),
+        &stage.join("lib/firmware"),
     )
 }
 

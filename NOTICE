@@ -14,3 +14,10 @@ Third-Party Components
    sdk/crates/mzd-vm/assets/Inter-{Regular,Bold}.ttf)
    Copyright 2020 The Inter Project Authors (https://github.com/rsms/inter).
    Licensed under the SIL Open Font License 1.1; full text in LICENSES/OFL-1.1.txt.
+
+3. USB Wi-Fi Dongle Firmware (downloaded at build time, never committed here)
+   Unmodified Realtek and MediaTek firmware from the upstream linux-firmware
+   collection, listed in xtask/src/bsp/sysroot.rs (USB_WIFI_FW).
+   Redistributed under the vendors' own licenses, which ship beside the
+   firmware as /lib/firmware/LICENCE.{rtlwifi-firmware.txt,mediatek,
+   ralink-a-mediatek-company-firmware}.

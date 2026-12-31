@@ -107,6 +107,7 @@ Per **"Safe by default, overridable on purpose"**, a blank OS gets automatic Rev
 | **`0x005A state = 0` VIP EEPROM wear** | Sending VIP GNSS power-off (`0x005A [0xA0, 0xF0, 0x00]`) persists state to VIP internal EEPROM (and note RX replies with reversed LE bytes `[0xF0, 0xA0, state]`). | Never toggle `0x005A state = 0` in a retry loop; let `mzdd` manage GNSS power state (`docs/VIP_SPI_MAP.md` §2). |
 | **Amp boot storms & echo bursts** | Mazda's Bose/TAU amp emits `~500 ms` `0x019b` boot bursts and stream-switch volume echoes. | Let `mzdd` filter them, drive volume overlays from `EvtVolumeUi` (never pop up a HUD on non-user hardware syncs). |
 | **Unverified vehicle features** | Some Gen-1 trims lack ADD HUD, Bose EQ params, or verified BCM write opcodes. | Render only capabilities reported as `Verified` in `EvtHello` (`verified_eq_mask`, `verified_bcm_mask`, `hud_support`). |
+| **USB Wi-Fi dongles (experimental)** | Built-in drivers and firmware cover common 5 GHz Realtek (`rtw88`, `rtw89`) and MediaTek (`mt76x0u`, `mt76x2u`, `mt7921u`, `mt7925u`) dongles. `wlan0` is always the built-in 2.4 GHz radio; dongles appear as `wlan1` and up, and your OS brings them up. | Realtek dongles that first appear as a USB CD-ROM (`0bda:1a2b`, `0bda:a192`) are switched to Wi-Fi mode by the kernel, so expect them to disconnect once and come back. Switched ACC cuts USB power, so expect `wlan1` to vanish at key-off. |
 
 ---
 

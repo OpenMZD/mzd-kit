@@ -6,9 +6,10 @@
 use mzd_boot_layout::mzd1::MZD1_CAPS_DEFAULT;
 use mzd_pack::{
     BaseBundleOptions, OutputFormat, PackExtras, PackOptions, SlotInitramfsOptions,
-    Stage1PackOptions, pack_base_bundle, pack_guest_with_extras, pack_layer_tarball,
-    pack_slot_initramfs, pack_stage1_bin, pack_stage2_overlay, parse_all_newc_entries,
-    verify_live_usb_dir_strict, verify_stage1_bin, write_lock_for_bundle_and_layers,
+    Stage1PackOptions, decode_initramfs_stream, pack_base_bundle, pack_guest_with_extras,
+    pack_layer_tarball, pack_slot_initramfs, pack_stage1_bin, pack_stage2_overlay,
+    parse_all_newc_entries, verify_live_usb_dir_strict, verify_stage1_bin,
+    write_lock_for_bundle_and_layers,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -181,6 +182,9 @@ fn build_synthetic_two_stage_base_bundle(root: &Path) -> PathBuf {
     fs::write(fw_dir.join("ti-connectivity/wl128x-fw-5-sr.bin"), b"SRFW").unwrap();
     fs::write(fw_dir.join("vpu_fw_imx6q.bin"), b"VPUFW").unwrap();
     fs::write(fw_dir.join("regulatory.db"), b"REGDB").unwrap();
+    fs::create_dir_all(fw_dir.join("rtw88")).unwrap();
+    fs::write(fw_dir.join("rtw88/rtw8821a_fw.bin"), b"DONGLE").unwrap();
+    std::os::unix::fs::symlink("rtw8821a_fw.bin", fw_dir.join("rtw88/alias.bin")).unwrap();
     let slot_elf = root.join("slot-init.elf");
     fs::write(&slot_elf, make_static_arm32_elf(512)).unwrap();
     let slot_lz4 = root.join("slot-initramfs.cpio.lz4");
@@ -196,6 +200,15 @@ fn build_synthetic_two_stage_base_bundle(root: &Path) -> PathBuf {
     assert_eq!(
         &fs::read(&slot_lz4).unwrap()[0..4],
         &[0x02, 0x21, 0x4C, 0x18]
+    );
+    let slot_entries =
+        decode_initramfs_stream(&fs::read(&slot_lz4).unwrap(), 1 << 20, false).unwrap();
+    assert!(
+        slot_entries
+            .iter()
+            .any(|e| e.name == "lib/firmware/regulatory.db")
+            && !slot_entries.iter().any(|e| e.name.contains("rtw88")),
+        "slot-initramfs must keep early-probe firmware and leave out USB Wi-Fi dongle firmware"
     );
 
     let zimage = root.join("zImage");

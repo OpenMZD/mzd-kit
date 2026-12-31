@@ -2,11 +2,13 @@
 //! Real hardware Zero-Brick, host C/C++ unit test, docs-site, and zero-host-script invariants
 //! executed automatically by standard `cargo test --workspace`.
 
+use crate::bsp::sysroot::USB_WIFI_FW;
 use crate::repo_root;
 use mzd_check::check_static_arm32_elf_file;
+use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use walkdir::WalkDir;
@@ -126,6 +128,82 @@ fn dts_and_kconfig_enforce_zero_brick_hardware_locks() {
         p0026.contains("if (wl->active_sta_count && (wl->ap_fw_ps_map || wl->ap_ps_map))"),
         "0026 patch must gate AP TX watchdog deferral on active PS stations"
     );
+}
+
+#[test]
+fn usb_wifi_drivers_and_firmware_pins_stay_consistent() {
+    let kfrag = fs::read_to_string(repo_root().join("bsp/mazda-gen1/kernel.fragment")).unwrap();
+    let shipped: BTreeSet<&str> = USB_WIFI_FW.iter().map(|&(_, _, dst)| dst).collect();
+    let mut used = BTreeSet::new();
+    // Every firmware file each driver needs in Linux 7.3.7 with CONFIG_PM=y.
+    for (drv, fw) in [
+        ("RTW88_8812AU", &["rtw88/rtw8812a_fw.bin"][..]),
+        ("RTW88_8814AU", &["rtw88/rtw8814a_fw.bin"]),
+        ("RTW88_8821AU", &["rtw88/rtw8821a_fw.bin"]),
+        ("RTW88_8821CU", &["rtw88/rtw8821c_fw.bin"]),
+        ("RTW88_8822BU", &["rtw88/rtw8822b_fw.bin"]),
+        (
+            "RTW88_8822CU",
+            &["rtw88/rtw8822c_fw.bin", "rtw88/rtw8822c_wow_fw.bin"],
+        ),
+        ("RTW89_8851BU", &["rtw89/rtw8851b_fw-1.bin"]),
+        ("RTW89_8852AU", &["rtw89/rtw8852a_fw-1.bin"]),
+        ("RTW89_8852BU", &["rtw89/rtw8852b_fw-2.bin"]),
+        ("RTW89_8852CU", &["rtw89/rtw8852c_fw-2.bin"]),
+        ("RTW89_8922AU", &["rtw89/rtw8922a_fw-4.bin"]),
+        ("MT76x0U", &["mediatek/mt7610e.bin"]),
+        ("MT76x2U", &["mt7662.bin", "mt7662_rom_patch.bin"]),
+        (
+            "MT7921U",
+            &[
+                "mediatek/WIFI_MT7961_patch_mcu_1_2_hdr.bin",
+                "mediatek/WIFI_RAM_CODE_MT7961_1.bin",
+            ],
+        ),
+        (
+            "MT7925U",
+            &[
+                "mediatek/mt7925/WIFI_MT7925_PATCH_MCU_1_1_hdr.bin",
+                "mediatek/mt7925/WIFI_RAM_CODE_MT7925_1_1.bin",
+            ],
+        ),
+    ] {
+        let want = format!("CONFIG_{drv}=y");
+        assert!(
+            kfrag.lines().any(|l| l == want),
+            "kernel.fragment missing `{want}`"
+        );
+        for f in fw {
+            assert!(shipped.contains(f), "{drv} needs {f}, not in USB_WIFI_FW");
+            used.insert(*f);
+        }
+    }
+    for f in shipped.iter().filter(|f| !f.starts_with("LICENCE.")) {
+        assert!(used.contains(f), "no enabled driver loads {f}");
+    }
+    let mut seen = BTreeSet::new();
+    for &(sha, src, dst) in USB_WIFI_FW {
+        assert!(
+            sha.len() == 64 && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+            "bad SHA-256 for {src}"
+        );
+        for p in [src, dst] {
+            assert!(
+                Path::new(p)
+                    .components()
+                    .all(|c| matches!(c, Component::Normal(_))),
+                "unsafe firmware path {p}"
+            );
+        }
+        assert!(seen.insert(dst), "duplicate firmware path {dst}");
+        assert!(
+            mzd_pack::is_usb_wifi_firmware(dst),
+            "{dst} would leak into the Stage 1 slot-initramfs"
+        );
+    }
+    for early in ["ti-connectivity/wl128x-nvs.bin", "regulatory.db"] {
+        assert!(!mzd_pack::is_usb_wifi_firmware(early));
+    }
 }
 
 #[test]
