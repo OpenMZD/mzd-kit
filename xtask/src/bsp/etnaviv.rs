@@ -18,32 +18,6 @@ const MESA_VER: &str = "24.0.9";
 const MESA_URL: &str = "https://archive.mesa3d.org/mesa-24.0.9.tar.xz";
 const MESA_SHA256: &str = "51aa686ca4060e38711a9e8f60c8f1efaa516baf411946ed7f2c265cd582ca4c";
 
-const ARMHF_CROSS_INI: &str = "\
-[binaries]
-c = 'arm-linux-gnueabihf-gcc'
-cpp = 'arm-linux-gnueabihf-g++'
-ar = 'arm-linux-gnueabihf-ar'
-strip = 'arm-linux-gnueabihf-strip'
-pkgconfig = '/usr/bin/pkg-config'
-pkg-config = '/usr/bin/pkg-config'
-
-[properties]
-needs_exe_wrapper = true
-pkg_config_libdir = '/usr/lib/arm-linux-gnueabihf/pkgconfig:/usr/share/pkgconfig'
-
-[built-in options]
-c_args = ['-mcpu=cortex-a9', '-mfpu=neon', '-mfloat-abi=hard', '-Os', '-ffunction-sections', '-fdata-sections', '-fmerge-all-constants']
-cpp_args = ['-mcpu=cortex-a9', '-mfpu=neon', '-mfloat-abi=hard', '-Os', '-ffunction-sections', '-fdata-sections', '-fmerge-all-constants', '-fno-exceptions', '-fno-rtti']
-c_link_args = ['-Wl,--gc-sections', '-Wl,--build-id=sha1']
-cpp_link_args = ['-Wl,--gc-sections', '-Wl,--build-id=sha1']
-
-[host_machine]
-system = 'linux'
-cpu_family = 'arm'
-cpu = 'armv7l'
-endian = 'little'
-";
-
 #[derive(Args)]
 pub struct BuildEtnavivArgs {
     /// Output overlay directory (default: build/etnaviv-overlay-lean)
@@ -143,7 +117,10 @@ fn stage_etnaviv_libs(
     Ok(())
 }
 
-fn run_mesa_meson_and_ninja(mesa_src: &Path, jobs: &str) -> Result<(), String> {
+fn run_mesa_meson_and_ninja(mesa_src: &Path, cross_ini: &Path, jobs: &str) -> Result<(), String> {
+    if !cross_ini.is_file() {
+        return Err(format!("missing Meson cross-file: {}", cross_ini.display()));
+    }
     let opt_file = if mesa_src.join("meson.options").is_file() {
         mesa_src.join("meson.options")
     } else {
@@ -152,12 +129,9 @@ fn run_mesa_meson_and_ninja(mesa_src: &Path, jobs: &str) -> Result<(), String> {
     let opt_text = fs::read_to_string(&opt_file).unwrap_or_default();
     let mut meson = Command::new("meson");
     meson
+        .args(["setup", "/tmp/mesa-build", "/tmp/mesa-src", "--cross-file"])
+        .arg(cross_ini)
         .args([
-            "setup",
-            "/tmp/mesa-build",
-            "/tmp/mesa-src",
-            "--cross-file",
-            "/tmp/armhf-cross.ini",
             "--prefix=/usr",
             "--libdir=lib/arm-linux-gnueabihf",
             "--buildtype=minsize",
@@ -231,6 +205,7 @@ fn run_mesa_meson_and_ninja(mesa_src: &Path, jobs: &str) -> Result<(), String> {
 }
 
 fn build_etnaviv_inner(
+    repo: &Path,
     out_dir: &Path,
     cpio_out: Option<&Path>,
     jobs_opt: Option<usize>,
@@ -285,10 +260,8 @@ fn build_etnaviv_inner(
             .arg("--strip-components=1"),
         "extract mesa tarball",
     )?;
-    let cross_ini = Path::new("/tmp/armhf-cross.ini");
-    fs::write(cross_ini, ARMHF_CROSS_INI).map_err(|e| format!("write cross.ini: {e}"))?;
-
-    run_mesa_meson_and_ninja(mesa_src, &jobs)?;
+    let cross_ini = repo.join("bsp/mazda-gen1/configs/mesa-armhf-cross.ini");
+    run_mesa_meson_and_ninja(mesa_src, &cross_ini, &jobs)?;
     stage_etnaviv_libs(mesa_install, out_dir, cpio_out)
 }
 
@@ -358,7 +331,7 @@ fn verify_etnaviv_outputs(out_canon: &Path) -> Result<usize, String> {
 pub fn run(repo: &Path, args: &BuildEtnavivArgs) -> Result<(), String> {
     if args.in_container {
         let out_dir = args.out.clone().unwrap_or_else(|| PathBuf::from("/out"));
-        return build_etnaviv_inner(&out_dir, args.cpio.as_deref(), args.jobs);
+        return build_etnaviv_inner(repo, &out_dir, args.cpio.as_deref(), args.jobs);
     }
 
     let out_dir = args
@@ -371,11 +344,13 @@ pub fn run(repo: &Path, args: &BuildEtnavivArgs) -> Result<(), String> {
 
     let mut cmd = Command::new("docker");
     cmd.args(["run", "--rm"])
+        .args(["-v", &format!("{}:/repo:ro", repo.display())])
         .args(["-v", &format!("{}:/out", out_canon.display())])
         .args([
             "-v",
             &format!("{}:/usr/local/bin/xtask:ro", xtask_bin.display()),
         ])
+        .args(["-e", "MZD_REPO_DIR=/repo"])
         .args(["-e", &format!("HOST_UID={uid}")])
         .args(["-e", &format!("HOST_GID={gid}")]);
     let mut inner: Vec<String> = vec![

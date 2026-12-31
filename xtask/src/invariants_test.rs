@@ -488,6 +488,10 @@ fn reproducible_newc_cpio_preserves_hardlinks_symlinks_and_char_devs() {
     fs::hard_link(&etna, &imx).unwrap();
     symlink("etnaviv_dri.so", dri.join("alias_dri.so")).unwrap();
 
+    let tmp_dir = stage.join("tmp");
+    fs::create_dir_all(&tmp_dir).unwrap();
+    fs::set_permissions(&tmp_dir, fs::Permissions::from_mode(0o1777)).unwrap();
+
     let cpio_a = crate::bsp::cpio_pack::write_reproducible_newc_cpio(
         &stage,
         &[
@@ -524,8 +528,51 @@ fn reproducible_newc_cpio_preserves_hardlinks_symlinks_and_char_devs() {
         find("usr/lib/arm-linux-gnueabihf/dri/alias_dri.so").data,
         b"etnaviv_dri.so"
     );
+    assert_eq!(find("tmp").mode, 0o041_777, "sticky bit must be preserved");
     assert_eq!(find("dev/console").mode, 0o020_600);
     assert_eq!(find("dev/null").mode, 0o020_666);
+}
+
+#[test]
+fn busybox_applet_names_table_ignores_unrelated_elf_strings() {
+    // Table contains `[`, `[[`, `ash`, `renice`, `dumpleases`; unrelated rodata contains `\0nice\0`.
+    let mut fake_bb = b"\x7fELFheader\0ps-col\0nice\0header".to_vec();
+    fake_bb
+        .extend_from_slice(b"\x00[\x00[[\x00ash\x00dumpleases\x00renice\x00\x00trailing\0nice\0");
+    let applets = crate::bsp::parse_busybox_applet_names(&fake_bb).unwrap();
+    assert!(applets.contains("ash"));
+    assert!(applets.contains("renice"));
+    assert!(applets.contains("dumpleases"));
+    assert!(
+        !applets.contains("nice"),
+        "must not falsely match \\0nice\\0 outside applet_names table"
+    );
+    assert!(crate::bsp::parse_busybox_applet_names(b"\x7fELF\0ash\0renice\0").is_err());
+}
+
+#[test]
+fn static_bsp_config_files_exist_and_are_non_empty() {
+    let cfg_dir = repo_root().join("bsp/mazda-gen1/configs");
+    for name in [
+        "mesa-armhf-cross.ini",
+        "hostapd.config",
+        "wpa_supplicant.config",
+        "bluetooth-main.conf",
+        "passwd",
+        "group",
+        "nsswitch.conf",
+        "udhcpd.conf",
+        "udhcpc-default.script",
+    ] {
+        let p = cfg_dir.join(name);
+        let data = fs::read_to_string(&p)
+            .unwrap_or_else(|e| panic!("missing static config {}: {e}", p.display()));
+        assert!(
+            !data.trim().is_empty(),
+            "empty config file: {}",
+            p.display()
+        );
+    }
 }
 
 #[test]

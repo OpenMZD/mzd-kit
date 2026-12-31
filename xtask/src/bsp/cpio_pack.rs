@@ -90,7 +90,7 @@ fn collect_stage_entries(
             .map_err(|e| format!("lstat {}: {e}", ent.path().display()))?;
         let ft = meta.file_type();
         if ft.is_dir() {
-            let mode = 0o040_000 | (meta.permissions().mode() & 0o777);
+            let mode = 0o040_000 | (meta.permissions().mode() & 0o7777);
             entries.insert(rel, EntryKind::Dir { mode });
         } else if ft.is_symlink() {
             let tgt = fs::read_link(ent.path())
@@ -104,7 +104,7 @@ fn collect_stage_entries(
         } else if ft.is_file() {
             let key = (meta.dev(), meta.ino());
             *link_counts.entry(key).or_insert(0) += 1;
-            let mode = 0o100_000 | (meta.permissions().mode() & 0o777);
+            let mode = 0o100_000 | (meta.permissions().mode() & 0o7777);
             entries.insert(
                 rel,
                 EntryKind::Regular {

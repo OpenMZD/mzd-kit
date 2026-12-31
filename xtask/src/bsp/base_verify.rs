@@ -422,8 +422,51 @@ fn verify_dtb_clocks_and_peripherals(dtb: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Verify all 12 compiled-DTB hardware contract gates, apply optional opt-in bench/extra bootargs
-/// onto `out_dtb`, enforce the production DTB security gate, and check `zImage+dtb` size caps.
+fn verify_zero_brick_dtb_locks(compiled_dtb: &Path, fastboot: bool) -> Result<(), String> {
+    for node in [
+        "/soc/bus@2000000/spba-bus@2000000/spi@2008000",
+        "/soc/nand-controller@112000",
+        "/soc/bus@2100000/efuse@21bc000",
+    ] {
+        let st = fdtget_val(compiled_dtb, "s", node, "status").unwrap_or_else(|| "missing".into());
+        if st != "disabled" {
+            return Err(format!("ZERO_BRICK_DTB_VIOLATION: {node} status={st:?}"));
+        }
+    }
+    let usdhc3 = "/soc/bus@2100000/mmc@2198000";
+    let usdhc3_st =
+        fdtget_val(compiled_dtb, "s", usdhc3, "status").unwrap_or_else(|| "missing".into());
+    if fastboot {
+        if usdhc3_st != "okay" {
+            return Err(format!(
+                "FASTBOOT_DTB_VIOLATION: usdhc3 status={usdhc3_st:?}"
+            ));
+        }
+        let props = fdtget_props(compiled_dtb, usdhc3)?;
+        for req in [
+            "mazda,boot1-only-rw",
+            "no-1-8-v",
+            "non-removable",
+            "no-sd",
+            "no-sdio",
+        ] {
+            if !props.contains(req) {
+                return Err(format!(
+                    "FASTBOOT_DTB_VIOLATION: usdhc3 missing required property `{req}`"
+                ));
+            }
+        }
+    } else if usdhc3_st != "disabled" {
+        return Err(format!(
+            "ZERO_BRICK_DTB_VIOLATION: usdhc3 status={usdhc3_st:?} (expected disabled on sd-only)"
+        ));
+    }
+    Ok(())
+}
+
+/// Verify all Zero-Brick + 12 peripheral compiled-DTB hardware contract gates, apply optional
+/// opt-in bench/extra bootargs onto `out_dtb`, enforce the production DTB security gate, and
+/// check `zImage+dtb` size caps.
 pub fn verify_compiled_dtb_and_pack_zimage(
     compiled_dtb: &Path,
     zimage_src: &Path,
@@ -431,6 +474,7 @@ pub fn verify_compiled_dtb_and_pack_zimage(
     out_zimage_dtb: &Path,
     fastboot: bool,
 ) -> Result<(), String> {
+    verify_zero_brick_dtb_locks(compiled_dtb, fastboot)?;
     if !fdtget_props(compiled_dtb, "/chosen")?.contains("greenlight,inplace-zreladdr") {
         return Err(
             "DTB_CONTRACT_VIOLATION: /chosen/greenlight,inplace-zreladdr missing from compiled DTB"

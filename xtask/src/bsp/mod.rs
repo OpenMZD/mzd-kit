@@ -467,7 +467,29 @@ pub fn elf_verneeds(path: &Path) -> Result<Vec<(String, String)>, String> {
     Ok(out)
 }
 
-/// Verify a static ARM32 BusyBox ELF binary and assert all required applets exist in `applet_names`.
+/// Extract the exact compiled applet names from BusyBox's `applet_names` table (`\0[\0[[\0` .. `\0\0`).
+pub fn parse_busybox_applet_names(bb_bytes: &[u8]) -> Result<BTreeSet<String>, String> {
+    const ANCHOR: &[u8] = b"\x00[\x00[[\x00";
+    let start = bb_bytes
+        .windows(ANCHOR.len())
+        .position(|w| w == ANCHOR)
+        .ok_or_else(|| "unable to locate BusyBox applet_names table (\\0[\\0[[\\0)".to_string())?;
+    let table_start = start + 1;
+    let rel_end = bb_bytes[table_start..]
+        .windows(2)
+        .position(|w| w == b"\x00\x00")
+        .ok_or_else(|| "unterminated BusyBox applet_names table".to_string())?;
+    let table = &bb_bytes[table_start..table_start + rel_end];
+    let applets = table
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .collect();
+    Ok(applets)
+}
+
+/// Verify a static ARM32 BusyBox ELF binary and assert all required applets exist in its
+/// compiled `applet_names` table (never scanning unrelated strings in the full ELF).
 pub fn verify_busybox_elf_and_applets(
     bb_bytes: &[u8],
     required_applets: &[&str],
@@ -482,16 +504,12 @@ pub fn verify_busybox_elf_and_applets(
             rep.violations
         ));
     }
+    let applets = parse_busybox_applet_names(bb_bytes)?;
     for &app in required_applets {
-        let mut needle = Vec::with_capacity(app.len() + 2);
-        needle.push(0);
-        needle.extend_from_slice(app.as_bytes());
-        needle.push(0);
-        if !bb_bytes
-            .windows(needle.len())
-            .any(|w| w == needle.as_slice())
-        {
-            return Err(format!("BusyBox missing required applet `{app}`"));
+        if !applets.contains(app) {
+            return Err(format!(
+                "BusyBox applet_names table missing required applet `{app}`"
+            ));
         }
     }
     Ok(())

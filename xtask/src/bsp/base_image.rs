@@ -10,7 +10,7 @@ use crate::bsp::cpio_pack::write_reproducible_newc_cpio;
 use crate::bsp::sysroot::{verify_busybox_initramfs, WL128X_MR_FW_SHA256, WL128X_NVS_BYTES};
 use crate::bsp::{
     chown_from_env, copy_file_mode, ensure_container_xtask, ensure_safe_out_dir, host_uid_gid,
-    nproc_str, resolve_jailed_file, run_status, sha256_file, symlink_force,
+    nproc_str, resolve_jailed_file, run_capture, run_status, sha256_file, symlink_force,
 };
 use clap::Args;
 use mzd_check::check_static_arm32_elf_file;
@@ -82,62 +82,6 @@ pub struct BuildBaseArgs {
     #[command(flatten)]
     pub flags: BaseProfileFlags,
 }
-
-/// Target runtime BusyBox `udhcpc` hook script staged inside the CMU initramfs.
-const UDHCPC_DEFAULT_SCRIPT: &str = "\
-#!/bin/sh
-set -u
-[ -n \"${1:-}\" ] && [ -n \"${interface:-}\" ] || exit 0
-case \"$interface\" in *[!A-Za-z0-9_.-]*) exit 1 ;; esac
-rc_path=\"${MZD_UDHCPC_RESOLV_CONF:-/run/mzd-init/resolv.conf}\"
-rc_dir=\"$(dirname \"$rc_path\")\"
-clear_rc() { [ -e \"$rc_path\" ] && [ ! -L \"$rc_path\" ] && rm -f \"$rc_path\" 2>/dev/null || true; }
-case \"$1\" in
-  deconfig)
-    i=0; while [ \"$i\" -lt 8 ] && ip -4 route del default dev \"$interface\" 2>/dev/null; do i=$((i + 1)); done
-    ip -4 addr flush dev \"$interface\" 2>/dev/null || true
-    ip link set dev \"$interface\" up 2>/dev/null || true
-    clear_rc
-    ;;
-  bound|renew)
-    [ -n \"${ip:-}\" ] || exit 1
-    case \"$ip\" in *[!0-9.]*) exit 1 ;; esac
-    ip -4 addr flush dev \"$interface\" 2>/dev/null || true
-    cidr=\"${mask:-}\"; case \"$cidr\" in *[!0-9]*) cidr=\"\" ;; esac
-    bcast=\"${broadcast:-}\"; case \"$bcast\" in *[!0-9.]*) bcast=\"\" ;; esac
-    if [ -n \"$cidr\" ]; then
-      if [ -n \"$bcast\" ]; then ip -4 addr add \"${ip}/${cidr}\" broadcast \"$bcast\" dev \"$interface\"
-      else ip -4 addr add \"${ip}/${cidr}\" dev \"$interface\"; fi
-    elif [ -n \"${subnet:-}\" ]; then
-      case \"$subnet\" in *[!0-9.]*) exit 1 ;; esac
-      if [ -n \"$bcast\" ]; then ifconfig \"$interface\" \"$ip\" netmask \"$subnet\" broadcast \"$bcast\" up
-      else ifconfig \"$interface\" \"$ip\" netmask \"$subnet\" up; fi
-    else
-      ip -4 addr add \"${ip}/24\" dev \"$interface\"
-    fi
-    if [ -n \"${router:-}\" ]; then
-      i=0; while [ \"$i\" -lt 8 ] && ip -4 route del default dev \"$interface\" 2>/dev/null; do i=$((i + 1)); done
-      for r in $router; do
-        case \"$r\" in *[!0-9.]*) continue ;; esac
-        ip -4 route add default via \"$r\" dev \"$interface\" 2>/dev/null && break
-      done
-    fi
-    if [ -n \"${dns:-}\" ]; then
-      mkdir -p \"$rc_dir\" 2>/dev/null || true
-      if [ -d \"$rc_dir\" ] && [ ! -L \"$rc_dir\" ] && [ ! -L \"$rc_path\" ]; then
-        tmp_rc=\"${rc_path}.udhcpc.$$\"; : > \"$tmp_rc\"; cnt=0
-        for ns in $dns; do
-          case \"$ns\" in *[!0-9.]*) continue ;; esac
-          printf 'nameserver %s\\n' \"$ns\" >> \"$tmp_rc\"; cnt=$((cnt + 1)); [ \"$cnt\" -ge 3 ] && break
-        done
-        if [ \"$cnt\" -gt 0 ]; then chmod 644 \"$tmp_rc\" 2>/dev/null || true; mv -f \"$tmp_rc\" \"$rc_path\"
-        else rm -f \"$tmp_rc\"; clear_rc; fi
-      fi
-    else clear_rc; fi
-    ;;
-esac
-exit 0
-";
 
 const BUSYBOX_LINK_APPLETS: &[&str] = &[
     "[",
@@ -372,11 +316,11 @@ fn stage_ovl_userspace(root_canon: &Path, ovl: &Path) -> Result<(), String> {
             0o755,
         )?;
     }
-    let udhcpc_dst = ovl.join("usr/share/udhcpc/default.script");
-    fs::write(&udhcpc_dst, UDHCPC_DEFAULT_SCRIPT)
-        .map_err(|e| format!("write udhcpc default.script: {e}"))?;
-    fs::set_permissions(&udhcpc_dst, fs::Permissions::from_mode(0o755))
-        .map_err(|e| format!("chmod udhcpc default.script: {e}"))
+    copy_file_mode(
+        Path::new("/gl/bsp/mazda-gen1/configs/udhcpc-default.script"),
+        &ovl.join("usr/share/udhcpc/default.script"),
+        0o755,
+    )
 }
 
 fn stage_initramfs_skeleton_and_runtime(root_canon: &Path, stage: &Path) -> Result<(), String> {
@@ -427,6 +371,8 @@ fn stage_initramfs_skeleton_and_runtime(root_canon: &Path, stage: &Path) -> Resu
         ("var/lib/mzd", 0o700),
         ("var/lib/mzd/guest", 0o700),
         ("var/lib/mzd/diag-queue", 0o700),
+        ("tmp", 0o1777),
+        ("dev/shm", 0o1777),
     ] {
         fs::set_permissions(stage.join(dir), fs::Permissions::from_mode(mode))
             .map_err(|e| format!("chmod {dir}: {e}"))?;
@@ -703,31 +649,16 @@ fn stage_mesa_config_firmware_and_init(stage: &Path, allow_no_fw: bool) -> Resul
         0o644,
     )?;
 
-    fs::write(
-        stage.join("etc/bluetooth/main.conf"),
-        "[General]\nName = Mazda Connect\nClass = 0x200408\nControllerMode = bredr\nDiscoverableTimeout = 120\nPairableTimeout = 0\nFastConnectable = true\nJustWorksRepairing = always\n\n[Policy]\nAutoEnable = true\n",
-    )
-    .map_err(|e| format!("write bluetooth main.conf: {e}"))?;
-    fs::write(
-        stage.join("etc/passwd"),
-        "root:x:0:0:root:/root:/bin/sh\nmessagebus:x:101:101:D-Bus:/run/dbus:/bin/false\nbluetooth:x:102:102:Bluetooth:/var/lib/bluetooth:/bin/false\nsshd:x:103:103:OpenSSH:/run/sshd:/bin/false\n",
-    )
-    .map_err(|e| format!("write passwd: {e}"))?;
-    fs::write(
-        stage.join("etc/group"),
-        "root:x:0:\nmessagebus:x:101:\nbluetooth:x:102:root\nsshd:x:103:\n",
-    )
-    .map_err(|e| format!("write group: {e}"))?;
-    fs::write(
-        stage.join("etc/nsswitch.conf"),
-        "passwd: files\ngroup: files\nhosts: files dns\n",
-    )
-    .map_err(|e| format!("write nsswitch.conf: {e}"))?;
-    fs::write(
-        stage.join("etc/udhcpd.conf"),
-        "interface wlan0\nstart 192.168.100.100\nend 192.168.100.200\nopt subnet 255.255.255.0\nopt lease 86400\nauto_time 15\npidfile /run/mzd-init/udhcpd.pid\nlease_file /var/lib/misc/udhcpd.leases\n",
-    )
-    .map_err(|e| format!("write udhcpd.conf: {e}"))?;
+    let cfg_dir = Path::new("/gl/bsp/mazda-gen1/configs");
+    for (src_name, dst_rel) in [
+        ("bluetooth-main.conf", "etc/bluetooth/main.conf"),
+        ("passwd", "etc/passwd"),
+        ("group", "etc/group"),
+        ("nsswitch.conf", "etc/nsswitch.conf"),
+        ("udhcpd.conf", "etc/udhcpd.conf"),
+    ] {
+        copy_file_mode(&cfg_dir.join(src_name), &stage.join(dst_rel), 0o644)?;
+    }
     fs::write(stage.join("var/lib/misc/udhcpd.leases"), b"")
         .map_err(|e| format!("touch udhcpd.leases: {e}"))?;
 
@@ -908,6 +839,45 @@ fn build_kexec_jump_ko(image_tag: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn verify_zero_brick_kconfig(linux_dir: &Path) -> Result<(), String> {
+    const FORBIDDEN_KCONFIG: &[&str] = &[
+        "CONFIG_MTD",
+        "CONFIG_MTD_BLOCK",
+        "CONFIG_MTD_SPI_NOR",
+        "CONFIG_MTD_RAW_NAND",
+        "CONFIG_MTD_NAND_GPMI_NAND",
+        "CONFIG_SPI_FSL_QUADSPI",
+        "CONFIG_DRM_MSM",
+        "CONFIG_RTC_NVMEM",
+        "CONFIG_NVMEM",
+        "CONFIG_NVMEM_IMX_OCOTP",
+        "CONFIG_NVMEM_IMX_IIM",
+        "CONFIG_NVMEM_SNVS_LPGPR",
+        "CONFIG_IMX_THERMAL",
+    ];
+    for &sym in FORBIDDEN_KCONFIG {
+        let st = run_capture(
+            Command::new("scripts/config")
+                .current_dir(linux_dir)
+                .args(["--state", sym]),
+            &format!("scripts/config --state {sym}"),
+        )?;
+        if st != "n" && st != "undef" {
+            return Err(format!("ZERO_BRICK_KCONFIG_VIOLATION: {sym}={st}"));
+        }
+    }
+    Ok(())
+}
+
+fn find_lz4_bin() -> Option<String> {
+    for cand in ["/usr/bin/lz4", "/bin/lz4"] {
+        if Path::new(cand).is_file() {
+            return Some(cand.to_string());
+        }
+    }
+    run_capture(Command::new("which").arg("lz4"), "which lz4").ok()
+}
+
 fn build_kernel_slot_init_and_kexec(
     image_tag: &str,
     fastboot: bool,
@@ -987,11 +957,19 @@ fn build_kernel_slot_init_and_kexec(
         )
     };
     run_status(&mut kbuild_make(&["olddefconfig"]), "kernel olddefconfig")?;
+    verify_zero_brick_kconfig(linux_dir)?;
     let jobs = format!("-j{}", nproc_str(None));
-    run_status(
-        &mut kbuild_make(&[&jobs, "zImage", dtb_target]),
-        "build zImage + dtb",
-    )?;
+    let mut zimg_args: Vec<String> = vec![
+        "KCFLAGS=-ffile-prefix-map=/build/linux=.".to_string(),
+        jobs,
+        "zImage".to_string(),
+        dtb_target.to_string(),
+    ];
+    if let Some(lz4) = find_lz4_bin() {
+        zimg_args.insert(0, format!("LZ4={lz4}"));
+    }
+    let zimg_arg_refs: Vec<&str> = zimg_args.iter().map(String::as_str).collect();
+    run_status(&mut kbuild_make(&zimg_arg_refs), "build zImage + dtb")?;
 
     let compiled_dtb = linux_dir.join("arch/arm/boot/dts").join(dtb_target);
     let zimage_src = linux_dir.join("arch/arm/boot/zImage");

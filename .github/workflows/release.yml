@@ -108,8 +108,8 @@ jobs:
         env:
           DOCKER_HASH: ${{ hashFiles('bsp/docker/Dockerfile.rust-armhf', 'bsp/docker/Dockerfile.kernel-builder') }}
           SYSROOT_HASH: ${{ hashFiles('xtask/src/bsp/sysroot.rs', 'xtask/src/bsp/mod.rs', 'xtask/src/bsp/cpio_pack.rs', 'bsp/docker/Dockerfile.kernel-builder') }}
-          ETNAVIV_HASH: ${{ hashFiles('xtask/src/bsp/etnaviv.rs', 'xtask/src/bsp/mod.rs', 'xtask/src/bsp/cpio_pack.rs', 'bsp/docker/Dockerfile.kernel-builder') }}
-          SLIM_RADIO_HASH: ${{ hashFiles('xtask/src/bsp/slim_radio.rs', 'xtask/src/bsp/mod.rs', 'bsp/docker/Dockerfile.kernel-builder') }}
+          ETNAVIV_HASH: ${{ hashFiles('xtask/src/bsp/etnaviv.rs', 'xtask/src/bsp/mod.rs', 'xtask/src/bsp/cpio_pack.rs', 'bsp/mazda-gen1/configs/mesa-armhf-cross.ini', 'bsp/docker/Dockerfile.kernel-builder') }}
+          SLIM_RADIO_HASH: ${{ hashFiles('xtask/src/bsp/slim_radio.rs', 'xtask/src/bsp/mod.rs', 'bsp/mazda-gen1/configs/hostapd.config', 'bsp/mazda-gen1/configs/wpa_supplicant.config', 'bsp/docker/Dockerfile.kernel-builder') }}
         run: |
           set -euo pipefail
           for pair in \

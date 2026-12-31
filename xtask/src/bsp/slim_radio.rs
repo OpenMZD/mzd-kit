@@ -349,7 +349,7 @@ fn build_openssl_static(jobs: &str) -> Result<(), String> {
     )
 }
 
-fn build_wpa_and_openssh(jobs: &str) -> Result<(), String> {
+fn build_wpa_and_openssh(repo: &Path, jobs: &str) -> Result<(), String> {
     let wpa_dir = Path::new("/tmp/src/wpa");
     fetch_and_unpack(
         "wpa",
@@ -363,12 +363,13 @@ fn build_wpa_and_openssh(jobs: &str) -> Result<(), String> {
     let libnl_cflags = pkg_config_query("--cflags")?;
     let libnl_libs = pkg_config_query("--libs")?;
 
+    let configs_dir = repo.join("bsp/mazda-gen1/configs");
     let hostapd_dir = wpa_dir.join("hostapd");
-    fs::write(
-        hostapd_dir.join(".config"),
-        "CONFIG_DRIVER_NL80211=y\nCONFIG_LIBNL32=y\nCONFIG_IEEE80211N=y\nCONFIG_INTERWORKING=y\nCONFIG_TLS=internal\nCONFIG_INTERNAL_LIBTOMMATH=y\nCONFIG_INTERNAL_LIBTOMMATH_FAST=y\nCONFIG_NO_RADIUS=y\nCONFIG_NO_ACCOUNTING=y\nCONFIG_NO_VLAN=y\nCONFIG_NO_DUMP_STATE=y\nCONFIG_NO_RANDOM_POOL=y\n",
-    )
-    .map_err(|e| format!("write hostapd .config: {e}"))?;
+    copy_file_mode(
+        &configs_dir.join("hostapd.config"),
+        &hostapd_dir.join(".config"),
+        0o644,
+    )?;
     run_status(
         armhf_cmd("make", &hostapd_dir)
             .env("CFLAGS", format!("{COMMON_CFLAGS} {libnl_cflags}"))
@@ -384,11 +385,11 @@ fn build_wpa_and_openssh(jobs: &str) -> Result<(), String> {
     )?;
 
     let sup_dir = wpa_dir.join("wpa_supplicant");
-    fs::write(
-        sup_dir.join(".config"),
-        "CONFIG_DRIVER_NL80211=y\nCONFIG_LIBNL32=y\nCONFIG_TLS=openssl\nCONFIG_EAP_TLS=y\nCONFIG_EAP_TLSV1_3=y\nCONFIG_EAP_PEAP=y\nCONFIG_EAP_MSCHAPV2=y\nCONFIG_PKCS12=y\nCONFIG_SAE=y\nCONFIG_IEEE80211W=y\nCONFIG_BACKEND=file\nCONFIG_NO_RANDOM_POOL=y\nCONFIG_NO_VLAN=y\nCONFIG_NO_RADIUS=y\nCONFIG_NO_ROAMING=y\n",
-    )
-    .map_err(|e| format!("write wpa_supplicant .config: {e}"))?;
+    copy_file_mode(
+        &configs_dir.join("wpa_supplicant.config"),
+        &sup_dir.join(".config"),
+        0o644,
+    )?;
     run_status(
         armhf_cmd("make", &sup_dir)
             .env(
@@ -473,7 +474,11 @@ fn build_wpa_and_openssh(jobs: &str) -> Result<(), String> {
     )
 }
 
-fn build_slim_radio_inner(out_dir: &Path, jobs_opt: Option<usize>) -> Result<(), String> {
+fn build_slim_radio_inner(
+    repo: &Path,
+    out_dir: &Path,
+    jobs_opt: Option<usize>,
+) -> Result<(), String> {
     let jobs = nproc_str(jobs_opt);
     run_status(
         Command::new("dpkg").args(["--add-architecture", "armhf"]),
@@ -518,7 +523,7 @@ fn build_slim_radio_inner(out_dir: &Path, jobs_opt: Option<usize>) -> Result<(),
     build_dbus(&jobs)?;
     build_bluez(&jobs)?;
     build_openssl_static(&jobs)?;
-    build_wpa_and_openssh(&jobs)?;
+    build_wpa_and_openssh(repo, &jobs)?;
 
     for sub in [
         "usr/bin",
@@ -733,7 +738,7 @@ fn verify_slim_radio_outputs(out: &Path) -> Result<(), String> {
 pub fn run(repo: &Path, args: &BuildSlimRadioArgs) -> Result<(), String> {
     if args.in_container {
         let out_dir = args.out.clone().unwrap_or_else(|| PathBuf::from("/out"));
-        return build_slim_radio_inner(&out_dir, args.jobs);
+        return build_slim_radio_inner(repo, &out_dir, args.jobs);
     }
 
     let out_dir = args
@@ -758,11 +763,13 @@ pub fn run(repo: &Path, args: &BuildSlimRadioArgs) -> Result<(), String> {
     run_status(
         Command::new("docker")
             .args(["run", "--rm"])
+            .args(["-v", &format!("{}:/repo:ro", repo.display())])
             .args(["-v", &format!("{}:/out", out_canon.display())])
             .args([
                 "-v",
                 &format!("{}:/usr/local/bin/xtask:ro", xtask_bin.display()),
             ])
+            .args(["-e", "MZD_REPO_DIR=/repo"])
             .args(["-e", &format!("HOST_UID={uid}")])
             .args(["-e", &format!("HOST_GID={gid}")])
             .arg(&args.image)
