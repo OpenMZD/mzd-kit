@@ -113,23 +113,6 @@ jobs:
           cargo test --locked --workspace
           cargo run --locked -p xtask -- docs --check
 
-      - name: Run Host C Daemon Unit Tests (mzd-cam)
-        run: |
-          set -euo pipefail
-          TMP_BIN="$(mktemp -d /tmp/mzd-daemon-tests.XXXXXX)"
-          trap 'rm -rf "$TMP_BIN"' EXIT
-          for test_name in \
-            test_cam_dmabuf_ipc \
-            test_cam_pipeline_mode \
-            test_cam_resync_policy \
-            test_cam_shm_rgb565; do
-            gcc -std=c11 -O2 -Wall -Wextra -Werror \
-              -I bsp/daemons/mzd-cam \
-              "bsp/daemons/mzd-cam/${test_name}.c" \
-              -o "${TMP_BIN}/${test_name}"
-            "${TMP_BIN}/${test_name}"
-          done
-
       - name: Verify Crates.io Packaging & Topological Dependency Closure (Dry-Run)
         run: >-
           cargo publish --dry-run --locked

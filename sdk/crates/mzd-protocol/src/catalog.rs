@@ -437,8 +437,8 @@ const EV_FLIGHT_REC: VerificationEvidence = VerificationEvidence {
 };
 
 const EV_CAM_DMABUF: VerificationEvidence = VerificationEvidence {
-    file: "bsp/daemons/mzd-cam/test_cam_dmabuf_ipc.c",
-    symbol: "test_six_buffer_vdic_60p_vsync_headroom",
+    file: "bsp/daemons/mzd-cam/tests/cam_tests.rs",
+    symbol: "fn test_six_buffer_vdic_60p_vsync_headroom",
 };
 
 const EV_VPU_DMABUF: VerificationEvidence = VerificationEvidence {

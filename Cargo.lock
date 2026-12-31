@@ -1841,6 +1841,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "mzd-cam"
+version = "0.4.9"
+dependencies = [
+ "libc",
+ "mzd-protocol",
+]
+
+[[package]]
 name = "mzd-carrier"
 version = "0.4.9"
 dependencies = [

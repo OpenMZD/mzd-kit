@@ -7,6 +7,7 @@ members = [
     "boot/crates/mzd-bootstrap",
     "boot/crates/mzd-carrier",
     "boot/crates/mzd-option-a2-ffx00",
+    "bsp/daemons/mzd-cam",
     "bsp/daemons/mzd-diag",
     "bsp/daemons/mzd-init",
     "bsp/daemons/mzd-net",
@@ -76,6 +77,10 @@ strip = true
 opt-level = 3
 
 [profile.release.package.crc32fast]
+opt-level = 3
+
+# Keep mzd-cam YUV422->RGB565 / 800->720 SHM fallback row conversion at full Cortex-A9 speed.
+[profile.release.package.mzd-cam]
 opt-level = 3
 
 # Keep desktop `mzd-vm --gui` software HiDPI rendering fast under `--release` (strictly host-only

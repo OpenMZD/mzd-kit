@@ -233,8 +233,8 @@ fn build_one_target_in_container(
     max_glibc: GlibcVersion,
 ) -> Result<(), String> {
     match target {
-        "mzdd" | "mzdctl" | "mzd-persist" | "mzd-init" | "mzd-net" | "mzd-diag" | "mzd-vpu"
-        | "mzd-check" => build_cargo_armhf_bin(
+        "mzdd" | "mzdctl" | "mzd-persist" | "mzd-init" | "mzd-net" | "mzd-diag" | "mzd-cam"
+        | "mzd-vpu" | "mzd-check" => build_cargo_armhf_bin(
             repo,
             out_root,
             target_dir,
@@ -269,29 +269,6 @@ fn build_one_target_in_container(
             "mzd-option-a2-ffx00",
             "option-a2-ffx00",
             offline,
-        )?,
-        "mzd-cam" => run_status(
-            Command::new("arm-linux-gnueabihf-gcc")
-                .current_dir(repo)
-                .args([
-                    "-std=c11",
-                    "-O2",
-                    "-mcpu=cortex-a9",
-                    "-mfpu=neon",
-                    "-mfloat-abi=hard",
-                    &format!("-ffile-prefix-map={}=/mzd-kit", repo.display()),
-                    "-Wl,--build-id=none",
-                    "-ffunction-sections",
-                    "-fdata-sections",
-                    "-Wl,--gc-sections",
-                    "-Wall",
-                    "-Wextra",
-                    "-Werror",
-                    "bsp/daemons/mzd-cam/mzd_cam.c",
-                    "-o",
-                ])
-                .arg(out_root.join("mzd-cam")),
-            "arm-linux-gnueabihf-gcc mzd-cam",
         )?,
         other => return Err(format!("unknown target `{other}`")),
     }

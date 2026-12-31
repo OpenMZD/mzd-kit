@@ -1,0 +1,23 @@
+[package]
+name = "mzd-cam"
+version.workspace = true
+edition = "2024"
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+description = "Zero-copy V4L2/DMA-BUF and RGB565 ping-pong SHM backup camera daemon for i.MX6Q Mazda Connect Gen-1"
+
+[lib]
+name = "mzd_cam"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mzd-cam"
+path = "src/main.rs"
+
+[dependencies]
+libc.workspace = true
+mzd-protocol = { path = "../../../sdk/crates/mzd-protocol" }
+
+[lints]
+workspace = true
