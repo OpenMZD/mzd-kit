@@ -52,22 +52,18 @@ impl StreamFrameReader {
     pub fn is_eof(&self) -> bool {
         self.eof
     }
-
     #[inline]
     pub fn ready_len(&self) -> usize {
         self.ready.len()
     }
-
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.ready.is_empty()
     }
-
     #[inline]
     pub fn front(&self) -> Option<&[u8]> {
         self.ready.front().map(Vec::as_slice)
     }
-
     #[inline]
     pub fn pooled_buf_count(&self) -> usize {
         self.free_pool.len()
@@ -110,81 +106,45 @@ impl StreamFrameReader {
 
     pub fn poll_read(&mut self, fd: RawFd) {
         while !self.eof && self.ready.len() < Self::MAX_QUEUED {
-            match self.state {
-                ReadState::Len => {
-                    if !self.read_len_step(fd) {
-                        break;
-                    }
-                }
-                ReadState::Body => {
-                    if !self.read_body_step(fd) {
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    fn read_len_step(&mut self, fd: RawFd) -> bool {
-        if self.len_got >= self.len_buf.len() {
-            self.eof = true;
-            return false;
-        }
-        let rem = self.len_buf.len() - self.len_got;
-        // SAFETY: Valid non-blocking fd and slice within `len_buf`.
-        let r = unsafe { libc::read(fd, self.len_buf[self.len_got..].as_mut_ptr().cast(), rem) };
-        match classify_read(r, rem) {
-            ReadAction::Retry => true,
-            ReadAction::WouldBlock => false,
-            ReadAction::Eof => {
+            let (buf, got) = match self.state {
+                ReadState::Len => (&mut self.len_buf[..], &mut self.len_got),
+                ReadState::Body => (self.cur.as_mut_slice(), &mut self.body_got),
+            };
+            if *got >= buf.len() {
                 self.eof = true;
-                false
+                break;
             }
-            ReadAction::Got(n) => {
-                self.len_got += n;
-                if self.len_got == self.len_buf.len() {
+            match read_into(fd, &mut buf[*got..]) {
+                ReadAction::Retry => continue,
+                ReadAction::WouldBlock => break,
+                ReadAction::Eof => {
+                    self.eof = true;
+                    break;
+                }
+                ReadAction::Got(n) => *got += n,
+            }
+            match self.state {
+                ReadState::Len if self.len_got == self.len_buf.len() => {
                     let body_len = u32::from_le_bytes(self.len_buf) as usize;
                     self.len_got = 0;
                     if body_len == 0 {
-                        return true;
+                        continue;
                     }
                     if body_len > Self::MAX_FRAME_BYTES {
                         self.eof = true;
-                        return false;
+                        break;
                     }
                     self.cur = self.take_buf(body_len);
                     self.body_got = 0;
                     self.state = ReadState::Body;
                 }
-                true
-            }
-        }
-    }
-
-    fn read_body_step(&mut self, fd: RawFd) -> bool {
-        if self.body_got >= self.cur.len() {
-            self.eof = true;
-            return false;
-        }
-        let rem = self.cur.len() - self.body_got;
-        // SAFETY: Valid non-blocking fd and slice within `cur`.
-        let r = unsafe { libc::read(fd, self.cur[self.body_got..].as_mut_ptr().cast(), rem) };
-        match classify_read(r, rem) {
-            ReadAction::Retry => true,
-            ReadAction::WouldBlock => false,
-            ReadAction::Eof => {
-                self.eof = true;
-                false
-            }
-            ReadAction::Got(n) => {
-                self.body_got += n;
-                if self.body_got == self.cur.len() {
+                ReadState::Body if self.body_got == self.cur.len() => {
                     let pkt = std::mem::take(&mut self.cur);
                     self.ready.push_back(pkt);
                     self.body_got = 0;
                     self.state = ReadState::Len;
                 }
-                true
+                _ => {}
             }
         }
     }
@@ -197,7 +157,8 @@ enum ReadAction {
     Got(usize),
 }
 
-fn classify_read(r: isize, rem: usize) -> ReadAction {
+fn read_into(fd: RawFd, dst: &mut [u8]) -> ReadAction {
+    let r = unsafe { libc::read(fd, dst.as_mut_ptr().cast(), dst.len()) };
     if r < 0 {
         return match io::Error::last_os_error().raw_os_error() {
             Some(libc::EINTR) => ReadAction::Retry,
@@ -205,7 +166,7 @@ fn classify_read(r: isize, rem: usize) -> ReadAction {
             _ => ReadAction::Eof,
         };
     }
-    if r == 0 || (r as usize) > rem {
+    if r == 0 || (r as usize) > dst.len() {
         return ReadAction::Eof;
     }
     ReadAction::Got(r as usize)

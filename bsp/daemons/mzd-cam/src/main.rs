@@ -11,20 +11,8 @@ extern "C" fn on_signal(_sig: libc::c_int) {
     STOP.store(true, Ordering::Relaxed);
 }
 
-fn install_signal_handlers() {
-    unsafe {
-        let mut sa: libc::sigaction = std::mem::zeroed();
-        sa.sa_sigaction = on_signal as *const () as usize;
-        libc::sigemptyset(&mut sa.sa_mask);
-        sa.sa_flags = 0; // Deliberately omit SA_RESTART so poll()/ioctl() wake immediately.
-        let _ = libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
-        let _ = libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
-        let _ = libc::signal(libc::SIGPIPE, libc::SIG_IGN);
-    }
-}
-
 fn main() -> ExitCode {
-    install_signal_handlers();
+    mzd_media_sys::install_stop_signals(on_signal);
 
     let raw_argv: Vec<String> = std::env::args().collect();
     let prog = raw_argv.first().map_or("mzd-cam", String::as_str);

@@ -210,44 +210,44 @@ impl CamRunner<'_> {
     }
 
     fn poll_once(&mut self, demand: bool, poll_ms: u64) -> Option<PollOutcome> {
-        let mut pfds = [libc::pollfd {
-            fd: -1,
-            events: 0,
-            revents: 0,
-        }; 3];
-        let (mut nfds, mut v4l2_idx, mut listen_idx, mut ipc_idx) = (0usize, None, None, None);
-        if self.cap.is_streaming() {
-            v4l2_idx = Some(nfds);
-            pfds[nfds] = libc::pollfd {
-                fd: self.cap.raw_fd(),
-                events: libc::POLLIN
-                    | if self.cap.fim_enabled {
-                        libc::POLLPRI
-                    } else {
-                        0
-                    },
-                revents: 0,
+        let v4l2_fd = if self.cap.is_streaming() {
+            self.cap.raw_fd()
+        } else {
+            -1
+        };
+        let v4l2_ev = libc::POLLIN
+            | if self.cap.fim_enabled {
+                libc::POLLPRI
+            } else {
+                0
             };
-            nfds += 1;
-        }
-        if let Some(lfd) = self.ipc.as_ref().and_then(CamIpcServer::listen_raw_fd) {
-            listen_idx = Some(nfds);
-            pfds[nfds] = libc::pollfd {
-                fd: lfd,
+        let listen_fd = self
+            .ipc
+            .as_ref()
+            .and_then(CamIpcServer::listen_raw_fd)
+            .unwrap_or(-1);
+        let ipc_fd = self
+            .ipc
+            .as_ref()
+            .and_then(CamIpcServer::client_raw_fd)
+            .unwrap_or(-1);
+        let mut pfds = [
+            libc::pollfd {
+                fd: v4l2_fd,
+                events: v4l2_ev,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: listen_fd,
                 events: libc::POLLIN,
                 revents: 0,
-            };
-            nfds += 1;
-        }
-        if let Some(cfd) = self.ipc.as_ref().and_then(CamIpcServer::client_raw_fd) {
-            ipc_idx = Some(nfds);
-            pfds[nfds] = libc::pollfd {
-                fd: cfd,
+            },
+            libc::pollfd {
+                fd: ipc_fd,
                 events: libc::POLLIN,
                 revents: 0,
-            };
-            nfds += 1;
-        }
+            },
+        ];
         let mut timeout_ms = self.gate.poll_timeout_ms(poll_ms);
         if self.cap.is_streaming()
             && demand
@@ -257,14 +257,7 @@ impl CamRunner<'_> {
             let rem = VDIC_FRAME_TIMEOUT_MS.saturating_sub(poll_ms - self.rt.watchdog_since_ms);
             timeout_ms = timeout_ms.min(rem as i32);
         }
-        let pr = unsafe {
-            let ptr = if nfds > 0 {
-                pfds.as_mut_ptr()
-            } else {
-                std::ptr::null_mut()
-            };
-            libc::poll(ptr, nfds as libc::nfds_t, timeout_ms)
-        };
+        let pr = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
         if pr < 0 {
             let err = io::Error::last_os_error();
             if err.raw_os_error() == Some(libc::EINTR) {
@@ -275,16 +268,14 @@ impl CamRunner<'_> {
         }
 
         let (stream_active, cap_ref, stop) = (self.cap.is_streaming(), &self.cap, self.stop);
-        if let Some(idx) = ipc_idx
-            && (pfds[idx].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0
+        if (pfds[2].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0
             && let Some(ipc) = self.ipc.as_mut()
             && ipc.drain_releases(&mut self.ring, stream_active, |i| cap_ref.qbuf(i, stop))
                 == IpcStepResult::FatalQbufError
         {
             return Some(PollOutcome::FatalQbuf);
         }
-        if let Some(idx) = listen_idx
-            && (pfds[idx].revents & libc::POLLIN) != 0
+        if (pfds[1].revents & libc::POLLIN) != 0
             && let Some(ipc) = self.ipc.as_mut()
             && ipc.accept_pending(
                 &mut self.ring,
@@ -296,13 +287,10 @@ impl CamRunner<'_> {
         {
             return Some(PollOutcome::FatalQbuf);
         }
-        if pr == 0 {
+        if pr == 0 || v4l2_fd < 0 {
             return Some(PollOutcome::TimedOut);
         }
-        let Some(vidx) = v4l2_idx else {
-            return Some(PollOutcome::TimedOut);
-        };
-        let rev = pfds[vidx].revents;
+        let rev = pfds[0].revents;
         if (rev & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0
             && (rev & libc::POLLIN) == 0
         {

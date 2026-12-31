@@ -4,8 +4,9 @@
 //! declarative `services.d/*.toml` (`wait_for` + quarantine), and supervisor logic.
 
 use mzd_init::hardware::{
-    CameraPipelineMode, configure_camera_pipeline, discover_imx_drm_node, init_gnss_board_gpio,
-    parse_camera_boot_mode_token, verify_vdic_topology,
+    CameraPipelineMode, bring_up_interface, bring_up_loopback, configure_camera_pipeline,
+    discover_imx_drm_node, init_gnss_board_gpio, parse_camera_boot_mode_token,
+    verify_vdic_topology,
 };
 use mzd_init::mounts::{stage_mesa_shader_cache, sync_mesa_shader_cache};
 use mzd_init::services::{GuestManifest, ServiceManifest, TemplateVars};
@@ -311,4 +312,14 @@ fn guest_manifest_validates_id_and_entrypoint() {
         );
     }
     let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn loopback_interface_bringup_validation() {
+    assert!(bring_up_interface("").is_err());
+    assert!(bring_up_interface("lo\0x").is_err());
+    assert!(bring_up_interface("0123456789abcdef").is_err());
+    assert!(bring_up_loopback().is_ok());
+    #[cfg(target_os = "linux")]
+    assert!(bring_up_interface("mzd-no-such0").is_err());
 }

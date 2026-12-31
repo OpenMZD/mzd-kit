@@ -1845,6 +1845,7 @@ name = "mzd-cam"
 version = "0.4.9"
 dependencies = [
  "libc",
+ "mzd-media-sys",
  "mzd-protocol",
 ]
 
@@ -1932,6 +1933,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "mzd-media-sys"
+version = "0.4.9"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "mzd-net"
 version = "0.4.9"
 dependencies = [
@@ -2013,8 +2021,8 @@ name = "mzd-vpu"
 version = "0.4.9"
 dependencies = [
  "libc",
+ "mzd-media-sys",
  "mzd-protocol",
- "thiserror 2.0.21",
 ]
 
 [[package]]

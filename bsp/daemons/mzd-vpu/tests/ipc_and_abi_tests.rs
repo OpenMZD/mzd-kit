@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Integration & ABI tests for `mzd-vpu`:
+//! Integration tests for `mzd-vpu`:
 //! - `StreamFrameReader` framing, cap enforcement, and zero-alloc buffer pool reuse
-//! - `VideoIpcServer` `SCM_RIGHTS` FD passing, fail-closed single consumer, and dead-peer eviction
+//! - `VideoIpcServer` `SCM_RIGHTS` FD passing, fail-closed single consumer, dead-peer eviction,
+//!   and >16 release-burst draining
 //! - `ShmSurface` and `H264RingWriter` RAII & wire-header tests
-//! - Linux ARMv7 & 64-bit `videodev2.h` ABI struct-size / offset / ioctl assertions
 //! - CLI `--help` / invalid-arg exit-code smoke tests
 
+use mzd_media_sys::unix_ipc::{connect_seqpacket_client, pod_as_bytes_mut, recv_with_scm_rights};
 use mzd_protocol::dmabuf::{
     DMABUF_CMD_PRESENT, DMABUF_CMD_REGISTER_V1, DMABUF_CMD_STOP, DmabufPresent, DmabufRegV1,
     DmabufRelease, PRESENT_FLAG_RIGHT_EDGE_LUMA,
@@ -13,23 +14,10 @@ use mzd_protocol::dmabuf::{
 use mzd_vpu::ipc::{StreamFrameReader, VideoIpcServer, safe_unlink_socket};
 use mzd_vpu::mmap::{H264RingWriter, ShmSurface};
 use mzd_vpu::prewarm::PREWARM_800X480_H264;
-use mzd_vpu::v4l2::{
-    V4L2_BUF_FLAG_ERROR, V4L2_EVENT_SOURCE_CHANGE, V4L2_PIX_FMT_H264, V4L2_PIX_FMT_NV12,
-    V4L2_PIX_FMT_YUV420, V4l2Capability, V4l2EventSubscription, V4l2Exportbuffer, V4l2Fmtdesc,
-    V4l2Requestbuffers, VIDIOC_ENUM_FMT, VIDIOC_EXPBUF, VIDIOC_QUERYCAP, VIDIOC_REQBUFS,
-    VIDIOC_STREAMOFF, VIDIOC_STREAMON, VIDIOC_SUBSCRIBE_EVENT,
-};
-#[cfg(target_os = "linux")]
-use mzd_vpu::v4l2::{
-    V4l2Buffer, V4l2Event, V4l2Format, VIDIOC_DQBUF, VIDIOC_DQEVENT, VIDIOC_G_FMT, VIDIOC_QBUF,
-    VIDIOC_QUERYBUF, VIDIOC_S_FMT,
-};
 use mzd_vpu::{DST_H, DST_W, SHM_MAGIC};
 use std::fs;
 use std::io::Write;
-#[cfg(target_os = "linux")]
-use std::mem::offset_of;
-use std::mem::{align_of, size_of, zeroed};
+use std::mem::size_of;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
 use std::process::Command;
@@ -53,73 +41,11 @@ impl Drop for TempDir {
     }
 }
 
-fn connect_video_client(sock_path: &str) -> OwnedFd {
-    #[cfg(target_os = "linux")]
-    let raw = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0) };
-    #[cfg(not(target_os = "linux"))]
-    let raw = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
-    assert!(raw >= 0);
-    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-    let mut addr: libc::sockaddr_un = unsafe { zeroed() };
-    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
-    let bytes = sock_path.as_bytes();
-    unsafe {
-        std::ptr::copy_nonoverlapping(
-            bytes.as_ptr(),
-            addr.sun_path.as_mut_ptr().cast::<u8>(),
-            bytes.len(),
-        );
-        let rc = libc::connect(
-            fd.as_raw_fd(),
-            (&raw const addr).cast::<libc::sockaddr>(),
-            size_of::<libc::sockaddr_un>() as libc::socklen_t,
-        );
-        assert_eq!(
-            rc,
-            0,
-            "connect {sock_path} failed: {}",
-            std::io::Error::last_os_error()
-        );
-    }
-    fd
-}
-
 fn recv_reg_with_fds(sock_fd: RawFd, expected_fds: usize) -> (DmabufRegV1, Vec<OwnedFd>) {
     let mut info = DmabufRegV1::default();
-    let mut iov = libc::iovec {
-        iov_base: (&raw mut info).cast(),
-        iov_len: size_of::<DmabufRegV1>(),
-    };
-    let mut cbuf = [0usize; 32];
-    assert!(align_of::<usize>() >= align_of::<libc::cmsghdr>());
-    let mut msg: libc::msghdr = unsafe { zeroed() };
-    msg.msg_iov = &raw mut iov;
-    msg.msg_iovlen = 1;
-    msg.msg_control = cbuf.as_mut_ptr().cast();
-    msg.msg_controllen = std::mem::size_of_val(&cbuf) as _;
-
-    let r = unsafe { libc::recvmsg(sock_fd, &raw mut msg, 0) };
-    assert_eq!(r, size_of::<DmabufRegV1>() as isize);
-
-    let mut out_fds = Vec::new();
-    unsafe {
-        let mut cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
-        while !cmsg.is_null() {
-            if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
-                let hdr_len = libc::CMSG_LEN(0) as usize;
-                let data_len = ((*cmsg).cmsg_len as usize).saturating_sub(hdr_len);
-                let count = data_len / size_of::<RawFd>();
-                let ptr = libc::CMSG_DATA(cmsg).cast::<RawFd>();
-                for i in 0..count {
-                    let raw = std::ptr::read_unaligned(ptr.add(i));
-                    out_fds.push(OwnedFd::from_raw_fd(raw));
-                }
-            }
-            cmsg = libc::CMSG_NXTHDR(&raw const msg, cmsg);
-        }
-    }
-    assert_eq!(out_fds.len(), expected_fds);
-    (info, out_fds)
+    let (n, fds) = recv_with_scm_rights(sock_fd, unsafe { pod_as_bytes_mut(&mut info) }).unwrap();
+    assert_eq!((n, fds.len()), (size_of::<DmabufRegV1>(), expected_fds));
+    (info, fds)
 }
 
 #[test]
@@ -165,17 +91,17 @@ fn stream_frame_reader_handles_framing_pool_reuse_and_oversized_eof() {
 #[test]
 fn video_ipc_server_scm_rights_single_consumer_and_dead_peer_eviction() {
     let dir = TempDir::new("ipc");
-    let sock_path = dir.0.join("video.sock").to_string_lossy().into_owned();
+    let sock_path = dir.0.join("video.sock");
 
-    let reg_path = dir.0.join("not-a-sock").to_string_lossy().into_owned();
+    let reg_path = dir.0.join("not-a-sock");
     fs::write(&reg_path, b"keep").unwrap();
-    assert!(!safe_unlink_socket(&reg_path));
+    assert!(safe_unlink_socket(&reg_path).is_err());
     assert!(fs::metadata(&reg_path).is_ok());
 
-    let mut srv = VideoIpcServer::new(sock_path.clone());
+    let mut srv = VideoIpcServer::new(&sock_path);
     assert!(srv.bind_listener());
 
-    let c1 = connect_video_client(&sock_path);
+    let c1 = connect_seqpacket_client(&sock_path).unwrap();
     assert!(srv.accept_pending(|_| {}));
     assert!(srv.has_client());
 
@@ -228,7 +154,7 @@ fn video_ipc_server_scm_rights_single_consumer_and_dead_peer_eviction() {
     assert_eq!(released, vec![1]);
 
     // Fail-closed single consumer: concurrent newcomer rejected while c1 is alive.
-    let c2 = connect_video_client(&sock_path);
+    let c2 = connect_seqpacket_client(&sock_path).unwrap();
     assert!(!srv.accept_pending(|_| {}));
     let mut b = 0u8;
     let r2 = unsafe { libc::recv(c2.as_raw_fd(), (&raw mut b).cast(), 1, 0) };
@@ -236,8 +162,13 @@ fn video_ipc_server_scm_rights_single_consumer_and_dead_peer_eviction() {
     drop(c2);
 
     // Dead-peer eviction: closing c1 allows c3 to take over immediately.
+    // Call shutdown(SHUT_RDWR) before close so a concurrent test thread's fork()
+    // cannot keep the kernel socket open briefly before execve closes O_CLOEXEC fds.
+    unsafe {
+        let _ = libc::shutdown(c1.as_raw_fd(), libc::SHUT_RDWR);
+    }
     drop(c1);
-    let c3 = connect_video_client(&sock_path);
+    let c3 = connect_seqpacket_client(&sock_path).unwrap();
     assert!(srv.accept_pending(|_| {}));
     assert!(srv.send_stop());
     let mut stop_word = 0u32;
@@ -317,11 +248,11 @@ fn shm_surface_and_h264_ring_raii_headers() {
 #[test]
 fn video_ipc_server_drains_large_release_burst_without_truncation() {
     let dir = TempDir::new("ipc-burst");
-    let sock_path = dir.0.join("video.sock").to_string_lossy().into_owned();
+    let sock_path = dir.0.join("video.sock");
 
-    let mut srv = VideoIpcServer::new(sock_path.clone());
+    let mut srv = VideoIpcServer::new(&sock_path);
     assert!(srv.bind_listener());
-    let client = connect_video_client(&sock_path);
+    let client = connect_seqpacket_client(&sock_path).unwrap();
     assert!(srv.accept_pending(|_| {}));
 
     // Queue 24 release packets (> 16, exceeding 2 * N_CAP) in one burst before draining.
@@ -345,67 +276,6 @@ fn video_ipc_server_drains_large_release_burst_without_truncation() {
     srv.drain_releases(|idx| got.push(idx));
     assert_eq!(got, expected);
     assert!(srv.has_client());
-}
-
-#[test]
-fn v4l2_common_abi_matches_linux_headers() {
-    assert_eq!(size_of::<V4l2Capability>(), 104);
-    assert_eq!(size_of::<V4l2Fmtdesc>(), 64);
-    assert_eq!(size_of::<V4l2Requestbuffers>(), 20);
-    assert_eq!(size_of::<V4l2Exportbuffer>(), 64);
-    assert_eq!(size_of::<V4l2EventSubscription>(), 32);
-    assert_eq!(V4L2_PIX_FMT_H264, 0x3436_3248);
-    assert_eq!(V4L2_PIX_FMT_NV12, 0x3231_564e);
-    assert_eq!(V4L2_PIX_FMT_YUV420, 0x3231_5559);
-    assert_eq!(V4L2_EVENT_SOURCE_CHANGE, 5);
-    assert_eq!(V4L2_BUF_FLAG_ERROR, 0x40);
-    assert_eq!(VIDIOC_QUERYCAP, 0x8068_5600);
-    assert_eq!(VIDIOC_ENUM_FMT, 0xc040_5602);
-    assert_eq!(VIDIOC_REQBUFS, 0xc014_5608);
-    assert_eq!(VIDIOC_EXPBUF, 0xc040_5610);
-    assert_eq!(VIDIOC_STREAMON, 0x4004_5612);
-    assert_eq!(VIDIOC_STREAMOFF, 0x4004_5613);
-    assert_eq!(VIDIOC_SUBSCRIBE_EVENT, 0x4020_565a);
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn v4l2_target_abi_matches_linux_headers() {
-    #[cfg(target_arch = "arm")]
-    {
-        assert_eq!(size_of::<V4l2Format>(), 204);
-        assert_eq!(offset_of!(V4l2Format, fmt), 4);
-        assert_eq!(size_of::<V4l2Buffer>(), 68);
-        assert_eq!(offset_of!(V4l2Buffer, timestamp), 20);
-        assert_eq!(offset_of!(V4l2Buffer, m), 52);
-        assert_eq!(offset_of!(V4l2Buffer, request_fd), 64);
-        assert_eq!(size_of::<V4l2Event>(), 128);
-        assert_eq!(offset_of!(V4l2Event, id), 88);
-        assert_eq!(VIDIOC_G_FMT, 0xc0cc_5604);
-        assert_eq!(VIDIOC_S_FMT, 0xc0cc_5605);
-        assert_eq!(VIDIOC_QUERYBUF, 0xc044_5609);
-        assert_eq!(VIDIOC_QBUF, 0xc044_560f);
-        assert_eq!(VIDIOC_DQBUF, 0xc044_5611);
-        assert_eq!(VIDIOC_DQEVENT, 0x8080_5659);
-    }
-
-    #[cfg(target_pointer_width = "64")]
-    {
-        assert_eq!(size_of::<V4l2Format>(), 208);
-        assert_eq!(offset_of!(V4l2Format, fmt), 8);
-        assert_eq!(size_of::<V4l2Buffer>(), 88);
-        assert_eq!(offset_of!(V4l2Buffer, timestamp), 24);
-        assert_eq!(offset_of!(V4l2Buffer, m), 64);
-        assert_eq!(offset_of!(V4l2Buffer, request_fd), 80);
-        assert_eq!(size_of::<V4l2Event>(), 136);
-        assert_eq!(offset_of!(V4l2Event, id), 96);
-        assert_eq!(VIDIOC_G_FMT, 0xc0d0_5604);
-        assert_eq!(VIDIOC_S_FMT, 0xc0d0_5605);
-        assert_eq!(VIDIOC_QUERYBUF, 0xc058_5609);
-        assert_eq!(VIDIOC_QBUF, 0xc058_560f);
-        assert_eq!(VIDIOC_DQBUF, 0xc058_5611);
-        assert_eq!(VIDIOC_DQEVENT, 0x8088_5659);
-    }
 }
 
 #[test]

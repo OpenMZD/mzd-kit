@@ -22,6 +22,7 @@ use mzd_protocol::dmabuf::{
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[derive(Default)]
 pub(super) struct RuntimeCounters {
     pub seq: u32,
     pub current_slot: u32,
@@ -48,26 +49,12 @@ pub(super) struct RuntimeCounters {
 impl RuntimeCounters {
     pub(super) fn new(nominal_fps_x10: u32, initial_sig: u32, detail_enabled: bool) -> Self {
         Self {
-            seq: 0,
             current_slot: 1, // First published frame lands in slot 0.
-            dma_frames: 0,
             rate_window_ms: mono_ms(),
-            rate_window_dma: 0,
             last_fps_x10: nominal_fps_x10,
-            streamon_ms: 0,
-            watchdog_since_ms: 0,
-            next_detail_ms: 0,
-            detail_prev_ms: 0,
-            detail_prev_dma: 0,
-            post_restart_drop: 0,
-            last_i2c_poll_ms: 0,
             last_published_sig: initial_sig,
-            last_s1: 0,
-            last_s3: 0,
-            bg_hw_locked: None,
-            has_usable_dma: false,
-            logged_locked: false,
             detail_enabled,
+            ..Default::default()
         }
     }
 

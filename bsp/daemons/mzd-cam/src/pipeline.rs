@@ -3,20 +3,11 @@
 //!
 //! Pure platform-neutral logic matching the Linux V4L2 UAPI field constants (`linux/videodev2.h`).
 
-/// Linux `V4L2_FIELD_*` enum values (`include/uapi/linux/videodev2.h`).
-pub const V4L2_FIELD_ANY: u32 = 0;
-pub const V4L2_FIELD_NONE: u32 = 1;
-pub const V4L2_FIELD_TOP: u32 = 2;
-pub const V4L2_FIELD_BOTTOM: u32 = 3;
-pub const V4L2_FIELD_INTERLACED: u32 = 4;
-pub const V4L2_FIELD_SEQ_TB: u32 = 5;
-pub const V4L2_FIELD_SEQ_BT: u32 = 6;
-pub const V4L2_FIELD_ALTERNATE: u32 = 7;
-pub const V4L2_FIELD_INTERLACED_TB: u32 = 8;
-pub const V4L2_FIELD_INTERLACED_BT: u32 = 9;
-
-/// Linux UAPI `V4L2_CID_DEINTERLACING_MODE` (`V4L2_CID_IMAGE_PROC_CLASS_BASE + 4`).
-pub const V4L2_CID_DEINTERLACING_MODE: u32 = 0x009f_0904;
+pub use mzd_media_sys::v4l2::{
+    V4L2_CID_DEINTERLACING_MODE, V4L2_FIELD_ALTERNATE, V4L2_FIELD_ANY, V4L2_FIELD_BOTTOM,
+    V4L2_FIELD_INTERLACED, V4L2_FIELD_INTERLACED_BT, V4L2_FIELD_INTERLACED_TB, V4L2_FIELD_NONE,
+    V4L2_FIELD_SEQ_BT, V4L2_FIELD_SEQ_TB, V4L2_FIELD_TOP,
+};
 
 /// `ipu2_vdic` High-Motion (single-field direct CSI -> VDIC) mode enum value.
 pub const VDIC_MOTION_HIGH: i32 = 3;
@@ -155,22 +146,5 @@ pub const fn capture_mode_shm_code(
         1
     } else {
         0
-    }
-}
-
-/// Human-readable name for a `V4L2_FIELD_*` constant used in diagnostic logs.
-pub const fn field_name(field: u32) -> &'static str {
-    match field {
-        V4L2_FIELD_ANY => "any",
-        V4L2_FIELD_NONE => "none",
-        V4L2_FIELD_TOP => "top",
-        V4L2_FIELD_BOTTOM => "bottom",
-        V4L2_FIELD_INTERLACED => "interlaced",
-        V4L2_FIELD_SEQ_TB => "seq_tb",
-        V4L2_FIELD_SEQ_BT => "seq_bt",
-        V4L2_FIELD_ALTERNATE => "alternate",
-        V4L2_FIELD_INTERLACED_TB => "interlaced_tb",
-        V4L2_FIELD_INTERLACED_BT => "interlaced_bt",
-        _ => "unknown",
     }
 }

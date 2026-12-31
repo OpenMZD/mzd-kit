@@ -6,6 +6,7 @@ use crate::util::{
     init_log, is_regular, read_first_line, run_capture, run_quiet, write_atomic, write_sysctl,
 };
 use std::fs;
+use std::io;
 use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -135,6 +136,71 @@ pub fn tune_early_sysctls(proc_root: &Path, sys_root: &Path) {
     ] {
         let _ = write_sysctl(&p, v);
     }
+}
+
+/// Synchronously set `IFF_UP` on a network interface via `SIOCGIFFLAGS` / `SIOCSIFFLAGS` (zero fork).
+pub fn bring_up_interface(ifname: &str) -> io::Result<()> {
+    let bytes = ifname.as_bytes();
+    if bytes.is_empty() || bytes.contains(&0) || bytes.len() >= libc::IFNAMSIZ {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid interface name: {ifname:?}"),
+        ));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        // SAFETY: Valid AF_INET datagram control socket for netdevice ioctls.
+        let raw = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+        if raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `raw >= 0` is a unique newly created socket fd.
+        let sock = unsafe { OwnedFd::from_raw_fd(raw) };
+        // SAFETY: `libc::ifreq` is POD.
+        let mut ifr: libc::ifreq = unsafe { std::mem::zeroed() };
+        for (dst, &b) in ifr.ifr_name.iter_mut().zip(bytes.iter()) {
+            *dst = b as libc::c_char;
+        }
+        // SAFETY: `sock` is a valid AF_INET socket and `ifr` is a valid `libc::ifreq`.
+        if unsafe {
+            libc::ioctl(
+                sock.as_raw_fd(),
+                libc::SIOCGIFFLAGS as libc::Ioctl,
+                &raw mut ifr,
+            )
+        } < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `SIOCGIFFLAGS` populated `ifr_ifru.ifru_flags`.
+        let flags = unsafe { ifr.ifr_ifru.ifru_flags };
+        if (flags & libc::IFF_UP as libc::c_short) == 0 {
+            ifr.ifr_ifru.ifru_flags = flags | ((libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short);
+            // SAFETY: Setting `IFF_UP | IFF_RUNNING` on `ifr` via `SIOCSIFFLAGS`.
+            if unsafe {
+                libc::ioctl(
+                    sock.as_raw_fd(),
+                    libc::SIOCSIFFLAGS as libc::Ioctl,
+                    &raw mut ifr,
+                )
+            } < 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok(())
+    }
+}
+
+/// Bring loopback (`lo`) up synchronously before launching Guest daemons so `127.0.0.1` binds
+/// succeed even when early radio networking is deferred (e.g. Live-USB boots).
+pub fn bring_up_loopback() -> io::Result<()> {
+    bring_up_interface("lo")
 }
 
 pub fn apply_irq_affinity(proc_root: &Path) {

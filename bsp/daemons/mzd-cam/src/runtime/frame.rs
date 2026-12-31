@@ -11,7 +11,7 @@ use crate::pixel::{compute_detail_metrics_rg16, compute_detail_metrics_yuv422};
 use crate::resync::should_poll_i2c_now;
 use crate::shm::{CAM_RG16_HEIGHT, CAM_RG16_WIDTH, ShmPublishMeta, measure_fps_x10, next_slot};
 use crate::v4l2::{cam_log, mono_ms};
-use crate::v4l2_sys::{V4L2_BUF_FLAG_ERROR, V4l2Buffer};
+use mzd_media_sys::v4l2::{V4L2_BUF_FLAG_ERROR, V4l2Buffer};
 use mzd_protocol::dmabuf::{
     CAM_SHM_SIGNAL_LOCKED, CAM_SHM_SIGNAL_UNKNOWN, CAM_SHM_SIGNAL_WARMING, DMABUF_CMD_PRESENT,
     DmabufPresent,

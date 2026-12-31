@@ -10,26 +10,12 @@ use mzd_vpu::{
     stop_requested, vpu_log,
 };
 use std::io;
-use std::mem::zeroed;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::process::ExitCode;
-use std::ptr;
 use std::sync::atomic::Ordering;
 
 extern "C" fn handle_stop_signal(_: libc::c_int) {
     STOP_REQUESTED.store(true, Ordering::Relaxed);
-}
-
-fn install_signals() {
-    // SAFETY: Async-signal-safe `AtomicBool` store and `SIG_IGN` on `SIGPIPE`.
-    unsafe {
-        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
-        let mut sa: libc::sigaction = zeroed();
-        sa.sa_sigaction = handle_stop_signal as *const () as libc::sighandler_t;
-        libc::sigemptyset(&raw mut sa.sa_mask);
-        libc::sigaction(libc::SIGINT, &raw const sa, ptr::null_mut());
-        libc::sigaction(libc::SIGTERM, &raw const sa, ptr::null_mut());
-    }
 }
 
 struct CliConfig {
@@ -58,20 +44,20 @@ enum ParseOutcome {
     Error,
 }
 
+fn env_or(key: &str, default: &str) -> String {
+    std::env::var(key)
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| default.to_string())
+}
+
 fn parse_cli() -> ParseOutcome {
     let args: Vec<String> = std::env::args().collect();
     let argv0 = args.first().map_or("mzd-vpu", String::as_str);
-
     let mut cfg = CliConfig {
         shm_path: DEFAULT_SHM_PATH.to_string(),
-        stream_sock_path: std::env::var("MZD_VPU_STREAM_SOCK")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| STREAM_SOCK_PATH.to_string()),
-        video_sock_path: std::env::var("MZD_VPU_VIDEO_SOCK")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| VIDEO_SOCK_PATH.to_string()),
+        stream_sock_path: env_or("MZD_VPU_STREAM_SOCK", STREAM_SOCK_PATH),
+        video_sock_path: env_or("MZD_VPU_VIDEO_SOCK", VIDEO_SOCK_PATH),
         eager_drm_register: false,
         do_prewarm: true,
     };
@@ -82,22 +68,17 @@ fn parse_cli() -> ParseOutcome {
             "--daemon" => {}
             "--eager-drm-register" => cfg.eager_drm_register = true,
             "--no-prewarm" => cfg.do_prewarm = false,
-            "--stream-sock" => {
+            flag @ ("--stream-sock" | "--video-sock") => {
                 let Some(val) = args.get(i + 1).filter(|s| !s.is_empty()) else {
-                    eprintln!("Missing value for --stream-sock");
+                    eprintln!("Missing value for {flag}");
                     print_usage(argv0);
                     return ParseOutcome::Error;
                 };
-                cfg.stream_sock_path = val.clone();
-                i += 1;
-            }
-            "--video-sock" => {
-                let Some(val) = args.get(i + 1).filter(|s| !s.is_empty()) else {
-                    eprintln!("Missing value for --video-sock");
-                    print_usage(argv0);
-                    return ParseOutcome::Error;
-                };
-                cfg.video_sock_path = val.clone();
+                if flag == "--stream-sock" {
+                    cfg.stream_sock_path = val.clone();
+                } else {
+                    cfg.video_sock_path = val.clone();
+                }
                 i += 1;
             }
             "-h" | "--help" => {
@@ -198,16 +179,14 @@ impl DaemonState {
                 self.reader.pop_and_recycle();
                 continue;
             }
-            let sr = self
+            match self
                 .vpu
-                .try_submit(pkt, &mut self.ipc, &self.flight_rec, &mut self.h264_ring);
-            match sr {
+                .try_submit(pkt, &mut self.ipc, &self.flight_rec, &mut self.h264_ring)
+            {
                 SubmitOutcome::Busy => break,
                 SubmitOutcome::Queued
                 | SubmitOutcome::HeaderBuffered
-                | SubmitOutcome::DroppedOversized => {
-                    self.reader.pop_and_recycle();
-                }
+                | SubmitOutcome::DroppedOversized => self.reader.pop_and_recycle(),
                 SubmitOutcome::HardwareError => {
                     if !self.session_vpu_retried {
                         self.session_vpu_retried = true;
@@ -229,7 +208,6 @@ impl DaemonState {
 
     fn run_event_loop(&mut self) {
         while !stop_requested() {
-            let allow_present = self.stream_fd.is_some();
             if self.use_vpu {
                 self.vpu.poll_events();
                 self.vpu.reclaim_released_buffers(&mut self.ipc);
@@ -238,110 +216,91 @@ impl DaemonState {
                     &mut self.ipc,
                     &mut self.shm,
                     &self.flight_rec,
-                    allow_present,
+                    self.stream_fd.is_some(),
                 );
             }
-
             self.submit_ready_frames();
-
             if self.stream_fd.is_some() && self.reader.is_eof() && self.reader.is_empty() {
                 self.disconnect_client();
             }
-
             if !self.poll_once() {
                 break;
             }
         }
     }
 
-    fn build_poll_set(&self) -> (PollSet, usize) {
-        let mut set = PollSet::empty();
-        let mut nfds = 0usize;
-
-        set.listen_idx = nfds;
-        set.pfds[nfds] = libc::pollfd {
-            fd: self.listener.raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        nfds += 1;
-
-        if let Some(ref sfd) = self.stream_fd
-            && !self.reader.is_eof()
-            && self.reader.ready_len() < StreamFrameReader::MAX_QUEUED
-        {
-            set.stream_idx = Some(nfds);
-            set.pfds[nfds] = libc::pollfd {
-                fd: sfd.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            nfds += 1;
-        }
-        if self.use_vpu
-            && let Some(vfd) = self.vpu.raw_fd()
-        {
-            set.vpu_idx = Some(nfds);
-            let mut ev = libc::POLLIN | libc::POLLPRI;
-            if !self.reader.is_empty() {
-                ev |= libc::POLLOUT;
-            }
-            set.pfds[nfds] = libc::pollfd {
-                fd: vfd,
-                events: ev,
-                revents: 0,
-            };
-            nfds += 1;
-        }
-        if let Some(lfd) = self.ipc.listen_raw_fd() {
-            set.video_listen_idx = Some(nfds);
-            set.pfds[nfds] = libc::pollfd {
-                fd: lfd,
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            nfds += 1;
-        }
-        if self.use_vpu
-            && let Some(cfd) = self.ipc.client_raw_fd()
-        {
-            set.ipc_idx = Some(nfds);
-            set.pfds[nfds] = libc::pollfd {
-                fd: cfd,
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            nfds += 1;
-        }
-        (set, nfds)
-    }
-
     fn poll_once(&mut self) -> bool {
-        let (mut set, nfds) = self.build_poll_set();
+        let stream_fd = self
+            .stream_fd
+            .as_ref()
+            .filter(|_| {
+                !self.reader.is_eof() && self.reader.ready_len() < StreamFrameReader::MAX_QUEUED
+            })
+            .map_or(-1, AsRawFd::as_raw_fd);
+        let vpu_fd = self
+            .use_vpu
+            .then(|| self.vpu.raw_fd())
+            .flatten()
+            .unwrap_or(-1);
+        let vpu_events = libc::POLLIN
+            | libc::POLLPRI
+            | if self.reader.is_empty() {
+                0
+            } else {
+                libc::POLLOUT
+            };
+        let ipc_listen_fd = self.ipc.listen_raw_fd().unwrap_or(-1);
+        let ipc_client_fd = self
+            .use_vpu
+            .then(|| self.ipc.client_raw_fd())
+            .flatten()
+            .unwrap_or(-1);
+
+        let mut pfds = [
+            libc::pollfd {
+                fd: self.listener.raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: stream_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: vpu_fd,
+                events: vpu_events,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: ipc_listen_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: ipc_client_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
         let timeout_ms = if self.stream_fd.is_none() { 250 } else { 50 };
-        // SAFETY: Valid `pfds` buffer with `nfds <= 5`.
-        let pr = unsafe { libc::poll(set.pfds.as_mut_ptr(), nfds as libc::nfds_t, timeout_ms) };
+        let pr = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
         if pr < 0 {
             return io::Error::last_os_error().raw_os_error() == Some(libc::EINTR);
         }
 
-        if (set.pfds[set.listen_idx].revents & libc::POLLIN) != 0 {
+        if (pfds[0].revents & libc::POLLIN) != 0 {
             self.accept_stream_client();
         }
-        if let Some(i) = set.stream_idx
-            && (set.pfds[i].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0
+        if (pfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0
             && let Some(ref sfd) = self.stream_fd
         {
             self.reader.poll_read(sfd.as_raw_fd());
         }
-        if let Some(i) = set.ipc_idx
-            && (set.pfds[i].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0
-        {
+        if (pfds[4].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
             self.vpu.reclaim_released_buffers(&mut self.ipc);
         }
-        if let Some(i) = set.video_listen_idx
-            && (set.pfds[i].revents & libc::POLLIN) != 0
-        {
+        if (pfds[3].revents & libc::POLLIN) != 0 {
             let use_vpu = self.use_vpu;
             let vpu = &mut self.vpu;
             let accepted = self.ipc.accept_pending(|ipc_ref| {
@@ -356,53 +315,24 @@ impl DaemonState {
                 }
             }
         }
-        if let Some(i) = set.vpu_idx
-            && (set.pfds[i].revents & (libc::POLLIN | libc::POLLOUT | libc::POLLPRI)) != 0
-        {
-            if (set.pfds[i].revents & libc::POLLPRI) != 0 {
+        if (pfds[2].revents & (libc::POLLIN | libc::POLLOUT | libc::POLLPRI)) != 0 {
+            if (pfds[2].revents & libc::POLLPRI) != 0 {
                 self.vpu.poll_events();
             }
             self.vpu.drain_output();
-            let allow_present = self.stream_fd.is_some();
             self.vpu.drain_captures(
                 &mut self.ipc,
                 &mut self.shm,
                 &self.flight_rec,
-                allow_present,
+                self.stream_fd.is_some(),
             );
         }
         true
     }
 }
 
-struct PollSet {
-    pfds: [libc::pollfd; 5],
-    listen_idx: usize,
-    stream_idx: Option<usize>,
-    vpu_idx: Option<usize>,
-    video_listen_idx: Option<usize>,
-    ipc_idx: Option<usize>,
-}
-
-impl PollSet {
-    fn empty() -> Self {
-        Self {
-            pfds: [libc::pollfd {
-                fd: -1,
-                events: 0,
-                revents: 0,
-            }; 5],
-            listen_idx: 0,
-            stream_idx: None,
-            vpu_idx: None,
-            video_listen_idx: None,
-            ipc_idx: None,
-        }
-    }
-}
-
 fn main() -> ExitCode {
-    install_signals();
+    mzd_media_sys::install_stop_signals(handle_stop_signal);
     let cfg = match parse_cli() {
         ParseOutcome::Run(c) => c,
         ParseOutcome::Help => return ExitCode::SUCCESS,
@@ -430,10 +360,7 @@ fn main() -> ExitCode {
     h264_ring.open_from_env();
 
     let mut vpu = Coda960AsyncDecoder::new();
-    let mut use_vpu = std::env::var_os("MZD_DISABLE_VPU").is_none();
-    if use_vpu {
-        use_vpu = vpu.init();
-    }
+    let use_vpu = std::env::var_os("MZD_DISABLE_VPU").is_none() && vpu.init();
     if !use_vpu {
         vpu_log!("Failed to initialize CODA960 VPU");
         return ExitCode::from(2);

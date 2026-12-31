@@ -10,7 +10,6 @@
 pub mod coda;
 pub mod coda_dev;
 pub mod coda_io;
-pub mod coda_session;
 pub mod ipc;
 pub mod mmap;
 pub mod pixel;
@@ -18,11 +17,9 @@ pub mod prewarm;
 pub mod sps_policy;
 pub mod stream_reader;
 pub mod telemetry;
-pub mod unix_sock;
-pub mod v4l2;
 
-use std::fmt;
-use std::io::{self, Write};
+pub use mzd_media_sys::{log_mono as vpu_log_args, mono_ms_f64 as now_ms, mono_us as now_us};
+
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Magic word for `/run/mzd/video.shm` (`"GLPR"` little-endian).
@@ -57,61 +54,6 @@ pub static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 #[inline]
 pub fn stop_requested() -> bool {
     STOP_REQUESTED.load(Ordering::Relaxed)
-}
-
-/// Typed error surface for `mzd-vpu` OS, V4L2, mmap, and IPC operations.
-#[derive(Debug, thiserror::Error)]
-pub enum VpuError {
-    #[error("{ctx}: {source}")]
-    Io {
-        ctx: &'static str,
-        #[source]
-        source: io::Error,
-    },
-    #[error("{0}")]
-    Invalid(String),
-}
-
-impl VpuError {
-    #[inline]
-    pub fn last_os(ctx: &'static str) -> Self {
-        Self::Io {
-            ctx,
-            source: io::Error::last_os_error(),
-        }
-    }
-}
-
-/// Monotonic timestamp in microseconds (`CLOCK_MONOTONIC`).
-#[inline]
-pub fn now_us() -> u64 {
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: `ts` is a valid writable `timespec` for `CLOCK_MONOTONIC`.
-    unsafe {
-        libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut ts);
-    }
-    let sec = u64::try_from(ts.tv_sec).unwrap_or(0);
-    let nsec = u64::try_from(ts.tv_nsec).unwrap_or(0);
-    sec.saturating_mul(1_000_000).saturating_add(nsec / 1_000)
-}
-
-/// Monotonic timestamp in milliseconds as `f64`.
-#[inline]
-pub fn now_ms() -> f64 {
-    (now_us() as f64) / 1000.0
-}
-
-/// Monotonic `[<sec>.<ms>] ` prefixed diagnostic logger writing to stderr.
-///
-/// `BOOT_STAGE` lines stay unprefixed at column 0 via `eprintln!` so log
-/// scrapers matching `^BOOT_STAGE ` continue to work unchanged.
-pub fn vpu_log_args(args: fmt::Arguments<'_>) {
-    let ms = now_us() / 1000;
-    let mut err = io::stderr().lock();
-    let _ = writeln!(err, "[{}.{:03}] {args}", ms / 1000, ms % 1000);
 }
 
 #[macro_export]

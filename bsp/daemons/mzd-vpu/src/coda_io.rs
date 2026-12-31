@@ -11,11 +11,11 @@ use crate::prewarm::{
 };
 use crate::sps_policy::{ActiveSpsOrigin, parse_h264_sps, should_cold_reconfigure_vpu};
 use crate::telemetry::{FlightVpuEmitter, FrameTelemetry};
-use crate::v4l2::{
-    self, V4L2_BUF_FLAG_ERROR, V4L2_BUF_TYPE_VIDEO_OUTPUT, V4L2_FIELD_NONE, V4L2_MEMORY_MMAP,
-    V4l2Buffer, VIDIOC_QBUF, xioctl,
-};
 use crate::{DST_H, DST_W, PREWARM_TAG_SEQ, now_ms, now_us, vpu_log};
+use mzd_media_sys::v4l2::{
+    self, V4L2_BUF_FLAG_ERROR, V4L2_BUF_TYPE_VIDEO_OUTPUT, V4L2_FIELD_NONE, VIDIOC_QBUF,
+    mmap_buffer, xioctl,
+};
 use std::os::fd::AsRawFd;
 
 const MAX_PENDING_HDR_BYTES: usize = 64 * 1024;
@@ -196,20 +196,11 @@ impl Coda960AsyncDecoder {
         let Some(ref mut dev) = self.dev else {
             return SubmitOutcome::HardwareError;
         };
-        let mut ob = V4l2Buffer {
-            type_: V4L2_BUF_TYPE_VIDEO_OUTPUT,
-            memory: V4L2_MEMORY_MMAP,
-            index: slot as u32,
-            field: V4L2_FIELD_NONE,
-            length: dev.out_bufs[slot].map.len() as u32,
-            bytesused: pos as u32,
-            timestamp: libc::timeval {
-                tv_sec: 0,
-                tv_usec: tag_seq as libc::suseconds_t,
-            },
-            ..V4l2Buffer::default()
-        };
-        // SAFETY: `VIDIOC_QBUF` takes `*mut V4l2Buffer`.
+        let mut ob = mmap_buffer(V4L2_BUF_TYPE_VIDEO_OUTPUT, slot as u32);
+        ob.field = V4L2_FIELD_NONE;
+        ob.length = dev.out_bufs[slot].map.len() as u32;
+        ob.bytesused = pos as u32;
+        ob.timestamp.tv_usec = tag_seq as libc::suseconds_t;
         if unsafe { xioctl(dev.fd.as_raw_fd(), VIDIOC_QBUF, &raw mut ob) }.is_err() {
             return SubmitOutcome::HardwareError;
         }
@@ -397,15 +388,13 @@ impl Coda960AsyncDecoder {
         }
         let dst = shm.pixels_mut();
         match self.geom.pixfmt {
-            CapturePixFmt::Nv12 => {
-                nv12_to_bgra(
-                    &src[..y_size],
-                    &src[y_size..],
-                    self.geom.stride,
-                    self.geom.stride,
-                    dst,
-                );
-            }
+            CapturePixFmt::Nv12 => nv12_to_bgra(
+                &src[..y_size],
+                &src[y_size..],
+                self.geom.stride,
+                self.geom.stride,
+                dst,
+            ),
             CapturePixFmt::Yu12 => {
                 let uv_stride = self.geom.stride >> 1;
                 let uv_size = uv_stride * (self.geom.height >> 1);

@@ -290,7 +290,7 @@ fn pack_live_usb_fast_and_verifiable() {
     let guest_entries = parse_newc_entries(&ir_bytes[guest_start..]).unwrap();
     let names: Vec<&str> = guest_entries.iter().map(|e| e.name.as_str()).collect();
     assert!(names.contains(&"bin/mzd-guest"));
-    assert!(names.contains(&"etc/mzd/guest-start.sh"));
+    assert!(!names.iter().any(|n| n.ends_with(".sh")));
     assert!(names.contains(&"etc/mzd/guest.toml"));
     assert!(names.contains(&"usr/share/mzd/guest/hello-cmu/assets/icons/logo.txt"));
 }
@@ -410,14 +410,18 @@ fn pack_real_hello_cmu_template_manifest_end_to_end() {
         .expect("base TRAILER!!!");
     let guest_start = align4(trailer_pos + b"TRAILER!!!\0".len());
     let guest_entries = parse_newc_entries(&ir_bytes[guest_start..]).unwrap();
-    let start_sh = guest_entries
-        .iter()
-        .find(|e| e.name == "etc/mzd/guest-start.sh")
-        .expect("guest-start.sh in overlay");
-    let start_text = std::str::from_utf8(start_sh.data).unwrap();
     assert!(
-        start_text.contains("MZD_GUEST_DIR='/var/lib/mzd/guest/hello-cmu'"),
-        "expected singular /var/lib/mzd/guest/hello-cmu in guest-start.sh, got: {start_text}"
+        !guest_entries.iter().any(|e| e.name.ends_with(".sh")),
+        "guest overlay must contain zero shell scripts"
+    );
+    let guest_toml_entry = guest_entries
+        .iter()
+        .find(|e| e.name == "etc/mzd/guest.toml")
+        .expect("guest.toml in overlay");
+    let toml_text = std::str::from_utf8(guest_toml_entry.data).unwrap();
+    assert!(
+        toml_text.contains("id = \"hello-cmu\""),
+        "expected guest id = \"hello-cmu\" in guest.toml, got: {toml_text}"
     );
 }
 
@@ -579,19 +583,19 @@ fn pack_composable_sidecar_layer_and_multi_file_rootfs_under_500ms() {
             .iter()
             .any(|e| e.name == "usr/share/demo-guest/shaders/ui.frag")
     );
-    let start_sh = guest_entries
-        .iter()
-        .find(|e| e.name == "etc/mzd/guest-start.sh")
-        .unwrap();
-    let start_text = std::str::from_utf8(start_sh.data).unwrap();
     assert!(
-        start_text
-            .contains("export MZD_GUEST_LOG_DIR=\"${MZD_GUEST_LOG_DIR:-/tmp/mzd-guest-logs}\""),
-        "expected MZD_GUEST_LOG_DIR export in guest-start.sh, got: {start_text}"
+        !guest_entries.iter().any(|e| e.name.ends_with(".sh")),
+        "guest overlay must contain zero shell scripts"
     );
+    let guest_toml_entry = guest_entries
+        .iter()
+        .find(|e| e.name == "etc/mzd/guest.toml")
+        .expect("guest.toml in overlay");
+    let toml_text = std::str::from_utf8(guest_toml_entry.data).unwrap();
     assert!(
-        start_text.contains("exec '/usr/bin/demo-guest' '--cmu'"),
-        "expected single-quoted direct rootfs entrypoint exec, got: {start_text}"
+        toml_text.contains("entrypoint = \"/usr/bin/demo-guest\"")
+            && toml_text.contains("\"--cmu\""),
+        "expected direct rootfs entrypoint and args in guest.toml, got: {toml_text}"
     );
 }
 
@@ -1181,17 +1185,16 @@ fn guest_launcher_execs_directly_without_sandbox_and_runtime_mzdd_controls_disab
     )
     .unwrap();
     let entries_default = parse_newc_entries(&cpio_default).unwrap();
-    let sh_default = std::str::from_utf8(
-        entries_default
-            .iter()
-            .find(|e| e.name == "etc/mzd/guest-start.sh")
-            .unwrap()
-            .data,
-    )
-    .unwrap();
     assert!(
-        sh_default.contains("exec '/bin/mzd-guest'") && !sh_default.contains("mzdctl exec-guest"),
-        "guest-start.sh must exec Guest directly without capability stripping: {sh_default}"
+        entries_default.iter().any(|e| e.name == "bin/mzd-guest")
+            && entries_default
+                .iter()
+                .any(|e| e.name == "etc/mzd/guest.toml"),
+        "default overlay must stage bin/mzd-guest and etc/mzd/guest.toml"
+    );
+    assert!(
+        !entries_default.iter().any(|e| e.name.ends_with(".sh")),
+        "default overlay must contain zero shell launcher scripts"
     );
     assert!(
         !entries_default
@@ -2163,7 +2166,8 @@ fn two_stage_zero_gap_multiframe_zstd_packs_verifies_and_extracts() {
         vec![0x5Au8; 4096]
     );
     assert!(extract_dir.join("bin/mzd-guest").is_file());
-    assert!(extract_dir.join("etc/mzd/guest-start.sh").is_file());
+    assert!(extract_dir.join("etc/mzd/guest.toml").is_file());
+    assert!(!extract_dir.join("etc/mzd/guest-start.sh").exists());
     let zstd_test = std::process::Command::new("zstd")
         .args(["-t", "-q"])
         .arg(&guest_ir_path)

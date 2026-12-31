@@ -6,17 +6,17 @@ use crate::pipeline::{
     V4L2_CID_DEINTERLACING_MODE, V4L2_FIELD_NONE, V4L2_FIELD_SEQ_BT, VDIC_MOTION_HIGH,
 };
 use crate::resync::CAM_MAX_FIM_RESYNCS_PER_REVERSE;
-use crate::v4l2_sys::{
+use mzd_media_sys::v4l2::{
     I2C_M_RD, I2C_RDWR, I2C_SLAVE_FORCE, I2cMsg, I2cRdwrIoctlData, V4L2_CID_ADV_FAST_SWITCH,
     V4L2_CID_IMX_FIM_ENABLE, V4L2_CID_IMX_FIM_NUM, V4L2_CID_IMX_FIM_SKIP, V4L2_CID_IMX_FIM_TOL_MAX,
     V4L2_CID_IMX_FIM_TOL_MIN, V4L2_EVENT_IMX_FIM_ERR, V4L2_SUBDEV_FORMAT_ACTIVE, V4l2Control,
     V4l2EventSubscription, V4l2SubdevFormat, VIDIOC_S_CTRL, VIDIOC_SUBDEV_G_FMT,
-    VIDIOC_SUBDEV_S_FMT, VIDIOC_SUBSCRIBE_EVENT, xioctl_ptr,
+    VIDIOC_SUBDEV_S_FMT, VIDIOC_SUBSCRIBE_EVENT, xioctl_stop as xioctl_ptr,
 };
-use std::fs::{self, OpenOptions};
+pub use mzd_media_sys::{log_mono as log_line, mono_ms, open_dev_cloexec};
+use std::fs;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
-use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
@@ -26,43 +26,12 @@ const V4L2_SYSFS_CLASS_DIR: &str = "/sys/class/video4linux";
 const ADV7182_I2C_DEV: &str = "/dev/i2c-1";
 const ADV7182_I2C_ADDR: u16 = 0x20;
 
-pub fn mono_ms() -> u64 {
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } != 0 {
-        return 0;
-    }
-    (ts.tv_sec as u64)
-        .saturating_mul(1_000)
-        .saturating_add((ts.tv_nsec as u64) / 1_000_000)
-}
-
-pub fn log_line(msg: std::fmt::Arguments<'_>) {
-    let ms = mono_ms();
-    eprintln!("[{}.{:03}] {msg}", ms / 1_000, ms % 1_000);
-}
-
 macro_rules! cam_log {
     ($($arg:tt)*) => {
         $crate::v4l2::subdev::log_line(format_args!($($arg)*))
     };
 }
 pub(crate) use cam_log;
-
-pub fn open_dev_cloexec(path: &str, rw: bool, nonblock: bool) -> io::Result<OwnedFd> {
-    let mut flags = libc::O_CLOEXEC;
-    if nonblock {
-        flags |= libc::O_NONBLOCK;
-    }
-    Ok(OpenOptions::new()
-        .read(true)
-        .write(rw)
-        .custom_flags(flags)
-        .open(path)?
-        .into())
-}
 
 /// Strictly read-only ADV7182 I2C lock handle (`/dev/i2c-1`, addr `0x20`; zero I2C writes).
 pub struct Adv7182I2c {
@@ -327,8 +296,6 @@ pub fn configure_fim(video_fd: RawFd, stop: &AtomicBool) -> bool {
     ev_ok
 }
 
-/// Re-wire media graph to `weave_30i` via `/init camera-pipeline --mode weave` (zero shell),
-/// verify `ipu2_ic_prpvf:0 == V4L2_FIELD_SEQ_BT`, and re-exec `/proc/self/exe` at most once.
 /// Re-wire media graph to `weave_30i` via `/init camera-pipeline --mode weave` (zero shell),
 /// verify `ipu2_ic_prpvf:0 == V4L2_FIELD_SEQ_BT`, and re-exec `/proc/self/exe` at most once when
 /// `restart_argv` is `Some`.

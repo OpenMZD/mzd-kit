@@ -19,17 +19,17 @@ use crate::shm::{
 use crate::v4l2::subdev::{
     configure_adv_fast_switch, configure_fim, open_dev_cloexec, set_prpvf_src_pad,
 };
-use crate::v4l2_sys::{
+use mzd_media_sys::v4l2::{
     MEDIA_BUS_FMT_ARGB8888_1X32, MEDIA_BUS_FMT_AYUV8_1X32, V4L2_BUF_TYPE_VIDEO_CAPTURE,
-    V4L2_EVENT_IMX_FIM_ERR, V4L2_MEMORY_MMAP, V4L2_PIX_FMT_RGB565, V4L2_PIX_FMT_UYVY,
-    V4L2_PIX_FMT_YUYV, V4L2_STD_NTSC, V4l2Buffer, V4l2Event, V4l2ExportBuffer, V4l2Format,
-    V4l2PixFormat, V4l2RequestBuffers, VIDIOC_DQBUF, VIDIOC_DQEVENT, VIDIOC_EXPBUF, VIDIOC_G_FMT,
-    VIDIOC_QBUF, VIDIOC_QUERYBUF, VIDIOC_REQBUFS, VIDIOC_S_FMT, VIDIOC_S_STD, VIDIOC_STREAMOFF,
-    VIDIOC_STREAMON, xioctl_ptr,
+    V4L2_EVENT_IMX_FIM_ERR, V4L2_PIX_FMT_RGB565, V4L2_PIX_FMT_UYVY, V4L2_PIX_FMT_YUYV,
+    V4L2_STD_NTSC, V4l2Buffer, V4l2Event, V4l2Format, V4l2PixFormat, VIDIOC_DQBUF, VIDIOC_DQEVENT,
+    VIDIOC_G_FMT, VIDIOC_QBUF, VIDIOC_S_FMT, VIDIOC_S_STD, export_dmabuf, mmap_buffer,
+    query_and_mmap_buf, reqbufs_mmap, stream_off, stream_off_stop, stream_on_stop,
+    xioctl_stop as xioctl_ptr,
 };
 use mzd_protocol::dmabuf::CAM_SHM_SLOT_STRIDE_BYTES;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const REQ_SRC_W: u32 = 720;
@@ -118,24 +118,24 @@ impl V4l2BufferPool {
         configure_adv_fast_switch(fd.as_raw_fd(), stop);
         let fim_enabled = configure_fim(fd.as_raw_fd(), stop);
 
-        let mut req = V4l2RequestBuffers {
-            count: pipe.num_mmap_bufs,
-            type_: V4L2_BUF_TYPE_VIDEO_CAPTURE,
-            memory: V4L2_MEMORY_MMAP,
-            ..Default::default()
-        };
-        if let Err(e) = unsafe { xioctl_ptr(fd.as_raw_fd(), VIDIOC_REQBUFS, &mut req, stop) } {
+        let granted = reqbufs_mmap(
+            fd.as_raw_fd(),
+            V4L2_BUF_TYPE_VIDEO_CAPTURE,
+            pipe.num_mmap_bufs,
+            Some(stop),
+        )
+        .map_err(|e| {
             cam_log!(
                 "V4L2_CAM_ERR: VIDIOC_REQBUFS({}) failed: {e}",
                 pipe.num_mmap_bufs
             );
-            return Err("reqbufs_failed");
-        }
-        if req.count == 0 {
+            "reqbufs_failed"
+        })?;
+        if granted == 0 {
             cam_log!("V4L2_CAM_ERR: VIDIOC_REQBUFS returned 0");
             return Err("reqbufs_failed");
         }
-        let nbufs = (req.count as usize).min(CAM_DMABUF_MAX_BUFS);
+        let nbufs = (granted as usize).min(CAM_DMABUF_MAX_BUFS);
         let (bufs, dmabuf_fds) = map_and_export_buffers(fd.as_raw_fd(), nbufs, &geom, stop)?;
         Ok(Self {
             fd,
@@ -164,12 +164,7 @@ impl V4l2BufferPool {
     }
 
     pub fn qbuf(&self, idx: u32, stop: &AtomicBool) -> io::Result<()> {
-        let mut b = V4l2Buffer {
-            type_: V4L2_BUF_TYPE_VIDEO_CAPTURE,
-            memory: V4L2_MEMORY_MMAP,
-            index: idx,
-            ..Default::default()
-        };
+        let mut b = mmap_buffer(V4L2_BUF_TYPE_VIDEO_CAPTURE, idx);
         unsafe { xioctl_ptr(self.fd.as_raw_fd(), VIDIOC_QBUF, &mut b, stop) }
     }
 
@@ -181,25 +176,19 @@ impl V4l2BufferPool {
     }
 
     pub fn dqbuf(&self, stop: &AtomicBool) -> io::Result<V4l2Buffer> {
-        let mut b = V4l2Buffer {
-            type_: V4L2_BUF_TYPE_VIDEO_CAPTURE,
-            memory: V4L2_MEMORY_MMAP,
-            ..Default::default()
-        };
+        let mut b = mmap_buffer(V4L2_BUF_TYPE_VIDEO_CAPTURE, 0);
         unsafe { xioctl_ptr(self.fd.as_raw_fd(), VIDIOC_DQBUF, &mut b, stop) }?;
         Ok(b)
     }
 
     pub fn stream_on(&mut self, stop: &AtomicBool) -> io::Result<()> {
-        let mut ty = V4L2_BUF_TYPE_VIDEO_CAPTURE as i32;
-        unsafe { xioctl_ptr(self.fd.as_raw_fd(), VIDIOC_STREAMON, &mut ty, stop) }?;
+        stream_on_stop(self.fd.as_raw_fd(), V4L2_BUF_TYPE_VIDEO_CAPTURE, stop)?;
         self.streaming = true;
         Ok(())
     }
 
     pub fn stream_off(&mut self, stop: &AtomicBool) -> io::Result<()> {
-        let mut ty = V4L2_BUF_TYPE_VIDEO_CAPTURE as i32;
-        let res = unsafe { xioctl_ptr(self.fd.as_raw_fd(), VIDIOC_STREAMOFF, &mut ty, stop) };
+        let res = stream_off_stop(self.fd.as_raw_fd(), V4L2_BUF_TYPE_VIDEO_CAPTURE, stop);
         if res.is_ok() {
             self.streaming = false;
         }
@@ -253,14 +242,7 @@ impl V4l2BufferPool {
 impl Drop for V4l2BufferPool {
     fn drop(&mut self) {
         if self.streaming {
-            let mut ty = V4L2_BUF_TYPE_VIDEO_CAPTURE as i32;
-            unsafe {
-                let _ = libc::ioctl(
-                    self.fd.as_raw_fd(),
-                    VIDIOC_STREAMOFF as libc::Ioctl,
-                    &mut ty,
-                );
-            }
+            let _ = stream_off(self.fd.as_raw_fd(), V4L2_BUF_TYPE_VIDEO_CAPTURE);
             self.streaming = false;
         }
     }
@@ -458,47 +440,22 @@ fn map_and_export_buffers(
     let mut dmabuf_fds = Vec::with_capacity(nbufs);
     let mut all_expbuf_ok = geom.rg16_capture && (nbufs as u32) > CAM_DMABUF_MIN_V4L2_QUEUED;
     for i in 0..nbufs {
-        let mut b = V4l2Buffer {
-            type_: V4L2_BUF_TYPE_VIDEO_CAPTURE,
-            memory: V4L2_MEMORY_MMAP,
-            index: i as u32,
-            ..Default::default()
-        };
-        if let Err(e) = unsafe { xioctl_ptr(fd, VIDIOC_QUERYBUF, &mut b, stop) } {
-            cam_log!("V4L2_CAM_ERR: VIDIOC_QUERYBUF[{i}] failed: {e}");
-            return Err("buf_setup_failed");
-        }
-        if (b.length as usize) < geom.min_frame_bytes {
-            cam_log!(
-                "V4L2_CAM_ERR: buffer[{i}] length {} < required {}",
-                b.length,
-                geom.min_frame_bytes
-            );
-            return Err("buf_setup_failed");
-        }
-        let region = MmapRegion::map_rw(fd, b.length as usize, unsafe { b.m.offset }
-            as libc::off_t)
+        let (_, region) = query_and_mmap_buf(
+            fd,
+            V4L2_BUF_TYPE_VIDEO_CAPTURE,
+            i as u32,
+            geom.min_frame_bytes,
+            Some(stop),
+        )
         .map_err(|e| {
-            cam_log!("V4L2_CAM_ERR: mmap buf[{i}] failed: {e}");
+            cam_log!("V4L2_CAM_ERR: buffer[{i}] query/mmap failed: {e}");
             "buf_setup_failed"
         })?;
         bufs.push(region);
 
         if all_expbuf_ok {
-            let mut exp = V4l2ExportBuffer {
-                type_: V4L2_BUF_TYPE_VIDEO_CAPTURE,
-                index: i as u32,
-                plane: 0,
-                flags: (libc::O_RDWR | libc::O_CLOEXEC) as u32,
-                fd: -1,
-                ..Default::default()
-            };
-            match unsafe { xioctl_ptr(fd, VIDIOC_EXPBUF, &mut exp, stop) } {
-                Ok(()) if exp.fd >= 0 => dmabuf_fds.push(unsafe { OwnedFd::from_raw_fd(exp.fd) }),
-                Ok(()) => {
-                    cam_log!("V4L2_CAM_WARN: VIDIOC_EXPBUF[{i}] invalid fd; falling back to SHM");
-                    all_expbuf_ok = false;
-                }
+            match export_dmabuf(fd, V4L2_BUF_TYPE_VIDEO_CAPTURE, i as u32, Some(stop)) {
+                Ok(dmabuf) => dmabuf_fds.push(dmabuf),
                 Err(e) => {
                     cam_log!("V4L2_CAM_WARN: VIDIOC_EXPBUF[{i}] failed ({e}); falling back to SHM");
                     all_expbuf_ok = false;

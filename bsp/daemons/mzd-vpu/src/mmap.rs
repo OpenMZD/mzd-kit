@@ -1,106 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! RAII `mmap` guard (`MmapRegion`), `/run/mzd/video.shm` surface, and optional H.264 flight ring.
+//! `/run/mzd/video.shm` surface and optional H.264 flight ring backed by `mzd_media_sys::mmap`.
 
-use crate::ipc::ensure_parent_dir_no_symlink;
-use crate::{DST_H, DST_W, SHM_HEADER_BYTES, SHM_MAGIC, SHM_TOTAL_BYTES, VpuError, now_us};
-use std::ffi::CString;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::ptr::{self, NonNull};
-use std::slice;
+use crate::{DST_H, DST_W, SHM_FRAME_BYTES, SHM_HEADER_BYTES, SHM_MAGIC, SHM_TOTAL_BYTES, now_us};
+use mzd_media_sys::mmap::{MmapRegion, open_rw_shm_file};
+use std::io;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering, fence};
-
-/// RAII memory-mapped region guaranteeing `munmap` on every exit or error path.
-pub struct MmapRegion {
-    ptr: NonNull<u8>,
-    len: usize,
-}
-
-impl MmapRegion {
-    /// Map `len` bytes from `fd` at byte offset `offset` with `PROT_READ | PROT_WRITE`, `MAP_SHARED`.
-    pub fn map_rw_shared(fd: RawFd, len: usize, offset: libc::off_t) -> Result<Self, VpuError> {
-        if len == 0 {
-            return Err(VpuError::Invalid("mmap length must be non-zero".into()));
-        }
-        // SAFETY: Valid `fd` and non-zero `len`; return value checked against `MAP_FAILED` and null.
-        let addr = unsafe {
-            libc::mmap(
-                ptr::null_mut(),
-                len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                fd,
-                offset,
-            )
-        };
-        if addr == libc::MAP_FAILED {
-            return Err(VpuError::last_os("mmap"));
-        }
-        let ptr = NonNull::new(addr.cast::<u8>())
-            .ok_or_else(|| VpuError::Invalid("mmap returned null pointer".into()))?;
-        Ok(Self { ptr, len })
-    }
-
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.len
-    }
-
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    #[inline]
-    pub fn as_slice(&self) -> &[u8] {
-        // SAFETY: `self.ptr` is valid for `self.len` readable bytes for `&self` lifetime.
-        unsafe { slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
-    }
-
-    #[inline]
-    pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        // SAFETY: `self.ptr` is uniquely borrowed and valid for `self.len` writable bytes.
-        unsafe { slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
-    }
-}
-
-impl Drop for MmapRegion {
-    fn drop(&mut self) {
-        // SAFETY: `self.ptr` and `self.len` come from a successful `libc::mmap` call.
-        unsafe {
-            libc::munmap(self.ptr.as_ptr().cast(), self.len);
-        }
-    }
-}
-
-fn open_rw_shm_file(
-    path: &str,
-    mode: libc::mode_t,
-    total_bytes: usize,
-) -> Result<OwnedFd, VpuError> {
-    let c_path =
-        CString::new(path).map_err(|_| VpuError::Invalid(format!("interior NUL in {path}")))?;
-    // SAFETY: Valid NUL-terminated path with `O_NOFOLLOW | O_CLOEXEC`.
-    let raw = unsafe {
-        libc::open(
-            c_path.as_ptr(),
-            libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            libc::c_uint::from(mode),
-        )
-    };
-    if raw < 0 {
-        return Err(VpuError::last_os("open shm"));
-    }
-    // SAFETY: `raw >= 0` is a freshly opened unique descriptor.
-    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-    // SAFETY: `fd` is open and valid.
-    unsafe {
-        let _ = libc::fchmod(fd.as_raw_fd(), mode);
-        if libc::ftruncate(fd.as_raw_fd(), total_bytes as libc::off_t) < 0 {
-            return Err(VpuError::last_os("ftruncate shm"));
-        }
-    }
-    Ok(fd)
-}
 
 /// RAII wrapper for `/run/mzd/video.shm` (`64 B` atomic header + `800x480` BGRA8888 pixels).
 pub struct ShmSurface {
@@ -109,13 +15,8 @@ pub struct ShmSurface {
 }
 
 impl ShmSurface {
-    pub fn open(path: &str) -> Result<Self, VpuError> {
-        if !ensure_parent_dir_no_symlink(path, 0o750) {
-            return Err(VpuError::Invalid(format!(
-                "invalid parent directory for shm path {path}"
-            )));
-        }
-        let fd = open_rw_shm_file(path, 0o640, SHM_TOTAL_BYTES)?;
+    pub fn open(path: &str) -> io::Result<Self> {
+        let fd = open_rw_shm_file(Path::new(path), 0o640, SHM_TOTAL_BYTES, false)?;
         let map = MmapRegion::map_rw_shared(fd.as_raw_fd(), SHM_TOTAL_BYTES, 0)?;
         let surface = Self { map, _fd: fd };
         surface.write_hdr(0, SHM_MAGIC);
@@ -129,24 +30,24 @@ impl ShmSurface {
     }
 
     #[inline]
-    fn write_hdr(&self, word_idx: usize, val: u32) {
-        debug_assert!(word_idx < SHM_HEADER_BYTES / 4);
-        // SAFETY: `mmap` returns page-aligned memory (`>= 4096 B` aligned); `word_idx * 4` is
-        // strictly inside the 64-byte header and properly aligned for `AtomicU32`.
+    fn header_words(&self) -> &[AtomicU32; SHM_HEADER_BYTES / 4] {
+        // SAFETY: `mmap` is page-aligned (`>= 4096 B`) and `len == SHM_TOTAL_BYTES > 64`.
         unsafe {
-            let slot = &*(self.map.ptr.as_ptr().add(word_idx * 4).cast::<AtomicU32>());
-            slot.store(val, Ordering::Relaxed);
+            &*self
+                .map
+                .as_ptr()
+                .cast::<[AtomicU32; SHM_HEADER_BYTES / 4]>()
         }
     }
 
     #[inline]
+    fn write_hdr(&self, word_idx: usize, val: u32) {
+        self.header_words()[word_idx].store(val, Ordering::Relaxed);
+    }
+
+    #[inline]
     pub fn read_hdr(&self, word_idx: usize) -> u32 {
-        debug_assert!(word_idx < SHM_HEADER_BYTES / 4);
-        // SAFETY: Same alignment and bounds guarantee as `write_hdr`.
-        unsafe {
-            let slot = &*(self.map.ptr.as_ptr().add(word_idx * 4).cast::<AtomicU32>());
-            slot.load(Ordering::Relaxed)
-        }
+        self.header_words()[word_idx].load(Ordering::Relaxed)
     }
 
     #[inline]
@@ -160,9 +61,12 @@ impl ShmSurface {
         fence(Ordering::SeqCst);
     }
 
+    /// Borrow strictly the pixel payload slice (`64..`), never aliasing the atomic SHM header.
     #[inline]
     pub fn pixels_mut(&mut self) -> &mut [u8] {
-        &mut self.map.as_mut_slice()[SHM_HEADER_BYTES..]
+        self.map
+            .subslice_mut(SHM_HEADER_BYTES, SHM_FRAME_BYTES)
+            .unwrap_or(&mut [])
     }
 
     #[inline]
@@ -214,10 +118,9 @@ impl H264RingWriter {
     }
 
     pub fn open_from_env(&mut self) {
-        if std::env::var_os("MZD_DISABLE_H264_RING").is_some() {
-            return;
-        }
-        if std::env::var("MZD_ENABLE_H264_RING").ok().as_deref() != Some("1") {
+        if std::env::var_os("MZD_DISABLE_H264_RING").is_some()
+            || std::env::var("MZD_ENABLE_H264_RING").ok().as_deref() != Some("1")
+        {
             return;
         }
         let path = std::env::var("MZD_VPU_H264_RING")
@@ -227,23 +130,16 @@ impl H264RingWriter {
         let _ = self.open_at(&path);
     }
 
-    pub fn open_at(&mut self, ring_path: &str) -> Result<(), VpuError> {
-        if !ensure_parent_dir_no_symlink(ring_path, 0o750) {
-            return Err(VpuError::Invalid("invalid h264 ring parent dir".into()));
-        }
-        let fd = open_rw_shm_file(ring_path, 0o600, Self::TOTAL_BYTES)?;
+    pub fn open_at(&mut self, ring_path: &str) -> io::Result<()> {
+        let fd = open_rw_shm_file(Path::new(ring_path), 0o600, Self::TOTAL_BYTES, false)?;
         let mut map = MmapRegion::map_rw_shared(fd.as_raw_fd(), Self::TOTAL_BYTES, 0)?;
         let hdr = &mut map.as_mut_slice()[..Self::HDR_BYTES];
         hdr.fill(0);
         put_u32(hdr, 0, Self::RING_MAGIC);
         put_u32(hdr, 4, 1);
         put_u32(hdr, 8, Self::DATA_BYTES as u32);
-        put_u32(hdr, 12, 0);
-        put_u64(hdr, 16, 0);
-        put_u64(hdr, 24, 0);
         put_u32(hdr, 32, DST_W as u32);
         put_u32(hdr, 36, DST_H as u32);
-        put_u32(hdr, 40, 0);
         fence(Ordering::SeqCst);
         self.write_pos = 0;
         self.write_epoch = 0;

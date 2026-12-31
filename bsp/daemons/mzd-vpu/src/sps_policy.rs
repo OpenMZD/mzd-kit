@@ -60,24 +60,14 @@ impl<'a> H264BitReader<'a> {
         Some(val)
     }
 
-    fn skip_bits(&mut self, n: usize) -> bool {
-        let Some(next) = self.bit_pos.checked_add(n) else {
-            return false;
-        };
-        if next > self.bits_total {
-            return false;
-        }
-        self.bit_pos = next;
-        true
+    fn skip_bits(&mut self, n: usize) -> Option<()> {
+        let next = self.bit_pos.checked_add(n)?;
+        (next <= self.bits_total).then(|| self.bit_pos = next)
     }
 
     fn read_ue(&mut self) -> Option<u32> {
         let mut zeros = 0usize;
-        loop {
-            let bit = self.read_bits(1)?;
-            if bit == 1 {
-                break;
-            }
+        while self.read_bits(1)? == 0 {
             zeros += 1;
             if zeros > 24 {
                 return None;
@@ -86,47 +76,41 @@ impl<'a> H264BitReader<'a> {
         if zeros == 0 {
             return Some(0);
         }
-        let suffix = self.read_bits(zeros)?;
-        Some(((1u32 << zeros) - 1) + suffix)
+        Some(((1u32 << zeros) - 1) + self.read_bits(zeros)?)
     }
 
     fn read_se(&mut self) -> Option<i32> {
         let u = self.read_ue()?;
-        if (u & 1) != 0 {
-            Some(((u + 1) >> 1) as i32)
+        Some(if (u & 1) != 0 {
+            ((u + 1) >> 1) as i32
         } else {
-            Some(-((u >> 1) as i32))
-        }
+            -((u >> 1) as i32)
+        })
     }
 
-    fn skip_scaling_list(&mut self, size: usize) -> bool {
-        let mut last_scale = 8i32;
-        let mut next_scale = 8i32;
+    fn skip_scaling_list(&mut self, size: usize) -> Option<()> {
+        let (mut last_scale, mut next_scale) = (8i32, 8i32);
         for _ in 0..size {
             if next_scale != 0 {
-                let Some(delta) = self.read_se() else {
-                    return false;
-                };
-                next_scale = (last_scale + delta + 256).rem_euclid(256);
+                next_scale = (last_scale + self.read_se()? + 256).rem_euclid(256);
             }
             if next_scale != 0 {
                 last_scale = next_scale;
             }
         }
-        true
+        Some(())
     }
 
-    fn skip_hrd_params(&mut self) -> bool {
-        let Some(cpb_cnt_minus1) = self.read_ue() else {
-            return false;
-        };
-        if cpb_cnt_minus1 > 31 || !self.skip_bits(8) {
-            return false;
+    fn skip_hrd_params(&mut self) -> Option<()> {
+        let cpb_cnt_minus1 = self.read_ue()?;
+        if cpb_cnt_minus1 > 31 {
+            return None;
         }
+        self.skip_bits(8)?;
         for _ in 0..=cpb_cnt_minus1 {
-            if self.read_ue().is_none() || self.read_ue().is_none() || !self.skip_bits(1) {
-                return false;
-            }
+            self.read_ue()?;
+            self.read_ue()?;
+            self.skip_bits(1)?;
         }
         self.skip_bits(20)
     }
@@ -144,186 +128,120 @@ fn is_supported_coda_profile(p: u8) -> bool {
 }
 
 fn strip_epb_to_stack(nal: &[u8], rbsp: &mut [u8; 256]) -> Option<usize> {
-    let mut rbsp_len = 0usize;
-    let mut i = 1usize;
+    let (mut len, mut i) = (0usize, 1usize);
     while i < nal.len() {
         if i + 2 < nal.len() && nal[i] == 0x00 && nal[i + 1] == 0x00 && nal[i + 2] == 0x03 {
-            if rbsp_len + 2 > rbsp.len() {
+            if len + 2 > rbsp.len() {
                 return None;
             }
-            rbsp[rbsp_len] = 0x00;
-            rbsp[rbsp_len + 1] = 0x00;
-            rbsp_len += 2;
+            rbsp[len] = 0x00;
+            rbsp[len + 1] = 0x00;
+            len += 2;
             i += 3;
         } else {
-            if rbsp_len + 1 > rbsp.len() {
+            if len + 1 > rbsp.len() {
                 return None;
             }
-            rbsp[rbsp_len] = nal[i];
-            rbsp_len += 1;
+            rbsp[len] = nal[i];
+            len += 1;
             i += 1;
         }
     }
-    (rbsp_len >= 3).then_some(rbsp_len)
+    (len >= 3).then_some(len)
 }
 
-fn parse_high_profile_fields(br: &mut H264BitReader<'_>, out: &mut H264SpsSummary) -> bool {
-    let Some(chroma) = br.read_ue() else {
-        return false;
-    };
+fn parse_high_profile_fields(br: &mut H264BitReader<'_>, out: &mut H264SpsSummary) -> Option<()> {
+    let chroma = br.read_ue()?;
     if chroma > 3 {
-        return false;
+        return None;
     }
     out.chroma_format_idc = chroma;
-    if chroma == 3 && !br.skip_bits(1) {
-        return false;
+    if chroma == 3 {
+        br.skip_bits(1)?;
     }
-    let (Some(bd_luma), Some(bd_chroma)) = (br.read_ue(), br.read_ue()) else {
-        return false;
-    };
+    let (bd_luma, bd_chroma) = (br.read_ue()?, br.read_ue()?);
     if bd_luma > 6 || bd_chroma > 6 {
-        return false;
+        return None;
     }
     out.bit_depth_luma = bd_luma + 8;
     out.bit_depth_chroma = bd_chroma + 8;
-    if br.read_bits(1).is_none() {
-        return false;
-    }
-    let Some(scaling_present) = br.read_bits(1) else {
-        return false;
-    };
-    if scaling_present != 0 {
+    br.skip_bits(1)?;
+    if br.read_bits(1)? != 0 {
         let count = if chroma != 3 { 8usize } else { 12usize };
         for k in 0..count {
-            let Some(list_present) = br.read_bits(1) else {
-                return false;
-            };
-            if list_present != 0 && !br.skip_scaling_list(if k < 6 { 16 } else { 64 }) {
-                return false;
+            if br.read_bits(1)? != 0 {
+                br.skip_scaling_list(if k < 6 { 16 } else { 64 })?;
             }
         }
     }
-    true
+    Some(())
 }
 
-fn skip_poc_fields(br: &mut H264BitReader<'_>) -> bool {
-    let Some(log2_max_fn_m4) = br.read_ue() else {
-        return false;
-    };
-    if log2_max_fn_m4 > 12 {
-        return false;
+fn skip_poc_fields(br: &mut H264BitReader<'_>) -> Option<()> {
+    if br.read_ue()? > 12 {
+        return None;
     }
-    let Some(poc_type) = br.read_ue() else {
-        return false;
-    };
-    if poc_type > 2 {
-        return false;
-    }
-    if poc_type == 0 {
-        return br.read_ue().is_some_and(|v| v <= 12);
-    }
-    if poc_type == 1 {
-        if !br.skip_bits(1) || br.read_se().is_none() || br.read_se().is_none() {
-            return false;
-        }
-        let Some(cycle) = br.read_ue() else {
-            return false;
-        };
-        if cycle > 255 {
-            return false;
-        }
-        for _ in 0..cycle {
-            if br.read_se().is_none() {
-                return false;
+    match br.read_ue()? {
+        0 => (br.read_ue()? <= 12).then_some(()),
+        1 => {
+            br.skip_bits(1)?;
+            br.read_se()?;
+            br.read_se()?;
+            let cycle = br.read_ue()?;
+            if cycle > 255 {
+                return None;
             }
+            for _ in 0..cycle {
+                br.read_se()?;
+            }
+            Some(())
         }
+        2 => Some(()),
+        _ => None,
     }
-    true
 }
 
-fn parse_vui_dpb_override(br: &mut H264BitReader<'_>, out: &mut H264SpsSummary) -> bool {
-    let Some(ar_present) = br.read_bits(1) else {
-        return false;
-    };
-    if ar_present != 0 {
-        let Some(ar_idc) = br.read_bits(8) else {
-            return false;
-        };
-        if ar_idc == 255 && !br.skip_bits(32) {
-            return false;
+fn parse_vui_dpb_override(br: &mut H264BitReader<'_>, out: &mut H264SpsSummary) -> Option<()> {
+    if br.read_bits(1)? != 0 && br.read_bits(8)? == 255 {
+        br.skip_bits(32)?;
+    }
+    if br.read_bits(1)? != 0 {
+        br.skip_bits(1)?;
+    }
+    if br.read_bits(1)? != 0 {
+        br.skip_bits(4)?;
+        if br.read_bits(1)? != 0 {
+            br.skip_bits(24)?;
         }
     }
-    let Some(overscan) = br.read_bits(1) else {
-        return false;
-    };
-    if overscan != 0 && !br.skip_bits(1) {
-        return false;
+    if br.read_bits(1)? != 0 {
+        br.read_ue()?;
+        br.read_ue()?;
     }
-    let Some(sig_type) = br.read_bits(1) else {
-        return false;
-    };
-    if sig_type != 0 {
-        if !br.skip_bits(4) {
-            return false;
+    if br.read_bits(1)? != 0 {
+        br.skip_bits(65)?;
+    }
+    let nal_hrd = br.read_bits(1)?;
+    if nal_hrd != 0 {
+        br.skip_hrd_params()?;
+    }
+    let vcl_hrd = br.read_bits(1)?;
+    if vcl_hrd != 0 {
+        br.skip_hrd_params()?;
+    }
+    if nal_hrd != 0 || vcl_hrd != 0 {
+        br.skip_bits(1)?;
+    }
+    br.skip_bits(1)?;
+    if br.read_bits(1)? != 0 {
+        br.skip_bits(1)?;
+        for _ in 0..5 {
+            br.read_ue()?;
         }
-        let Some(colour_desc) = br.read_bits(1) else {
-            return false;
-        };
-        if colour_desc != 0 && !br.skip_bits(24) {
-            return false;
-        }
+        let max_dec_fb = br.read_ue()?;
+        out.effective_dpb_frames = out.effective_dpb_frames.max(max_dec_fb);
     }
-    let Some(chroma_loc) = br.read_bits(1) else {
-        return false;
-    };
-    if chroma_loc != 0 && (br.read_ue().is_none() || br.read_ue().is_none()) {
-        return false;
-    }
-    let Some(timing) = br.read_bits(1) else {
-        return false;
-    };
-    if timing != 0 && !br.skip_bits(65) {
-        return false;
-    }
-    let Some(nal_hrd) = br.read_bits(1) else {
-        return false;
-    };
-    if nal_hrd != 0 && !br.skip_hrd_params() {
-        return false;
-    }
-    let Some(vcl_hrd) = br.read_bits(1) else {
-        return false;
-    };
-    if vcl_hrd != 0 && !br.skip_hrd_params() {
-        return false;
-    }
-    if (nal_hrd != 0 || vcl_hrd != 0) && !br.skip_bits(1) {
-        return false;
-    }
-    if !br.skip_bits(1) {
-        return false;
-    }
-    let Some(bsr) = br.read_bits(1) else {
-        return false;
-    };
-    if bsr != 0 {
-        if !br.skip_bits(1)
-            || br.read_ue().is_none()
-            || br.read_ue().is_none()
-            || br.read_ue().is_none()
-            || br.read_ue().is_none()
-            || br.read_ue().is_none()
-        {
-            return false;
-        }
-        let Some(max_dec_fb) = br.read_ue() else {
-            return false;
-        };
-        if max_dec_fb > out.effective_dpb_frames {
-            out.effective_dpb_frames = max_dec_fb;
-        }
-    }
-    true
+    Some(())
 }
 
 /// Pure, zero-allocation ITU-T H.264 §7.3.2.1.1 SPS RBSP parser.
@@ -339,9 +257,9 @@ pub fn parse_h264_sps(nal: &[u8]) -> Option<H264SpsSummary> {
     let mut br = H264BitReader::new(&rbsp[..rbsp_len]);
 
     let profile_idc = br.read_bits(8)? as u8;
-    let _constraints = br.read_bits(8)?;
+    br.skip_bits(8)?;
     let level_idc = br.read_bits(8)? as u8;
-    let _sps_id = br.read_ue()?;
+    br.read_ue()?;
 
     let mut out = H264SpsSummary {
         profile_idc,
@@ -352,30 +270,25 @@ pub fn parse_h264_sps(nal: &[u8]) -> Option<H264SpsSummary> {
         ..H264SpsSummary::default()
     };
 
-    if is_high_profile_idc(profile_idc) && !parse_high_profile_fields(&mut br, &mut out) {
-        return None;
+    if is_high_profile_idc(profile_idc) {
+        parse_high_profile_fields(&mut br, &mut out)?;
     }
-    if !skip_poc_fields(&mut br) {
-        return None;
-    }
+    skip_poc_fields(&mut br)?;
 
     let max_ref = br.read_ue()?;
     if max_ref > 16 {
         return None;
     }
-    let _gaps = br.read_bits(1)?;
-    let w_mbs_m1 = br.read_ue()?;
-    let h_map_m1 = br.read_ue()?;
+    br.skip_bits(1)?;
+    let (w_mbs_m1, h_map_m1) = (br.read_ue()?, br.read_ue()?);
     if w_mbs_m1 > 511 || h_map_m1 > 511 {
         return None;
     }
     let frame_mbs_only = br.read_bits(1)?;
-    if frame_mbs_only == 0 && !br.skip_bits(1) {
-        return None;
+    if frame_mbs_only == 0 {
+        br.skip_bits(1)?;
     }
-    if !br.skip_bits(1) {
-        return None;
-    }
+    br.skip_bits(1)?;
 
     out.max_num_ref_frames = max_ref;
     out.effective_dpb_frames = max_ref;
@@ -389,9 +302,8 @@ pub fn parse_h264_sps(nal: &[u8]) -> Option<H264SpsSummary> {
         out.crop_top = br.read_ue()?;
         out.crop_bottom = br.read_ue()?;
     }
-
-    if br.read_bits(1)? != 0 && !parse_vui_dpb_override(&mut br, &mut out) {
-        return None;
+    if br.read_bits(1)? != 0 {
+        parse_vui_dpb_override(&mut br, &mut out)?;
     }
 
     (out.coded_width > 0 && out.coded_height > 0).then_some(out)
@@ -411,16 +323,12 @@ pub fn sps_is_coda_compatible(incoming_sps: &[u8], active_sps: &[u8]) -> bool {
     };
     inc.coded_width == act.coded_width
         && inc.coded_height == act.coded_height
-        && inc.crop_left == act.crop_left
-        && inc.crop_right == act.crop_right
-        && inc.crop_top == act.crop_top
-        && inc.crop_bottom == act.crop_bottom
+        && (inc.crop_left, inc.crop_right, inc.crop_top, inc.crop_bottom)
+            == (act.crop_left, act.crop_right, act.crop_top, act.crop_bottom)
         && inc.chroma_format_idc == 1
         && act.chroma_format_idc == 1
-        && inc.bit_depth_luma == 8
-        && inc.bit_depth_chroma == 8
-        && act.bit_depth_luma == 8
-        && act.bit_depth_chroma == 8
+        && (inc.bit_depth_luma, inc.bit_depth_chroma) == (8, 8)
+        && (act.bit_depth_luma, act.bit_depth_chroma) == (8, 8)
         && inc.frame_mbs_only
         && act.frame_mbs_only
         && is_supported_coda_profile(inc.profile_idc)
@@ -430,16 +338,6 @@ pub fn sps_is_coda_compatible(incoming_sps: &[u8], active_sps: &[u8]) -> bool {
 }
 
 /// Decide whether CODA960 must perform a cold V4L2 teardown/re-init before submitting a VCL frame.
-///
-/// Rules:
-/// 1. Never cold-reconfigure if OUTPUT streaming has not started yet.
-/// 2. Always cold-reconfigure when `needs_reconfigure` is set (kernel `V4L2_EVENT_SOURCE_CHANGE`
-///    or consecutive CODA960 `V4L2_BUF_FLAG_ERROR` decode failures).
-/// 3. When replacing the synthetic boot pre-warm SPS (`ActiveSpsOrigin::Synthetic`), stay on the
-///    warm `prewarmed=1` CODA960 fast path whenever `incoming_sps` is CODA960-compatible;
-///    cold-reconfigure only on genuine incompatibility or parse failure.
-/// 4. Once a real stream is live (`ActiveSpsOrigin::Real`), same-geometry in-band VUI updates pass
-///    straight through without emitting `CMD_STOP`.
 pub fn should_cold_reconfigure_vpu(
     out_streaming: bool,
     needs_reconfigure: bool,

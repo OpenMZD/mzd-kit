@@ -17,6 +17,7 @@ path = "src/main.rs"
 
 [dependencies]
 libc.workspace = true
+mzd-media-sys = { path = "../mzd-media-sys" }
 mzd-protocol = { path = "../../../sdk/crates/mzd-protocol" }
 
 [lints]

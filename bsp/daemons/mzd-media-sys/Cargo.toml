@@ -1,0 +1,15 @@
+[package]
+name = "mzd-media-sys"
+version.workspace = true
+edition = "2024"
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Shared Linux V4L2/I2C ABI, RAII mmap, and AF_UNIX SOCK_SEQPACKET/SCM_RIGHTS plumbing for mzd-cam and mzd-vpu"
+
+[dependencies]
+libc.workspace = true
+
+[lints]
+workspace = true

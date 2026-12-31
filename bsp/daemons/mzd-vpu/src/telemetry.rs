@@ -2,9 +2,11 @@
 //! Non-blocking Flight Recorder Unix datagram emitter with zero hot-path heap allocations.
 
 use crate::{FLIGHTREC_SOCK_PATH, now_us};
+use mzd_media_sys::unix_ipc::{create_unix_dgram_nonblock, make_sockaddr_un};
 use std::io::Write;
-use std::mem::{size_of, zeroed};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::mem::zeroed;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::path::Path;
 
 struct StackBuf<const N: usize> {
     buf: [u8; N],
@@ -62,6 +64,7 @@ pub struct FrameTelemetry {
 pub struct FlightVpuEmitter {
     fd: Option<OwnedFd>,
     addr: libc::sockaddr_un,
+    addr_len: libc::socklen_t,
 }
 
 impl Default for FlightVpuEmitter {
@@ -80,21 +83,11 @@ impl FlightVpuEmitter {
     }
 
     pub fn with_path(path: &str) -> Self {
-        let fd = open_nonblock_dgram_socket();
-        let mut addr: libc::sockaddr_un = unsafe { zeroed() };
-        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
-        let bytes = path.as_bytes();
-        let cap = addr.sun_path.len().saturating_sub(1);
-        let n = bytes.len().min(cap);
-        // SAFETY: `n < addr.sun_path.len()` and `addr` is zero-initialized.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                bytes.as_ptr(),
-                addr.sun_path.as_mut_ptr().cast::<u8>(),
-                n,
-            );
-        }
-        Self { fd, addr }
+        let (addr, addr_len, fd) = match make_sockaddr_un(Path::new(path)) {
+            Ok((a, len)) => (a, len, create_unix_dgram_nonblock(Some(512 * 1024)).ok()),
+            Err(_) => (unsafe { zeroed() }, 0, None),
+        };
+        Self { fd, addr, addr_len }
     }
 
     fn send_json(&self, data: &[u8]) {
@@ -104,7 +97,6 @@ impl FlightVpuEmitter {
         if data.is_empty() {
             return;
         }
-        // SAFETY: Valid datagram socket, payload buffer, and `sockaddr_un`.
         unsafe {
             let _ = libc::sendto(
                 fd.as_raw_fd(),
@@ -112,7 +104,7 @@ impl FlightVpuEmitter {
                 data.len(),
                 libc::MSG_DONTWAIT,
                 (&raw const self.addr).cast::<libc::sockaddr>(),
-                size_of::<libc::sockaddr_un>() as libc::socklen_t,
+                self.addr_len,
             );
         }
     }
@@ -141,7 +133,7 @@ impl FlightVpuEmitter {
             t.in_seq,
             t.lag,
             t.bytes,
-            if t.idr { "true" } else { "false" },
+            t.idr,
             t.read_gap_us,
             t.vpu_us,
             t.present_us
@@ -173,67 +165,19 @@ impl FlightVpuEmitter {
         detail: Option<&str>,
     ) {
         let mut sb = StackBuf::<384>::new();
-        let ok = match (elapsed_ms, detail) {
-            (Some(ms), Some(d)) => write!(
-                sb,
-                "{{\"ts_us\":{ts_us},\"src\":\"vpu\",\"t\":\"boot_stage\",\"stage\":\"{stage}\",\
-                 \"elapsed_ms\":{ms:.3},\"detail\":\"{d}\"}}"
-            ),
-            (Some(ms), None) => write!(
-                sb,
-                "{{\"ts_us\":{ts_us},\"src\":\"vpu\",\"t\":\"boot_stage\",\"stage\":\"{stage}\",\
-                 \"elapsed_ms\":{ms:.3}}}"
-            ),
-            (None, Some(d)) => write!(
-                sb,
-                "{{\"ts_us\":{ts_us},\"src\":\"vpu\",\"t\":\"boot_stage\",\"stage\":\"{stage}\",\
-                 \"detail\":\"{d}\"}}"
-            ),
-            (None, None) => write!(
-                sb,
-                "{{\"ts_us\":{ts_us},\"src\":\"vpu\",\"t\":\"boot_stage\",\"stage\":\"{stage}\"}}"
-            ),
-        };
-        if ok.is_ok() {
+        let mut ok = write!(
+            sb,
+            "{{\"ts_us\":{ts_us},\"src\":\"vpu\",\"t\":\"boot_stage\",\"stage\":\"{stage}\""
+        )
+        .is_ok();
+        if ok && let Some(ms) = elapsed_ms {
+            ok = write!(sb, ",\"elapsed_ms\":{ms:.3}").is_ok();
+        }
+        if ok && let Some(d) = detail {
+            ok = write!(sb, ",\"detail\":\"{d}\"").is_ok();
+        }
+        if ok && write!(sb, "}}").is_ok() {
             self.send_json(sb.as_bytes());
         }
-    }
-}
-
-fn open_nonblock_dgram_socket() -> Option<OwnedFd> {
-    #[cfg(target_os = "linux")]
-    let raw = unsafe {
-        libc::socket(
-            libc::AF_UNIX,
-            libc::SOCK_DGRAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-            0,
-        )
-    };
-    #[cfg(not(target_os = "linux"))]
-    let raw = unsafe {
-        let s = libc::socket(libc::AF_UNIX, libc::SOCK_DGRAM, 0);
-        if s >= 0 {
-            let fl = libc::fcntl(s, libc::F_GETFL);
-            if fl >= 0 {
-                let _ = libc::fcntl(s, libc::F_SETFL, fl | libc::O_NONBLOCK);
-            }
-            let _ = libc::fcntl(s, libc::F_SETFD, libc::FD_CLOEXEC);
-        }
-        s
-    };
-    if raw < 0 {
-        return None;
-    }
-    let sz: libc::c_int = 512 * 1024;
-    // SAFETY: `raw` is a freshly opened valid datagram socket.
-    unsafe {
-        let _ = libc::setsockopt(
-            raw,
-            libc::SOL_SOCKET,
-            libc::SO_SNDBUF,
-            (&raw const sz).cast(),
-            size_of::<libc::c_int>() as libc::socklen_t,
-        );
-        Some(OwnedFd::from_raw_fd(raw))
     }
 }

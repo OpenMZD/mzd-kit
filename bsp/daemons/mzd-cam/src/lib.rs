@@ -20,5 +20,3 @@ pub mod ipc_server;
 pub mod runtime;
 #[cfg(target_os = "linux")]
 pub mod v4l2;
-#[cfg(target_os = "linux")]
-pub mod v4l2_sys;

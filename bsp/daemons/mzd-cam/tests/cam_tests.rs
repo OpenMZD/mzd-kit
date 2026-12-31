@@ -718,6 +718,28 @@ fn test_detail_metrics_and_shm_bounds_safety() {
         },
         &mut seq,
     ));
+    // Non-RG16 YUV422 path must fail closed when shm_out_w > src_w (prevents out-of-bounds row read).
+    let bad_yuv_fmt = ShmFrameFormat {
+        src_w: 320,
+        src_h: 240,
+        bpl: 640,
+        shm_out_w: 720,
+        field: V4L2_FIELD_NONE,
+        rg16_capture: false,
+        is_yuyv: false,
+    };
+    assert!(!cam_shm.write_and_publish_frame(
+        &frame,
+        bad_yuv_fmt,
+        &lut,
+        &mut scratch,
+        ShmPublishMeta {
+            slot: 0,
+            fps_x10: 300,
+            sig_state: 2
+        },
+        &mut seq,
+    ));
     let good_fmt = ShmFrameFormat {
         src_w: CAM_RG16_WIDTH,
         src_h: CAM_RG16_HEIGHT,
@@ -747,71 +769,18 @@ fn test_detail_metrics_and_shm_bounds_safety() {
 mod linux_ipc_tests {
     use super::*;
     use mzd_cam::ipc_server::{CamIpcServer, IpcStepResult, PresentOutcome};
+    use mzd_media_sys::unix_ipc::{
+        connect_seqpacket_client, pod_as_bytes_mut, recv_with_scm_rights,
+    };
     use mzd_protocol::dmabuf::{DMABUF_CMD_PRESENT, DMABUF_CMD_STOP, DmabufStop};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    use std::os::unix::ffi::OsStrExt;
-    use std::path::Path;
-
-    fn connect_seqpacket(path: &Path) -> OwnedFd {
-        let raw =
-            unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0) };
-        assert!(raw >= 0);
-        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
-        let bytes = path.as_os_str().as_bytes();
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                bytes.as_ptr().cast(),
-                addr.sun_path.as_mut_ptr(),
-                bytes.len(),
-            );
-            let len =
-                (offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1) as libc::socklen_t;
-            assert_eq!(
-                libc::connect(
-                    fd.as_raw_fd(),
-                    (&addr as *const libc::sockaddr_un).cast(),
-                    len
-                ),
-                0
-            );
-        }
-        fd
-    }
 
     fn recv_register_v2(client: &OwnedFd) -> (DmabufRegV2, Vec<OwnedFd>) {
-        let (mut rx_reg, mut cmsg_space) = (DmabufRegV2::default(), [0u64; 16]);
-        let mut iov = libc::iovec {
-            iov_base: (&mut rx_reg as *mut DmabufRegV2).cast(),
-            iov_len: size_of::<DmabufRegV2>(),
-        };
-        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-        msg.msg_iov = &mut iov;
-        msg.msg_iovlen = 1;
-        msg.msg_control = cmsg_space.as_mut_ptr().cast();
-        msg.msg_controllen = std::mem::size_of_val(&cmsg_space) as _;
-        assert_eq!(
-            unsafe { libc::recvmsg(client.as_raw_fd(), &mut msg, libc::MSG_CMSG_CLOEXEC) },
-            size_of::<DmabufRegV2>() as isize
-        );
-        let cmsg = unsafe { libc::CMSG_FIRSTHDR(&msg) };
-        assert!(!cmsg.is_null());
-        let mut rx_fds = [-1i32; 4];
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                libc::CMSG_DATA(cmsg),
-                rx_fds.as_mut_ptr().cast::<u8>(),
-                4 * size_of::<libc::c_int>(),
-            );
-        }
-        let owned = rx_fds
-            .into_iter()
-            .map(|f| {
-                assert!(f >= 0);
-                unsafe { OwnedFd::from_raw_fd(f) }
-            })
-            .collect();
+        let mut rx_reg = DmabufRegV2::default();
+        let (n, owned) =
+            recv_with_scm_rights(client.as_raw_fd(), unsafe { pod_as_bytes_mut(&mut rx_reg) })
+                .unwrap();
+        assert_eq!((n, owned.len()), (size_of::<DmabufRegV2>(), 4));
         (rx_reg, owned)
     }
 
@@ -850,7 +819,7 @@ mod linux_ipc_tests {
         assert!(server.listen_raw_fd().is_some() && sock_path.exists());
 
         let dmabufs = make_dummy_dmabufs(4);
-        let client1 = connect_seqpacket(&sock_path);
+        let client1 = connect_seqpacket_client(&sock_path).unwrap();
         let mut ring = CamDmabufRingState::new(4);
         let reg = fill_register_rg16(4, 800, 480, 1600, 768_000);
         assert_eq!(
@@ -861,7 +830,7 @@ mod linux_ipc_tests {
         assert_eq!((rx_reg, rx_owned.len()), (reg, 4));
 
         // Extra consumer is rejected while active client1 is alive.
-        let client2 = connect_seqpacket(&sock_path);
+        let client2 = connect_seqpacket_client(&sock_path).unwrap();
         assert_eq!(
             server.accept_pending(&mut ring, true, &reg, &dmabufs, |_| Ok(())),
             IpcStepResult::Ok

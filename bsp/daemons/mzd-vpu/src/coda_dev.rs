@@ -1,20 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! RAII CODA960 V4L2 M2M device owner (`CodaDevice`), buffer allocation, and DMA-BUF export.
 
-use crate::mmap::MmapRegion;
-use crate::v4l2::{
-    self, V4L2_BUF_TYPE_VIDEO_CAPTURE, V4L2_BUF_TYPE_VIDEO_OUTPUT, V4L2_EVENT_SOURCE_CHANGE,
-    V4L2_FIELD_NONE, V4L2_MEMORY_MMAP, V4L2_PIX_FMT_H264, V4L2_PIX_FMT_NV12, V4L2_PIX_FMT_YUV420,
-    V4l2Buffer, V4l2Capability, V4l2EventSubscription, V4l2Exportbuffer, V4l2Fmtdesc, V4l2Format,
-    V4l2Requestbuffers, VIDIOC_ENUM_FMT, VIDIOC_EXPBUF, VIDIOC_G_FMT, VIDIOC_QBUF, VIDIOC_QUERYBUF,
-    VIDIOC_QUERYCAP, VIDIOC_REQBUFS, VIDIOC_S_FMT, VIDIOC_SUBSCRIBE_EVENT, xioctl,
-};
 use crate::{DST_H, DST_W, vpu_log};
-use std::ffi::CString;
+use mzd_media_sys::mmap::MmapRegion;
+use mzd_media_sys::open_dev_cloexec;
+use mzd_media_sys::v4l2::{
+    self, V4L2_BUF_TYPE_VIDEO_CAPTURE, V4L2_BUF_TYPE_VIDEO_OUTPUT, V4L2_EVENT_SOURCE_CHANGE,
+    V4L2_FIELD_NONE, V4L2_PIX_FMT_H264, V4L2_PIX_FMT_NV12, V4L2_PIX_FMT_YUV420, V4l2Capability,
+    V4l2EventSubscription, V4l2Fmtdesc, V4l2Format, VIDIOC_ENUM_FMT, VIDIOC_G_FMT, VIDIOC_QBUF,
+    VIDIOC_QUERYCAP, VIDIOC_S_FMT, VIDIOC_SUBSCRIBE_EVENT, export_dmabuf, query_and_mmap_buf,
+    reqbufs_mmap, xioctl,
+};
 use std::fs;
 use std::io;
 use std::mem::zeroed;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 
 pub const N_OUT: usize = 4;
 pub const N_CAP: usize = 8;
@@ -51,7 +51,7 @@ pub struct CaptureBuf {
     pub in_display: bool,
 }
 
-/// Negotiated CODA960 capture geometry returned by `open_coda_device` / `start_capture_queue`.
+/// Negotiated CODA960 capture geometry returned by `CodaDevice::open` / `start_capture_queue`.
 #[derive(Clone, Copy)]
 pub struct CaptureGeom {
     pub pixfmt: CapturePixFmt,
@@ -61,7 +61,7 @@ pub struct CaptureGeom {
 }
 
 /// Owns the CODA960 `/dev/videoN` descriptor, every mapped OUTPUT/CAPTURE buffer, and every
-/// exported DMA-BUF FD. `Drop` guarantees `STREAMOFF`, `munmap`, and `close` in strict kernel order.
+/// exported DMA-BUF FD. `Drop` guarantees `STREAMOFF`, `munmap`, and `close` in strict order.
 pub struct CodaDevice {
     pub fd: OwnedFd,
     pub out_bufs: Vec<OutputBuf>,
@@ -93,9 +93,8 @@ impl CodaDevice {
 
         let mut sub = V4l2EventSubscription {
             type_: V4L2_EVENT_SOURCE_CHANGE,
-            ..V4l2EventSubscription::default()
+            ..Default::default()
         };
-        // SAFETY: `VIDIOC_SUBSCRIBE_EVENT` takes `*mut V4l2EventSubscription`.
         if let Err(e) = unsafe { xioctl(raw, VIDIOC_SUBSCRIBE_EVENT, &raw mut sub) } {
             vpu_log!("CODA SUBSCRIBE_EVENT SOURCE_CHANGE: {e}");
         }
@@ -129,9 +128,8 @@ impl CodaDevice {
         let raw = self.fd.as_raw_fd();
         let mut cap_fmt = V4l2Format {
             type_: V4L2_BUF_TYPE_VIDEO_CAPTURE,
-            ..V4l2Format::default()
+            ..Default::default()
         };
-        // SAFETY: `VIDIOC_G_FMT` takes `*mut V4l2Format`; `fmt.pix` is active for `VIDEO_CAPTURE`.
         if unsafe { xioctl(raw, VIDIOC_G_FMT, &raw mut cap_fmt) }.is_ok() {
             let pix = unsafe { cap_fmt.fmt.pix };
             geom.width = pix.width as usize;
@@ -139,21 +137,17 @@ impl CodaDevice {
             geom.stride = pix.bytesperline as usize;
         }
 
-        let mut req = V4l2Requestbuffers {
-            count: N_CAP as u32,
-            type_: V4L2_BUF_TYPE_VIDEO_CAPTURE,
-            memory: V4L2_MEMORY_MMAP,
-            ..V4l2Requestbuffers::default()
+        let granted = match reqbufs_mmap(raw, V4L2_BUF_TYPE_VIDEO_CAPTURE, N_CAP as u32, None) {
+            Ok(n) => n,
+            Err(e) => {
+                vpu_log!("CODA REQBUFS CAP: {e}");
+                return false;
+            }
         };
-        // SAFETY: `VIDIOC_REQBUFS` takes `*mut V4l2Requestbuffers`.
-        if let Err(e) = unsafe { xioctl(raw, VIDIOC_REQBUFS, &raw mut req) } {
-            vpu_log!("CODA REQBUFS CAP: {e}");
+        if granted < 3 {
             return false;
         }
-        if req.count < 3 {
-            return false;
-        }
-        let count = (req.count as usize).min(N_CAP);
+        let count = (granted as usize).min(N_CAP);
         self.cap_bufs.clear();
         self.cap_bufs.reserve(count);
 
@@ -184,26 +178,13 @@ fn cstr_bytes_to_str(bytes: &[u8]) -> &str {
 fn find_coda_h264_dev() -> Option<OwnedFd> {
     for idx in 0..24 {
         let path = format!("/dev/video{idx}");
-        let Ok(c_path) = CString::new(path.as_str()) else {
+        let Ok(fd) = open_dev_cloexec(&path, true, true) else {
             continue;
         };
-        // SAFETY: Valid NUL-terminated `/dev/videoN` path with `O_NONBLOCK | O_CLOEXEC`.
-        let raw = unsafe {
-            libc::open(
-                c_path.as_ptr(),
-                libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC,
-            )
-        };
-        if raw < 0 {
-            continue;
-        }
-        // SAFETY: `raw >= 0` is a freshly opened unique descriptor.
-        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
         let mut cap: V4l2Capability = unsafe { zeroed() };
-        if unsafe { xioctl(fd.as_raw_fd(), VIDIOC_QUERYCAP, &raw mut cap) }.is_err() {
-            continue;
-        }
-        if !cstr_bytes_to_str(&cap.driver).contains("coda") {
+        if unsafe { xioctl(fd.as_raw_fd(), VIDIOC_QUERYCAP, &raw mut cap) }.is_err()
+            || !cstr_bytes_to_str(&cap.driver).contains("coda")
+        {
             continue;
         }
         if has_v4l2_fmt(
@@ -230,7 +211,6 @@ fn has_v4l2_fmt(fd: RawFd, buf_type: u32, target_fourcc: u32) -> bool {
         let mut desc: V4l2Fmtdesc = unsafe { zeroed() };
         desc.index = i;
         desc.type_ = buf_type;
-        // SAFETY: `VIDIOC_ENUM_FMT` takes `*mut V4l2Fmtdesc`.
         if unsafe { xioctl(fd, VIDIOC_ENUM_FMT, &raw mut desc) }.is_err() {
             break;
         }
@@ -244,26 +224,24 @@ fn has_v4l2_fmt(fd: RawFd, buf_type: u32, target_fourcc: u32) -> bool {
 fn configure_coda_formats(raw: RawFd) -> Option<CaptureGeom> {
     let mut out_fmt = V4l2Format {
         type_: V4L2_BUF_TYPE_VIDEO_OUTPUT,
-        ..V4l2Format::default()
+        ..Default::default()
     };
     out_fmt.fmt.pix.width = DST_W as u32;
     out_fmt.fmt.pix.height = DST_H as u32;
     out_fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_H264;
     out_fmt.fmt.pix.field = V4L2_FIELD_NONE;
     out_fmt.fmt.pix.sizeimage = 512 * 1024;
-    // SAFETY: `VIDIOC_S_FMT` takes `*mut V4l2Format`.
     unsafe { xioctl(raw, VIDIOC_S_FMT, &raw mut out_fmt) }.ok()?;
 
     let mut cap_fmt = V4l2Format {
         type_: V4L2_BUF_TYPE_VIDEO_CAPTURE,
-        ..V4l2Format::default()
+        ..Default::default()
     };
     cap_fmt.fmt.pix.width = DST_W as u32;
     cap_fmt.fmt.pix.height = DST_H as u32;
     cap_fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_NV12;
     cap_fmt.fmt.pix.field = V4L2_FIELD_NONE;
 
-    // SAFETY: `VIDIOC_S_FMT` takes `*mut V4l2Format`; `fmt.pix` is active for `VIDEO_CAPTURE`.
     let pixfmt = if unsafe { xioctl(raw, VIDIOC_S_FMT, &raw mut cap_fmt) }.is_ok()
         && unsafe { cap_fmt.fmt.pix.pixelformat } == V4L2_PIX_FMT_NV12
     {
@@ -283,61 +261,23 @@ fn configure_coda_formats(raw: RawFd) -> Option<CaptureGeom> {
 }
 
 fn alloc_output_buffers(raw: RawFd) -> Option<Vec<OutputBuf>> {
-    let mut req = V4l2Requestbuffers {
-        count: N_OUT as u32,
-        type_: V4L2_BUF_TYPE_VIDEO_OUTPUT,
-        memory: V4L2_MEMORY_MMAP,
-        ..V4l2Requestbuffers::default()
-    };
-    // SAFETY: `VIDIOC_REQBUFS` takes `*mut V4l2Requestbuffers`.
-    unsafe { xioctl(raw, VIDIOC_REQBUFS, &raw mut req) }.ok()?;
-    if req.count < 2 {
+    let granted = reqbufs_mmap(raw, V4L2_BUF_TYPE_VIDEO_OUTPUT, N_OUT as u32, None).ok()?;
+    if granted < 2 {
         return None;
     }
-    let count = (req.count as usize).min(N_OUT);
+    let count = (granted as usize).min(N_OUT);
     let mut bufs = Vec::with_capacity(count);
     for i in 0..count {
-        let mut b = V4l2Buffer {
-            type_: V4L2_BUF_TYPE_VIDEO_OUTPUT,
-            memory: V4L2_MEMORY_MMAP,
-            index: i as u32,
-            ..V4l2Buffer::default()
-        };
-        // SAFETY: `VIDIOC_QUERYBUF` takes `*mut V4l2Buffer`.
-        unsafe { xioctl(raw, VIDIOC_QUERYBUF, &raw mut b) }.ok()?;
-        let offset = unsafe { b.m.offset };
-        let map = MmapRegion::map_rw_shared(raw, b.length as usize, offset as libc::off_t).ok()?;
+        let (_, map) =
+            query_and_mmap_buf(raw, V4L2_BUF_TYPE_VIDEO_OUTPUT, i as u32, 0, None).ok()?;
         bufs.push(OutputBuf { map, queued: false });
     }
     Some(bufs)
 }
 
 fn alloc_and_queue_capture_buf(raw: RawFd, index: u32) -> io::Result<(CaptureBuf, bool)> {
-    let mut b = V4l2Buffer {
-        type_: V4L2_BUF_TYPE_VIDEO_CAPTURE,
-        memory: V4L2_MEMORY_MMAP,
-        index,
-        ..V4l2Buffer::default()
-    };
-    // SAFETY: `VIDIOC_QUERYBUF` takes `*mut V4l2Buffer`.
-    unsafe { xioctl(raw, VIDIOC_QUERYBUF, &raw mut b) }?;
-    let offset = unsafe { b.m.offset };
-    let map = MmapRegion::map_rw_shared(raw, b.length as usize, offset as libc::off_t)
-        .map_err(|e| io::Error::other(e.to_string()))?;
-
-    let mut exp = V4l2Exportbuffer {
-        type_: V4L2_BUF_TYPE_VIDEO_CAPTURE,
-        index,
-        plane: 0,
-        flags: (libc::O_RDWR | libc::O_CLOEXEC) as u32,
-        ..V4l2Exportbuffer::default()
-    };
-    // SAFETY: `VIDIOC_EXPBUF` takes `*mut V4l2Exportbuffer`; returned `exp.fd >= 0` is a new fd.
-    let dmabuf = if unsafe { xioctl(raw, VIDIOC_EXPBUF, &raw mut exp) }.is_ok() && exp.fd >= 0 {
-        Some(unsafe { OwnedFd::from_raw_fd(exp.fd) })
-    } else {
-        None
-    };
+    let (mut b, map) = query_and_mmap_buf(raw, V4L2_BUF_TYPE_VIDEO_CAPTURE, index, 0, None)?;
+    let dmabuf = export_dmabuf(raw, V4L2_BUF_TYPE_VIDEO_CAPTURE, index, None).ok();
     let exp_ok = dmabuf.is_some();
 
     // Wrap `dmabuf` in `CaptureBuf` BEFORE `VIDIOC_QBUF` so any failure automatically closes it.
@@ -346,7 +286,6 @@ fn alloc_and_queue_capture_buf(raw: RawFd, index: u32) -> io::Result<(CaptureBuf
         dmabuf,
         in_display: false,
     };
-    // SAFETY: `VIDIOC_QBUF` takes `*mut V4l2Buffer`.
     unsafe { xioctl(raw, VIDIOC_QBUF, &raw mut b) }?;
     Ok((cap_buf, exp_ok))
 }

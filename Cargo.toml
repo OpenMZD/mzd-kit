@@ -10,6 +10,7 @@ members = [
     "bsp/daemons/mzd-cam",
     "bsp/daemons/mzd-diag",
     "bsp/daemons/mzd-init",
+    "bsp/daemons/mzd-media-sys",
     "bsp/daemons/mzd-net",
     "bsp/daemons/mzd-persist",
     "bsp/daemons/mzd-vpu",

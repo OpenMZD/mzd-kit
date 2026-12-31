@@ -4,17 +4,15 @@
 use crate::dmabuf_ipc::downsample_rgb565_row;
 use crate::pipeline::{V4L2_FIELD_SEQ_BT, V4L2_FIELD_SEQ_TB};
 use crate::pixel::CamYuvLut;
+pub use mzd_media_sys::mmap::MmapRegion;
+use mzd_media_sys::mmap::open_rw_shm_file;
 use mzd_protocol::dmabuf::{
     CAM_PIXFMT_RGB565_PINGPONG, CAM_SHM_HEADER_SIZE, CAM_SHM_MAGIC, CAM_SHM_PROVIDER_MZD_CAM,
     CAM_SHM_SLOT_STRIDE_BYTES, CAM_SHM_SLOT0_OFFSET, CAM_SHM_TOTAL_BYTES,
 };
-use std::fs::{self, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
-use std::ptr;
-use std::slice;
 use std::sync::atomic::{AtomicU32, Ordering, fence};
 
 pub const CAM_SHM_FALLBACK_W: usize = 720;
@@ -55,98 +53,6 @@ pub const fn measure_fps_x10(frames: u32, elapsed_ms: u64) -> u32 {
         return 0;
     }
     (((frames as u64) * 10_000 + (elapsed_ms / 2)) / elapsed_ms) as u32
-}
-
-/// RAII wrapper over a `libc::mmap` region that always unmaps on `Drop`.
-pub struct MmapRegion {
-    ptr: *mut u8,
-    len: usize,
-}
-
-impl MmapRegion {
-    pub fn map_rw(fd: i32, len: usize, offset: libc::off_t) -> io::Result<Self> {
-        if len == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "mmap length must be non-zero",
-            ));
-        }
-        let mapped = unsafe {
-            libc::mmap(
-                ptr::null_mut(),
-                len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                fd,
-                offset,
-            )
-        };
-        if mapped == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(Self {
-            ptr: mapped as *mut u8,
-            len,
-        })
-    }
-
-    pub const fn len(&self) -> usize {
-        self.len
-    }
-
-    pub const fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    pub const fn as_ptr(&self) -> *const u8 {
-        self.ptr
-    }
-
-    pub fn as_slice(&self) -> &[u8] {
-        unsafe { slice::from_raw_parts(self.ptr, self.len) }
-    }
-
-    /// Borrow a strictly bounded mutable subslice `[start .. start + len]` inside this mapping.
-    pub fn subslice_mut(&mut self, start: usize, len: usize) -> Option<&mut [u8]> {
-        let end = start.checked_add(len)?;
-        if end > self.len {
-            return None;
-        }
-        Some(unsafe { slice::from_raw_parts_mut(self.ptr.add(start), len) })
-    }
-}
-
-impl Drop for MmapRegion {
-    fn drop(&mut self) {
-        if !self.ptr.is_null() && self.len > 0 {
-            unsafe {
-                let _ = libc::munmap(self.ptr as *mut libc::c_void, self.len);
-            }
-        }
-    }
-}
-
-/// Ensure parent directory exists without following a symlink on the parent path.
-pub fn ensure_parent_dir_safe(path: &Path) -> io::Result<()> {
-    let Some(parent) = path.parent() else {
-        return Ok(());
-    };
-    if parent.as_os_str().is_empty() || parent == Path::new("/") {
-        return Ok(());
-    }
-    match fs::symlink_metadata(parent) {
-        Ok(meta) if meta.file_type().is_dir() => Ok(()),
-        Ok(_) => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("parent {} is not a real directory", parent.display()),
-        )),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            fs::create_dir_all(parent)?;
-            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o750));
-            Ok(())
-        }
-        Err(e) => Err(e),
-    }
 }
 
 /// Publish header fields for an inactive ping-pong slot into a 16-word atomic header array.
@@ -248,29 +154,9 @@ impl CamShmMap {
     /// Open or create `path` without `O_TRUNC` (preserving live `demand`), expand to
     /// `CAM_SHM_TOTAL_BYTES`, and map RW.
     pub fn open_or_create(path: &Path) -> io::Result<Self> {
-        ensure_parent_dir_safe(path)?;
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .mode(0o640)
-            .open(path)?;
-        unsafe {
-            let _ = libc::fchmod(file.as_raw_fd(), 0o640);
-        }
-        let meta = file.metadata()?;
-        if !meta.file_type().is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "camera.shm is not a regular file",
-            ));
-        }
-        if meta.len() < CAM_SHM_TOTAL_BYTES as u64 {
-            file.set_len(CAM_SHM_TOTAL_BYTES as u64)?;
-        }
+        let fd = open_rw_shm_file(path, 0o640, CAM_SHM_TOTAL_BYTES, true)?;
         let shm = Self {
-            region: MmapRegion::map_rw(file.as_raw_fd(), CAM_SHM_TOTAL_BYTES, 0)?,
+            region: MmapRegion::map_rw_shared(fd.as_raw_fd(), CAM_SHM_TOTAL_BYTES, 0)?,
         };
         shm.set_capture_mode(0);
         Ok(shm)
@@ -346,6 +232,7 @@ impl CamShmMap {
             || fmt.shm_out_w == 0
             || fmt.src_w > CAM_MAX_WIDTH
             || fmt.shm_out_w > CAM_MAX_WIDTH
+            || (!fmt.rg16_capture && fmt.shm_out_w > fmt.src_w)
             || fmt.bpl < row_bytes
             || src.len() < src_min_bytes
             || dst_frame_bytes > CAM_SHM_SLOT_STRIDE_BYTES

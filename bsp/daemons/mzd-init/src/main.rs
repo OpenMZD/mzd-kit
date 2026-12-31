@@ -3,8 +3,9 @@
 
 use mzd_init::hardware::{
     CameraPipelineMode, DEFAULT_CAM_MODE_FILE, DEFAULT_GPIO_ROOT, apply_irq_affinity,
-    configure_camera_pipeline, discover_imx_drm_node, init_alsa_mixer, init_cold_gpio_safety,
-    parse_camera_boot_mode_token, spawn_early_wdi_kicker, tune_early_sysctls,
+    bring_up_loopback, configure_camera_pipeline, discover_imx_drm_node, init_alsa_mixer,
+    init_cold_gpio_safety, parse_camera_boot_mode_token, spawn_early_wdi_kicker,
+    tune_early_sysctls,
 };
 use mzd_init::mounts::{
     SHADER_MAX_BYTES, SHADER_PERSIST_DIR, SHADER_TMPFS_DIR, mount_early_filesystems,
@@ -15,9 +16,9 @@ use mzd_init::supervisor::{
     RestartPolicy, ServiceSpec, Supervisor, SupervisorCmd, SupervisorHandle, create_wakeup_channel,
 };
 use mzd_init::util::{
-    BootCmdline, CmdlineOverride, RUN_INIT_DIR, RUN_MZD_DIR, boot_stage, ensure_dir, is_exec,
-    is_regular, read_file, read_first_line, run_capture, run_quiet, sync_all_fs, validate_posix_tz,
-    write_atomic,
+    BootCmdline, CmdlineOverride, RUN_INIT_DIR, RUN_MZD_DIR, boot_stage, ensure_dir, init_log,
+    is_exec, is_regular, read_file, read_first_line, run_capture, run_quiet, sync_all_fs,
+    validate_posix_tz, write_atomic,
 };
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -127,6 +128,9 @@ fn resolve_camera_boot_env(
 fn run_pid1() {
     mount_early_filesystems();
     tune_early_sysctls(Path::new("/proc"), Path::new("/sys"));
+    if let Err(e) = bring_up_loopback() {
+        init_log(&format!("WARN: bring_up_loopback failed: {e}"));
+    }
     boot_stage("init_start");
     let cmd = BootCmdline::from_file(Path::new("/proc/cmdline"));
     init_cold_gpio_safety(Path::new(DEFAULT_GPIO_ROOT), 500);

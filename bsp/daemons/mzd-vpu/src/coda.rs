@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Asynchronous CODA960 H.264 decoder state, format/IPC registration, and buffer queue helpers.
+//! Asynchronous CODA960 H.264 decoder state, pre-warm, session settle, and buffer queue helpers.
 
 use crate::coda_dev::{CaptureGeom, CapturePixFmt, CodaDevice, ZeroLagMode};
 use crate::ipc::VideoIpcServer;
-use crate::prewarm::{FILLER_BYTES, make_filler_nal};
+use crate::prewarm::{FILLER_BYTES, PREWARM_800X480_H264, extract_nal_payload, make_filler_nal};
 use crate::sps_policy::ActiveSpsOrigin;
-use crate::v4l2::{
-    V4L2_BUF_TYPE_VIDEO_CAPTURE, V4L2_BUF_TYPE_VIDEO_OUTPUT, V4L2_EVENT_SOURCE_CHANGE,
-    V4L2_MEMORY_MMAP, V4l2Buffer, V4l2Event, VIDIOC_DQBUF, VIDIOC_DQEVENT, VIDIOC_QBUF, xioctl,
+use crate::telemetry::FlightVpuEmitter;
+use crate::{DST_H, DST_W, PREWARM_TAG_SEQ, now_ms, now_us, stop_requested, vpu_log};
+use mzd_media_sys::v4l2::{
+    self, V4L2_BUF_TYPE_VIDEO_CAPTURE, V4L2_BUF_TYPE_VIDEO_OUTPUT, V4L2_EVENT_SOURCE_CHANGE,
+    V4L2_FIELD_NONE, V4l2Buffer, V4l2Event, VIDIOC_DQBUF, VIDIOC_DQEVENT, VIDIOC_QBUF, mmap_buffer,
+    xioctl,
 };
-use crate::{DST_H, DST_W, now_ms, vpu_log};
 use mzd_protocol::dmabuf::{DMABUF_CMD_REGISTER_V1, DmabufRegV1, MAX_DMABUF_FDS};
+use std::io;
 use std::os::fd::{AsRawFd, RawFd};
 use std::thread;
 use std::time::Duration;
@@ -36,6 +39,7 @@ pub(crate) struct SubmitSlot {
 }
 
 /// Session and FPS metrics shared across the decode/present loop.
+#[derive(Default)]
 pub struct CaptureMetrics {
     pub out_seq: u32,
     pub fps_frames: u32,
@@ -48,24 +52,13 @@ pub struct CaptureMetrics {
     pub(crate) last_frame_log_us: u64,
 }
 
-impl Default for CaptureMetrics {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl CaptureMetrics {
     pub fn new() -> Self {
         Self {
-            out_seq: 0,
-            fps_frames: 0,
             fps_x10: 600,
             fps_t0_ms: now_ms(),
-            session_first_presented: false,
             session_min_seq: 1,
-            decode_error_streak: 0,
-            last_frame_log_seq: 0,
-            last_frame_log_us: 0,
+            ..Self::default()
         }
     }
 
@@ -193,12 +186,10 @@ impl Coda960AsyncDecoder {
         };
         loop {
             let mut ev = V4l2Event::default();
-            // SAFETY: `VIDIOC_DQEVENT` takes `*mut V4l2Event`.
             if unsafe { xioctl(raw, VIDIOC_DQEVENT, &raw mut ev) }.is_err() {
                 break;
             }
             if ev.type_ == V4L2_EVENT_SOURCE_CHANGE {
-                // SAFETY: `ev.type_ == V4L2_EVENT_SOURCE_CHANGE` activates `u.src_change`.
                 let changes = unsafe { ev.u.src_change.changes };
                 vpu_log!("CODA960_VPU_SOURCE_CHANGE_EVENT: changes=0x{changes:x}");
                 self.needs_reconfigure = true;
@@ -276,8 +267,7 @@ impl Coda960AsyncDecoder {
         if !dev.start_capture_queue(&mut self.geom) {
             return false;
         }
-        let count = dev.cap_bufs.len();
-        let exp_ok = dev.cap_expbuf_ok;
+        let (count, exp_ok) = (dev.cap_bufs.len(), dev.cap_expbuf_ok);
         if register_ipc && exp_ok {
             self.register_dmabufs_with_ipc(ipc);
         }
@@ -309,13 +299,7 @@ impl Coda960AsyncDecoder {
         if i >= dev.cap_bufs.len() {
             return;
         }
-        let mut b = V4l2Buffer {
-            type_: V4L2_BUF_TYPE_VIDEO_CAPTURE,
-            memory: V4L2_MEMORY_MMAP,
-            index: idx,
-            ..V4l2Buffer::default()
-        };
-        // SAFETY: `VIDIOC_QBUF` takes `*mut V4l2Buffer`.
+        let mut b = mmap_buffer(V4L2_BUF_TYPE_VIDEO_CAPTURE, idx);
         if unsafe { xioctl(dev.fd.as_raw_fd(), VIDIOC_QBUF, &raw mut b) }.is_ok() {
             dev.cap_bufs[i].in_display = false;
         }
@@ -344,12 +328,7 @@ impl Coda960AsyncDecoder {
         };
         let raw = dev.fd.as_raw_fd();
         loop {
-            let mut b = V4l2Buffer {
-                type_: V4L2_BUF_TYPE_VIDEO_OUTPUT,
-                memory: V4L2_MEMORY_MMAP,
-                ..V4l2Buffer::default()
-            };
-            // SAFETY: `VIDIOC_DQBUF` takes `*mut V4l2Buffer`.
+            let mut b = mmap_buffer(V4L2_BUF_TYPE_VIDEO_OUTPUT, 0);
             if unsafe { xioctl(raw, VIDIOC_DQBUF, &raw mut b) }.is_err() {
                 break;
             }
@@ -369,13 +348,204 @@ impl Coda960AsyncDecoder {
         if !dev.cap_streaming {
             return None;
         }
-        let mut cb = V4l2Buffer {
-            type_: V4L2_BUF_TYPE_VIDEO_CAPTURE,
-            memory: V4L2_MEMORY_MMAP,
-            ..V4l2Buffer::default()
-        };
-        // SAFETY: `VIDIOC_DQBUF` takes `*mut V4l2Buffer`.
+        let mut cb = mmap_buffer(V4L2_BUF_TYPE_VIDEO_CAPTURE, 0);
         unsafe { xioctl(dev.fd.as_raw_fd(), VIDIOC_DQBUF, &raw mut cb) }.ok()?;
         ((cb.index as usize) < dev.cap_bufs.len()).then_some(cb)
     }
+
+    /// Boot pre-warm using the embedded 800x480 High Profile SPS+PPS+black-IDR frame.
+    pub fn prewarm(
+        &mut self,
+        ipc: &mut VideoIpcServer,
+        flight_rec: &FlightVpuEmitter,
+        eager_drm_register: bool,
+        wait_ms: u64,
+    ) -> bool {
+        if self.dev.as_ref().is_none_or(|d| d.out_streaming) {
+            return false;
+        }
+        let t0_us = now_us();
+        eprintln!("BOOT_STAGE stage=vpu_prewarm_start ts_us={t0_us}");
+        flight_rec.emit_boot_stage("vpu_prewarm_start", t0_us, None, None);
+
+        if !self.queue_prewarm_frame() {
+            return false;
+        }
+        self.active_sps.clear();
+        if let Some(sps) = extract_nal_payload(&PREWARM_800X480_H264, 7) {
+            self.active_sps.extend_from_slice(sps);
+            self.active_sps_origin = ActiveSpsOrigin::Synthetic;
+        } else {
+            self.active_sps_origin = ActiveSpsOrigin::None;
+        }
+        if self.zero_lag == ZeroLagMode::UserspaceFiller {
+            let _ = self.queue_prewarm_frame();
+        }
+
+        let Some(raw) = self.raw_fd() else {
+            return false;
+        };
+        if let Err(e) = v4l2::stream_on(raw, V4L2_BUF_TYPE_VIDEO_OUTPUT) {
+            vpu_log!("CODA PREWARM STREAMON OUTPUT: {e}");
+            return false;
+        }
+        if let Some(ref mut dev) = self.dev {
+            dev.out_streaming = true;
+        }
+        if !self.start_capture(ipc, eager_drm_register) {
+            return false;
+        }
+
+        let recycled = self.wait_prewarm_recycle(wait_ms);
+        self.drain_output();
+        self.poll_events();
+        self.needs_reconfigure = false;
+        self.prewarmed = true;
+
+        let t1_us = now_us();
+        let elapsed_ms = ((t1_us - t0_us) as f64) / 1000.0;
+        let (cap_count, exp_ok) = self
+            .dev
+            .as_ref()
+            .map_or((0, false), |d| (d.cap_bufs.len(), d.cap_expbuf_ok));
+        eprintln!(
+            "BOOT_STAGE stage=vpu_prewarm_ready ts_us={t1_us} elapsed_ms={elapsed_ms:.2} bufs={cap_count} \
+             dmabuf_exported={} drm_registered={} synthetic_recycled={}",
+            usize::from(exp_ok),
+            usize::from(self.dmabuf_registered),
+            usize::from(recycled)
+        );
+        flight_rec.emit_boot_stage(
+            "vpu_prewarm_ready",
+            t1_us,
+            Some(elapsed_ms),
+            Some(if self.dmabuf_registered {
+                "drm_registered"
+            } else {
+                "dmabuf_exported"
+            }),
+        );
+        true
+    }
+
+    fn queue_prewarm_frame(&mut self) -> bool {
+        let Some(slot) = self.find_free_out_slot() else {
+            return false;
+        };
+        let total = PREWARM_800X480_H264.len() + FILLER_BYTES;
+        let Some(ref mut dev) = self.dev else {
+            return false;
+        };
+        let out_len = dev.out_bufs[slot].map.len();
+        if total > out_len {
+            return false;
+        }
+        let dst = dev.out_bufs[slot].map.as_mut_slice();
+        dst[..PREWARM_800X480_H264.len()].copy_from_slice(&PREWARM_800X480_H264);
+        dst[PREWARM_800X480_H264.len()..total].copy_from_slice(&self.filler_nal);
+
+        let mut ob = mmap_buffer(V4L2_BUF_TYPE_VIDEO_OUTPUT, slot as u32);
+        ob.field = V4L2_FIELD_NONE;
+        ob.length = out_len as u32;
+        ob.bytesused = total as u32;
+        ob.timestamp.tv_usec = PREWARM_TAG_SEQ as libc::suseconds_t;
+        if let Err(e) = unsafe { xioctl(dev.fd.as_raw_fd(), VIDIOC_QBUF, &raw mut ob) } {
+            vpu_log!("CODA PREWARM QBUF: {e}");
+            return false;
+        }
+        dev.out_bufs[slot].queued = true;
+        true
+    }
+
+    fn wait_prewarm_recycle(&mut self, wait_ms: u64) -> bool {
+        let deadline_us = now_us().saturating_add(wait_ms.saturating_mul(1000));
+        let mut recycled = false;
+        while !recycled && !stop_requested() {
+            self.drain_output();
+            while let Some(cb) = self.dqbuf_capture_full() {
+                self.qbuf_capture(cb.index);
+                if (cb.timestamp.tv_usec as u32) == PREWARM_TAG_SEQ {
+                    recycled = true;
+                }
+            }
+            let now = now_us();
+            let Some(raw) = (!recycled && now < deadline_us)
+                .then(|| self.raw_fd())
+                .flatten()
+            else {
+                break;
+            };
+            let remain_ms = (((deadline_us - now) / 1000).clamp(1, 50)) as libc::c_int;
+            match poll_vpu_fds(raw, -1, remain_ms) {
+                None => break,
+                Some(true) => self.poll_events(),
+                Some(false) => {}
+            }
+        }
+        recycled
+    }
+
+    /// Cleanly settle a stream producer disconnect while keeping CODA960 and DMABUFs warm.
+    pub fn on_stream_disconnect(&mut self, ipc: &mut VideoIpcServer) {
+        let session_presented_any = self.metrics.session_first_presented;
+        self.pending_hdr.clear();
+        self.last_sps_pps.clear();
+        self.metrics.reset_session(self.in_seq.wrapping_add(1));
+
+        let had_display_bufs = self
+            .dev
+            .as_ref()
+            .is_some_and(|d| d.cap_bufs.iter().any(|b| b.in_display));
+        if had_display_bufs || session_presented_any {
+            if ipc.has_client() {
+                let _ = ipc.send_stop();
+            }
+            self.dmabuf_registered = false;
+        }
+
+        let settle_us = if had_display_bufs { 40_000 } else { 10_000 };
+        let deadline = now_us().saturating_add(settle_us);
+        while !stop_requested() {
+            self.reclaim_released_buffers(ipc);
+            self.drain_output();
+            while let Some(cb) = self.dqbuf_capture_full() {
+                self.qbuf_capture(cb.index);
+            }
+            let now = now_us();
+            let Some(raw) = (now < deadline).then(|| self.raw_fd()).flatten() else {
+                break;
+            };
+            let remain_ms = (((deadline - now) / 1000).clamp(1, 10)) as libc::c_int;
+            match poll_vpu_fds(raw, ipc.client_raw_fd().unwrap_or(-1), remain_ms) {
+                None => break,
+                Some(true) => self.poll_events(),
+                Some(false) => {}
+            }
+        }
+        self.reclaim_released_buffers(ipc);
+        self.requeue_all_display_bufs();
+        self.metrics.session_min_seq = self.in_seq.wrapping_add(1);
+    }
+}
+
+fn poll_vpu_fds(vpu_fd: RawFd, extra_fd: RawFd, timeout_ms: libc::c_int) -> Option<bool> {
+    let mut pfds = [
+        libc::pollfd {
+            fd: vpu_fd,
+            events: libc::POLLIN | libc::POLLPRI,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: extra_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    let nfds = if extra_fd >= 0 { 2 } else { 1 };
+    if unsafe { libc::poll(pfds.as_mut_ptr(), nfds, timeout_ms) } < 0
+        && io::Error::last_os_error().raw_os_error() != Some(libc::EINTR)
+    {
+        return None;
+    }
+    Some((pfds[0].revents & libc::POLLPRI) != 0)
 }
