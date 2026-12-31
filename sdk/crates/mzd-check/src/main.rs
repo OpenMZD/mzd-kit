@@ -1,117 +1,119 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! `mzd-check` CLI — Static ABI/GLSL/manifest checker & live `PROTOCOL_V1` conformance suite.
+//! `mzd-check` CLI: Static ABI/GLSL/manifest checker & live `PROTOCOL_V1` conformance suite.
 
 mod package;
 
-use mzd_check::elf::ELF_CHECK_RULES;
+use clap::{Args, Parser, Subcommand};
 use mzd_check::{
     DEFAULT_MAX_SHM_NS, ElfCheckOptions, GlibcVersion, LiveCheckOptions, check_elf_file_abi_only,
-    check_elf_file_with_options, check_glsl_file, run_live_checks,
+    check_elf_file_with_options, check_glsl_file, check_static_arm32_elf_file, run_live_checks,
 };
 use mzd_pack::manifest::parse_guest_manifest;
-use package::{cmd_package, print_package_usage, read_toml_bounded};
-use std::path::{Path, PathBuf};
+use package::{PACKAGE_AFTER_HELP, read_toml_bounded, run_package};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
-fn print_usage() {
-    println!(
-        "\
-mzd-check {} — ABI, GLSL ES 1.00 & Live PROTOCOL_V1 Conformance Checker
-
-USAGE:
-  mzd-check elf      <BINARY> [--max-glibc 2.34] [--layer1 | --abi-only]
-  mzd-check glsl     <FILE...>
-  mzd-check manifest <mzd-guest.toml>
-  mzd-check package  <mzd-guest.toml> [--binary <PATH>] [--lock <mzd-kit.lock>] [--max-glibc 2.34]
-  mzd-check live     [--run-dir <DIR>] [--max-shm-ns {:.0}] [--require-healthy] [--test-sim-interlocks]
-
-Run `mzd-check <subcommand> --help` for per-subcommand flags and enforced rules.
-",
-        env!("CARGO_PKG_VERSION"),
-        DEFAULT_MAX_SHM_NS
-    );
+#[derive(Parser)]
+#[command(
+    name = "mzd-check",
+    version,
+    about = "ABI, GLSL ES 1.00 & Live PROTOCOL_V1 Conformance Checker"
+)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
 }
 
-pub(crate) fn has_help_flag(args: &[String]) -> bool {
-    args.iter().any(|a| matches!(a.as_str(), "-h" | "--help"))
+#[derive(Subcommand)]
+enum Cmd {
+    /// Static ARMv7-A hard-float ELF & ABI conformance check
+    Elf(ElfArgs),
+    /// Vivante GC2000 GLSL ES 1.00 shader hygiene & budget check
+    Glsl(GlslArgs),
+    /// Standalone mzd-guest.toml schema & safety check
+    Manifest(ManifestArgs),
+    /// Manifest + compiled ARMv7 binary + lock compatibility check
+    #[command(after_help = PACKAGE_AFTER_HELP)]
+    Package(PackageArgs),
+    /// Live /run/mzd/* binary PROTOCOL_V1 C-ABI conformance suite
+    Live(LiveArgs),
 }
 
-fn print_elf_usage() {
-    println!(
-        "\
-mzd-check elf — Static ARMv7-A hard-float ELF & ABI conformance check
-
-USAGE:
-  mzd-check elf <BINARY> [--max-glibc 2.34] [--layer1 | --abi-only]
-
-OPTIONS:
-  --max-glibc <VER>   Maximum allowed GLIBC_* symbol version (default: 2.34)
-  --layer1            Layer-1 daemon profile (allows VIP spidev1.0; still forbids spidev0.0, MTD, X11, card0)
-  --abi-only          ABI-only audit (ARMv7-A hf, GLIBC ceiling, 0 libatomic, 0 X11; skips raw-path string scan for self-auditing mzd-check)
-  -h, --help          Show this help text
-
-ENFORCED RULES:"
-    );
-    for r in ELF_CHECK_RULES {
-        println!("  - {}: {}", r.rule, r.requirement);
-    }
+#[derive(Args)]
+struct ElfProfileFlags {
+    /// Layer-1 daemon profile (allows VIP spidev1.0; still forbids spidev0.0, MTD, X11, card0)
+    #[arg(long, conflicts_with_all = ["abi_only", "static_musl", "freestanding_slot_init"])]
+    layer1: bool,
+    /// ABI-only audit (ARMv7-A hf, GLIBC ceiling, 0 libatomic, 0 X11; skips raw-path string scan)
+    #[arg(long, conflicts_with_all = ["layer1", "static_musl", "freestanding_slot_init"])]
+    abi_only: bool,
+    /// Static ARMv7-A musl ELF profile (0 PT_INTERP, 0 PT_DYNAMIC, 0 DT_NEEDED)
+    #[arg(long, conflicts_with_all = ["layer1", "abi_only", "freestanding_slot_init"])]
+    static_musl: bool,
 }
 
-fn print_glsl_usage() {
-    println!(
-        "\
-mzd-check glsl — Vivante GC2000 GLSL ES 1.00 shader hygiene & budget check
-
-USAGE:
-  mzd-check glsl <FILE...>
-
-OPTIONS:
-  -h, --help          Show this help text
-
-CHECKS:
-  Accepts raw shader files (.vert/.frag/.glsl) or Rust/C/C++ source files containing
-  inline GLSL shader literals. Enforces GLSL ES 1.00 precision qualifiers, zero
-  GLSL 3.00+ keywords/built-ins, Vivante GC2000 uniform/varying/attribute/instruction
-  budgets, and cross-platform `#ifdef GL_ES` hygiene."
-    );
+#[derive(Args)]
+struct ElfArgs {
+    /// Path to ARMv7 ELF binary
+    binary: PathBuf,
+    /// Maximum allowed GLIBC_* symbol version (default: 2.34)
+    #[arg(long, default_value = "2.34", value_parser = parse_glibc_arg)]
+    max_glibc: GlibcVersion,
+    #[command(flatten)]
+    profile: ElfProfileFlags,
+    /// Freestanding ARMv7 slot-init ELF profile (ET_EXEC, 0 PT_INTERP/PT_DYNAMIC, RW PT_GNU_STACK)
+    #[arg(long, conflicts_with_all = ["layer1", "abi_only", "static_musl"])]
+    freestanding_slot_init: bool,
+    /// Optional maximum binary size in bytes (for --static-musl / --freestanding-slot-init)
+    #[arg(long)]
+    max_bytes: Option<usize>,
 }
 
-fn print_manifest_usage() {
-    println!(
-        "\
-mzd-check manifest — Standalone mzd-guest.toml schema & safety check
-
-USAGE:
-  mzd-check manifest <mzd-guest.toml>
-
-OPTIONS:
-  -h, --help          Show this help text
-
-CHECKS:
-  Validates schema version, guest ID slug, board target, entrypoint/binary paths,
-  runtime watchdog/quiesce bounds, storage quota, and [[layers]] declarations."
-    );
+#[derive(Args)]
+struct GlslArgs {
+    /// One or more GLSL ES 1.00 shader or source files
+    #[arg(required = true)]
+    files: Vec<PathBuf>,
 }
 
-fn print_live_usage() {
-    println!(
-        "\
-mzd-check live — Live /run/mzd/* binary PROTOCOL_V1 C-ABI conformance suite
-
-USAGE:
-  mzd-check live [--run-dir <DIR>] [--max-shm-ns {:.0}] [--require-healthy] [--test-sim-interlocks]
-
-OPTIONS:
-  --run-dir <DIR>       Runtime IPC directory (default: $MZD_RUN_DIR or /run/mzd)
-  --max-shm-ns <NS>     Maximum allowed average state.shm seqlock read latency in ns (default: {:.0})
-  --require-healthy     Fail if <run-dir>/healthy has not been created by mzdd yet
-  --test-sim-interlocks Exercise simulator Reverse/DRM failover interlocks via CmdSimInject
-  -h, --help            Show this help text",
-        DEFAULT_MAX_SHM_NS, DEFAULT_MAX_SHM_NS
-    );
+#[derive(Args)]
+struct ManifestArgs {
+    /// Path to mzd-guest.toml
+    manifest: PathBuf,
 }
 
-pub(crate) fn parse_glibc_arg(raw: &str) -> Result<GlibcVersion, String> {
+#[derive(Args)]
+struct PackageArgs {
+    /// Path to mzd-guest.toml
+    manifest: PathBuf,
+    /// Override compiled Guest ELF path (highest precedence)
+    #[arg(long)]
+    binary: Option<PathBuf>,
+    /// Explicit mzd-kit.lock path (auto-discovers sibling mzd-kit.lock if omitted)
+    #[arg(long)]
+    lock: Option<PathBuf>,
+    /// Maximum allowed GLIBC_* symbol version (default: 2.34)
+    #[arg(long, default_value = "2.34", value_parser = parse_glibc_arg)]
+    max_glibc: GlibcVersion,
+}
+
+#[derive(Args)]
+struct LiveArgs {
+    /// Runtime IPC directory (default: $MZD_RUN_DIR or /run/mzd)
+    #[arg(long)]
+    run_dir: Option<PathBuf>,
+    /// Maximum allowed average state.shm seqlock read latency in ns
+    #[arg(long, default_value_t = DEFAULT_MAX_SHM_NS, value_parser = parse_positive_f64)]
+    max_shm_ns: f64,
+    /// Fail if <run-dir>/healthy has not been created by mzdd yet
+    #[arg(long)]
+    require_healthy: bool,
+    /// Exercise simulator Reverse/DRM failover interlocks via CmdSimInject
+    #[arg(long, alias = "interlocks")]
+    test_sim_interlocks: bool,
+}
+
+fn parse_glibc_arg(raw: &str) -> Result<GlibcVersion, String> {
     let mut parts = raw.split('.');
     let major = parts
         .next()
@@ -129,85 +131,49 @@ pub(crate) fn parse_glibc_arg(raw: &str) -> Result<GlibcVersion, String> {
             .map_err(|_| format!("invalid glibc version `{raw}`"))?,
         None => 0,
     };
+    if parts.next().is_some() {
+        return Err(format!("invalid glibc version `{raw}`"));
+    }
     Ok(GlibcVersion(major, minor, patch))
 }
 
-fn cmd_elf(args: &[String]) -> i32 {
-    if has_help_flag(args) {
-        print_elf_usage();
-        return 0;
+fn parse_positive_f64(raw: &str) -> Result<f64, String> {
+    match raw.parse::<f64>() {
+        Ok(n) if n.is_finite() && n > 0.0 => Ok(n),
+        _ => Err(format!("invalid positive number `{raw}`")),
     }
-    let mut bin: Option<PathBuf> = None;
-    let mut max_glibc = GlibcVersion(2, 34, 0);
-    let mut layer1_daemon = false;
-    let mut abi_only = false;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--max-glibc" => {
-                i += 1;
-                let Some(v) = args.get(i) else {
-                    eprintln!("error: missing value for --max-glibc");
-                    return 2;
-                };
-                match parse_glibc_arg(v) {
-                    Ok(g) => max_glibc = g,
-                    Err(e) => {
-                        eprintln!("error: {e}");
-                        return 2;
-                    }
-                }
-            }
-            "--layer1" => {
-                layer1_daemon = true;
-            }
-            "--abi-only" => {
-                abi_only = true;
-            }
-            p if !p.starts_with('-') => bin = Some(PathBuf::from(p)),
-            other => {
-                eprintln!("error: unknown argument `{other}`");
-                return 2;
-            }
-        }
-        i += 1;
-    }
-    if layer1_daemon && abi_only {
-        eprintln!("error: --layer1 and --abi-only cannot be combined");
-        return 2;
-    }
-    let Some(bin) = bin else {
-        eprintln!("error: missing ELF binary path");
-        return 2;
-    };
-    let result = if abi_only {
-        check_elf_file_abi_only(&bin, max_glibc)
+}
+
+fn cmd_elf(a: ElfArgs) -> i32 {
+    let result = if a.freestanding_slot_init || a.profile.static_musl {
+        check_static_arm32_elf_file(&a.binary, a.freestanding_slot_init, a.max_bytes)
+    } else if a.profile.abi_only {
+        check_elf_file_abi_only(&a.binary, a.max_glibc)
     } else {
         check_elf_file_with_options(
-            &bin,
+            &a.binary,
             ElfCheckOptions {
-                max_glibc,
-                layer1_daemon,
+                max_glibc: a.max_glibc,
+                layer1_daemon: a.profile.layer1,
             },
         )
     };
     match result {
+        Ok(rep) if rep.is_ok() => {
+            println!(
+                "MZD_CHECK_ELF_OK: {} cpu={:?} max_glibc={:?} needed={}",
+                a.binary.display(),
+                rep.cpu_name,
+                rep.max_glibc_found.map(|g| g.to_string()),
+                rep.needed_libs.len()
+            );
+            0
+        }
         Ok(rep) => {
-            if rep.is_ok() {
-                println!(
-                    "MZD_CHECK_ELF_OK: {} cpu={:?} max_glibc={:?} needed={}",
-                    bin.display(),
-                    rep.cpu_name,
-                    rep.max_glibc_found.map(|g| g.to_string()),
-                    rep.needed_libs.len()
-                );
-                0
-            } else {
-                for v in &rep.violations {
-                    eprintln!("MZD_CHECK_ELF_FAIL: {v}");
-                }
-                1
+            for v in &rep.violations {
+                eprintln!("MZD_CHECK_ELF_FAIL: {v}");
             }
+            1
         }
         Err(e) => {
             eprintln!("MZD_CHECK_ELF_FAIL: {e}");
@@ -216,19 +182,11 @@ fn cmd_elf(args: &[String]) -> i32 {
     }
 }
 
-fn cmd_glsl(args: &[String]) -> i32 {
-    if has_help_flag(args) {
-        print_glsl_usage();
-        return 0;
-    }
-    if args.is_empty() {
-        eprintln!("error: provide one or more shader/source paths");
-        return 2;
-    }
+fn cmd_glsl(a: GlslArgs) -> i32 {
     let mut total_shaders = 0usize;
     let mut failures = 0usize;
-    for p in args {
-        match check_glsl_file(Path::new(p)) {
+    for p in &a.files {
+        match check_glsl_file(p) {
             Ok(rep) => {
                 total_shaders += rep.shaders_checked;
                 for v in &rep.violations {
@@ -245,7 +203,7 @@ fn cmd_glsl(args: &[String]) -> i32 {
     if failures == 0 {
         println!(
             "MZD_CHECK_GLSL_OK: shaders={total_shaders} files={}",
-            args.len()
+            a.files.len()
         );
         0
     } else {
@@ -253,20 +211,8 @@ fn cmd_glsl(args: &[String]) -> i32 {
     }
 }
 
-fn cmd_manifest(args: &[String]) -> i32 {
-    if has_help_flag(args) {
-        print_manifest_usage();
-        return 0;
-    }
-    let Some(path) = args.first() else {
-        eprintln!("error: missing mzd-guest.toml path");
-        return 2;
-    };
-    if let Some(extra) = args.get(1) {
-        eprintln!("error: unexpected argument `{extra}`");
-        return 2;
-    }
-    let text = match read_toml_bounded(Path::new(path)) {
+fn cmd_manifest(a: ManifestArgs) -> i32 {
+    let text = match read_toml_bounded(&a.manifest) {
         Ok(t) => t,
         Err(e) => {
             eprintln!("MZD_CHECK_MANIFEST_FAIL: {e}");
@@ -302,46 +248,15 @@ fn cmd_manifest(args: &[String]) -> i32 {
     }
 }
 
-fn cmd_live(args: &[String]) -> i32 {
-    if has_help_flag(args) {
-        print_live_usage();
-        return 0;
-    }
+fn cmd_live(a: LiveArgs) -> i32 {
     let mut opts = LiveCheckOptions::default();
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--run-dir" => {
-                i += 1;
-                let Some(v) = args.get(i) else {
-                    eprintln!("error: missing value for --run-dir");
-                    return 2;
-                };
-                opts.run_dir = PathBuf::from(v);
-            }
-            "--max-shm-ns" => {
-                i += 1;
-                let Some(v) = args.get(i) else {
-                    eprintln!("error: missing value for --max-shm-ns");
-                    return 2;
-                };
-                match v.parse::<f64>() {
-                    Ok(n) if n.is_finite() && n > 0.0 => opts.max_shm_ns = n,
-                    _ => {
-                        eprintln!("error: invalid --max-shm-ns `{v}`");
-                        return 2;
-                    }
-                }
-            }
-            "--require-healthy" => opts.require_healthy = true,
-            "--test-sim-interlocks" | "--interlocks" => opts.test_sim_interlocks = true,
-            other => {
-                eprintln!("error: unknown argument `{other}`");
-                return 2;
-            }
-        }
-        i += 1;
+    if let Some(dir) = a.run_dir {
+        opts.run_dir = dir;
     }
+    opts.max_shm_ns = a.max_shm_ns;
+    opts.require_healthy = a.require_healthy;
+    opts.test_sim_interlocks = a.test_sim_interlocks;
+
     let rep = run_live_checks(&opts);
     for w in &rep.warnings {
         eprintln!("  [WARN] {w}");
@@ -370,42 +285,18 @@ fn cmd_live(args: &[String]) -> i32 {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
-        print_usage();
-        return ExitCode::SUCCESS;
-    }
-    if args[0] == "help" {
-        match args.get(1).map(String::as_str) {
-            None => print_usage(),
-            Some("elf") => print_elf_usage(),
-            Some("glsl") => print_glsl_usage(),
-            Some("manifest") => print_manifest_usage(),
-            Some("package") => print_package_usage(),
-            Some("live") => print_live_usage(),
-            Some(other) => {
-                eprintln!("error: unknown subcommand `{other}`");
-                print_usage();
-                return ExitCode::from(2);
-            }
-        }
-        return ExitCode::SUCCESS;
-    }
-    if matches!(args[0].as_str(), "-V" | "--version") {
-        println!("mzd-check {}", env!("CARGO_PKG_VERSION"));
-        return ExitCode::SUCCESS;
-    }
-    let code = match args[0].as_str() {
-        "elf" => cmd_elf(&args[1..]),
-        "glsl" => cmd_glsl(&args[1..]),
-        "manifest" => cmd_manifest(&args[1..]),
-        "package" => cmd_package(&args[1..]),
-        "live" => cmd_live(&args[1..]),
-        other => {
-            eprintln!("error: unknown subcommand `{other}`");
-            print_usage();
-            2
-        }
+    let cli = Cli::parse();
+    let code = match cli.cmd {
+        Cmd::Elf(a) => cmd_elf(a),
+        Cmd::Glsl(a) => cmd_glsl(a),
+        Cmd::Manifest(a) => cmd_manifest(a),
+        Cmd::Package(a) => run_package(
+            &a.manifest,
+            a.binary.as_deref(),
+            a.lock.as_deref(),
+            a.max_glibc,
+        ),
+        Cmd::Live(a) => cmd_live(a),
     };
     ExitCode::from(code as u8)
 }

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-name: mzd-kit CI & Safety Gate
+name: mzd-kit CI
 
 on:
   push:
@@ -42,10 +42,8 @@ jobs:
           HEAD_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          # Always run macOS CI on manual dispatch, tags, or if git range cannot be resolved cleanly.
           if [ "$EVENT_NAME" = "workflow_dispatch" ] || [[ "$REF" == refs/tags/* ]]; then
             echo "run_macos=true" >> "$GITHUB_OUTPUT"
-            echo "macOS CI enabled (event=${EVENT_NAME}, ref=${REF})"
             exit 0
           fi
 
@@ -61,30 +59,24 @@ jobs:
             || ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null \
             || ! git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null; then
             echo "run_macos=true" >> "$GITHUB_OUTPUT"
-            echo "macOS CI enabled (fail-closed: base/head range unavailable)"
             exit 0
           fi
 
           CHANGED="$(git diff --name-only "$BASE_SHA" "$HEAD_SHA")"
           if [ -z "$CHANGED" ]; then
             echo "run_macos=false" >> "$GITHUB_OUTPUT"
-            echo "macOS CI skipped (empty diff)"
             exit 0
           fi
 
-          MACOS_RE='^(sdk/|Cargo\.(toml|lock)$|clippy\.toml$|\.cargo/|boot/crates/|mzdd/crates/(mzdd-core|mzd-hal-mazda-gen1)/|boot/stage1/|bsp/mazda-gen1/init/slot-init-c/|scripts/test-slot-init-c\.sh$|\.github/workflows/ci\.yml$)'
+          MACOS_RE='^(sdk/|xtask/|Cargo\.(toml|lock)$|clippy\.toml$|\.cargo/|boot/crates/|mzdd/crates/(mzdd-core|mzd-hal-mazda-gen1)/|boot/stage1/|bsp/mazda-gen1/init/slot-init-c/|\.github/workflows/ci\.yml$)'
           if printf '%s\n' "$CHANGED" | grep -Eq "$MACOS_RE"; then
             echo "run_macos=true" >> "$GITHUB_OUTPUT"
-            echo "macOS CI enabled (matched macOS-relevant paths):"
-            printf '%s\n' "$CHANGED" | grep -E "$MACOS_RE"
           else
             echo "run_macos=false" >> "$GITHUB_OUTPUT"
-            echo "macOS CI skipped (docs/BSP/HIL-only change):"
-            printf '%s\n' "$CHANGED"
           fi
 
-  rust-safety:
-    name: Safety Gate (20/20), Workspace Tests & Docs Pre-Flight (Linux)
+  rust-ci:
+    name: Rust fmt, Clippy, Workspace Tests, Docs SSOT & C/C++ Unit Tests (Linux)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -104,134 +96,45 @@ jobs:
         with:
           shared-key: ci
 
-      - name: Install BusyBox, D-Bus, zstd & Host C/C++ Toolchains
+      - name: Install BusyBox, D-Bus, ShellCheck & Host C/C++ Toolchains
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             busybox-static \
             dbus \
-            zstd \
+            shellcheck \
             gcc \
             g++
           test -x /usr/bin/dbus-daemon
 
-      - name: Run 20-Check Safety Gate (SD-Only & Fast-Boot Profiles)
+      - name: Format, Clippy, Workspace Tests & Docs SSOT
         env:
           MZD_REQUIRE_REAL_DBUS_TEST: "1"
         run: |
-          # Gate 7 runs check-structure.sh, cargo fmt, clippy, workspace tests, and cargo xtask docs --check.
-          ./scripts/check-safety-invariants.sh --strict
-          ./scripts/check-safety-invariants.sh --strict --fastboot-emmc-boot1 --skip-cargo
+          cargo fmt --all -- --check
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo test --locked --workspace
+          cargo run --locked -p xtask -- docs --check
 
-      - name: Verify docs/site/ Integrity (Pages Pre-Flight)
-        run: ./scripts/check-docs-site.sh
-
-  offline-scripts:
-    name: Offline Init, ShellCheck, USB/HIL/Revert & Host C/C++ Tests (Linux)
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install Pinned Rust Toolchain
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN_VERSION }}
-
-      - name: Cache Cargo Build Artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: ci-offline-scripts
-
-      - name: Install BusyBox, ShellCheck, zstd & Host C/C++ Toolchains
+      - name: Verify On-CMU Target POSIX Scripts (BusyBox ash + ShellCheck)
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            busybox-static \
-            shellcheck \
-            zstd \
-            gcc \
-            g++
-          command -v shellcheck >/dev/null
-
-      - name: Run Build/Safety Python Unit Tests & Batched ShellCheck
-        run: |
-          python3 -B -m unittest discover -s scripts/lib -p 'test_*.py'
-          shellcheck -S warning \
-            scripts/build-armhf-bins.sh \
-            scripts/patch-base-overlay.sh \
-            scripts/check-structure.sh \
-            scripts/publish-crates.sh \
-            scripts/test-offline-init.sh
-          shellcheck -S warning -x -P . -s bash scripts/check-safety-invariants.sh
-          shellcheck -S warning -e SC2154 -x -P . -s bash scripts/lib/safety_gates/*.sh
+          set -euo pipefail
           shellcheck -S warning -x -P . -s sh \
             bsp/mazda-gen1/init/init \
             bsp/mazda-gen1/init/drive-diag.sh \
             bsp/mazda-gen1/init/mzd-wifi-ap.sh \
             bsp/mazda-gen1/layers/cprxd/etc/mzd/services.d/cprxd.sh
           shellcheck -S warning -e SC2034,SC2154 -x -P . -s sh bsp/mazda-gen1/init/lib-*.sh
-          shellcheck -S warning -x -P . -s bash \
-            bsp/scripts/build-base-image.sh \
-            bsp/scripts/build-etnaviv-userspace.sh \
-            bsp/scripts/lib/base-image-container.sh \
-            bsp/scripts/lib/etnaviv-bookworm-lean.sh \
-            bsp/scripts/lib/etnaviv-trixie-lean.sh \
-            bsp/scripts/lib/etnaviv-deb.sh
-          shopt -s nullglob
-          bsp_lib_loose=()
-          for f in bsp/scripts/lib/*.sh; do
-            case "$f" in
-              bsp/scripts/lib/base-image-container.sh|\
-              bsp/scripts/lib/etnaviv-bookworm-lean.sh|\
-              bsp/scripts/lib/etnaviv-trixie-lean.sh|\
-              bsp/scripts/lib/etnaviv-deb.sh)
-                continue
-                ;;
-            esac
-            bsp_lib_loose+=("$f")
-          done
-          if [ "${#bsp_lib_loose[@]}" -gt 0 ]; then
-            shellcheck -S warning -e SC2034,SC2154 -x -P . -s bash "${bsp_lib_loose[@]}"
-          fi
-
-      - name: Verify Target POSIX Scripts with BusyBox ash
-        run: |
           for f in \
             bsp/mazda-gen1/init/init \
             bsp/mazda-gen1/init/*.sh \
             bsp/mazda-gen1/layers/cprxd/etc/mzd/services.d/cprxd.sh; do
-            [ -f "$f" ] || { echo "Expected target script missing: $f" >&2; exit 1; }
             busybox sh -n "$f"
           done
 
-      - name: Prebuild Host Carrier & Stage-2 Revert Binaries (Locked)
-        run: >-
-          cargo build --locked
-          -p mzd-carrier --bin mzd-carrier
-          -p mzd-option-a2-ffx00 --bin option-a2-ffx00
-          -p mzd-boot-cli --bin mzd-boot
-
-      - name: Run Offline Init, Settle, Supervisor & Base Bundle Harness (Parallel)
-        run: ./scripts/test-offline-init.sh
-
-      - name: Run Offline Consumer USB Stick Verifier Test Suite
-        run: ./scripts/test-verify-consumer-stick.sh
-
-      - name: Run Offline Automated HIL Bench Suite Tests & POSIX Lint
-        run: ./scripts/test-hil-suite.sh
-
-      - name: Run Offline OS-Independent 0-Byte-Diff Stock Revert Proof
-        run: ./scripts/test-stock-revert-0byte.sh
-
-      - name: Run Static C slot-init & Stage 1 MZB1 v2 Host/ASan Gate
-        run: ./scripts/test-slot-init-c.sh
-
       - name: Run Host C/C++ Daemon Unit Tests (mzd-cam & mzd-vpu)
         run: |
+          set -euo pipefail
           TMP_BIN="$(mktemp -d /tmp/mzd-daemon-tests.XXXXXX)"
           trap 'rm -rf "$TMP_BIN"' EXIT
           for test_name in \
@@ -251,44 +154,20 @@ jobs:
             -o "${TMP_BIN}/test_sps_policy"
           "${TMP_BIN}/test_sps_policy"
 
-  wayland-and-crates:
-    name: Wayland GUI Smoke Check & Crates.io Packaging Dry-Run (Linux)
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install Pinned Rust Toolchain
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN_VERSION }}
-
-      - name: Cache Cargo Build Artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: ci-wayland
-
-      - name: Install Zero-X11 Headless Wayland Stack
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            sway \
-            grim \
-            libwayland-client0 \
-            libxkbcommon0 \
-            fonts-dejavu-core \
-            fontconfig
-
       - name: Verify Crates.io Packaging & Topological Dependency Closure (Dry-Run)
-        run: ./scripts/publish-crates.sh --dry-run --include-vm
-
-      - name: Headless Wayland mzd-vm --gui Smoke Check (1x + 2x HiDPI, Zero X11)
-        run: |
-          cargo build --locked --bin mzd-vm --bin hello-cmu
-          ./scripts/test-wayland-gui-smoke.sh
+        run: >-
+          cargo publish --dry-run --locked
+          -p mzd-boot-layout
+          -p mzd-protocol
+          -p mzdd-core
+          -p mzd-boot-kexec
+          -p mzd-dmabuf-egl
+          -p mzd-display
+          -p mzd-boot-menu
+          -p mzd-option-a2-ffx00
+          -p mzd-pack
+          -p mzd-check
+          -p mzd-vm
 
   macos:
     name: macOS Cocoa / CGL & mzd-vm CI
@@ -310,18 +189,17 @@ jobs:
 
       - name: Cache Cargo Build Artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ci
 
-      - name: Clippy & Feature-Gate Check (mzd-display, mzd-vm, hello-cmu, hello-gles2, mzd-conformance)
+      - name: Clippy & Feature-Gate Check
         run: |
-          cargo clippy --locked -p mzd-display -p mzd-vm -p hello-cmu -p hello-gles2 -p mzd-conformance --all-targets -- -D warnings
+          cargo clippy --locked -p mzd-display -p mzd-vm -p hello-cmu -p hello-gles2 -p mzd-conformance -p mzd-pack -p mzd-check -p xtask --all-targets -- -D warnings
           cargo check --locked -p mzd-display --no-default-features
 
-      - name: Run macOS Cocoa / CGL, Simulator & Conformance Tests
+      - name: Run macOS Simulator, Pack, Check & Invariant Tests
         run: |
-          cargo test --locked -p mzd-display -p mzd-vm -p hello-cmu -p hello-gles2 -p mzd-conformance
-
-      - name: Run Static C slot-init & Stage 1 MZB1 v2 macOS Host/ASan Gate
-        run: ./scripts/test-slot-init-c.sh
+          cargo test --locked -p mzd-display -p mzd-vm -p hello-cmu -p hello-gles2 -p mzd-conformance -p mzd-pack -p mzd-check -p xtask
 
       - name: Smoke Test Scripted mzd-vm + hello-cmu Screenshot on macOS
         run: |
@@ -362,7 +240,7 @@ jobs:
           DF_HASH="$(sha256sum bsp/docker/Dockerfile.rust-armhf | awk '{print substr($1,1,12)}')"
           LOCK_HASH="$(sha256sum Cargo.lock | awk '{print substr($1,1,12)}')"
           printf 'image_tag=mzd-kit-armhf:%s\n' "${DF_HASH}" >> "${GITHUB_OUTPUT}"
-          printf 'cargo_cache_key=mzd-armv7-abi-v1-%s-%s\n' "${DF_HASH}" "${LOCK_HASH}" >> "${GITHUB_OUTPUT}"
+          printf 'cargo_cache_key=mzd-armv7-abi-v2-%s-%s\n' "${DF_HASH}" "${LOCK_HASH}" >> "${GITHUB_OUTPUT}"
 
       - name: Restore ARMv7 Cargo Registry & Target Cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -378,7 +256,7 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - name: Build Pinned Bookworm ARMv7 Cross-Builder (Dockerfile.rust-armhf, GHA Layer Cache)
+      - name: Build Pinned Bookworm ARMv7 Cross-Builder (Dockerfile.rust-armhf, Zero Python)
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: bsp/docker
@@ -389,7 +267,7 @@ jobs:
           cache-from: type=gha,scope=mzd-kit-armhf
           cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=mzd-kit-armhf,ignore-error=true' || '' }}
 
-      - name: Run ARMv7 Clippy, Release ELF ABI Gate, mzd-cam/mzd-vpu (-Werror) & Static C slot-init Gate
+      - name: Run ARMv7 Clippy, Release ELF ABI Gate, mzd-cam/mzd-vpu & Freestanding slot-init Gate
         env:
           IMAGE_TAG: ${{ steps.armhf_key.outputs.image_tag }}
         run: |
@@ -410,8 +288,17 @@ jobs:
             bash -c '
               set -euo pipefail
               trap "chown -R \"${HOST_UID}:${HOST_GID}\" /cargo-target /usr/local/cargo/registry /usr/local/cargo/git 2>/dev/null || true" EXIT
+              if command -v python3 >/dev/null 2>&1; then
+                echo "ERROR: python3 must not be installed in Dockerfile.rust-armhf" >&2
+                exit 1
+              fi
               cargo clippy --locked --workspace --all-targets --target armv7-unknown-linux-gnueabihf -- -D warnings
-              ./scripts/check-armv7-release-abi.sh --max-glibc 2.34
-              ./scripts/build-armhf-bins.sh --in-container --ci --targets mzdd,mzdctl --out-dir /tmp/mzd-ci-bins
-              ./scripts/test-slot-init-c.sh
+              cargo run --locked -p xtask -- build-armhf-bins --in-container --targets all --out-dir /tmp/mzd-ci-bins --max-glibc 2.34
+              if [ -f bsp/mazda-gen1/init/slot-init-c/slot-init.c ]; then
+                arm-linux-gnueabihf-gcc -DMZD_SLOT_INIT_FREESTANDING -static -no-pie -nostdlib -ffreestanding -fno-builtin -Os \
+                  -Wall -Wextra -Werror -fno-stack-protector -fno-asynchronous-unwind-tables \
+                  -ffunction-sections -fdata-sections -Wl,--gc-sections,-z,noexecstack,--build-id=none \
+                  -s -o /tmp/slot-init.elf bsp/mazda-gen1/init/slot-init-c/slot-init.c
+                cargo run --locked -p mzd-check -- elf /tmp/slot-init.elf --freestanding-slot-init --max-bytes 16384
+              fi
             '

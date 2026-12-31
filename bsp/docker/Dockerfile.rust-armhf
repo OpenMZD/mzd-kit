@@ -26,7 +26,6 @@ RUN apt-get update -qq \
         libstdc++-12-dev-armhf-cross \
         make \
         pkg-config \
-        python3 \
         zstd \
     && rm -rf /var/lib/apt/lists/* \
     && rustup target add \

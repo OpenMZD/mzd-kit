@@ -1,17 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Pure-Rust ELF32 ARMv7 EABI5 / VFPv3-D16 / GLIBC VERNEED / libatomic / hardware-access checker.
 //!
-//! Zero external tools (`readelf` not required): runs identically on macOS and Linux.
+//! Backed by `goblin`: runs identically on macOS and Linux with zero external `readelf` dependency.
 
 #![forbid(unsafe_code)]
 
 mod parse;
 
 use parse::{
-    SHT_ARM_ATTRIBUTES, SHT_DYNAMIC, SHT_DYNSYM, SHT_GNU_VERNEED, SHT_SYMTAB,
-    audit_banned_hardware_paths, audit_dynamic_section, audit_symtab_section,
-    audit_verneed_section, check_elf_header, parse_arm_attributes, parse_sections,
-    validate_arm_attributes,
+    audit_banned_hardware_paths, audit_dynamic_and_verneed, audit_static_elf_invariants,
+    audit_symbols_and_arm_attrs, parse_arm_elf,
 };
 use std::fmt;
 use std::fs;
@@ -107,6 +105,18 @@ pub struct ElfCheckReport {
 }
 
 impl ElfCheckReport {
+    fn empty() -> Self {
+        Self {
+            cpu_name: None,
+            cpu_arch: None,
+            fp_arch: None,
+            abi_vfp_args: None,
+            max_glibc_found: None,
+            needed_libs: Vec::new(),
+            violations: Vec::new(),
+        }
+    }
+
     pub fn is_ok(&self) -> bool {
         self.violations.is_empty()
     }
@@ -135,72 +145,39 @@ pub fn check_elf_bytes_abi_only(bytes: &[u8], max_glibc: GlibcVersion) -> ElfChe
     check_elf_bytes_inner(bytes, max_glibc, false, false)
 }
 
+/// Audit a static ARMv7-A musl or freestanding slot-init ELF (zero `PT_INTERP`, zero
+/// `PT_DYNAMIC`, zero `DT_NEEDED`, optional non-exec `PT_GNU_STACK` and size cap).
+pub fn check_static_arm32_elf_bytes(
+    bytes: &[u8],
+    freestanding_slot_init: bool,
+    max_bytes: Option<usize>,
+) -> ElfCheckReport {
+    let mut report = ElfCheckReport::empty();
+    let Some(elf) = parse_arm_elf(bytes, &mut report) else {
+        return report;
+    };
+    audit_dynamic_and_verneed(bytes, &elf, GlibcVersion(2, 34, 0), &mut report);
+    audit_symbols_and_arm_attrs(bytes, &elf, &mut report);
+    audit_static_elf_invariants(bytes, &elf, freestanding_slot_init, max_bytes, &mut report);
+    report
+}
+
 fn check_elf_bytes_inner(
     bytes: &[u8],
     max_glibc: GlibcVersion,
     layer1_daemon: bool,
     scan_banned_paths: bool,
 ) -> ElfCheckReport {
-    let mut report = ElfCheckReport {
-        cpu_name: None,
-        cpu_arch: None,
-        fp_arch: None,
-        abi_vfp_args: None,
-        max_glibc_found: None,
-        needed_libs: Vec::new(),
-        violations: Vec::new(),
-    };
-
-    if !check_elf_header(bytes, &mut report) {
+    let mut report = ElfCheckReport::empty();
+    let Some(elf) = parse_arm_elf(bytes, &mut report) else {
         return report;
-    }
-
-    let sections = parse_sections(bytes);
-    for sec in &sections {
-        let Some(sec_bytes) = bytes.get(sec.sh_offset..sec.sh_offset.saturating_add(sec.sh_size))
-        else {
-            continue;
-        };
-
-        if sec.sh_type == SHT_ARM_ATTRIBUTES {
-            parse_arm_attributes(sec_bytes, &mut report);
-        }
-
-        let linked_strtab = sections
-            .get(sec.sh_link)
-            .and_then(|s| bytes.get(s.sh_offset..s.sh_offset.saturating_add(s.sh_size)));
-
-        if let Some(strtab) = linked_strtab {
-            match sec.sh_type {
-                SHT_DYNAMIC => audit_dynamic_section(sec_bytes, strtab, &mut report),
-                SHT_GNU_VERNEED => {
-                    audit_verneed_section(sec_bytes, strtab, max_glibc, &mut report);
-                }
-                SHT_DYNSYM | SHT_SYMTAB => {
-                    audit_symtab_section(sec_bytes, strtab, sec.sh_entsize, &mut report);
-                }
-                _ => {}
-            }
-        }
-    }
-
-    validate_arm_attributes(&mut report);
+    };
+    audit_dynamic_and_verneed(bytes, &elf, max_glibc, &mut report);
+    audit_symbols_and_arm_attrs(bytes, &elf, &mut report);
     if scan_banned_paths {
         audit_banned_hardware_paths(bytes, layer1_daemon, &mut report);
     }
-
     report
-}
-
-/// Audit a guest ELF file on disk (rejects symlinks fail-closed).
-pub fn check_elf_file(path: &Path, max_glibc: GlibcVersion) -> Result<ElfCheckReport, String> {
-    check_elf_file_with_options(
-        path,
-        ElfCheckOptions {
-            max_glibc,
-            layer1_daemon: false,
-        },
-    )
 }
 
 fn read_regular_elf_bytes(path: &Path) -> Result<Vec<u8>, String> {
@@ -212,6 +189,17 @@ fn read_regular_elf_bytes(path: &Path) -> Result<Vec<u8>, String> {
         ));
     }
     fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))
+}
+
+/// Audit a guest ELF file on disk (rejects symlinks fail-closed).
+pub fn check_elf_file(path: &Path, max_glibc: GlibcVersion) -> Result<ElfCheckReport, String> {
+    check_elf_file_with_options(
+        path,
+        ElfCheckOptions {
+            max_glibc,
+            layer1_daemon: false,
+        },
+    )
 }
 
 /// Audit an ARMv7 ELF file on disk with explicit [`ElfCheckOptions`] (rejects symlinks fail-closed).
@@ -231,4 +219,18 @@ pub fn check_elf_file_abi_only(
 ) -> Result<ElfCheckReport, String> {
     let bytes = read_regular_elf_bytes(path)?;
     Ok(check_elf_bytes_abi_only(&bytes, max_glibc))
+}
+
+/// Audit a static ARMv7-A musl or freestanding slot-init ELF file on disk (rejects symlinks).
+pub fn check_static_arm32_elf_file(
+    path: &Path,
+    freestanding_slot_init: bool,
+    max_bytes: Option<usize>,
+) -> Result<ElfCheckReport, String> {
+    let bytes = read_regular_elf_bytes(path)?;
+    Ok(check_static_arm32_elf_bytes(
+        &bytes,
+        freestanding_slot_init,
+        max_bytes,
+    ))
 }

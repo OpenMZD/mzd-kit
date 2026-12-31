@@ -1,26 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! `cargo xtask docs [--check]`: Single-source-of-truth documentation generator, drift checker & hygiene linter.
-//!
-//! Reads the compiler-enforced capability and wire-ABI metadata from `mzd_protocol::catalog` plus
-//! the Renesas VIP SPI catalog from `mzd_hal_mazda_gen1::vip_catalog` and:
-//! 1. Verifies every `VerifiedOnCar` / `VerifiedOnBench` claim references a real file & verbatim
-//!    symbol in this repository, and every `WireRef` points to an existing doc/site target.
-//! 2. Rewrites only the content between `<!-- generated:<region>:start -->` and
-//!    `<!-- generated:<region>:end -->` markers in:
-//!    - `docs/CAPABILITIES.md`
-//!    - `docs/PROTOCOL_V1.md`
-//!    - `docs/VIP_SPI_MAP.md`
-//!    - `docs/RUST_SDK.md`
-//!    - `docs/BUILD_AN_OS.md`
-//!    - `docs/site/index.html`
-//! 3. Enforces global Markdown relative link & GitHub heading-anchor integrity, retired/wrong
-//!    hardware token bans, and inclusive wire-range notation (`..=`) across VIP/bus specs.
-//! 4. With `--check`, fails non-zero on any drift or hygiene violation.
+//! `cargo xtask`: single-source-of-truth doc generation (`docs [--check]`) and Docker-backed
+//! ARMv7 OS/BSP artifact assembly (`build-*`).
 
 #![forbid(unsafe_code)]
 
+mod bsp;
 mod evidence;
 mod hygiene;
+#[cfg(test)]
+mod invariants_test;
 mod markdown;
 mod render_html;
 mod render_md;
@@ -28,6 +16,7 @@ mod rust_sdk_doc;
 #[cfg(test)]
 mod tests;
 
+use clap::{Args, Parser, Subcommand};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -36,32 +25,76 @@ pub(crate) const REPO_GITHUB_BASE: &str = "https://github.com/OpenMZD/mzd-kit";
 pub(crate) const CONFORMANCE_SUITE_REL: &str =
     "sdk/crates/mzd-conformance/tests/contract_conformance.rs";
 
+#[derive(Parser)]
+#[command(
+    name = "xtask",
+    about = "mzd-kit documentation SSOT sync and Docker ARMv7 OS artifact builders"
+)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Args)]
+struct DocsArgs {
+    /// Fail non-zero if any generated doc region drifted or hygiene failed
+    #[arg(long)]
+    check: bool,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Regenerate or verify all marked doc tables, evidence, and Markdown links
+    Docs(DocsArgs),
+    /// Build stripped, ABI-verified ARMv7-A hard-float and static musl Layer-1 binaries
+    BuildArmhfBins(bsp::armhf::BuildArmhfArgs),
+    /// Build and verify reproducible U-Boot Stage 1 SPL (mzd-stage1.bin)
+    BuildStage1(bsp::stage1::BuildStage1Args),
+    /// Provision Debian 12 Bookworm armhf sysroot, BusyBox base initramfs, and public firmware
+    BuildSysroot(bsp::sysroot::BuildSysrootArgs),
+    /// Cross-compile lean Bookworm ARMv7 Mesa 24.0.9 etnaviv + kmsro GLES2 overlay
+    BuildEtnaviv(bsp::etnaviv::BuildEtnavivArgs),
+    /// Cross-compile slim ARMv7 dbus, bluez, hostapd, static-OpenSSL wpa_supplicant, and OpenSSH
+    BuildSlimRadio(bsp::slim_radio::BuildSlimRadioArgs),
+    /// Assemble Linux 7.3.7 zImage, DTB, RAM initramfs, Two-Stage payloads, and base tarball
+    BuildBase(Box<bsp::base_image::BuildBaseArgs>),
+}
+
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.as_slice() {
-        [cmd] if cmd == "docs" => run_docs(false),
-        [cmd, flag] if cmd == "docs" && flag == "--check" => run_docs(true),
-        [flag] if flag == "-h" || flag == "--help" => {
-            print_usage();
-            ExitCode::SUCCESS
-        }
-        _ => {
-            eprintln!("error: unknown xtask arguments: {args:?}");
-            print_usage();
-            ExitCode::from(2)
+    let cli = Cli::parse();
+    let root = repo_root();
+    match cli.cmd {
+        Cmd::Docs(a) => run_docs(a.check),
+        Cmd::BuildArmhfBins(a) => finish(bsp::armhf::run(&root, &a)),
+        Cmd::BuildStage1(a) => finish(bsp::stage1::run(&root, &a)),
+        Cmd::BuildSysroot(a) => finish(bsp::sysroot::run(&root, &a)),
+        Cmd::BuildEtnaviv(a) => finish(bsp::etnaviv::run(&root, &a)),
+        Cmd::BuildSlimRadio(a) => finish(bsp::slim_radio::run(&root, &a)),
+        Cmd::BuildBase(a) => finish(bsp::base_image::run(&root, &a)),
+    }
+}
+
+fn finish(res: Result<(), String>) -> ExitCode {
+    match res {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("xtask error: {e}");
+            ExitCode::FAILURE
         }
     }
 }
 
-fn print_usage() {
-    println!(
-        "Usage:\n  \
-         cargo xtask docs          Regenerate all marked doc tables from mzd-protocol::catalog\n  \
-         cargo xtask docs --check  Verify evidence & fail non-zero if generated docs drifted"
-    );
-}
-
-fn repo_root() -> PathBuf {
+pub(crate) fn repo_root() -> PathBuf {
+    if let Ok(dir) = std::env::var("MZD_REPO_DIR") {
+        if !dir.is_empty() {
+            return PathBuf::from(dir);
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        if cwd.join("Cargo.toml").is_file() && cwd.join("xtask/Cargo.toml").is_file() {
+            return cwd;
+        }
+    }
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("xtask crate must live directly under repository root")
@@ -311,7 +344,6 @@ fn replace_marker_region(doc: &str, region: &str, body: &str) -> Result<String, 
         ));
     }
 
-    // Preserve indentation prefix on the end marker line if the HTML file indents markers.
     let end_line_start = doc[..end_idx].rfind('\n').map_or(0, |nl| nl + 1);
     let end_indent = &doc[end_line_start..end_idx];
     let keep_indent = if end_indent.chars().all(|c| c == ' ' || c == '\t') {

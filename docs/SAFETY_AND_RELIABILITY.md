@@ -164,9 +164,9 @@ At every cold boot, Stage 1 evaluates hardware and `MZB1 v2` in strict fail-safe
    - **3-strike trial fallback (`trial_pending == 1` or `InstallComplete`):** Every freshly installed or updated OS boots under active 3-strike protection (`boot_attempts = 1..=3`). If it fails to confirm healthy **3 times** (`max_attempts = 3`), Stage 1 drops automatically into Stage 2 Recovery (`MZB1_RC_STRIKE_EXHAUSTED`, `mzd_boot.stage1_rc=2`), which auto-boots preserved **Mazda Connect** after 12 seconds unless you rotate the Commander knob to intervene.
    - If Stage 2 itself ever fails to load, Stage 1 falls back directly to Stock `3.0.35`.
 
-### 2.4 Layer 4: Automated 20-Check CI Safety Gate
+### 2.4 Layer 4: Automated Rust CI & Hardware Invariant Tests
 
-Every commit and release is audited by [`scripts/check-safety-invariants.sh --strict`](../scripts/check-safety-invariants.sh) across both SD-only and internal-eMMC profiles (`20/20` checks), blocking any PR that introduces MTD/SPI-NOR/OCOTP write primitives, disables kernel `0010` RO fences, leaks private data or proprietary blobs, breaks BusyBox `1.20` POSIX compatibility in Stock hooks, or regresses Reverse camera / VIP watchdog invariants.
+Every commit and release is audited by standard `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `cargo xtask docs --check`, and ARMv7 cross-ABI verification (`mzd-check elf` + compiled-DTB/Kconfig Zero-Brick checks during kernel assembly), blocking any PR that introduces MTD/SPI-NOR/OCOTP write primitives, disables kernel `0010` RO fences, breaks BusyBox `1.20` POSIX compatibility in Stock hooks, or regresses Reverse camera / VIP watchdog invariants.
 
 ---
 

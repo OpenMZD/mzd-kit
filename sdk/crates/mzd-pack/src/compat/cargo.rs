@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Discovery of `mzd-protocol`, `mzd-dmabuf-egl`, and `mzd-display` versions in Guest Cargo files.
+//! Discovery of `mzd-protocol`, `mzd-dmabuf-egl`, and `mzd-display` versions in Guest Cargo files
+//! using the `toml` crate.
 
 use super::SemVer;
 use std::collections::BTreeSet;
@@ -35,75 +36,36 @@ fn read_small_regular_utf8(path: &Path, max_bytes: u64) -> Option<String> {
     fs::read_to_string(path).ok()
 }
 
-fn parse_quoted_toml_value(raw: &str) -> Option<String> {
-    let t = raw.trim();
-    if t.len() >= 2 && t.starts_with('"') && t.ends_with('"') {
-        Some(t[1..t.len() - 1].to_string())
-    } else {
-        None
-    }
-}
-
-/// Extract resolved `mzd-protocol`, `mzd-dmabuf-egl`, and `mzd-display` versions from a `Cargo.lock` document.
+/// Extract resolved `mzd-protocol`, `mzd-dmabuf-egl`, and `mzd-display` versions from `Cargo.lock`.
 pub fn parse_cargo_lock_sdk_deps(text: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
     let mut proto = BTreeSet::new();
     let mut dmabuf = BTreeSet::new();
     let mut display = BTreeSet::new();
-    let mut cur_name: Option<String> = None;
-    let mut cur_ver: Option<String> = None;
-
-    let flush = |name: &mut Option<String>,
-                 ver: &mut Option<String>,
-                 proto: &mut BTreeSet<String>,
-                 dmabuf: &mut BTreeSet<String>,
-                 display: &mut BTreeSet<String>| {
-        if let (Some(n), Some(v)) = (name.take(), ver.take()) {
-            match n.as_str() {
+    let Ok(val) = toml::from_str::<toml::Value>(text) else {
+        return (Vec::new(), Vec::new(), Vec::new());
+    };
+    if let Some(pkgs) = val.get("package").and_then(toml::Value::as_array) {
+        for pkg in pkgs {
+            let Some(name) = pkg.get("name").and_then(toml::Value::as_str) else {
+                continue;
+            };
+            let Some(ver) = pkg.get("version").and_then(toml::Value::as_str) else {
+                continue;
+            };
+            match name {
                 "mzd-protocol" => {
-                    proto.insert(v);
+                    proto.insert(ver.to_string());
                 }
                 "mzd-dmabuf-egl" => {
-                    dmabuf.insert(v);
+                    dmabuf.insert(ver.to_string());
                 }
                 "mzd-display" => {
-                    display.insert(v);
+                    display.insert(ver.to_string());
                 }
-                _ => {}
-            }
-        } else {
-            *name = None;
-            *ver = None;
-        }
-    };
-
-    for raw_line in text.lines() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
-        if line == "[[package]]" || line.starts_with('[') {
-            flush(
-                &mut cur_name,
-                &mut cur_ver,
-                &mut proto,
-                &mut dmabuf,
-                &mut display,
-            );
-            continue;
-        }
-        if let Some((k, v)) = line.split_once('=') {
-            match k.trim() {
-                "name" => cur_name = parse_quoted_toml_value(v),
-                "version" => cur_ver = parse_quoted_toml_value(v),
                 _ => {}
             }
         }
     }
-    flush(
-        &mut cur_name,
-        &mut cur_ver,
-        &mut proto,
-        &mut dmabuf,
-        &mut display,
-    );
-
     (
         proto.into_iter().collect(),
         dmabuf.into_iter().collect(),
@@ -126,68 +88,54 @@ fn extract_simple_cargo_req(spec: &str) -> Option<String> {
     Some(clean.to_string())
 }
 
+fn collect_deps_table(
+    table: &toml::map::Map<String, toml::Value>,
+    proto: &mut BTreeSet<String>,
+    dmabuf: &mut BTreeSet<String>,
+    display: &mut BTreeSet<String>,
+) {
+    for (name, target) in [
+        ("mzd-protocol", &mut *proto),
+        ("mzd-dmabuf-egl", &mut *dmabuf),
+        ("mzd-display", &mut *display),
+    ] {
+        let Some(v) = table.get(name) else {
+            continue;
+        };
+        let raw_ver = v
+            .as_str()
+            .or_else(|| v.get("version").and_then(toml::Value::as_str));
+        if let Some(ver) = raw_ver.and_then(extract_simple_cargo_req) {
+            target.insert(ver);
+        }
+    }
+}
+
 /// Extract direct `mzd-protocol`, `mzd-dmabuf-egl`, and `mzd-display` version requirements from `Cargo.toml`.
 pub fn parse_cargo_toml_sdk_deps(text: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
     let mut proto = BTreeSet::new();
     let mut dmabuf = BTreeSet::new();
     let mut display = BTreeSet::new();
-    let mut in_deps = false;
-
-    for raw_line in text.lines() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            let sec = line[1..line.len() - 1].trim();
-            in_deps = sec == "dependencies"
-                || sec == "workspace.dependencies"
-                || sec.ends_with(".dependencies");
-            continue;
-        }
-        if !in_deps {
-            continue;
-        }
-        let Some((k, v)) = line.split_once('=') else {
-            continue;
-        };
-        let key = k.trim();
-        if !matches!(key, "mzd-protocol" | "mzd-dmabuf-egl" | "mzd-display") {
-            continue;
-        }
-        let val = v.trim();
-        let extracted = if let Some(q) = parse_quoted_toml_value(val) {
-            extract_simple_cargo_req(&q)
-        } else if val.starts_with('{') && val.ends_with('}') {
-            let inner = &val[1..val.len() - 1];
-            inner.split(',').find_map(|part| {
-                let (ik, iv) = part.split_once('=')?;
-                if ik.trim() == "version" {
-                    let q = parse_quoted_toml_value(iv)?;
-                    extract_simple_cargo_req(&q)
-                } else {
-                    None
-                }
-            })
-        } else {
-            None
-        };
-        if let Some(ver) = extracted {
-            match key {
-                "mzd-protocol" => {
-                    proto.insert(ver);
-                }
-                "mzd-dmabuf-egl" => {
-                    dmabuf.insert(ver);
-                }
-                "mzd-display" => {
-                    display.insert(ver);
-                }
-                _ => {}
+    let Ok(val) = toml::from_str::<toml::Value>(text) else {
+        return (Vec::new(), Vec::new(), Vec::new());
+    };
+    if let Some(tbl) = val.get("dependencies").and_then(toml::Value::as_table) {
+        collect_deps_table(tbl, &mut proto, &mut dmabuf, &mut display);
+    }
+    if let Some(tbl) = val
+        .get("workspace")
+        .and_then(|w| w.get("dependencies"))
+        .and_then(toml::Value::as_table)
+    {
+        collect_deps_table(tbl, &mut proto, &mut dmabuf, &mut display);
+    }
+    if let Some(targets) = val.get("target").and_then(toml::Value::as_table) {
+        for cfg_val in targets.values() {
+            if let Some(tbl) = cfg_val.get("dependencies").and_then(toml::Value::as_table) {
+                collect_deps_table(tbl, &mut proto, &mut dmabuf, &mut display);
             }
         }
     }
-
     (
         proto.into_iter().collect(),
         dmabuf.into_iter().collect(),
@@ -196,9 +144,6 @@ pub fn parse_cargo_toml_sdk_deps(text: &str) -> (Vec<String>, Vec<String>, Vec<S
 }
 
 /// Discover `mzd-protocol`, `mzd-dmabuf-egl`, and `mzd-display` crate versions for a Rust Guest directory.
-///
-/// Only inspects Cargo files when `<guest_root>/Cargo.toml` exists so non-Rust Guests (C11/C++/Zig)
-/// never accidentally pick up an unrelated parent `Cargo.lock`.
 pub fn discover_cargo_sdk_deps(guest_root: &Path) -> CargoSdkDeps {
     let root = if guest_root.as_os_str().is_empty() {
         Path::new(".")
@@ -210,8 +155,6 @@ pub fn discover_cargo_sdk_deps(guest_root: &Path) -> CargoSdkDeps {
         return CargoSdkDeps::default();
     };
 
-    // 1. Prefer exact resolved versions from Cargo.lock in guest_root or an enclosing workspace.
-    // Canonicalize when possible so relative guest_root (e.g. `.`) can still walk up workspace parents.
     let start_dir = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let mut cur: Option<&Path> = Some(start_dir.as_path());
     for depth in 0..=MAX_WORKSPACE_ASCENT {
@@ -244,7 +187,6 @@ pub fn discover_cargo_sdk_deps(guest_root: &Path) -> CargoSdkDeps {
         cur = dir.parent().filter(|p| !p.as_os_str().is_empty());
     }
 
-    // 2. Fallback to direct version requirements declared in <guest_root>/Cargo.toml.
     let (mzd_protocol, mzd_dmabuf_egl, mzd_display) = parse_cargo_toml_sdk_deps(&toml_text);
     if !mzd_protocol.is_empty() || !mzd_dmabuf_egl.is_empty() || !mzd_display.is_empty() {
         return CargoSdkDeps {

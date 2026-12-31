@@ -1,211 +1,326 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! `mzd-pack` CLI — Zero-kernel-compile guest overlay packer for `mzd-kit`.
+//! `mzd-pack` CLI: single-pass guest, BSP, and sidecar packer/verifier powered by `clap`.
 
 #![forbid(unsafe_code)]
 
+use clap::{Args, Parser, Subcommand};
+use mzd_boot_layout::mzd1::{MZD1_CAPS_DEFAULT, MZD1_STAGE1_BUDGET_BYTES};
+use mzd_pack::manifest::parse_kit_lock;
 use mzd_pack::{
-    OutputFormat, PackOptions, check_lock_bundle_compatibility, pack_guest,
-    verify_live_usb_dir_with_options, write_lock_for_bundle_and_layers,
+    BaseBundleOptions, OutputFormat, PackExtras, PackOptions, SlotInitramfsOptions,
+    check_lock_bundle_compatibility, pack_base_bundle, pack_guest_with_extras, pack_layer_tarball,
+    pack_slot_initramfs, pack_stage1_bin, pack_stage2_overlay, verify_live_usb_dir_strict,
+    verify_stage1_bin, write_lock_for_bundle_and_layers,
 };
+use serde::Serialize;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-fn print_usage() {
-    println!(
-        "\
-mzd-pack {} — Zero-Kernel-Compile Guest & Composable Sidecar Packer for Mazda Connect Gen-1
-
-USAGE:
-  mzd-pack pack   --guest <mzd-guest.toml> --lock <mzd-kit.lock> --out <DIR>
-                  [--binary <PATH>] [--base <mzd-kit-base.tar.zst>] [--layer <id>=<PATH>]...
-                  [--format live-usb]
-                  [--rootfs-dir <DIR> | --rootfs-tar <FILE>]
-                  [--stage1-bin <FILE> --stage2-overlay <FILE> [--slot-initramfs <FILE>]]
-                  [--allow-host-binary] [--allow-bench-cmdline] [--live-only-no-rootfs]
-  mzd-pack lock   --base <mzd-kit-base.tar.zst> --kit-version <VER>
-                  [--profile sd-only|fastboot-emmc-boot1]
-                  [--layer <id>=<PATH>]... --out <mzd-kit.lock>
-  mzd-pack verify --dir <LIVE_USB_DIR> [--allow-no-rootfs]
-",
-        env!("CARGO_PKG_VERSION")
-    );
+#[derive(Parser)]
+#[command(
+    name = "mzd-pack",
+    version,
+    about = "Zero-kernel-compile guest, sidecar, and BSP packer/verifier for Mazda Connect Gen-1"
+)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
 }
 
-fn parse_layer_kv(raw: &str) -> Result<(String, PathBuf), String> {
-    let Some((id, path)) = raw.split_once('=') else {
-        return Err(format!("invalid --layer `{raw}` (expected `<id>=<path>`)"));
-    };
-    if id.is_empty() || path.is_empty() {
+#[derive(Subcommand)]
+enum Cmd {
+    /// Pack a guest OS + optional sidecar layers onto mzd-kit-base into a Live-USB bundle
+    Pack(Box<PackArgs>),
+    /// Generate a pinned mzd-kit.lock file for a base bundle and optional layers
+    Lock(LockArgs),
+    /// Inspect mzd-kit.lock and print JSON metadata (or a single field value)
+    LockInfo(LockInfoArgs),
+    /// Verify a Live-USB directory using Stage 2 mzd-boot-kexec & mzd-boot-layout directly
+    Verify(VerifyArgs),
+    /// Pack or verify a Stage 1 bare-metal MZD1 image (mzd-stage1.bin)
+    Stage1(Stage1Args),
+    /// Pack deterministic Pure-Stock-3.0.35 stage2-overlay.cpio.gz
+    Stage2Overlay(Stage2OverlayArgs),
+    /// Pack deterministic minimal Stage 1 slot-initramfs.cpio.{lz4,zst,gz,}
+    SlotInitramfs(SlotInitramfsArgs),
+    /// Pack reproducible mzd-kit-base-<ver>.tar.{zst,gz,} bundle
+    BaseBundle(BaseBundleArgs),
+    /// Pack a deterministic composable sidecar layer tarball
+    Layer(LayerArgs),
+}
+
+#[derive(Args)]
+struct PackPolicyFlags {
+    #[arg(long)]
+    allow_host_binary: bool,
+    #[arg(long)]
+    allow_bench_cmdline: bool,
+    #[arg(long)]
+    live_only_no_rootfs: bool,
+}
+
+#[derive(Args)]
+struct PackArgs {
+    #[arg(long, default_value = "mzd-guest.toml")]
+    guest: PathBuf,
+    #[arg(long, default_value = "mzd-kit.lock")]
+    lock: PathBuf,
+    #[arg(long)]
+    out: PathBuf,
+    #[arg(long)]
+    binary: Option<PathBuf>,
+    #[arg(long)]
+    base: Option<PathBuf>,
+    #[arg(long = "layer", value_parser = parse_kv_path)]
+    layers: Vec<(String, PathBuf)>,
+    #[arg(long, default_value = "live-usb")]
+    format: String,
+    #[arg(long)]
+    rootfs_dir: Option<PathBuf>,
+    #[arg(long)]
+    rootfs_tar: Option<PathBuf>,
+    #[arg(long)]
+    stage1_bin: Option<PathBuf>,
+    #[arg(long)]
+    stage2_overlay: Option<PathBuf>,
+    #[arg(long)]
+    slot_initramfs: Option<PathBuf>,
+    #[arg(long, hide = true)]
+    mzd_boot_initramfs: Option<PathBuf>,
+    #[arg(long)]
+    out_zip: Option<PathBuf>,
+    #[arg(long)]
+    out_tar_zst: Option<PathBuf>,
+    #[arg(long)]
+    version: Option<String>,
+    #[arg(long)]
+    diag: bool,
+    #[arg(long)]
+    fast: bool,
+    #[arg(long = "override-layer1-bin", value_parser = parse_kv_path)]
+    override_layer1_bin: Vec<(String, PathBuf)>,
+    #[arg(long)]
+    override_init_dir: Option<PathBuf>,
+    #[arg(long)]
+    override_kernel: Option<PathBuf>,
+    #[arg(long)]
+    override_dtb: Option<PathBuf>,
+    #[command(flatten)]
+    policy: PackPolicyFlags,
+}
+
+#[derive(Args)]
+struct LockArgs {
+    #[arg(long)]
+    base: PathBuf,
+    #[arg(long, default_value = "0.2.0")]
+    kit_version: String,
+    #[arg(long, default_value = "fastboot-emmc-boot1")]
+    profile: String,
+    #[arg(long = "layer", value_parser = parse_kv_path)]
+    layers: Vec<(String, PathBuf)>,
+    #[arg(long, default_value = "mzd-kit.lock")]
+    out: PathBuf,
+}
+
+#[derive(Args)]
+struct LockInfoArgs {
+    #[arg(long, default_value = "mzd-kit.lock")]
+    lock: PathBuf,
+    /// Optional single field to print raw: kit_version, profile, base_bundle, base_sha256, or layer.<id>.<bundle|sha256>
+    #[arg(long)]
+    field: Option<String>,
+}
+
+#[derive(Args)]
+struct VerifyArgs {
+    #[arg(long)]
+    dir: PathBuf,
+    #[arg(long)]
+    allow_no_rootfs: bool,
+    #[arg(long)]
+    strict_consumer: bool,
+}
+
+#[derive(Args)]
+struct Stage1Args {
+    /// Verify an existing mzd-stage1.bin instead of packing
+    #[arg(long)]
+    verify: Option<PathBuf>,
+    #[arg(long)]
+    stub: Option<PathBuf>,
+    #[arg(long)]
+    uboot: Option<PathBuf>,
+    #[arg(long)]
+    out: Option<PathBuf>,
+    #[arg(long, default_value = "2.0.0")]
+    semver: String,
+    #[arg(long, default_value_t = 2)]
+    abi: u16,
+    #[arg(long, value_parser = parse_u32_radix, default_value_t = MZD1_CAPS_DEFAULT)]
+    caps: u32,
+    #[arg(long, default_value_t = MZD1_STAGE1_BUDGET_BYTES)]
+    max_bytes: usize,
+    #[arg(long)]
+    epoch: Option<u64>,
+}
+
+#[derive(Args)]
+struct Stage2OverlayArgs {
+    #[arg(long)]
+    option_a2_bin: PathBuf,
+    #[arg(long)]
+    carrier_bin: PathBuf,
+    #[arg(long)]
+    kexec_ko: PathBuf,
+    #[arg(long)]
+    out: PathBuf,
+}
+
+#[derive(Args)]
+struct SlotInitramfsArgs {
+    #[arg(long)]
+    base_initramfs: Option<PathBuf>,
+    #[arg(long)]
+    busybox_bin: Option<PathBuf>,
+    #[arg(long)]
+    firmware_dir: Option<PathBuf>,
+    #[arg(long)]
+    slot_init: PathBuf,
+    #[arg(long)]
+    out: PathBuf,
+}
+
+#[derive(Args)]
+struct BaseBundleArgs {
+    #[arg(long)]
+    kit_version: String,
+    #[arg(long, default_value = "fastboot-emmc-boot1")]
+    profile: String,
+    #[arg(long)]
+    zimage: PathBuf,
+    #[arg(long)]
+    dtb: PathBuf,
+    #[arg(long)]
+    initramfs: PathBuf,
+    #[arg(long)]
+    kexec_ko: Option<PathBuf>,
+    #[arg(long)]
+    stage1_bin: Option<PathBuf>,
+    #[arg(long)]
+    stage2_overlay: Option<PathBuf>,
+    #[arg(long)]
+    slot_initramfs: Option<PathBuf>,
+    #[arg(long)]
+    allow_no_proprietary_firmware: bool,
+    #[arg(long)]
+    out: PathBuf,
+}
+
+#[derive(Args)]
+struct LayerArgs {
+    #[arg(long)]
+    dir: PathBuf,
+    #[arg(long)]
+    id: String,
+    #[arg(long)]
+    version: Option<String>,
+    #[arg(long)]
+    out: PathBuf,
+}
+
+fn parse_kv_path(raw: &str) -> Result<(String, PathBuf), String> {
+    let (k, v) = raw
+        .split_once('=')
+        .ok_or_else(|| format!("invalid `{raw}` (expected `<key>=<path>`)"))?;
+    if k.is_empty() || v.is_empty() {
         return Err(format!(
-            "invalid --layer `{raw}` (expected non-empty `<id>=<path>`)"
+            "invalid `{raw}` (expected non-empty `<key>=<path>`)"
         ));
     }
-    Ok((id.to_string(), PathBuf::from(path)))
+    Ok((k.to_string(), PathBuf::from(v)))
 }
 
-fn next_val(args: &[String], i: &mut usize, flag: &str) -> Result<String, String> {
-    *i += 1;
-    args.get(*i)
-        .cloned()
-        .ok_or_else(|| format!("missing value for `{flag}`"))
-}
-
-fn next_non_empty_path(args: &[String], i: &mut usize, flag: &str) -> Result<PathBuf, String> {
-    let v = next_val(args, i, flag)?;
-    if v.is_empty() {
-        return Err(format!("{flag} requires a non-empty path"));
+fn parse_u32_radix(raw: &str) -> Result<u32, String> {
+    let s = raw.trim();
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16).map_err(|e| format!("invalid hex `{raw}`: {e}"))
+    } else {
+        s.parse::<u32>()
+            .map_err(|e| format!("invalid u32 `{raw}`: {e}"))
     }
-    Ok(PathBuf::from(v))
 }
 
-fn parse_pack_args(args: &[String]) -> Result<PackOptions, String> {
-    let mut guest_manifest_path = PathBuf::from("mzd-guest.toml");
-    let mut lock_path = PathBuf::from("mzd-kit.lock");
-    let mut binary_override: Option<PathBuf> = None;
-    let mut base_bundle_override: Option<PathBuf> = None;
-    let mut layer_overrides: BTreeMap<String, PathBuf> = BTreeMap::new();
-    let mut out_dir: Option<PathBuf> = None;
-    let mut format = OutputFormat::LiveUsb;
-    let mut rootfs_dir: Option<PathBuf> = None;
-    let mut rootfs_tar: Option<PathBuf> = None;
-    let mut stage1_bin: Option<PathBuf> = None;
-    let mut stage2_overlay: Option<PathBuf> = None;
-    let mut slot_initramfs: Option<PathBuf> = None;
-    let mut allow_host_binary = false;
-    let mut allow_bench_cmdline = false;
-    let mut allow_live_only_no_rootfs = false;
-
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--guest" => guest_manifest_path = PathBuf::from(next_val(args, &mut i, "--guest")?),
-            "--lock" => lock_path = PathBuf::from(next_val(args, &mut i, "--lock")?),
-            "--binary" => binary_override = Some(next_non_empty_path(args, &mut i, "--binary")?),
-            "--base" => {
-                base_bundle_override = Some(PathBuf::from(next_val(args, &mut i, "--base")?))
-            }
-            "--layer" => {
-                let (id, path) = parse_layer_kv(&next_val(args, &mut i, "--layer")?)?;
-                layer_overrides.insert(id, path);
-            }
-            "--out" => out_dir = Some(PathBuf::from(next_val(args, &mut i, "--out")?)),
-            "--format" => {
-                let v = next_val(args, &mut i, "--format")?;
-                match v.as_str() {
-                    "live-usb" => format = OutputFormat::LiveUsb,
-                    "split-toob" | "both" => {
-                        return Err(format!(
-                            "--format `{v}` was retired with Split-TOOB; use `--format live-usb`"
-                        ));
-                    }
-                    other => {
-                        return Err(format!("invalid --format `{other}` (expected `live-usb`)"));
-                    }
-                }
-            }
-            "--rootfs-dir" => {
-                rootfs_dir = Some(next_non_empty_path(args, &mut i, "--rootfs-dir")?);
-            }
-            "--rootfs-tar" => {
-                rootfs_tar = Some(next_non_empty_path(args, &mut i, "--rootfs-tar")?);
-            }
-            "--mzd-boot-initramfs" => {
-                return Err(
-                    "--mzd-boot-initramfs was retired (Two-Stage mzd-boot uses --stage1-bin + --stage2-overlay)"
-                        .to_string(),
-                );
-            }
-            "--stage1-bin" => {
-                stage1_bin = Some(next_non_empty_path(args, &mut i, "--stage1-bin")?);
-            }
-            "--stage2-overlay" => {
-                stage2_overlay = Some(next_non_empty_path(args, &mut i, "--stage2-overlay")?);
-            }
-            "--slot-initramfs" => {
-                slot_initramfs = Some(next_non_empty_path(args, &mut i, "--slot-initramfs")?);
-            }
-            "--allow-host-binary" => allow_host_binary = true,
-            "--allow-bench-cmdline" => allow_bench_cmdline = true,
-            "--live-only-no-rootfs" => allow_live_only_no_rootfs = true,
-            other => return Err(format!("unknown argument `{other}`")),
+fn run_pack(a: PackArgs) -> i32 {
+    if a.mzd_boot_initramfs.is_some() {
+        eprintln!(
+            "error: --mzd-boot-initramfs was retired in Two-Stage (#37/#38); pass --slot-initramfs instead"
+        );
+        return 2;
+    }
+    let format = match a.format.as_str() {
+        "live-usb" => OutputFormat::LiveUsb,
+        "split-toob" | "both" => {
+            eprintln!(
+                "error: --format `{}` was retired; use `--format live-usb`",
+                a.format
+            );
+            return 2;
         }
-        i += 1;
-    }
-
-    let Some(out_dir) = out_dir else {
-        return Err("--out <DIR> is required".to_string());
-    };
-    let guest_dir = guest_manifest_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| std::path::Path::new("."))
-        .to_path_buf();
-
-    Ok(PackOptions {
-        guest_dir,
-        guest_manifest_path,
-        lock_path,
-        binary_override,
-        base_bundle_override,
-        layer_overrides,
-        out_dir,
-        format,
-        rootfs_dir,
-        rootfs_tar,
-        stage1_bin,
-        stage2_overlay,
-        slot_initramfs,
-        allow_host_binary,
-        allow_bench_cmdline,
-        allow_live_only_no_rootfs,
-    })
-}
-
-fn cmd_pack(args: &[String]) -> i32 {
-    let opts = match parse_pack_args(args) {
-        Ok(o) => o,
-        Err(e) => {
-            eprintln!("error: {e}");
+        other => {
+            eprintln!("error: invalid --format `{other}` (expected `live-usb`)");
             return 2;
         }
     };
-
-    match pack_guest(&opts) {
+    let guest_dir = a
+        .guest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    let opts = PackOptions {
+        guest_dir,
+        guest_manifest_path: a.guest,
+        lock_path: a.lock,
+        binary_override: a.binary,
+        base_bundle_override: a.base,
+        layer_overrides: a.layers.into_iter().collect::<BTreeMap<_, _>>(),
+        out_dir: a.out,
+        format,
+        rootfs_dir: a.rootfs_dir,
+        rootfs_tar: a.rootfs_tar,
+        stage1_bin: a.stage1_bin,
+        stage2_overlay: a.stage2_overlay,
+        slot_initramfs: a.slot_initramfs,
+        allow_host_binary: a.policy.allow_host_binary,
+        allow_bench_cmdline: a.policy.allow_bench_cmdline,
+        allow_live_only_no_rootfs: a.policy.live_only_no_rootfs,
+    };
+    let extras = PackExtras {
+        version_override: a.version,
+        diag: a.diag,
+        fast: a.fast,
+        out_zip: a.out_zip,
+        out_tar_zst: a.out_tar_zst,
+        override_layer1_bins: a.override_layer1_bin.into_iter().collect(),
+        override_init_dir: a.override_init_dir,
+        override_kernel: a.override_kernel,
+        override_dtb: a.override_dtb,
+    };
+    match pack_guest_with_extras(&opts, &extras) {
         Ok(rep) => {
             for w in &rep.compat_warnings {
                 eprintln!("MZD_COMPAT_WARN: {w}");
             }
-            let rf_part = match rep.rootfs_tar_bytes {
-                Some(b) => format!(" rootfs_tar={b}B"),
-                None => String::new(),
-            };
-            let s1_part = match (rep.stage1_bin_bytes, rep.stage1_version.as_deref()) {
-                (Some(b), Some(v)) => format!(" stage1={b}B({v})"),
-                _ => String::new(),
-            };
-            let ov_part = match rep.stage2_overlay_bytes {
-                Some(b) => format!(" stage2_overlay={b}B"),
-                None => String::new(),
-            };
-            let si_part = match rep.slot_initramfs_bytes {
-                Some(b) => format!(" slot_initramfs={b}B"),
-                None => String::new(),
-            };
             println!(
-                "MZD_PACK_OK: guest={} kit={} profile={} format={:?} layers={} layer_cpio={}B overlay_cpio={}B initramfs={}B{}{}{}{} elapsed_ms={}",
+                "MZD_PACK_OK: guest={} kit={} profile={} layers={} initramfs={}B elapsed_ms={}",
                 rep.guest_id,
                 rep.kit_version,
                 rep.profile,
-                rep.format,
                 rep.layers_applied.len(),
-                rep.layer_overlay_cpio_bytes,
-                rep.guest_overlay_cpio_bytes,
                 rep.final_initramfs_bytes,
-                rf_part,
-                s1_part,
-                ov_part,
-                si_part,
                 rep.elapsed.as_millis()
             );
             0
@@ -217,77 +332,161 @@ fn cmd_pack(args: &[String]) -> i32 {
     }
 }
 
-fn cmd_lock(args: &[String]) -> i32 {
-    let mut base: Option<PathBuf> = None;
-    let mut kit_version = "0.2.0".to_string();
-    let mut profile = "fastboot-emmc-boot1".to_string();
-    let mut layer_specs: Vec<(String, PathBuf)> = Vec::new();
-    let mut out = PathBuf::from("mzd-kit.lock");
+#[derive(Serialize)]
+struct LockInfoJson {
+    schema: u32,
+    kit_version: String,
+    profile: String,
+    base_bundle: String,
+    base_sha256: String,
+    layers: Vec<LockLayerJson>,
+}
 
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--base" => match next_val(args, &mut i, "--base") {
-                Ok(v) => base = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    return 2;
+#[derive(Serialize)]
+struct LockLayerJson {
+    id: String,
+    bundle: String,
+    sha256: String,
+}
+
+fn run_lock_info(a: LockInfoArgs) -> i32 {
+    let text = match fs::read_to_string(&a.lock) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("MZD_LOCK_INFO_FAIL: read {}: {e}", a.lock.display());
+            return 1;
+        }
+    };
+    let lock = match parse_kit_lock(&text) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("MZD_LOCK_INFO_FAIL: {e}");
+            return 1;
+        }
+    };
+    if let Some(ref field) = a.field {
+        let val = match field.as_str() {
+            "kit_version" => Some(lock.kit_version),
+            "profile" => Some(lock.profile),
+            "base_bundle" => Some(lock.base_bundle.display().to_string()),
+            "base_sha256" => Some(lock.base_sha256.to_hex()),
+            other => other.strip_prefix("layer.").and_then(|rest| {
+                let (id, key) = rest.split_once('.')?;
+                let layer = lock.layers.iter().find(|l| l.id == id)?;
+                match key {
+                    "bundle" => Some(layer.bundle.display().to_string()),
+                    "sha256" => Some(layer.sha256.to_hex()),
+                    _ => None,
                 }
-            },
-            "--kit-version" => match next_val(args, &mut i, "--kit-version") {
-                Ok(v) => kit_version = v,
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    return 2;
-                }
-            },
-            "--profile" => match next_val(args, &mut i, "--profile") {
-                Ok(v) => profile = v,
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    return 2;
-                }
-            },
-            "--layer" => match next_val(args, &mut i, "--layer") {
-                Ok(v) => match parse_layer_kv(&v) {
-                    Ok(pair) => layer_specs.push(pair),
-                    Err(e) => {
-                        eprintln!("error: {e}");
-                        return 2;
-                    }
-                },
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    return 2;
-                }
-            },
-            "--out" => match next_val(args, &mut i, "--out") {
-                Ok(v) => out = PathBuf::from(v),
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    return 2;
-                }
-            },
-            other => {
-                eprintln!("error: unknown argument `{other}`");
+            }),
+        };
+        match val {
+            Some(v) => {
+                println!("{v}");
+                return 0;
+            }
+            None => {
+                eprintln!("MZD_LOCK_INFO_FAIL: unknown field `{field}`");
                 return 2;
             }
         }
-        i += 1;
     }
+    let out = LockInfoJson {
+        schema: lock.schema,
+        kit_version: lock.kit_version,
+        profile: lock.profile,
+        base_bundle: lock.base_bundle.display().to_string(),
+        base_sha256: lock.base_sha256.to_hex(),
+        layers: lock
+            .layers
+            .into_iter()
+            .map(|l| LockLayerJson {
+                id: l.id,
+                bundle: l.bundle.display().to_string(),
+                sha256: l.sha256.to_hex(),
+            })
+            .collect(),
+    };
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&out).expect("serialize LockInfoJson")
+    );
+    0
+}
 
-    let Some(base) = base else {
-        eprintln!("error: --base <BUNDLE> is required");
+fn run_stage1(a: Stage1Args) -> i32 {
+    if let Some(bin) = a.verify {
+        return match verify_stage1_bin(&bin, a.max_bytes) {
+            Ok(rep) => {
+                println!(
+                    "MZD1_VERIFY_OK: bytes={} semver={} abi={} caps=0x{:x} hdr_crc=0x{:08x} pay_crc=0x{:08x} sha256={}",
+                    rep.total_bytes,
+                    rep.header.semver_string(),
+                    rep.header.abi_ver,
+                    rep.header.caps_bitmap,
+                    rep.header.hdr_crc32,
+                    rep.header.payload_crc32,
+                    rep.sha256
+                );
+                0
+            }
+            Err(e) => {
+                eprintln!("MZD1_VERIFY_FAIL: {e}");
+                1
+            }
+        };
+    }
+    let (Some(stub), Some(uboot), Some(out)) = (a.stub, a.uboot, a.out) else {
+        eprintln!(
+            "error: stage1 pack requires --stub, --uboot, and --out (or pass --verify <BIN>)"
+        );
         return 2;
     };
-    match write_lock_for_bundle_and_layers(&base, &kit_version, &profile, &layer_specs, &out) {
+    let epoch = a.epoch.unwrap_or_else(|| {
+        std::env::var("SOURCE_DATE_EPOCH")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0)
+    });
+    match pack_stage1_bin(
+        &stub,
+        &uboot,
+        &out,
+        &a.semver,
+        a.abi,
+        a.caps,
+        a.max_bytes,
+        epoch,
+    ) {
+        Ok(rep) => {
+            println!(
+                "MZD1_PACKED_OK: out={} bytes={} semver={} abi={} hdr_crc=0x{:08x} pay_crc=0x{:08x} sha256={}",
+                out.display(),
+                rep.total_bytes,
+                rep.header.semver_string(),
+                rep.header.abi_ver,
+                rep.header.hdr_crc32,
+                rep.header.payload_crc32,
+                rep.sha256
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!("MZD1_PACK_FAIL: {e}");
+            1
+        }
+    }
+}
+
+fn run_lock(a: LockArgs) -> i32 {
+    match write_lock_for_bundle_and_layers(&a.base, &a.kit_version, &a.profile, &a.layers, &a.out) {
         Ok(lock) => {
-            for w in check_lock_bundle_compatibility(&base, &lock) {
+            for w in check_lock_bundle_compatibility(&a.base, &lock) {
                 eprintln!("MZD_COMPAT_WARN: {w}");
             }
             println!(
                 "MZD_LOCK_OK: out={} sha256={} layers={}",
-                out.display(),
+                a.out.display(),
                 lock.base_sha256.to_hex(),
                 lock.layers.len()
             );
@@ -300,32 +499,8 @@ fn cmd_lock(args: &[String]) -> i32 {
     }
 }
 
-fn cmd_verify(args: &[String]) -> i32 {
-    let mut dir: Option<PathBuf> = None;
-    let mut allow_no_rootfs = false;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--dir" => match next_val(args, &mut i, "--dir") {
-                Ok(v) => dir = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    return 2;
-                }
-            },
-            "--allow-no-rootfs" => allow_no_rootfs = true,
-            other => {
-                eprintln!("error: unknown argument `{other}`");
-                return 2;
-            }
-        }
-        i += 1;
-    }
-    let Some(dir) = dir else {
-        eprintln!("error: --dir <LIVE_USB_DIR> is required");
-        return 2;
-    };
-    match verify_live_usb_dir_with_options(&dir, allow_no_rootfs) {
+fn run_verify(a: VerifyArgs) -> i32 {
+    match verify_live_usb_dir_strict(&a.dir, a.allow_no_rootfs, a.strict_consumer) {
         Ok(m) => {
             println!(
                 "MZD_VERIFY_OK: name={} board={} kernel={} dtb={} initramfs={}",
@@ -338,10 +513,6 @@ fn cmd_verify(args: &[String]) -> i32 {
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|| "<none>".to_string())
             );
-            println!(
-                "Next step: copy {}/* to the root of a FAT32 USB drive.",
-                dir.display()
-            );
             0
         }
         Err(e) => {
@@ -351,25 +522,79 @@ fn cmd_verify(args: &[String]) -> i32 {
     }
 }
 
-fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
-        print_usage();
-        return ExitCode::SUCCESS;
-    }
-    if matches!(args[0].as_str(), "-V" | "--version") {
-        println!("mzd-pack {}", env!("CARGO_PKG_VERSION"));
-        return ExitCode::SUCCESS;
-    }
-    let code = match args[0].as_str() {
-        "pack" => cmd_pack(&args[1..]),
-        "lock" => cmd_lock(&args[1..]),
-        "verify" => cmd_verify(&args[1..]),
-        other => {
-            eprintln!("error: unknown subcommand `{other}`");
-            print_usage();
-            2
+fn print_artifact_result(
+    tag: &str,
+    res: Result<mzd_pack::ArtifactReport, mzd_pack::PackError>,
+) -> i32 {
+    match res {
+        Ok(rep) => {
+            if let Some(raw) = rep.raw_bytes {
+                println!(
+                    "{tag}_OK: out={} bytes={} raw_cpio={} sha256={}",
+                    rep.out_path.display(),
+                    rep.bytes,
+                    raw,
+                    rep.sha256
+                );
+            } else {
+                println!(
+                    "{tag}_OK: out={} bytes={} sha256={}",
+                    rep.out_path.display(),
+                    rep.bytes,
+                    rep.sha256
+                );
+            }
+            0
         }
+        Err(e) => {
+            eprintln!("{tag}_FAIL: {e}");
+            1
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let code = match cli.cmd {
+        Cmd::Pack(a) => run_pack(*a),
+        Cmd::Lock(a) => run_lock(a),
+        Cmd::LockInfo(a) => run_lock_info(a),
+        Cmd::Verify(a) => run_verify(a),
+        Cmd::Stage1(a) => run_stage1(a),
+        Cmd::Stage2Overlay(a) => print_artifact_result(
+            "MZD_STAGE2_OVERLAY",
+            pack_stage2_overlay(&a.option_a2_bin, &a.carrier_bin, &a.kexec_ko, &a.out),
+        ),
+        Cmd::SlotInitramfs(a) => print_artifact_result(
+            "MZD_SLOT_INITRAMFS",
+            pack_slot_initramfs(&SlotInitramfsOptions {
+                base_initramfs: a.base_initramfs,
+                busybox_bin: a.busybox_bin,
+                firmware_dir: a.firmware_dir,
+                slot_init: a.slot_init,
+                out_path: a.out,
+            }),
+        ),
+        Cmd::BaseBundle(a) => print_artifact_result(
+            "MZD_KIT_BASE_BUNDLE",
+            pack_base_bundle(&BaseBundleOptions {
+                kit_version: a.kit_version,
+                profile: a.profile,
+                zimage: a.zimage,
+                dtb: a.dtb,
+                initramfs: a.initramfs,
+                kexec_ko: a.kexec_ko,
+                stage1_bin: a.stage1_bin,
+                stage2_overlay: a.stage2_overlay,
+                slot_initramfs: a.slot_initramfs,
+                proprietary_firmware_included: !a.allow_no_proprietary_firmware,
+                out_bundle: a.out,
+            }),
+        ),
+        Cmd::Layer(a) => print_artifact_result(
+            "MZD_LAYER",
+            pack_layer_tarball(&a.dir, &a.id, a.version.as_deref(), &a.out),
+        ),
     };
     ExitCode::from(code as u8)
 }

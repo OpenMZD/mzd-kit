@@ -21,7 +21,7 @@
 
 ## 2. Parameterization & Bench Adapters
 
-Copy [`scripts/hil-bench-config.example.json`](../scripts/hil-bench-config.example.json) to a local gitignored path (e.g. `.bench-local/hil.json`) and supply your lab's commands:
+Supply your lab's local gitignored JSON configuration (e.g. `.bench-local/hil.json`) or `MZD_HIL_*` environment variables with your bench commands:
 
 | Setting / Env Var | Purpose | Expected Adapter Interface |
 | --- | --- | --- |

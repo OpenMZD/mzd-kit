@@ -6,7 +6,6 @@ on:
     branches: ["main"]
     paths:
       - "docs/site/**"
-      - "scripts/check-docs-site.sh"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
 
@@ -19,6 +18,9 @@ concurrency:
   group: "pages"
   cancel-in-progress: false
 
+env:
+  RUST_TOOLCHAIN_VERSION: "1.100.1"
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -28,8 +30,20 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Validate docs/site/ HTML, JS (node --check), Assets & Links
-        run: ./scripts/check-docs-site.sh
+      - name: Install Pinned Rust Toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN_VERSION }}
+
+      - name: Cache Cargo Build Artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ci
+
+      - name: Validate docs/site/ Assets & SSOT Sync
+        run: |
+          cargo test --locked -p xtask docs_site_relative_assets_exist
+          cargo run --locked -p xtask -- docs --check
 
       - name: Setup Pages
         uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0

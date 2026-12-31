@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Base bundle (`mzd-kit-base-*.tar.*`) SHA-256 verification, extraction, and lockfile generation.
 
+use crate::archive::{self, parse_base_tarball_bytes};
 use crate::compat::{
     BaseManifestMeta, CompatCheckInput, CompatWarning, check_compatibility,
     infer_kit_version_from_prefix, parse_base_manifest_json, tool_semver,
 };
 use crate::manifest::{KitLock, LockedLayer, format_kit_lock, parse_kit_lock, validate_guest_id};
-use crate::tar::{self, parse_base_tarball_bytes};
 use crate::{PackError, read_regular_no_symlink, sha256_bytes, write_file_strict};
 use mzd_boot_kexec::sha256::Digest;
 use std::collections::BTreeMap;
@@ -215,7 +215,7 @@ pub(crate) fn extract_and_verify_base(
 /// `kit_version` and `profile` against `manifest.json` inside `bundle_path` (when readable) and
 /// the `PROTOCOL_V1` compatibility policy. Never fails locking if decompression tools are absent.
 pub fn check_lock_bundle_compatibility(bundle_path: &Path, lock: &KitLock) -> Vec<CompatWarning> {
-    let base_meta = read_regular_no_symlink(bundle_path, tar::MAX_BASE_TAR_BYTES)
+    let base_meta = read_regular_no_symlink(bundle_path, archive::MAX_BASE_TAR_BYTES)
         .ok()
         .and_then(|raw| parse_base_tarball_bytes(&raw).ok())
         .map(|entries| extract_base_meta_from_raw_entries(&entries))
@@ -259,7 +259,7 @@ pub fn write_lock_for_bundle_and_layers(
     layer_specs: &[(String, PathBuf)],
     out_lock: &Path,
 ) -> Result<KitLock, PackError> {
-    let raw = read_regular_no_symlink(bundle_path, tar::MAX_BASE_TAR_BYTES)?;
+    let raw = read_regular_no_symlink(bundle_path, archive::MAX_BASE_TAR_BYTES)?;
     let digest = sha256_bytes(&raw);
     let fname = bundle_path
         .file_name()
@@ -269,7 +269,7 @@ pub fn write_lock_for_bundle_and_layers(
     let mut locked_layers = Vec::with_capacity(layer_specs.len());
     for (id, path) in layer_specs {
         validate_guest_id(id)?;
-        let lraw = read_regular_no_symlink(path, tar::MAX_BASE_TAR_BYTES)?;
+        let lraw = read_regular_no_symlink(path, archive::MAX_BASE_TAR_BYTES)?;
         let lsha = sha256_bytes(&lraw);
         let lfname = path
             .file_name()

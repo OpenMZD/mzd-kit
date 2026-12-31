@@ -7,6 +7,7 @@ use crate::{
     read_regular_no_symlink, sha256_bytes, stream_sha256_file,
 };
 use mzd_boot_kexec::manifest::{LiveUsbManifest, parse_manifest};
+use mzd_boot_kexec::sha256::Digest as KexecDigest;
 use mzd_boot_layout::mzd1::{MZD1_MAX_BYTES, parse_and_verify_mzd1};
 use option_a2_ffx00::sha256::Digest as A2Digest;
 use option_a2_ffx00::tar_stream::{validate_tar_file_header, verify_cpio_zst_file};
@@ -158,36 +159,140 @@ pub fn verify_live_usb_dir_with_options(
     dir: &Path,
     allow_no_rootfs: bool,
 ) -> Result<LiveUsbManifest, PackError> {
+    verify_live_usb_dir_strict(dir, allow_no_rootfs, false)
+}
+
+fn check_no_bench_tokens(label: &str, bytes: &[u8]) -> Result<(), PackError> {
+    const FORBIDDEN: &[&[u8]] = &[
+        b"mzd.bench=1",
+        b"mzd.telnet=1",
+        b"greenlight.bench=1",
+        b"greenlight.telnet=1",
+        b"greenlight.bench_overlay=1",
+        b"greenlight.bench_gps=1",
+    ];
+    for tok in FORBIDDEN {
+        if bytes.windows(tok.len()).any(|w| w == *tok) {
+            return Err(PackError::Safety(format!(
+                "consumer stick {label} contains forbidden bench/telnet token `{}`",
+                String::from_utf8_lossy(tok)
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn require_sha256sums_match(
+    dir: &Path,
+    rel: &str,
+    actual: mzd_boot_kexec::sha256::Digest,
+) -> Result<(), PackError> {
+    match lookup_sha256sums_digest(dir, rel)? {
+        Some(expected) if expected == actual => Ok(()),
+        Some(_) => Err(PackError::Integrity(format!(
+            "{rel} SHA-256 mismatch against SHA256SUMS"
+        ))),
+        None => Err(PackError::Integrity(format!(
+            "{rel} missing from SHA256SUMS"
+        ))),
+    }
+}
+
+fn verify_verified_payload(
+    dir: &Path,
+    rel: &Path,
+    expected: KexecDigest,
+    max_bytes: usize,
+    label: &str,
+    strict_consumer: bool,
+) -> Result<Vec<u8>, PackError> {
+    let bytes = read_regular_no_symlink(&dir.join(rel), max_bytes)?;
+    let sha = sha256_bytes(&bytes);
+    if sha != expected {
+        return Err(PackError::Integrity(format!("{label} SHA-256 mismatch")));
+    }
+    if strict_consumer {
+        require_sha256sums_match(dir, &rel.to_string_lossy(), sha)?;
+    }
+    Ok(bytes)
+}
+
+/// Verify an already-packed FAT32 Live-USB directory directly via Stage 2 `mzd-boot-kexec`,
+/// `mzd-boot-layout::mzd1`, and `option-a2-ffx00::tar_stream`, with optional strict consumer
+/// stick checks (production cmdline/DTB gate, Two-Stage payload caps, `SHA256SUMS` coverage).
+pub fn verify_live_usb_dir_strict(
+    dir: &Path,
+    allow_no_rootfs: bool,
+    strict_consumer: bool,
+) -> Result<LiveUsbManifest, PackError> {
     let raw = read_regular_no_symlink(&dir.join("cmu-boot.toml"), 64 * 1024)?;
     let text = std::str::from_utf8(&raw)
         .map_err(|_| PackError::Integrity("cmu-boot.toml is not UTF-8".to_string()))?;
     let manifest = parse_manifest(text)
         .map_err(|e| PackError::Integrity(format!("cmu-boot.toml parse failed: {e}")))?;
 
-    let k_bytes = read_regular_no_symlink(&dir.join(&manifest.kernel), 64 * 1024 * 1024)?;
-    if sha256_bytes(&k_bytes) != manifest.kernel_sha256 {
-        return Err(PackError::Integrity("kernel SHA-256 mismatch".to_string()));
+    if strict_consumer {
+        require_sha256sums_match(dir, "cmu-boot.toml", sha256_bytes(&raw))?;
+        if let Some(ref cmdline) = manifest.cmdline {
+            check_no_bench_tokens("cmu-boot.toml cmdline", cmdline.as_bytes())?;
+        }
+        if let Ok(rd) = fs::read_dir(dir) {
+            for ent in rd.flatten() {
+                let name = ent.file_name().to_string_lossy().into_owned();
+                if name.starts_with("mzd_boot_initramfs") {
+                    return Err(PackError::Safety(format!(
+                        "retired artifact `{name}` forbidden on consumer stick"
+                    )));
+                }
+            }
+        }
     }
-    let d_bytes = read_regular_no_symlink(&dir.join(&manifest.dtb), 2 * 1024 * 1024)?;
-    if sha256_bytes(&d_bytes) != manifest.dtb_sha256 {
-        return Err(PackError::Integrity("dtb SHA-256 mismatch".to_string()));
+
+    let k_bytes = verify_verified_payload(
+        dir,
+        &manifest.kernel,
+        manifest.kernel_sha256,
+        64 * 1024 * 1024,
+        "kernel",
+        strict_consumer,
+    )?;
+    let d_bytes = verify_verified_payload(
+        dir,
+        &manifest.dtb,
+        manifest.dtb_sha256,
+        2 * 1024 * 1024,
+        "dtb",
+        strict_consumer,
+    )?;
+    if strict_consumer {
+        check_no_bench_tokens("DTB", &d_bytes)?;
+        if k_bytes.len().saturating_add(d_bytes.len()) > 16 * 1024 * 1024 {
+            return Err(PackError::Safety(format!(
+                "zImage+DTB ({} B) exceeds 16 MiB Live-USB cap",
+                k_bytes.len() + d_bytes.len()
+            )));
+        }
     }
     if let (Some(ir_path), Some(expected)) = (&manifest.initramfs, manifest.initramfs_sha256) {
-        let ir_bytes = read_regular_no_symlink(&dir.join(ir_path), 64 * 1024 * 1024)?;
-        if sha256_bytes(&ir_bytes) != expected {
-            return Err(PackError::Integrity(
-                "initramfs SHA-256 mismatch".to_string(),
-            ));
-        }
+        let _ = verify_verified_payload(
+            dir,
+            ir_path,
+            expected,
+            64 * 1024 * 1024,
+            "initramfs",
+            strict_consumer,
+        )?;
     }
     if let (Some(ko_path), Some(expected)) = (&manifest.kexec_module, manifest.kexec_module_sha256)
     {
-        let ko_bytes = read_regular_no_symlink(&dir.join(ko_path), 16 * 1024 * 1024)?;
-        if sha256_bytes(&ko_bytes) != expected {
-            return Err(PackError::Integrity(
-                "kexec_module SHA-256 mismatch".to_string(),
-            ));
-        }
+        let _ = verify_verified_payload(
+            dir,
+            ko_path,
+            expected,
+            16 * 1024 * 1024,
+            "kexec_module",
+            strict_consumer,
+        )?;
     }
     if manifest.stage1_bin.is_some() != manifest.stage2_overlay.is_some() {
         return Err(PackError::Integrity(
@@ -195,12 +300,14 @@ pub fn verify_live_usb_dir_with_options(
         ));
     }
     if let (Some(s1_path), Some(expected)) = (&manifest.stage1_bin, manifest.stage1_bin_sha256) {
-        let s1_bytes = read_regular_no_symlink(&dir.join(s1_path), MZD1_MAX_BYTES)?;
-        if sha256_bytes(&s1_bytes) != expected {
-            return Err(PackError::Integrity(
-                "stage1_bin SHA-256 mismatch".to_string(),
-            ));
-        }
+        let s1_bytes = verify_verified_payload(
+            dir,
+            s1_path,
+            expected,
+            MZD1_MAX_BYTES,
+            "stage1_bin",
+            strict_consumer,
+        )?;
         parse_and_verify_mzd1(&s1_bytes).map_err(|e| {
             PackError::Integrity(format!("stage1_bin failed MZD1 verification: {e}"))
         })?;
@@ -208,22 +315,26 @@ pub fn verify_live_usb_dir_with_options(
     if let (Some(ov_path), Some(expected)) =
         (&manifest.stage2_overlay, manifest.stage2_overlay_sha256)
     {
-        let ov_bytes = read_regular_no_symlink(&dir.join(ov_path), MAX_STAGE2_OVERLAY_BYTES)?;
-        if sha256_bytes(&ov_bytes) != expected {
-            return Err(PackError::Integrity(
-                "stage2_overlay SHA-256 mismatch".to_string(),
-            ));
-        }
+        let _ = verify_verified_payload(
+            dir,
+            ov_path,
+            expected,
+            MAX_STAGE2_OVERLAY_BYTES,
+            "stage2_overlay",
+            strict_consumer,
+        )?;
     }
     if let (Some(si_path), Some(expected)) =
         (&manifest.slot_initramfs, manifest.slot_initramfs_sha256)
     {
-        let si_bytes = read_regular_no_symlink(&dir.join(si_path), MAX_SLOT_INITRAMFS_BYTES)?;
-        if sha256_bytes(&si_bytes) != expected {
-            return Err(PackError::Integrity(
-                "slot_initramfs SHA-256 mismatch".to_string(),
-            ));
-        }
+        let si_bytes = verify_verified_payload(
+            dir,
+            si_path,
+            expected,
+            MAX_SLOT_INITRAMFS_BYTES,
+            "slot_initramfs",
+            strict_consumer,
+        )?;
         if mzd_boot_layout::SlotInitramfsFormat::classify_magic(&si_bytes).is_none() {
             return Err(PackError::Integrity(
                 "slot_initramfs must be an lz4-legacy/zstd/gzip compressed or uncompressed SVR4 newc CPIO archive (xz is unsupported by Stage 1)"

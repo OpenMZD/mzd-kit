@@ -2098,7 +2098,7 @@ fn two_stage_zero_gap_multiframe_zstd_packs_verifies_and_extracts() {
         data: &[0x5Au8; 4096],
     }])
     .unwrap();
-    let Ok(base_zst) = mzd_pack::tar::compress_zstd_wlog21(&base_cpio) else {
+    let Ok(base_zst) = mzd_pack::archive::compress_zstd_wlog21(&base_cpio) else {
         return;
     };
     let stage1_bytes = fs::read(&s1_path).unwrap();
@@ -2435,7 +2435,7 @@ fn unified_rootfs_tar_less_bundle_passes_v045_usb_reexec_upgrade_contract() {
         data: b"unified-base\n",
     }])
     .unwrap();
-    let base_ir = mzd_pack::tar::compress_zstd_wlog21(&base_cpio).unwrap_or(base_cpio);
+    let base_ir = mzd_pack::archive::compress_zstd_wlog21(&base_cpio).unwrap_or(base_cpio);
     let base_tar = make_mock_two_stage_base_tar_with_initramfs(
         tmp.path(),
         "mzd-kit-base-0.4.5-reexec.tar",

@@ -191,7 +191,7 @@ Every storage chip and partition on a Gen-1 Mazda Connect CMU, compared side by 
 | **Mazda Connect startup script** *(`/dev/ffx01p1` `/jci/scripts/`)* | RelFS | **1 isolated block in `stage_1.sh` + hook + `.mzd-boot-orig` backup** | **0 bytes changed** | Byte-exact `.mzd-boot-orig` restored; hook & backup deleted |
 
 ### Automated Offline & Real-Silicon 0-Byte-Diff Proof
-Both Try-hook removal and Two-Stage `Restore Factory` (including `MZD_RECOVERY/` power-cut resume) are verified on every commit with zero custom OS running by [`scripts/test-stock-revert-0byte.sh`](../scripts/test-stock-revert-0byte.sh) and the `mzd-boot-layout` / `mzd-option-a2-ffx00` test suites, and confirmed on real **2016 Mazda3 (`74.00.324A` NA `877 MiB` `p1`)** silicon (`5m 44s` first-time install, `3m 51s` Attempt #1 post-MBR hard `0.000 W` power-cut Resume, `5m 39s` **Restore Factory** with `BONE_STOCK_FLASH_EXACT_MATCH=3/3` zero-byte-diff proof). See [`docs/SAFETY_AND_RELIABILITY.md`](SAFETY_AND_RELIABILITY.md).
+Both Try-hook removal and Two-Stage `Restore Factory` (including `MZD_RECOVERY/` power-cut resume) are verified on every commit with zero custom OS running by the `mzd-boot-layout`, `mzd-carrier`, and `mzd-option-a2-ffx00` Rust test suites (`cargo test --workspace`), and confirmed on real **2016 Mazda3 (`74.00.324A` NA `877 MiB` `p1`)** silicon (`5m 44s` first-time install, `3m 51s` Attempt #1 post-MBR hard `0.000 W` power-cut Resume, `5m 39s` **Restore Factory** with `BONE_STOCK_FLASH_EXACT_MATCH=3/3` zero-byte-diff proof). See [`docs/SAFETY_AND_RELIABILITY.md`](SAFETY_AND_RELIABILITY.md).
 
 ---
 

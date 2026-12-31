@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Deterministic SVR4 `newc` CPIO builders for composable `[[layers]]` sidecars and Guest overlays.
 
+use crate::archive::{self, TarFile, parse_tarball_files_bytes};
 use crate::manifest::{GuestManifest, KitLock};
-use crate::tar::{self, TarFile, parse_tarball_files_bytes};
 use crate::{
     MAX_GUEST_ASSET_FILES, MAX_GUEST_OVERLAY_BYTES, PackError, PackOptions, is_valid_arm32_elf,
     read_regular_no_symlink, sha256_bytes,
@@ -298,7 +298,7 @@ pub fn build_layers_overlay_cpio(
         };
 
         // Fail-closed SHA-256 verification BEFORE decompressing or parsing any untrusted byte!
-        let raw = read_regular_no_symlink(&archive_path, tar::MAX_BASE_TAR_BYTES).map_err(|e| {
+        let raw = read_regular_no_symlink(&archive_path, archive::MAX_BASE_TAR_BYTES).map_err(|e| {
             if matches!(
                 fs::symlink_metadata(&archive_path),
                 Err(ref io_err) if io_err.kind() == std::io::ErrorKind::NotFound
@@ -586,8 +586,21 @@ pub fn append_compressed_overlay_to_initramfs(
     base_initramfs: &[u8],
     overlay_cpio: &[u8],
 ) -> Result<Vec<u8>, PackError> {
+    append_compressed_overlay_with_speed(base_initramfs, overlay_cpio, false)
+}
+
+/// Append a Linux `newc` CPIO overlay behind `base_initramfs` with optional fast local Zstd mode.
+pub(crate) fn append_compressed_overlay_with_speed(
+    base_initramfs: &[u8],
+    overlay_cpio: &[u8],
+    fast: bool,
+) -> Result<Vec<u8>, PackError> {
     if base_initramfs.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]) {
-        let compressed = tar::compress_zstd_wlog21(overlay_cpio)?;
+        let compressed = if fast {
+            archive::compress_zstd_wlog21_fast(overlay_cpio)?
+        } else {
+            archive::compress_zstd_wlog21(overlay_cpio)?
+        };
         let mut combined = Vec::with_capacity(base_initramfs.len() + compressed.len());
         combined.extend_from_slice(base_initramfs);
         combined.extend_from_slice(&compressed);

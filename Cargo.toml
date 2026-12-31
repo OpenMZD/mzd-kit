@@ -32,9 +32,20 @@ repository = "https://github.com/OpenMZD/mzd-kit"
 rust-version = "1.75"
 
 [workspace.dependencies]
+clap = { version = "4", features = ["derive"] }
+crc32fast = "1"
+flate2 = "1"
+goblin = { version = "0.9", default-features = false, features = ["elf32", "elf64", "endian_fd", "std"] }
 libc = "0.2"
+lz4_flex = { version = "0.11", default-features = false, features = ["safe-encode", "safe-decode"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
+tar = { version = "0.4", default-features = false }
+toml = "0.8"
+walkdir = "2"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+zstd = { version = "0.13", default-features = false }
 
 [workspace.lints.clippy]
 too_many_lines = "warn"

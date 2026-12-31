@@ -81,141 +81,22 @@ pub fn tool_semver() -> SemVer {
 }
 
 /// Top-level metadata extracted from `manifest.json` inside `mzd-kit-base-<ver>.tar(.zst|.gz)`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
 pub struct BaseManifestMeta {
+    #[serde(default)]
     pub schema_version: Option<u32>,
+    #[serde(default)]
     pub kit_version: Option<String>,
+    #[serde(default)]
     pub profile: Option<String>,
+    #[serde(default)]
     pub board: Option<String>,
 }
 
-fn skip_json_ws(b: &[u8], idx: &mut usize) {
-    while *idx < b.len() && b[*idx].is_ascii_whitespace() {
-        *idx += 1;
-    }
-}
-
-fn parse_json_str(b: &[u8], idx: &mut usize) -> Option<String> {
-    if *idx >= b.len() || b[*idx] != b'"' {
-        return None;
-    }
-    *idx += 1;
-    let mut out = Vec::new();
-    while *idx < b.len() {
-        let c = b[*idx];
-        *idx += 1;
-        if c == b'"' {
-            return String::from_utf8(out).ok();
-        }
-        if c == b'\\' {
-            if *idx >= b.len() {
-                return None;
-            }
-            let esc = b[*idx];
-            *idx += 1;
-            match esc {
-                b'"' => out.push(b'"'),
-                b'\\' => out.push(b'\\'),
-                b'/' => out.push(b'/'),
-                b'n' => out.push(b'\n'),
-                b'r' => out.push(b'\r'),
-                b't' => out.push(b'\t'),
-                other if other.is_ascii() => out.push(other),
-                _ => return None,
-            }
-        } else if c < 0x20 {
-            return None;
-        } else {
-            out.push(c);
-        }
-    }
-    None
-}
-
 /// Parse top-level `"schema_version"`, `"kit_version"`, `"profile"`, and `"board"` fields from
-/// `manifest.json` without external JSON dependencies (strictly ignoring nested objects such as
-/// `"components": { ... }`).
+/// `manifest.json` using `serde_json`.
 pub fn parse_base_manifest_json(text: &str) -> BaseManifestMeta {
-    let mut meta = BaseManifestMeta::default();
-    let bytes = text.as_bytes();
-    let mut i = 0usize;
-    let mut obj_depth = 0usize;
-    let mut arr_depth = 0usize;
-
-    while i < bytes.len() {
-        skip_json_ws(bytes, &mut i);
-        if i >= bytes.len() {
-            break;
-        }
-        match bytes[i] {
-            b'{' => {
-                obj_depth += 1;
-                i += 1;
-            }
-            b'}' => {
-                obj_depth = obj_depth.saturating_sub(1);
-                i += 1;
-            }
-            b'[' => {
-                arr_depth += 1;
-                i += 1;
-            }
-            b']' => {
-                arr_depth = arr_depth.saturating_sub(1);
-                i += 1;
-            }
-            b'"' => {
-                let Some(s) = parse_json_str(bytes, &mut i) else {
-                    break;
-                };
-                if obj_depth == 1 && arr_depth == 0 {
-                    let save = i;
-                    skip_json_ws(bytes, &mut i);
-                    if i < bytes.len() && bytes[i] == b':' {
-                        i += 1;
-                        skip_json_ws(bytes, &mut i);
-                        match s.as_str() {
-                            "kit_version" => {
-                                if let Some(val) = parse_json_str(bytes, &mut i) {
-                                    meta.kit_version = Some(val);
-                                }
-                            }
-                            "profile" => {
-                                if let Some(val) = parse_json_str(bytes, &mut i) {
-                                    meta.profile = Some(val);
-                                }
-                            }
-                            "board" => {
-                                if let Some(val) = parse_json_str(bytes, &mut i) {
-                                    meta.board = Some(val);
-                                }
-                            }
-                            "schema_version" => {
-                                let start = i;
-                                while i < bytes.len() && bytes[i].is_ascii_digit() {
-                                    i += 1;
-                                }
-                                if i > start
-                                    && let Ok(num_str) = std::str::from_utf8(&bytes[start..i])
-                                    && let Ok(v) = num_str.parse::<u32>()
-                                {
-                                    meta.schema_version = Some(v);
-                                }
-                            }
-                            _ => {}
-                        }
-                    } else {
-                        i = save;
-                    }
-                }
-            }
-            _ => {
-                i += 1;
-            }
-        }
-    }
-
-    meta
+    serde_json::from_str(text).unwrap_or_default()
 }
 
 /// Infer a SemVer `kit_version` from a tarball root directory prefix such as `mzd-kit-base-0.2.0`.

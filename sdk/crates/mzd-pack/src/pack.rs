@@ -1,27 +1,130 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Live-USB & Two-Stage guest packing pipeline (`pack_guest`).
 
+use crate::archive::{write_dir_to_tar_zst, write_dir_to_zip};
 use crate::base::{ExtractedBase, extract_and_verify_base};
 use crate::compat::{CompatCheckInput, check_compatibility, discover_cargo_sdk_deps, tool_semver};
-use crate::manifest::{GuestManifest, parse_guest_manifest_with_options, parse_kit_lock};
+use crate::manifest::{GuestManifest, KitLock, parse_guest_manifest_with_options, parse_kit_lock};
 use crate::overlay::{
-    append_compressed_overlay_to_initramfs, append_overlay_to_initramfs,
+    append_compressed_overlay_with_speed, append_overlay_to_initramfs,
     build_guest_overlay_cpio_with_binary, build_layers_overlay_cpio,
 };
 use crate::{
-    INSTALL_TIPS_REL_PATH, MAX_SLOT_INITRAMFS_BYTES, MAX_STAGE2_OVERLAY_BYTES, PackError,
-    PackOptions, PackReport, read_regular_no_symlink, sha256_bytes, stream_copy_regular_hashed,
-    write_file_strict, write_sha256sums,
+    INSTALL_TIPS_REL_PATH, MAX_GUEST_OVERLAY_BYTES, MAX_SLOT_INITRAMFS_BYTES,
+    MAX_STAGE2_OVERLAY_BYTES, PackError, PackOptions, PackReport, is_valid_arm32_elf,
+    read_regular_no_symlink, sha256_bytes, stream_copy_regular_hashed, write_file_strict,
+    write_sha256sums,
 };
-use mzd_boot_kexec::manifest::parse_manifest;
+use mzd_boot_kexec::manifest::{MAX_VERSION_BYTES, parse_manifest};
 use mzd_boot_kexec::sha256::Digest;
 use mzd_boot_layout::mzd1::{MZD1_MAX_BYTES, parse_and_verify_mzd1};
+use option_a2_ffx00::cpio::{CPIO_MODE_REG_EXEC, CpioEntry, build_newc_archive};
 use option_a2_ffx00::tar_stream::{
     TarTreePolicy, archive_dir_to_tar_with_policy, validate_tar_file_header,
 };
+use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
+
+/// Optional single-pass archive outputs and local dev/Layer-1 overrides for `pack_guest_with_extras`.
+#[derive(Debug, Clone, Default)]
+pub struct PackExtras {
+    pub version_override: Option<String>,
+    pub diag: bool,
+    pub fast: bool,
+    pub out_zip: Option<PathBuf>,
+    pub out_tar_zst: Option<PathBuf>,
+    pub override_layer1_bins: BTreeMap<String, PathBuf>,
+    pub override_init_dir: Option<PathBuf>,
+    pub override_kernel: Option<PathBuf>,
+    pub override_dtb: Option<PathBuf>,
+}
+
+fn layer1_override_cpio_path(name: &str) -> Result<String, PackError> {
+    let target = match name {
+        "mzdd" => "bin/mzdd",
+        "mzd-boot" => "bin/mzd-boot",
+        "mzd-carrier" => "bin/mzd-carrier",
+        "mzd-cam" => "usr/bin/mzd-cam",
+        "mzd-vpu" => "usr/bin/mzd-vpu",
+        "mzd-persist" => "usr/bin/mzd-persist",
+        "mzdctl" => "usr/bin/mzdctl",
+        "mzd-check" => "usr/bin/mzd-check",
+        other => other.trim_start_matches('/'),
+    };
+    if target.is_empty()
+        || target.contains('\\')
+        || target.contains('\0')
+        || target
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err(PackError::Safety(format!(
+            "unsafe --override-layer1-bin target `{name}`"
+        )));
+    }
+    Ok(target.to_string())
+}
+
+fn build_dev_override_cpio(
+    extras: &PackExtras,
+    allow_host_binary: bool,
+) -> Result<Vec<u8>, PackError> {
+    let mut staged: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    for (name, path) in &extras.override_layer1_bins {
+        let target = layer1_override_cpio_path(name)?;
+        let bytes = read_regular_no_symlink(path, MAX_GUEST_OVERLAY_BYTES)?;
+        if !allow_host_binary && bytes.starts_with(b"\x7fELF") && !is_valid_arm32_elf(&bytes) {
+            return Err(PackError::Safety(format!(
+                "--override-layer1-bin `{name}` ({}) is not a 32-bit LE ARM ELF",
+                path.display()
+            )));
+        }
+        staged.insert(target, bytes);
+    }
+    if let Some(ref init_dir) = extras.override_init_dir {
+        let meta = fs::symlink_metadata(init_dir)
+            .map_err(|e| PackError::Io(format!("stat {}: {e}", init_dir.display())))?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(PackError::Safety(format!(
+                "--override-init-dir must be a non-symlink directory: {}",
+                init_dir.display()
+            )));
+        }
+        let init_bin = init_dir.join("init");
+        if init_bin.exists() {
+            staged.insert(
+                "init".to_string(),
+                read_regular_no_symlink(&init_bin, 2 * 1024 * 1024)?,
+            );
+        }
+        let mut names: Vec<String> = fs::read_dir(init_dir)
+            .map_err(|e| PackError::Io(format!("read_dir {}: {e}", init_dir.display())))?
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| n.ends_with(".sh"))
+            .collect();
+        names.sort();
+        for name in names {
+            let bytes = read_regular_no_symlink(&init_dir.join(&name), 2 * 1024 * 1024)?;
+            staged.insert(format!("etc/mzd/init/{name}"), bytes);
+        }
+    }
+    if staged.is_empty() {
+        return Ok(Vec::new());
+    }
+    let entries: Vec<CpioEntry<'_>> = staged
+        .iter()
+        .map(|(k, v)| CpioEntry {
+            name: k.as_str(),
+            mode: CPIO_MODE_REG_EXEC,
+            data: v.as_slice(),
+        })
+        .collect();
+    build_newc_archive(&entries)
+        .map_err(|e| PackError::Safety(format!("dev override CPIO build failed: {e}")))
+}
 
 struct ResolvedTwoStageRaw {
     stage1: Option<(String, Vec<u8>)>,
@@ -234,6 +337,7 @@ struct CmuBootTomlInputs<'a> {
     kexec_staged: Option<(&'a str, Digest)>,
     two_stage: &'a StagedTwoStage,
     rootfs_tar_sha256: Option<Digest>,
+    diag: bool,
 }
 
 fn render_cmu_boot_toml(inp: &CmuBootTomlInputs<'_>) -> String {
@@ -367,13 +471,23 @@ fn write_manifest_and_sums(
     if let Some(tips_sha) = stage_install_tips(usb_dir, &inp.guest.install_tips)? {
         sum_entries.push((INSTALL_TIPS_REL_PATH, tips_sha));
     }
+    if inp.diag {
+        write_file_strict(&usb_dir.join("MZD_DRIVE_DIAG"), &[])?;
+        sum_entries.push(("MZD_DRIVE_DIAG", sha256_bytes(&[])));
+    }
     write_sha256sums(usb_dir, &sum_entries)?;
     Ok(parsed)
 }
 
-/// Execute the full zero-kernel-compile guest pack pipeline.
+/// Execute the full zero-kernel-compile guest pack pipeline with default options.
 pub fn pack_guest(opts: &PackOptions) -> Result<PackReport, PackError> {
-    let t0 = Instant::now();
+    pack_guest_with_extras(opts, &PackExtras::default())
+}
+
+fn load_guest_lock_and_base(
+    opts: &PackOptions,
+    extras: &PackExtras,
+) -> Result<(Vec<u8>, GuestManifest, KitLock, ExtractedBase), PackError> {
     if opts.rootfs_dir.is_some() && opts.rootfs_tar.is_some() {
         return Err(PackError::Safety(
             "--rootfs-dir and --rootfs-tar are mutually exclusive".to_string(),
@@ -382,8 +496,22 @@ pub fn pack_guest(opts: &PackOptions) -> Result<PackReport, PackError> {
     let guest_raw = read_regular_no_symlink(&opts.guest_manifest_path, 64 * 1024)?;
     let guest_text = std::str::from_utf8(&guest_raw)
         .map_err(|_| PackError::Integrity("mzd-guest.toml is not valid UTF-8".to_string()))?;
-    let guest = parse_guest_manifest_with_options(guest_text, opts.allow_bench_cmdline)?;
-
+    let mut guest = parse_guest_manifest_with_options(guest_text, opts.allow_bench_cmdline)?;
+    if let Some(ref ver) = extras.version_override {
+        let trimmed = ver.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > MAX_VERSION_BYTES
+            || !trimmed.is_ascii()
+            || trimmed
+                .bytes()
+                .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        {
+            return Err(PackError::Safety(format!(
+                "invalid --version `{ver}` (expected 1..={MAX_VERSION_BYTES} non-whitespace ASCII)"
+            )));
+        }
+        guest.version = Some(trimmed.to_string());
+    }
     let lock_raw = read_regular_no_symlink(&opts.lock_path, 64 * 1024)?;
     let lock_text = std::str::from_utf8(&lock_raw)
         .map_err(|_| PackError::Integrity("mzd-kit.lock is not valid UTF-8".to_string()))?;
@@ -397,7 +525,24 @@ pub fn pack_guest(opts: &PackOptions) -> Result<PackReport, PackError> {
             .unwrap_or_else(|| Path::new("."))
             .join(&lock.base_bundle),
     };
-    let base = extract_and_verify_base(&bundle_path, &lock)?;
+    let mut base = extract_and_verify_base(&bundle_path, &lock)?;
+    if let Some(ref kpath) = extras.override_kernel {
+        base.zimage = read_regular_no_symlink(kpath, 64 * 1024 * 1024)?;
+    }
+    if let Some(ref dpath) = extras.override_dtb {
+        base.dtb = read_regular_no_symlink(dpath, 2 * 1024 * 1024)?;
+    }
+    Ok((guest_raw, guest, lock, base))
+}
+
+/// Execute the single-pass guest pack pipeline with optional archive outputs and dev overrides.
+pub fn pack_guest_with_extras(
+    opts: &PackOptions,
+    extras: &PackExtras,
+) -> Result<PackReport, PackError> {
+    let t0 = Instant::now();
+    let (guest_raw, guest, lock, base) = load_guest_lock_and_base(opts, extras)?;
+
     let cargo_deps = discover_cargo_sdk_deps(&opts.guest_dir);
     let compat_warnings = check_compatibility(&CompatCheckInput {
         tool_version: tool_semver(),
@@ -415,14 +560,18 @@ pub fn pack_guest(opts: &PackOptions) -> Result<PackReport, PackError> {
         opts.allow_host_binary,
     )?;
     let guest_overlay_cpio_bytes = overlay_cpio.len();
-    let combined_overlay = if layers_cpio.is_empty() {
+    let mut combined_overlay = if layers_cpio.is_empty() {
         overlay_cpio
     } else {
         append_overlay_to_initramfs(&layers_cpio, &overlay_cpio)
     };
+    let dev_cpio = build_dev_override_cpio(extras, opts.allow_host_binary)?;
+    if !dev_cpio.is_empty() {
+        combined_overlay = append_overlay_to_initramfs(&combined_overlay, &dev_cpio);
+    }
     let two_stage_raw = resolve_two_stage_raw(opts, &base)?;
     let final_initramfs =
-        append_compressed_overlay_to_initramfs(&base.initramfs, &combined_overlay)?;
+        append_compressed_overlay_with_speed(&base.initramfs, &combined_overlay, extras.fast)?;
 
     let usb_dir = opts.out_dir.clone();
     fs::create_dir_all(&usb_dir)
@@ -457,8 +606,17 @@ pub fn pack_guest(opts: &PackOptions) -> Result<PackReport, PackError> {
             kexec_staged,
             two_stage: &two_stage,
             rootfs_tar_sha256,
+            diag: extras.diag,
         },
     )?;
+
+    if let Some(ref zip_path) = extras.out_zip {
+        write_dir_to_zip(&usb_dir, zip_path)?;
+    }
+    if let Some(ref tar_path) = extras.out_tar_zst {
+        let level = if extras.fast { 3 } else { 19 };
+        write_dir_to_tar_zst(&usb_dir, tar_path, level)?;
+    }
 
     Ok(PackReport {
         guest_id: guest.id,

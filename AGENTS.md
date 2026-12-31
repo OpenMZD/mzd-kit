@@ -51,7 +51,7 @@ All contributors and automated tools working in `mzd-kit` **must** obey every ru
 
 ## 3. Clean-Room, Licensing & Public-Repo Hygiene
 
-1. **License:** All original code and documentation in `mzd-kit` is licensed under **`GPL-3.0-or-later`** (MIT-licensed third-party portions are explicitly attributed in `NOTICE` and `LICENSES/`). Every `.rs` and `.sh` file in `boot/`, `bsp/`, `mzdd/`, `sdk/`, and `scripts/` must carry `SPDX-License-Identifier: GPL-3.0-or-later` in lines 1–3.
+1. **License:** All original code and documentation in `mzd-kit` is licensed under **`GPL-3.0-or-later`** (MIT-licensed third-party portions are explicitly attributed in `NOTICE` and `LICENSES/`). Every `.rs` file and on-CMU target `.sh` file in `boot/`, `bsp/`, `mzdd/`, `sdk/`, and `xtask/` must carry `SPDX-License-Identifier: GPL-3.0-or-later` in lines 1-3.
 2. **Zero Proprietary Blobs or OEM Branding:**
    - Never commit OEM binaries, kernel modules (`.ko`), firmware updates (`.up`), flash dumps (`.bin`, `.img`), RelFS binaries, or proprietary automaker logos/assets.
 3. **Zero Private Environment Leaks:**
@@ -62,6 +62,8 @@ All contributors and automated tools working in `mzd-kit` **must** obey every ru
    - `mzd-kit` is a greenfield project — choose modern, minimal, actively maintained dependencies and protocols, and **delete legacy compatibility baggage with prejudice** unless physically mandated by the Mazda Connect Gen-1 hardware/factory bootloader (e.g. Stock BusyBox `1.20` bootstrap hook, GC2000 GLSL ES 1.00, VIP SPI, existing `mmcblk0boot1` vault format).
    - Desktop host tooling (e.g., `mzd-vm`) targets modern native platforms only: **Linux Wayland-only (zero X11 / XWayland deps or backends)**, native macOS (Cocoa), and native Windows (Win32).
    - Layer-1 ARMv7 binaries (`mzd-protocol`, `mzdd-core`, `mzd-hal-mazda-gen1`, `mzdd`, `mzdctl`) remain strictly `libc`-only with zero `serde`/`serde_json` or framework bloat.
+6. **100% Rust Host Tooling & Standard Crates (No Host Shell or Python Scripts):**
+   - Host build, pack, verify, and CI tooling lives in typed Rust (`mzd-pack`, `mzd-check`, `xtask`) using standard crates (`clap`, `serde`, `serde_json`, `toml`, `tar`, `zip`, `flate2`, `zstd`, `lz4_flex`, `goblin`, `sha2`, `crc32fast`, `walkdir`). Do not add host `.sh` or `.py` scripts, lint-ratchet scanners, or custom wrappers around `cargo fmt`/`clippy`/`test`/`publish`.
 
 ---
 
@@ -73,7 +75,7 @@ Before committing or opening a PR, all of the following **must** exit `0`:
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-./scripts/check-safety-invariants.sh --strict
+cargo xtask docs --check
 ```
 
 ---
@@ -90,7 +92,7 @@ cargo test --workspace
    - **Never** build release or bench `cprxd` binaries with raw ad-hoc `cargo build --release` commands (which silently omit `--features bluez-dbus` and strip Wireless CarPlay EIR / BlueZ profile registration).
    - **Always** use the canonical reproducible build script (`cprxd/scripts/build-armhf-repro.sh`).
 3. **Mandatory Pre-Flight Consumer Stick Verification:**
-   - **Always** run `./scripts/verify-consumer-stick.sh <USB_DIR>` and require exit `0` before declaring any USB stick or release image consumer-ready (verifies `cmu-boot.toml` + `SHA256SUMS`, zero `mzd.bench=1` / telnet flags in both manifest and raw DTB, stripped static ARMv7 musl `mzd-carrier` / `option-a2-ffx00`, Kenatia bootstrapper trigger integrity, Two-Stage Stage 1 `MZD1 <= 256 KiB` / `stage2-overlay <= 12 MiB` and Live-USB `zImage+DTB <= 16 MiB` / `initramfs <= 64 MiB` payload caps, zero retired `mzd_boot_initramfs` artifacts, and `cprxd` `libdbus-1.so.3` + `ec884348-cd41-40a2-9727-575d50bf1fd3` + `bluez_profiles_ready` presence).
+   - **Always** run `mzd-pack verify --strict-consumer --dir <USB_DIR>` and require exit `0` before declaring any USB stick or release image consumer-ready (verifies `cmu-boot.toml` + `SHA256SUMS` via Stage 2 `mzd-boot-kexec` and `mzd-boot-layout`, zero `mzd.bench=1` / telnet flags in both manifest and raw DTB, Two-Stage Stage 1 `MZD1 <= 256 KiB` / `stage2-overlay <= 12 MiB` and Live-USB `zImage+DTB <= 16 MiB` / `initramfs <= 64 MiB` payload caps, and zero retired `mzd_boot_initramfs` artifacts).
 4. **Mandatory Zero-Manual-Command Live-Silicon RC Assertions:**
    - Before calling any Release Candidate ready on real Mazda Connect Gen-1 hardware, every assertion below must pass **with zero manual SSH/serial intervention**:
      - **Cold-boot auto-popup:** Stock `74.00.324A` cold-boot automatically presents the native OEM 3-button USB prompt (`Try` / `Install` / `Cancel`).

@@ -20,6 +20,8 @@ name = "mzd-check"
 path = "src/main.rs"
 
 [dependencies]
+clap.workspace = true
+goblin.workspace = true
 libc.workspace = true
 mzd-pack = { path = "../mzd-pack", version = "0.4.9" }
 mzd-protocol = { path = "../mzd-protocol", version = "0.4.9" }

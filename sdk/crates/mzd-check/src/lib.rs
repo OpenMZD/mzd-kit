@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! `mzd-check` — Static ABI, GLSL ES 1.00 & live `PROTOCOL_V1` conformance checker.
+//! `mzd-check`: Static ABI, GLSL ES 1.00 & live `PROTOCOL_V1` conformance checker.
 //!
 //! Runs 1:1 identically against BOTH local `mzd-vm` AND real Mazda Connect Gen-1
 //! bench hardware (`/run/mzd` or `$MZD_RUN_DIR`), using canonical `mzd-protocol` binary codecs.
@@ -11,7 +11,7 @@ pub mod runtime;
 pub use elf::{
     ElfCheckOptions, ElfCheckReport, GlibcVersion, check_elf_bytes, check_elf_bytes_abi_only,
     check_elf_bytes_with_options, check_elf_file, check_elf_file_abi_only,
-    check_elf_file_with_options,
+    check_elf_file_with_options, check_static_arm32_elf_bytes, check_static_arm32_elf_file,
 };
 pub use glsl::{
     GC2000_MAX_FRAG_SAMPLERS, GC2000_MAX_FRAG_UNIFORM_VECS, GC2000_MAX_VARYINGS,

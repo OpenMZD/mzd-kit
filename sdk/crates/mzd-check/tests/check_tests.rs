@@ -680,3 +680,44 @@ fn cli_subcommand_help_flags_exit_zero_with_usage() {
     let out_bad = Command::new(bin).args(["help", "bogus"]).output().unwrap();
     assert!(!out_bad.status.success());
 }
+
+#[test]
+fn elf_static_and_freestanding_slot_init_profiles_enforce_invariants() {
+    let mut b = vec![0u8; 256];
+    b[0..4].copy_from_slice(b"\x7fELF");
+    b[4] = 1;
+    b[5] = 1;
+    b[6] = 1;
+    b[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+    b[18..20].copy_from_slice(&40u16.to_le_bytes()); // EM_ARM
+    b[20..24].copy_from_slice(&1u32.to_le_bytes());
+    b[28..32].copy_from_slice(&52u32.to_le_bytes()); // e_phoff
+    b[36..40].copy_from_slice(&0x0500_0400u32.to_le_bytes());
+    b[40..42].copy_from_slice(&52u16.to_le_bytes());
+    b[42..44].copy_from_slice(&32u16.to_le_bytes());
+    b[44..46].copy_from_slice(&2u16.to_le_bytes()); // 2 phdrs
+    // phdr 0: PT_LOAD
+    b[52..56].copy_from_slice(&1u32.to_le_bytes());
+    // phdr 1: PT_GNU_STACK (0x6474e551), p_flags = PF_R | PF_W (6)
+    b[84..88].copy_from_slice(&0x6474_e551u32.to_le_bytes());
+    b[108..112].copy_from_slice(&6u32.to_le_bytes());
+
+    let ok_musl = mzd_check::check_static_arm32_elf_bytes(&b, false, Some(1024));
+    assert!(ok_musl.is_ok(), "violations: {:?}", ok_musl.violations);
+
+    let ok_slot = mzd_check::check_static_arm32_elf_bytes(&b, true, Some(16_384));
+    assert!(ok_slot.is_ok(), "violations: {:?}", ok_slot.violations);
+
+    let too_big = mzd_check::check_static_arm32_elf_bytes(&b, true, Some(128));
+    assert!(too_big.violations.iter().any(|v| v.contains("max-bytes")));
+
+    // Executable PT_GNU_STACK must fail freestanding slot-init check
+    b[108..112].copy_from_slice(&7u32.to_le_bytes()); // PF_R | PF_W | PF_X
+    let exec_stack = mzd_check::check_static_arm32_elf_bytes(&b, true, Some(16_384));
+    assert!(
+        exec_stack
+            .violations
+            .iter()
+            .any(|v| v.contains("PT_GNU_STACK"))
+    );
+}

@@ -5,14 +5,20 @@ edition.workspace = true
 license.workspace = true
 rust-version = "1.88"
 publish = false
-description = "Workspace automation & single-source-of-truth doc generation/drift checks for mzd-kit"
+description = "Documentation SSOT sync and Docker ARMv7 OS artifact builders for mzd-kit"
 
 [dependencies]
+clap.workspace = true
+flate2.workspace = true
+goblin.workspace = true
+mzd-boot-layout = { path = "../boot/crates/mzd-boot-layout" }
 mzd-check = { path = "../sdk/crates/mzd-check" }
 mzd-hal-mazda-gen1 = { path = "../mzdd/crates/mzd-hal-mazda-gen1" }
 mzd-pack = { path = "../sdk/crates/mzd-pack" }
 mzd-protocol = { path = "../sdk/crates/mzd-protocol" }
 mzd-vm = { path = "../sdk/crates/mzd-vm", default-features = false }
+sha2.workspace = true
+walkdir.workspace = true
 
 [lints]
 workspace = true

@@ -32,7 +32,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  CACHE_SCHEMA_VERSION: "v1"
+  CACHE_SCHEMA_VERSION: "v2"
   RUST_TOOLCHAIN_VERSION: "1.100.1"
   LINUX_VERSION: "7.3.7"
   LINUX_TARBALL_URL: "https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.3.7.tar.xz"
@@ -86,21 +86,6 @@ jobs:
             VERIFY_REPRO="${INPUT_VERIFY_REPRO:-true}"
           fi
 
-          case "$ALLOW_NO_FW" in
-            true|false) ;;
-            *)
-              echo "ERROR: invalid allow_no_fw value: '$ALLOW_NO_FW'" >&2
-              exit 1
-              ;;
-          esac
-          case "$VERIFY_REPRO" in
-            true|false) ;;
-            *)
-              echo "ERROR: invalid verify_repro value: '$VERIFY_REPRO'" >&2
-              exit 1
-              ;;
-          esac
-
           if [ "$VERIFY_REPRO" = "true" ]; then
             PASSES_JSON='["1","2"]'
           else
@@ -112,7 +97,6 @@ jobs:
           printf 'allow_no_fw=%s\n' "$ALLOW_NO_FW" >> "$GITHUB_OUTPUT"
           printf 'verify_repro=%s\n' "$VERIFY_REPRO" >> "$GITHUB_OUTPUT"
           printf 'passes_json=%s\n' "$PASSES_JSON" >> "$GITHUB_OUTPUT"
-          echo "Resolved release_tag=$REL_TAG release_version=$REL_VER allow_no_fw=$ALLOW_NO_FW verify_repro=$VERIFY_REPRO passes_json=$PASSES_JSON"
 
       - name: Checkout mzd-kit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -123,9 +107,9 @@ jobs:
         id: keys
         env:
           DOCKER_HASH: ${{ hashFiles('bsp/docker/Dockerfile.rust-armhf', 'bsp/docker/Dockerfile.kernel-builder') }}
-          SYSROOT_HASH: ${{ hashFiles('bsp/scripts/build-bookworm-sysroot.sh', 'bsp/docker/Dockerfile.kernel-builder') }}
-          ETNAVIV_HASH: ${{ hashFiles('bsp/scripts/build-etnaviv-userspace.sh', 'bsp/scripts/lib/etnaviv-*.sh', 'bsp/docker/Dockerfile.kernel-builder') }}
-          SLIM_RADIO_HASH: ${{ hashFiles('bsp/scripts/build-slim-radio-userspace.sh', 'bsp/docker/Dockerfile.kernel-builder') }}
+          SYSROOT_HASH: ${{ hashFiles('xtask/src/bsp/sysroot.rs', 'bsp/docker/Dockerfile.kernel-builder') }}
+          ETNAVIV_HASH: ${{ hashFiles('xtask/src/bsp/etnaviv.rs', 'bsp/docker/Dockerfile.kernel-builder') }}
+          SLIM_RADIO_HASH: ${{ hashFiles('xtask/src/bsp/slim_radio.rs', 'bsp/docker/Dockerfile.kernel-builder') }}
         run: |
           set -euo pipefail
           for pair in \
@@ -138,18 +122,10 @@ jobs:
               exit 1
             fi
           done
-          DOCKER_KEY="mzd-release-docker-${CACHE_SCHEMA_VERSION}-${DOCKER_HASH}"
-          SYSROOT_KEY="mzd-release-sysroot-${CACHE_SCHEMA_VERSION}-${SYSROOT_HASH}"
-          ETNAVIV_KEY="mzd-release-etnaviv-${CACHE_SCHEMA_VERSION}-${ETNAVIV_HASH}"
-          SLIM_RADIO_KEY="mzd-release-slim-radio-${CACHE_SCHEMA_VERSION}-${SLIM_RADIO_HASH}"
-          printf 'docker_cache_key=%s\n' "$DOCKER_KEY" >> "$GITHUB_OUTPUT"
-          printf 'sysroot_cache_key=%s\n' "$SYSROOT_KEY" >> "$GITHUB_OUTPUT"
-          printf 'etnaviv_cache_key=%s\n' "$ETNAVIV_KEY" >> "$GITHUB_OUTPUT"
-          printf 'slim_radio_cache_key=%s\n' "$SLIM_RADIO_KEY" >> "$GITHUB_OUTPUT"
-          echo "docker_cache_key=${DOCKER_KEY}"
-          echo "sysroot_cache_key=${SYSROOT_KEY}"
-          echo "etnaviv_cache_key=${ETNAVIV_KEY}"
-          echo "slim_radio_cache_key=${SLIM_RADIO_KEY}"
+          printf 'docker_cache_key=mzd-release-docker-%s-%s\n' "$CACHE_SCHEMA_VERSION" "$DOCKER_HASH" >> "$GITHUB_OUTPUT"
+          printf 'sysroot_cache_key=mzd-release-sysroot-%s-%s\n' "$CACHE_SCHEMA_VERSION" "$SYSROOT_HASH" >> "$GITHUB_OUTPUT"
+          printf 'etnaviv_cache_key=mzd-release-etnaviv-%s-%s\n' "$CACHE_SCHEMA_VERSION" "$ETNAVIV_HASH" >> "$GITHUB_OUTPUT"
+          printf 'slim_radio_cache_key=mzd-release-slim-radio-%s-%s\n' "$CACHE_SCHEMA_VERSION" "$SLIM_RADIO_HASH" >> "$GITHUB_OUTPUT"
 
       - name: Lookup Cached Docker Builders
         id: lookup_docker
@@ -183,6 +159,19 @@ jobs:
           key: ${{ steps.keys.outputs.slim_radio_cache_key }}
           lookup-only: true
 
+      - name: Install Pinned Rust Toolchain for Overlay Provisioning
+        if: steps.lookup_sysroot.outputs.cache-hit != 'true' || steps.lookup_etnaviv.outputs.cache-hit != 'true' || steps.lookup_slim_radio.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN_VERSION }}
+
+      - name: Cache Cargo Build Artifacts for Overlay Provisioning
+        if: steps.lookup_sysroot.outputs.cache-hit != 'true' || steps.lookup_etnaviv.outputs.cache-hit != 'true' || steps.lookup_slim_radio.outputs.cache-hit != 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ci
+          save-if: "false"
+
       - name: Ensure zstd Available for Cache Packing / Unpacking
         if: steps.lookup_docker.outputs.cache-hit != 'true' || steps.lookup_sysroot.outputs.cache-hit != 'true' || steps.lookup_etnaviv.outputs.cache-hit != 'true' || steps.lookup_slim_radio.outputs.cache-hit != 'true'
         run: |
@@ -191,7 +180,6 @@ jobs:
             sudo apt-get update
             sudo apt-get install -y --no-install-recommends zstd
           fi
-          command -v zstd >/dev/null
 
       - name: Build & Pack Pinned Bookworm ARMv7 Docker Builders (Parallel)
         if: steps.lookup_docker.outputs.cache-hit != 'true'
@@ -209,29 +197,17 @@ jobs:
             >"${LOG_DIR}/docker-kernel-builder.log" 2>&1 &
           PID_KERNEL=$!
 
-          RC_RUST=0
-          wait "$PID_RUST" || RC_RUST=$?
-          RC_KERNEL=0
-          wait "$PID_KERNEL" || RC_KERNEL=$?
-
-          echo "=== mzd-rust-armhf:release build log (rc=${RC_RUST}) ==="
+          RC_RUST=0; wait "$PID_RUST" || RC_RUST=$?
+          RC_KERNEL=0; wait "$PID_KERNEL" || RC_KERNEL=$?
           cat "${LOG_DIR}/docker-rust-armhf.log"
-          echo "=== mzd-kernel-builder:release build log (rc=${RC_KERNEL}) ==="
           cat "${LOG_DIR}/docker-kernel-builder.log"
-
           if [ "$RC_RUST" -ne 0 ] || [ "$RC_KERNEL" -ne 0 ]; then
-            echo "ERROR: Docker builder build failed (rust-armhf rc=${RC_RUST}, kernel-builder rc=${RC_KERNEL})" >&2
             exit 1
           fi
 
           docker save mzd-rust-armhf:release mzd-kernel-builder:release \
             | zstd -3 -T0 -o "${DOCKER_CACHE_DIR}/docker-images.tar.zst"
-          (
-            cd "${DOCKER_CACHE_DIR}"
-            sha256sum docker-images.tar.zst > docker-images.tar.zst.sha256
-          )
-          ls -lh "${DOCKER_CACHE_DIR}/"
-          cat "${DOCKER_CACHE_DIR}/docker-images.tar.zst.sha256"
+          (cd "${DOCKER_CACHE_DIR}" && sha256sum docker-images.tar.zst > docker-images.tar.zst.sha256)
 
       - name: Save Docker Builders Cache
         if: steps.lookup_docker.outputs.cache-hit != 'true'
@@ -242,9 +218,7 @@ jobs:
 
       - name: Reclaim Packed Docker Cache Tarball
         if: steps.lookup_docker.outputs.cache-hit != 'true'
-        run: |
-          set -euo pipefail
-          rm -rf "${RUNNER_TEMP}/mzd-release-cache/docker"
+        run: rm -rf "${RUNNER_TEMP}/mzd-release-cache/docker"
 
       - name: Restore Cached Docker Builders for Overlay Provisioning
         if: steps.lookup_docker.outputs.cache-hit == 'true' && (steps.lookup_sysroot.outputs.cache-hit != 'true' || steps.lookup_etnaviv.outputs.cache-hit != 'true' || steps.lookup_slim_radio.outputs.cache-hit != 'true')
@@ -259,16 +233,11 @@ jobs:
         run: |
           set -euo pipefail
           DOCKER_CACHE_DIR="${RUNNER_TEMP}/mzd-release-cache/docker"
-          test -s "${DOCKER_CACHE_DIR}/docker-images.tar.zst"
-          test -s "${DOCKER_CACHE_DIR}/docker-images.tar.zst.sha256"
-          (
-            cd "${DOCKER_CACHE_DIR}"
-            sha256sum -c docker-images.tar.zst.sha256
-          )
+          (cd "${DOCKER_CACHE_DIR}" && sha256sum -c docker-images.tar.zst.sha256)
           zstd -dc "${DOCKER_CACHE_DIR}/docker-images.tar.zst" | docker load
           rm -rf "${DOCKER_CACHE_DIR}"
 
-      - name: Provision & Pack Missing Firmware-Free Sysroot / Etnaviv / Slim-Radio Overlays (Parallel)
+      - name: Provision & Pack Missing Firmware-Free Overlays via Rust xtask (Parallel)
         if: steps.lookup_sysroot.outputs.cache-hit != 'true' || steps.lookup_etnaviv.outputs.cache-hit != 'true' || steps.lookup_slim_radio.outputs.cache-hit != 'true'
         env:
           NEED_SYSROOT: ${{ steps.lookup_sysroot.outputs.cache-hit != 'true' }}
@@ -281,100 +250,55 @@ jobs:
           CACHE_BASE="${RUNNER_TEMP}/mzd-release-cache"
           mkdir -p "${LOG_DIR}" "${WORK_ROOT}/etnaviv-cpio"
 
-          PID_SYSROOT=""
-          PID_ETNAVIV=""
-          PID_SLIM_RADIO=""
+          cargo build --locked -p xtask
+          XTASK="./target/debug/xtask"
 
-          # Strictly omit --blobs-dir so proprietary firmware is NEVER baked into cached overlays.
+          PID_SYSROOT=""; PID_ETNAVIV=""; PID_SLIM_RADIO=""
           if [ "$NEED_SYSROOT" = "true" ]; then
-            ./bsp/scripts/build-bookworm-sysroot.sh \
-              --image mzd-kernel-builder:release \
-              --out "${WORK_ROOT}/sysroot" \
+            "$XTASK" build-sysroot --image mzd-kernel-builder:release --out "${WORK_ROOT}/sysroot" \
               >"${LOG_DIR}/sysroot.log" 2>&1 &
             PID_SYSROOT=$!
           fi
-
           if [ "$NEED_ETNAVIV" = "true" ]; then
-            ./bsp/scripts/build-etnaviv-userspace.sh \
-              --profile bookworm \
-              --mode lean \
-              --image mzd-kernel-builder:release \
+            "$XTASK" build-etnaviv --image mzd-kernel-builder:release \
               --out "${WORK_ROOT}/etnaviv-overlay" \
               --cpio "${WORK_ROOT}/etnaviv-cpio/greenlight-etnaviv-overlay-lean.cpio.gz" \
               >"${LOG_DIR}/etnaviv.log" 2>&1 &
             PID_ETNAVIV=$!
           fi
-
           if [ "$NEED_SLIM_RADIO" = "true" ]; then
-            ./bsp/scripts/build-slim-radio-userspace.sh \
-              --image mzd-kernel-builder:release \
-              --out "${WORK_ROOT}/slim-radio-overlay" \
+            "$XTASK" build-slim-radio --image mzd-kernel-builder:release --out "${WORK_ROOT}/slim-radio-overlay" \
               >"${LOG_DIR}/slim-radio.log" 2>&1 &
             PID_SLIM_RADIO=$!
           fi
 
-          RC_SYSROOT=0
-          RC_ETNAVIV=0
-          RC_SLIM_RADIO=0
-          if [ -n "$PID_SYSROOT" ]; then
-            wait "$PID_SYSROOT" || RC_SYSROOT=$?
-            echo "=== Bookworm sysroot log (rc=${RC_SYSROOT}) ==="
-            cat "${LOG_DIR}/sysroot.log"
-          fi
-          if [ -n "$PID_ETNAVIV" ]; then
-            wait "$PID_ETNAVIV" || RC_ETNAVIV=$?
-            echo "=== Lean Etnaviv overlay log (rc=${RC_ETNAVIV}) ==="
-            cat "${LOG_DIR}/etnaviv.log"
-          fi
-          if [ -n "$PID_SLIM_RADIO" ]; then
-            wait "$PID_SLIM_RADIO" || RC_SLIM_RADIO=$?
-            echo "=== Slim Radio overlay log (rc=${RC_SLIM_RADIO}) ==="
-            cat "${LOG_DIR}/slim-radio.log"
-          fi
-
+          RC_SYSROOT=0; RC_ETNAVIV=0; RC_SLIM_RADIO=0
+          [ -n "$PID_SYSROOT" ] && { wait "$PID_SYSROOT" || RC_SYSROOT=$?; cat "${LOG_DIR}/sysroot.log"; }
+          [ -n "$PID_ETNAVIV" ] && { wait "$PID_ETNAVIV" || RC_ETNAVIV=$?; cat "${LOG_DIR}/etnaviv.log"; }
+          [ -n "$PID_SLIM_RADIO" ] && { wait "$PID_SLIM_RADIO" || RC_SLIM_RADIO=$?; cat "${LOG_DIR}/slim-radio.log"; }
           if [ "$RC_SYSROOT" -ne 0 ] || [ "$RC_ETNAVIV" -ne 0 ] || [ "$RC_SLIM_RADIO" -ne 0 ]; then
-            echo "ERROR: overlay provisioning failed (sysroot rc=${RC_SYSROOT}, etnaviv rc=${RC_ETNAVIV}, slim-radio rc=${RC_SLIM_RADIO})" >&2
             exit 1
           fi
 
           pack_and_verify_overlay() {
-            local cache_sub="$1"
-            local dir_name="$2"
-            local tar_name="$3"
-            shift 3
+            local cache_sub="$1" dir_name="$2" tar_name="$3"; shift 3
             local dst_dir="${CACHE_BASE}/${cache_sub}"
             local tar_path="${dst_dir}/${tar_name}"
-            local list_file
             mkdir -p "$dst_dir"
             tar -C "${WORK_ROOT}" -cf - "$dir_name" | zstd -3 -T0 -o "$tar_path"
+            local list_file
             list_file="$(mktemp "${WORK_ROOT}/${cache_sub}-list.XXXXXX")"
             zstd -dc "$tar_path" | tar -tf - > "$list_file"
-
-            # Fail-closed leak guard: proprietary firmware MUST NEVER enter GitHub Actions cache.
-            local leak_hits
-            leak_hits="$(grep -Ei '(TI128x_INIT|TIInit_10\.6\.15|vpu_fw_imx6q|v4l-coda960)' "$list_file" || true)"
-            if [ -n "$leak_hits" ]; then
-              echo "ERROR: refusing to cache ${cache_sub} containing proprietary firmware files:" >&2
-              printf '%s\n' "$leak_hits" >&2
+            if grep -Eiq '(TI128x_INIT|TIInit_10\.6\.15|vpu_fw_imx6q|v4l-coda960)' "$list_file"; then
+              echo "ERROR: refusing to cache ${cache_sub} containing proprietary firmware" >&2
               rm -rf "$dst_dir" "$list_file"
               exit 1
             fi
-
-            local req
             for req in "$@"; do
-              if ! grep -Eq "^(\./)?${req}$" "$list_file"; then
-                echo "ERROR: packed ${cache_sub} archive missing required entry: ${req}" >&2
-                rm -rf "$dst_dir" "$list_file"
-                exit 1
-              fi
+              grep -Eq "^(\./)?${req}$" "$list_file"
             done
             rm -f "$list_file"
-            (
-              cd "$dst_dir"
-              sha256sum "$tar_name" > "${tar_name}.sha256"
-            )
-            ls -lh "$dst_dir/"
-            cat "${dst_dir}/${tar_name}.sha256"
+            (cd "$dst_dir" && sha256sum "$tar_name" > "${tar_name}.sha256")
           }
 
           if [ "$NEED_SYSROOT" = "true" ]; then
@@ -412,66 +336,23 @@ jobs:
           path: ${{ runner.temp }}/mzd-release-cache/slim-radio
           key: ${{ steps.keys.outputs.slim_radio_cache_key }}
 
-  verify-safety-and-init:
-    name: Safety Gate (20/20) & Offline Init Harness
+  verify-rust-and-crates:
+    name: Rust fmt, Clippy (Host + ARMv7), Workspace Tests, Docs & Crates Dry-Run
     runs-on: ubuntu-latest
     permissions:
       contents: read
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Install Pinned Rust Toolchain (rustfmt, clippy)
+      - name: Install Pinned Rust Toolchain (rustfmt, clippy, ARMv7)
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN_VERSION }}
           components: rustfmt, clippy
-
-      - name: Cache Cargo Build Artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: ci
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Install BusyBox, zstd, and Host C/C++ Toolchains
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            busybox-static \
-            zstd \
-            gcc \
-            g++
-
-      - name: Run 20/20 Strict Safety Gate (SD-Only & Fast-Boot Profiles)
-        run: |
-          set -euo pipefail
-          ./scripts/check-safety-invariants.sh --strict
-          ./scripts/check-safety-invariants.sh --strict --fastboot-emmc-boot1 --skip-cargo
-
-      - name: Run Offline Init, Settle, Supervisor & Base Bundle Harness
-        run: ./scripts/test-offline-init.sh
-
-  verify-armv7-and-crates:
-    name: ARMv7 Clippy (-D warnings) & Crates Packaging Dry-Run
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    timeout-minutes: 20
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install Pinned Rust Toolchain (clippy, ARMv7)
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN_VERSION }}
-          components: clippy
           targets: armv7-unknown-linux-gnueabihf
 
       - name: Cache Cargo Build Artifacts
@@ -480,22 +361,26 @@ jobs:
           shared-key: ci
           save-if: "false"
 
-      - name: Install Host & ARMv7 Cross C/C++ Toolchains
+      - name: Install Host & ARMv7 Cross Toolchains
         run: |
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            gcc \
-            g++ \
-            gcc-arm-linux-gnueabihf \
-            g++-arm-linux-gnueabihf \
-            libc6-dev-armhf-cross
+            gcc g++ gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf libc6-dev-armhf-cross
 
-      - name: Verify ARMv7 Workspace Clippy (-D warnings)
-        run: cargo clippy --locked --workspace --all-targets --target armv7-unknown-linux-gnueabihf -- -D warnings
-
-      - name: Verify Crates.io Packaging & Topological Dependency Closure (Dry-Run)
-        run: ./scripts/publish-crates.sh --dry-run --include-vm
+      - name: Run Native Cargo Verification Gates
+        run: |
+          set -euo pipefail
+          cargo fmt --all -- --check
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo clippy --locked --workspace --all-targets --target armv7-unknown-linux-gnueabihf -- -D warnings
+          cargo test --locked --workspace
+          cargo run --locked -p xtask -- docs --check
+          cargo publish --dry-run --locked \
+            -p mzd-boot-layout -p mzd-protocol -p mzdd-core \
+            -p mzd-boot-kexec -p mzd-dmabuf-egl -p mzd-display \
+            -p mzd-boot-menu -p mzd-option-a2-ffx00 \
+            -p mzd-pack -p mzd-check -p mzd-vm
 
   build-reproducible:
     name: Build ${{ matrix.profile }} (Pass ${{ matrix.pass }})
@@ -515,18 +400,22 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Host Packaging & Verification Dependencies
+      - name: Install Pinned Rust Toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN_VERSION }}
+
+      - name: Cache Cargo Build Artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ci
+          save-if: "false"
+
+      - name: Install Host Archive Dependencies (Zero Python)
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            busybox-static \
-            curl \
-            lz4 \
-            python3 \
-            xz-utils \
-            zstd
-          command -v lz4 >/dev/null
+          sudo apt-get install -y --no-install-recommends curl xz-utils zstd
 
       - name: Restore Cached Bookworm ARMv7 Docker Builders
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -564,42 +453,25 @@ jobs:
           CACHE_BASE="${RUNNER_TEMP}/mzd-release-cache"
           mkdir -p "${WORK_ROOT}"
 
-          test -s "${DOCKER_CACHE_DIR}/docker-images.tar.zst"
-          test -s "${DOCKER_CACHE_DIR}/docker-images.tar.zst.sha256"
-          (
-            cd "${DOCKER_CACHE_DIR}"
-            sha256sum -c docker-images.tar.zst.sha256
-          )
+          (cd "${DOCKER_CACHE_DIR}" && sha256sum -c docker-images.tar.zst.sha256)
           zstd -dc "${DOCKER_CACHE_DIR}/docker-images.tar.zst" | docker load
           rm -rf "${DOCKER_CACHE_DIR}"
 
           extract_verified_overlay() {
-            local cache_sub="$1"
-            local tar_name="$2"
+            local cache_sub="$1" tar_name="$2"
             local cdir="${CACHE_BASE}/${cache_sub}"
             local tpath="${cdir}/${tar_name}"
-            test -s "$tpath"
-            test -s "${tpath}.sha256"
-            (
-              cd "$cdir"
-              sha256sum -c "${tar_name}.sha256"
-            )
+            (cd "$cdir" && sha256sum -c "${tar_name}.sha256")
             local olist
             olist="$(mktemp "${WORK_ROOT}/${cache_sub}-list.XXXXXX")"
             zstd -dc "$tpath" | tar -tf - > "$olist"
             if grep -Eq '(^/|^\.\.$|^\.\./|/\.\./|/\.\.$)' "$olist"; then
-              echo "ERROR: refusing unsafe path traversal inside cached ${cache_sub} archive" >&2
-              rm -rf "$cdir" "$olist"
-              exit 1
+              echo "ERROR: unsafe path traversal in cached ${cache_sub}" >&2
+              rm -rf "$cdir" "$olist"; exit 1
             fi
-            # Defense-in-depth: confirm cached overlays contain zero proprietary firmware before extraction.
-            local leak_hits
-            leak_hits="$(grep -Ei '(TI128x_INIT|TIInit_10\.6\.15|vpu_fw_imx6q|v4l-coda960)' "$olist" || true)"
-            if [ -n "$leak_hits" ]; then
-              echo "ERROR: unexpected proprietary firmware entry in cached ${cache_sub} archive:" >&2
-              printf '%s\n' "$leak_hits" >&2
-              rm -rf "$cdir" "$olist"
-              exit 1
+            if grep -Eiq '(TI128x_INIT|TIInit_10\.6\.15|vpu_fw_imx6q|v4l-coda960)' "$olist"; then
+              echo "ERROR: unexpected proprietary firmware in cached ${cache_sub}" >&2
+              rm -rf "$cdir" "$olist"; exit 1
             fi
             rm -f "$olist"
             zstd -dc "$tpath" | tar --no-same-owner -xf - -C "${WORK_ROOT}"
@@ -609,11 +481,6 @@ jobs:
           extract_verified_overlay sysroot sysroot.tar.zst
           extract_verified_overlay etnaviv etnaviv-overlay.tar.zst
           extract_verified_overlay slim-radio slim-radio-overlay.tar.zst
-
-          if [ -e "${WORK_ROOT}/sysroot/cmu-bins/lib/firmware/TI128x_INIT.bts" ] || [ -L "${WORK_ROOT}/sysroot/cmu-bins/lib/firmware/TI128x_INIT.bts" ]; then
-            echo "ERROR: unexpected proprietary firmware present in cached sysroot" >&2
-            exit 1
-          fi
 
       - name: Stage Proprietary Runtime Firmware From Repository Secrets (Fail-Closed on v* Tags)
         id: fw
@@ -629,98 +496,52 @@ jobs:
           FW_SHA256: ${{ secrets.MZD_FIRMWARE_BUNDLE_SHA256 }}
         run: |
           set -euo pipefail
-          if [ "$EVENT_NAME" = "push" ]; then
-            ALLOW_NO_FW="false"
-          fi
-
+          [ "$EVENT_NAME" = "push" ] && ALLOW_NO_FW="false"
           WORK_ROOT="${RUNNER_TEMP}/mzd-release-work"
-          mkdir -p "$WORK_ROOT"
           FW_DIR="${WORK_ROOT}/proprietary-fw"
-          mkdir -p "$FW_DIR"
-          chmod 0700 "$FW_DIR"
+          mkdir -p "$FW_DIR"; chmod 0700 "$FW_DIR"
 
-          FW_B64_PRESENT=0
           ARCHIVE=""
           if [ -n "${FW_B64:-}" ]; then
-            FW_B64_PRESENT=1
             ARCHIVE="${WORK_ROOT}/fw-bundle.bin"
             printf '%s' "$FW_B64" | tr -d '[:space:]' | base64 -d > "$ARCHIVE"
           elif [ -n "${FW_B64_1:-}" ] || [ -n "${FW_B64_2:-}" ] || [ -n "${FW_B64_3:-}" ] || [ -n "${FW_B64_4:-}" ]; then
-            FW_B64_PRESENT=1
             ARCHIVE="${WORK_ROOT}/fw-bundle.bin"
-            {
-              printf '%s' "${FW_B64_1:-}"
-              printf '%s' "${FW_B64_2:-}"
-              printf '%s' "${FW_B64_3:-}"
-              printf '%s' "${FW_B64_4:-}"
-            } | tr -d '[:space:]' | base64 -d > "$ARCHIVE"
+            { printf '%s' "${FW_B64_1:-}"; printf '%s' "${FW_B64_2:-}"; printf '%s' "${FW_B64_3:-}"; printf '%s' "${FW_B64_4:-}"; } \
+              | tr -d '[:space:]' | base64 -d > "$ARCHIVE"
+          elif [ -n "${FW_URL:-}" ]; then
+            [ -n "${FW_SHA256:-}" ] || { echo "ERROR: MZD_FIRMWARE_BUNDLE_URL requires MZD_FIRMWARE_BUNDLE_SHA256" >&2; exit 1; }
+            ARCHIVE="${WORK_ROOT}/fw-bundle.bin"
+            curl -fsSL --proto '=https' --tlsv1.2 -o "$ARCHIVE" "$FW_URL"
           fi
           unset FW_B64 FW_B64_1 FW_B64_2 FW_B64_3 FW_B64_4
 
-          if [ "$FW_B64_PRESENT" -eq 1 ]; then
+          if [ -n "$ARCHIVE" ] && [ -f "$ARCHIVE" ]; then
             if [ -n "${FW_SHA256:-}" ]; then
               ACTUAL_SHA="$(sha256sum "$ARCHIVE" | awk '{print $1}')"
-              if [ "$ACTUAL_SHA" != "$FW_SHA256" ]; then
-                echo "ERROR: firmware bundle SHA-256 mismatch: expected $FW_SHA256, got $ACTUAL_SHA" >&2
-                rm -f "$ARCHIVE"
-                exit 1
-              fi
+              [ "$ACTUAL_SHA" = "$FW_SHA256" ] || { echo "ERROR: firmware SHA-256 mismatch" >&2; rm -f "$ARCHIVE"; exit 1; }
             fi
-          elif [ -n "${FW_URL:-}" ]; then
-            if [ -z "${FW_SHA256:-}" ]; then
-              echo "ERROR: MZD_FIRMWARE_BUNDLE_URL requires MZD_FIRMWARE_BUNDLE_SHA256 (fail-closed)" >&2
-              exit 1
-            fi
-            ARCHIVE="${WORK_ROOT}/fw-bundle.bin"
-            curl -fsSL --proto '=https' --tlsv1.2 -o "$ARCHIVE" "$FW_URL"
-            ACTUAL_SHA="$(sha256sum "$ARCHIVE" | awk '{print $1}')"
-            if [ "$ACTUAL_SHA" != "$FW_SHA256" ]; then
-              echo "ERROR: firmware bundle SHA-256 mismatch: expected $FW_SHA256, got $ACTUAL_SHA" >&2
-              rm -f "$ARCHIVE"
-              exit 1
-            fi
-          fi
-          if [ -n "$ARCHIVE" ] && [ -f "$ARCHIVE" ]; then
-            FW_LIST="$(mktemp "${WORK_ROOT}/fw-list.XXXXXX")"
-            tar -tf "$ARCHIVE" > "$FW_LIST"
-            if grep -Eq '(^/|^\.\.$|^\.\./|/\.\./|/\.\.$)' "$FW_LIST"; then
-              echo "ERROR: refusing unsafe path traversal inside firmware bundle archive" >&2
-              rm -f "$ARCHIVE" "$FW_LIST"
-              exit 1
-            fi
-            rm -f "$FW_LIST"
+            tar -tf "$ARCHIVE" | grep -Eq '(^/|^\.\.$|^\.\./|/\.\./|/\.\.$)' && { echo "ERROR: unsafe firmware archive path" >&2; exit 1; }
             tar --no-same-owner --no-same-permissions -xf "$ARCHIVE" -C "$FW_DIR"
             rm -f "$ARCHIVE"
           fi
 
-          # Locate vpu_fw_imx6q_311.bin and TI128x_INIT.bts anywhere inside extracted archive
           VPU_SRC="$(find "$FW_DIR" -type f -name 'vpu_fw_imx6q_311.bin' ! -type l | head -n 1 || true)"
           BT_SRC="$(find "$FW_DIR" -type f -name 'TI128x_INIT.bts' ! -type l | head -n 1 || true)"
-
           if [ -n "$VPU_SRC" ] && [ -s "$VPU_SRC" ] && [ -n "$BT_SRC" ] && [ -s "$BT_SRC" ]; then
             STAGED_FW="${WORK_ROOT}/fw-staged"
-            mkdir -p "$STAGED_FW"
+            mkdir -p "$STAGED_FW" "${WORK_ROOT}/sysroot/cmu-bins/lib/firmware"
             chmod 0700 "$STAGED_FW"
             cp -f "$VPU_SRC" "$STAGED_FW/vpu_fw_imx6q_311.bin"
             cp -f "$BT_SRC" "$STAGED_FW/TI128x_INIT.bts"
-            chmod 0644 "$STAGED_FW/vpu_fw_imx6q_311.bin" "$STAGED_FW/TI128x_INIT.bts"
-            # Stage TI128x_INIT.bts directly into the extracted runner-local sysroot (1:1 parity
-            # with build-bookworm-sysroot.sh --blobs-dir; never cached).
-            mkdir -p "${WORK_ROOT}/sysroot/cmu-bins/lib/firmware"
             cp -f "$STAGED_FW/TI128x_INIT.bts" "${WORK_ROOT}/sysroot/cmu-bins/lib/firmware/TI128x_INIT.bts"
-            chmod 0644 "${WORK_ROOT}/sysroot/cmu-bins/lib/firmware/TI128x_INIT.bts"
             printf 'fw_dir=%s\n' "$STAGED_FW" >> "$GITHUB_OUTPUT"
             printf 'no_prop_fw=0\n' >> "$GITHUB_OUTPUT"
-            echo "Staged proprietary runtime firmware cleanly (vpu_fw_imx6q_311.bin + TI128x_INIT.bts)"
           elif [ "$ALLOW_NO_FW" = "true" ]; then
             printf 'fw_dir=\n' >> "$GITHUB_OUTPUT"
             printf 'no_prop_fw=1\n' >> "$GITHUB_OUTPUT"
-            echo "DRY-RUN ONLY: proceeding with MZD_ALLOW_NO_PROPRIETARY_FIRMWARE=1 (never published to GitHub Releases)"
           else
-            echo "ERROR: Missing proprietary runtime firmware secrets for silicon release!" >&2
-            echo "       Configure repository secret MZD_FIRMWARE_BUNDLE_B64 (or chunked MZD_FIRMWARE_BUNDLE_B64_1..4 for archives exceeding GitHub's 48 KiB per-secret cap, optionally with MZD_FIRMWARE_BUNDLE_SHA256) or MZD_FIRMWARE_BUNDLE_URL + MZD_FIRMWARE_BUNDLE_SHA256" >&2
-            echo "       containing vpu_fw_imx6q_311.bin and TI128x_INIT.bts." >&2
-            echo "       For workflow_dispatch dry-runs without blobs, pass allow_no_proprietary_firmware=true." >&2
+            echo "ERROR: Missing proprietary runtime firmware secrets for silicon release" >&2
             exit 1
           fi
 
@@ -731,29 +552,18 @@ jobs:
           mkdir -p "$WORK_ROOT"
           TARBALL="${WORK_ROOT}/linux-${LINUX_VERSION}.tar.xz"
           curl -fsSL --proto '=https' --tlsv1.2 -o "$TARBALL" "$LINUX_TARBALL_URL"
-          ACTUAL_SHA="$(sha256sum "$TARBALL" | awk '{print $1}')"
-          if [ "$ACTUAL_SHA" != "$LINUX_TARBALL_SHA256" ]; then
-            echo "ERROR: Linux ${LINUX_VERSION} tarball SHA-256 mismatch: expected ${LINUX_TARBALL_SHA256}, got ${ACTUAL_SHA}" >&2
-            exit 1
-          fi
-          echo "Verified linux-${LINUX_VERSION}.tar.xz (sha256=${ACTUAL_SHA})"
+          printf '%s  %s\n' "$LINUX_TARBALL_SHA256" "$TARBALL" | sha256sum -c -
 
       - name: Download & Verify Pinned Mainline U-Boot Tarball (Stage 1)
         if: matrix.profile == 'fastboot'
         run: |
           set -euo pipefail
-          # shellcheck source=boot/stage1/uboot-version.env
           source boot/stage1/uboot-version.env
           WORK_ROOT="${RUNNER_TEMP}/mzd-release-work"
           mkdir -p "$WORK_ROOT"
           TARBALL="${WORK_ROOT}/${UBOOT_TARBALL_NAME}"
           curl -fsSL --proto '=https' --tlsv1.2 -o "$TARBALL" "$UBOOT_TARBALL_URL"
-          ACTUAL_SHA="$(sha256sum "$TARBALL" | awk '{print $1}')"
-          if [ "$ACTUAL_SHA" != "$UBOOT_TARBALL_SHA256" ]; then
-            echo "ERROR: U-Boot ${UBOOT_VERSION} tarball SHA-256 mismatch: expected ${UBOOT_TARBALL_SHA256}, got ${ACTUAL_SHA}" >&2
-            exit 1
-          fi
-          echo "Verified ${UBOOT_TARBALL_NAME} (sha256=${ACTUAL_SHA})"
+          printf '%s  %s\n' "$UBOOT_TARBALL_SHA256" "$TARBALL" | sha256sum -c -
 
       - name: Prefetch Locked Cargo Crates for 100% Offline Reproducible Pass
         run: |
@@ -768,7 +578,7 @@ jobs:
             mzd-rust-armhf:release \
             cargo fetch --locked
 
-      - name: Run Reproducible ${{ matrix.profile }} Build (Pass ${{ matrix.pass }}) & Pass-1 20/20 Artifact Gate
+      - name: Run Reproducible ${{ matrix.profile }} Build via Rust xtask (Pass ${{ matrix.pass }})
         env:
           PROFILE: ${{ matrix.profile }}
           PASS_ID: ${{ matrix.pass }}
@@ -779,39 +589,13 @@ jobs:
           set -euo pipefail
           WORK_ROOT="${RUNNER_TEMP}/mzd-release-work"
           DIST_DIR="${WORK_ROOT}/dist-upload"
-
           case "$PASS_ID" in
             1) PASS_DIR="${WORK_ROOT}/repro-alpha-pass1" ;;
             2) PASS_DIR="${WORK_ROOT}/repro-beta-independent-verify-pass2" ;;
-            *)
-              echo "ERROR: unexpected build pass id: '${PASS_ID}'" >&2
-              exit 1
-              ;;
+            *) echo "ERROR: unexpected pass id: $PASS_ID" >&2; exit 1 ;;
           esac
 
-          clean_work_dir() {
-            local target="$1"
-            case "$target" in
-              *".."*)
-                echo "ERROR: refusing to remove path with parent traversal: $target" >&2
-                exit 1
-                ;;
-              "${WORK_ROOT}/"?*)
-                # Docker builders run as root on ubuntu-latest and leave root-owned kernel/cargo build trees.
-                sudo rm -rf -- "$target"
-                ;;
-              *)
-                echo "ERROR: refusing to remove path outside WORK_ROOT: $target" >&2
-                exit 1
-                ;;
-            esac
-          }
-
-          echo "================================================================="
-          echo "=== Reproducible Build: profile=${PROFILE} pass=${PASS_ID} (${PASS_DIR}) ==="
-          echo "================================================================="
-          clean_work_dir "$PASS_DIR"
-          clean_work_dir "$DIST_DIR"
+          sudo rm -rf -- "$PASS_DIR" "$DIST_DIR"
           mkdir -p "${PASS_DIR}/src" "${PASS_DIR}/cargo-target" "${PASS_DIR}/stage1" \
             "${PASS_DIR}/out-fastboot" "${PASS_DIR}/out-sd-only" "${DIST_DIR}"
 
@@ -819,106 +603,75 @@ jobs:
             --exclude=./.git --exclude=./target --exclude=./dist --exclude=./release-assets \
             -cf - . | tar -C "${PASS_DIR}/src" -xf -
 
-          common_env=(
-            "REPO_DIR=${PASS_DIR}/src"
-            "GREENLIGHT_RUST_IMAGE=mzd-rust-armhf:release"
-            "GREENLIGHT_KERNEL_IMAGE=mzd-kernel-builder:release"
-            "GREENLIGHT_CARGO_REG_VOL=${WORK_ROOT}/cargo-reg"
-            "GREENLIGHT_CARGO_GIT_VOL=${WORK_ROOT}/cargo-git"
-            "GREENLIGHT_SYSROOT_DIR=${WORK_ROOT}/sysroot"
-            "ETNAVIV_OVERLAY_DIR=${WORK_ROOT}/etnaviv-overlay"
-            "SLIM_RADIO_OVERLAY_DIR=${WORK_ROOT}/slim-radio-overlay"
-            "MZD_CARGO_OFFLINE=1"
-            "MZD_CARGO_TARGET_DIR=${PASS_DIR}/cargo-target"
-            "MZD_ALLOW_NO_PROPRIETARY_FIRMWARE=${NO_PROP_FW}"
-          )
-          if [ -n "${FW_DIR:-}" ]; then
-            common_env+=("GREENLIGHT_BLOBS_DIR=${FW_DIR}")
-          fi
+          cargo build --locked -p xtask
+          XTASK="${GITHUB_WORKSPACE}/target/debug/xtask"
 
-          fw_flag=()
-          [ "$NO_PROP_FW" = "1" ] && fw_flag=(--allow-no-proprietary-firmware)
+          export GREENLIGHT_CARGO_REG_VOL="${WORK_ROOT}/cargo-reg"
+          export GREENLIGHT_CARGO_GIT_VOL="${WORK_ROOT}/cargo-git"
+          export MZD_CARGO_TARGET_DIR="${PASS_DIR}/cargo-target"
+
+          fw_args=()
+          [ -n "${FW_DIR:-}" ] && fw_args+=(--blobs-dir "$FW_DIR")
+          [ "$NO_PROP_FW" = "1" ] && fw_args+=(--allow-no-proprietary-firmware)
 
           if [ "$PROFILE" = "fastboot" ]; then
-            # 1. Reproducible mzd-boot Stage 1 SPL (MZB1 v2, <= 96 KiB, all 4 Zero-Brick gates)
-            # Always built & cmp-verified across passes even on NO_PROP_FW=1 dry-runs.
-            # shellcheck disable=SC1091
             source "${PASS_DIR}/src/boot/stage1/uboot-version.env"
-            "${PASS_DIR}/src/bsp/scripts/build-stage1-uboot.sh" \
+            (cd "${PASS_DIR}/src" && "$XTASK" build-stage1 \
               --docker-image mzd-kernel-builder:release \
               --tarball "${WORK_ROOT}/${UBOOT_TARBALL_NAME}" \
-              --out "${PASS_DIR}/stage1"
+              --out "${PASS_DIR}/stage1")
             cp -f "${PASS_DIR}/stage1/mzd-stage1.bin" "${DIST_DIR}/mzd-stage1.bin"
 
-            stage1_flag=()
-            if [ "$NO_PROP_FW" = "0" ]; then
-              stage1_flag=(--stage1-bin "${PASS_DIR}/stage1/mzd-stage1.bin")
-            else
-              echo "DRY-RUN ONLY (NO_PROP_FW=1): built & verified standalone mzd-stage1.bin; omitting --stage1-bin from build-base-image.sh because Two-Stage slot-initramfs requires proprietary VPU/BT firmware."
-            fi
+            stage1_args=()
+            [ "$NO_PROP_FW" = "0" ] && stage1_args=(--stage1-bin "${PASS_DIR}/stage1/mzd-stage1.bin")
 
-            # 2. Canonical Fast-Boot Two-Stage + Live-USB bundle (mzd-kit-base-<ver>.tar.zst)
             mkdir -p "${PASS_DIR}/kernel-fastboot"
             tar -xJf "${WORK_ROOT}/linux-${LINUX_VERSION}.tar.xz" -C "${PASS_DIR}/kernel-fastboot"
             mv "${PASS_DIR}/kernel-fastboot/linux-${LINUX_VERSION}" "${PASS_DIR}/kernel-fastboot/linux"
-            env "${common_env[@]}" \
-              "GREENLIGHT_KERNEL_VOL=${PASS_DIR}/kernel-fastboot" \
-              "GREENLIGHT_OUT_DIR=${PASS_DIR}/out-fastboot" \
-              "${PASS_DIR}/src/bsp/scripts/build-base-image.sh" \
+            (cd "${PASS_DIR}/src" && "$XTASK" build-base \
               --fastboot-emmc-boot1 \
-              ${stage1_flag[@]+"${stage1_flag[@]}"} \
               --kit-version "${RELEASE_VERSION}" \
-              --emit-base-tarball "${DIST_DIR}/mzd-kit-base-${RELEASE_VERSION}.tar.zst" \
-              ${fw_flag[@]+"${fw_flag[@]}"}
-            clean_work_dir "${PASS_DIR}/kernel-fastboot"
+              --out-dir "${PASS_DIR}/out-fastboot" \
+              --sysroot-dir "${WORK_ROOT}/sysroot" \
+              --etnaviv-dir "${WORK_ROOT}/etnaviv-overlay" \
+              --slim-radio-dir "${WORK_ROOT}/slim-radio-overlay" \
+              --kernel-vol "${PASS_DIR}/kernel-fastboot" \
+              --rust-image mzd-rust-armhf:release \
+              --kernel-image mzd-kernel-builder:release \
+              --offline \
+              ${stage1_args[@]+"${stage1_args[@]}"} \
+              ${fw_args[@]+"${fw_args[@]}"} \
+              --emit-base-tarball "${DIST_DIR}/mzd-kit-base-${RELEASE_VERSION}.tar.zst")
+            sudo rm -rf -- "${PASS_DIR}/kernel-fastboot"
 
-            if [ "$PASS_ID" = "1" ]; then
-              echo "=== Running 20/20 Strict Artifact Safety Gate on Fast-Boot Profile ==="
-              "${PASS_DIR}/src/scripts/check-safety-invariants.sh" \
-                --strict --fastboot-emmc-boot1 --skip-cargo \
-                --zimage "${PASS_DIR}/out-fastboot/zImage-${LINUX_VERSION}-greenlight-hw11-fastboot-lz4-dtb" \
-                --initrd "${PASS_DIR}/out-fastboot/initramfs-hw11-fastboot.cpio.zst"
-
-              if [ "$NO_PROP_FW" = "0" ]; then
-                echo "=== Verifying Two-Stage Stage 1 / Stage 2 Payloads in ${DIST_DIR}/mzd-kit-base-${RELEASE_VERSION}.tar.zst ==="
-                zstd -dc "${DIST_DIR}/mzd-kit-base-${RELEASE_VERSION}.tar.zst" \
-                  | tar -xOf - "mzd-kit-base-${RELEASE_VERSION}/manifest.json" \
-                  | python3 -c 'import json, sys; c = json.load(sys.stdin)["components"]; assert "stage1_bin" in c and "stage2_overlay" in c and c.get("slot_initramfs", {}).get("path", "").endswith(".cpio.lz4"), f"missing Two-Stage components: {sorted(c)}"; print("TWO_STAGE_BASE_MANIFEST_OK:", {k: c[k]["path"] for k in ("stage1_bin", "stage2_overlay", "slot_initramfs")})'
-              else
-                echo "DRY-RUN ONLY (NO_PROP_FW=1): skipping base-tarball Two-Stage slot-initramfs manifest gate (standalone mzd-stage1.bin verified)."
-              fi
+            if [ "$PASS_ID" = "1" ] && [ "$NO_PROP_FW" = "0" ]; then
+              zstd -dc "${DIST_DIR}/mzd-kit-base-${RELEASE_VERSION}.tar.zst" \
+                | tar -xOf - "mzd-kit-base-${RELEASE_VERSION}/manifest.json" \
+                | jq -e '.components | has("stage1_bin") and has("stage2_overlay") and (.slot_initramfs.path | endswith(".cpio.lz4"))' >/dev/null
             fi
           elif [ "$PROFILE" = "sd-only" ]; then
-            # Strict SD-Only bundle (mzd-kit-base-<ver>-sd-only.tar.zst) from a fresh clean kernel tree
             mkdir -p "${PASS_DIR}/kernel-sd-only"
             tar -xJf "${WORK_ROOT}/linux-${LINUX_VERSION}.tar.xz" -C "${PASS_DIR}/kernel-sd-only"
             mv "${PASS_DIR}/kernel-sd-only/linux-${LINUX_VERSION}" "${PASS_DIR}/kernel-sd-only/linux"
-            env "${common_env[@]}" \
-              "GREENLIGHT_KERNEL_VOL=${PASS_DIR}/kernel-sd-only" \
-              "GREENLIGHT_OUT_DIR=${PASS_DIR}/out-sd-only" \
-              "${PASS_DIR}/src/bsp/scripts/build-base-image.sh" \
+            (cd "${PASS_DIR}/src" && "$XTASK" build-base \
               --kit-version "${RELEASE_VERSION}" \
-              --emit-base-tarball "${DIST_DIR}/mzd-kit-base-${RELEASE_VERSION}-sd-only.tar.zst" \
-              ${fw_flag[@]+"${fw_flag[@]}"}
-            clean_work_dir "${PASS_DIR}/kernel-sd-only"
-
-            if [ "$PASS_ID" = "1" ]; then
-              echo "=== Running 20/20 Strict Artifact Safety Gate on SD-Only Profile ==="
-              "${PASS_DIR}/src/scripts/check-safety-invariants.sh" \
-                --strict --skip-cargo \
-                --zimage "${PASS_DIR}/out-sd-only/zImage-${LINUX_VERSION}-greenlight-hw11"
-
-              "${PASS_DIR}/src/scripts/check-safety-invariants.sh" \
-                --strict --skip-cargo \
-                --initrd "${PASS_DIR}/out-sd-only/initramfs-hw11.cpio.gz"
-            fi
+              --out-dir "${PASS_DIR}/out-sd-only" \
+              --sysroot-dir "${WORK_ROOT}/sysroot" \
+              --etnaviv-dir "${WORK_ROOT}/etnaviv-overlay" \
+              --slim-radio-dir "${WORK_ROOT}/slim-radio-overlay" \
+              --kernel-vol "${PASS_DIR}/kernel-sd-only" \
+              --rust-image mzd-rust-armhf:release \
+              --kernel-image mzd-kernel-builder:release \
+              --offline \
+              ${fw_args[@]+"${fw_args[@]}"} \
+              --emit-base-tarball "${DIST_DIR}/mzd-kit-base-${RELEASE_VERSION}-sd-only.tar.zst")
+            sudo rm -rf -- "${PASS_DIR}/kernel-sd-only"
           else
             echo "ERROR: unknown build profile: '${PROFILE}'" >&2
             exit 1
           fi
 
-          # Reclaim kernel & cargo build trees immediately to stay well under runner disk cap
-          clean_work_dir "$PASS_DIR"
+          sudo rm -rf -- "$PASS_DIR"
           ls -lh "${DIST_DIR}/"
           sha256sum "${DIST_DIR}"/*
 
@@ -933,7 +686,7 @@ jobs:
   verify-reproducibility:
     name: Verify Cross-Runner Reproducibility & Package Release Checksums
     runs-on: ubuntu-latest
-    needs: [prepare-build-env, verify-safety-and-init, verify-armv7-and-crates, build-reproducible]
+    needs: [prepare-build-env, verify-rust-and-crates, build-reproducible]
     permissions:
       contents: read
     timeout-minutes: 15
@@ -947,7 +700,7 @@ jobs:
           set -euo pipefail
           if [ "$EVENT_NAME" = "push" ]; then
             if [ "$VERIFY_REPRO" != "true" ] || [ "$ALLOW_NO_FW" != "false" ]; then
-              echo "ERROR: tag push requires verify_repro=true and allow_no_fw=false (got verify_repro=$VERIFY_REPRO allow_no_fw=$ALLOW_NO_FW)" >&2
+              echo "ERROR: tag push requires verify_repro=true and allow_no_fw=false" >&2
               exit 1
             fi
           fi
@@ -989,7 +742,6 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p release-assets
-
           FB_NAME="mzd-kit-base-${RELEASE_VERSION}.tar.zst"
           SD_NAME="mzd-kit-base-${RELEASE_VERSION}-sd-only.tar.zst"
 
@@ -997,41 +749,25 @@ jobs:
             "artifacts/pass-1-fastboot/mzd-stage1.bin" \
             "artifacts/pass-1-fastboot/${FB_NAME}" \
             "artifacts/pass-1-sd-only/${SD_NAME}"; do
-            if [ ! -s "$f" ]; then
-              echo "ERROR: missing or empty pass-1 build artifact: $f" >&2
-              exit 1
-            fi
+            test -s "$f"
           done
 
           if [ "$VERIFY_REPRO" = "true" ]; then
-            echo "=== Cross-Runner Reproducibility Verification (Pass 1 vs Pass 2) ==="
             for pair in \
               "pass-1-fastboot/mzd-stage1.bin:pass-2-fastboot/mzd-stage1.bin" \
               "pass-1-fastboot/${FB_NAME}:pass-2-fastboot/${FB_NAME}" \
               "pass-1-sd-only/${SD_NAME}:pass-2-sd-only/${SD_NAME}"; do
               lhs="artifacts/${pair%%:*}"
               rhs="artifacts/${pair#*:}"
-              if [ ! -s "$rhs" ]; then
-                echo "ERROR: missing or empty pass-2 build artifact: $rhs" >&2
-                exit 1
-              fi
+              test -s "$rhs"
               sha256sum "$lhs" "$rhs"
               cmp "$lhs" "$rhs"
             done
-            echo "REPRODUCIBILITY GATE: PASS (byte-for-byte identical Stage 1, fastboot, and sd-only base bundles across independent runners & paths)"
           fi
 
           cp -f "artifacts/pass-1-fastboot/${FB_NAME}" release-assets/
           cp -f "artifacts/pass-1-sd-only/${SD_NAME}" release-assets/
-          (
-            cd release-assets
-            LC_ALL=C sha256sum \
-              "$FB_NAME" \
-              "$SD_NAME" \
-              > mzd-kit-SHA256SUMS.txt
-            sha256sum -c mzd-kit-SHA256SUMS.txt
-          )
-          ls -lh release-assets/
+          (cd release-assets && LC_ALL=C sha256sum "$FB_NAME" "$SD_NAME" > mzd-kit-SHA256SUMS.txt && sha256sum -c mzd-kit-SHA256SUMS.txt)
           cat release-assets/mzd-kit-SHA256SUMS.txt
 
       - name: Upload Verified Release Assets
@@ -1068,9 +804,8 @@ jobs:
           set -euo pipefail
           cd release-assets
           sha256sum -c mzd-kit-SHA256SUMS.txt
-
           if gh release view "$RELEASE_TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
-            echo "ERROR: GitHub Release $RELEASE_TAG already exists in $GH_REPO; refusing to overwrite" >&2
+            echo "ERROR: GitHub Release $RELEASE_TAG already exists" >&2
             exit 1
           fi
 
@@ -1087,31 +822,17 @@ jobs:
           - \`${SD_NAME}\` (${SD_BYTES} bytes: strict \`sd-only\` bundle with internal eMMC \`&usdhc3\` permanently disabled)
           - \`mzd-kit-SHA256SUMS.txt\`
 
-          ### Reproducibility & Safety Attestation
+          ### Reproducibility Attestation
           - Built twice across independent runners and clean directory paths inside pinned Debian 12 Bookworm Docker builders (\`bsp/docker/Dockerfile.rust-armhf\` Rust \`${RUST_TOOLCHAIN_VERSION}\`, \`bsp/docker/Dockerfile.kernel-builder\`, Linux \`${LINUX_VERSION}\` SHA-256 \`${LINUX_TARBALL_SHA256}\`, pinned U-Boot Stage 1 via \`boot/stage1/uboot-version.env\`, \`--locked --offline\`, \`SOURCE_DATE_EPOCH=0\`, \`cpio --reproducible\`, \`zstd -19 -T1\`) and verified byte-for-byte identical via \`cmp\`.
-          - Passed the full \`20/20\` strict zero-brick & artifact safety gate (\`./scripts/check-safety-invariants.sh --strict --zimage ... --initrd ...\`) on both profiles.
 
           \`\`\`text
           $(cat mzd-kit-SHA256SUMS.txt)
           \`\`\`
           EOF
 
-          GH_REL_ARGS=(
-            "$RELEASE_TAG"
-            --repo "$GH_REPO"
-            --verify-tag
-            --title "mzd-kit ${RELEASE_TAG}"
-            --notes-file ../release-notes.md
-          )
-          case "$RELEASE_VERSION" in
-            *-*) GH_REL_ARGS+=(--prerelease) ;;
-          esac
-
-          gh release create \
-            "${GH_REL_ARGS[@]}" \
-            "$FB_NAME" \
-            "$SD_NAME" \
-            mzd-kit-SHA256SUMS.txt
+          GH_REL_ARGS=("$RELEASE_TAG" --repo "$GH_REPO" --verify-tag --title "mzd-kit ${RELEASE_TAG}" --notes-file ../release-notes.md)
+          case "$RELEASE_VERSION" in *-*) GH_REL_ARGS+=(--prerelease) ;; esac
+          gh release create "${GH_REL_ARGS[@]}" "$FB_NAME" "$SD_NAME" mzd-kit-SHA256SUMS.txt
 
   publish-crates:
     name: Publish mzd-kit SDK & Host Tools to crates.io
@@ -1138,24 +859,24 @@ jobs:
           shared-key: ci
           save-if: "false"
 
-      - name: Publish Crates in Topological Order (Idempotent)
+      - name: Publish Crates via Native Cargo Publish
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
           RELEASE_VERSION: ${{ needs.prepare-build-env.outputs.release_version }}
         run: |
           set -euo pipefail
           WS_VER="$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version[[:space:]]*=[[:space:]]*"\([^"]*\)"/\1/p' Cargo.toml | awk 'NR==1 { print }')"
-          if [ -z "$WS_VER" ]; then
-            echo "ERROR: failed to parse [workspace.package] version from Cargo.toml." >&2
-            exit 1
-          fi
+          [ -n "$WS_VER" ] || { echo "ERROR: failed to parse workspace version" >&2; exit 1; }
           if [ "$WS_VER" != "$RELEASE_VERSION" ]; then
-            echo "NOTICE: workspace Cargo.toml version ($WS_VER) differs from release tag ($RELEASE_VERSION); skipping crates.io publish (mzd-kit-base and crates.io versions advance independently per docs/VERSIONING.md)."
+            echo "NOTICE: workspace Cargo.toml version ($WS_VER) differs from release tag ($RELEASE_VERSION); skipping crates.io publish."
             exit 0
           fi
           if [ -z "${CARGO_REGISTRY_TOKEN:-}" ]; then
             echo "ERROR: CARGO_REGISTRY_TOKEN secret is not configured for crates.io publish of v${RELEASE_VERSION}." >&2
-            echo "       Configure repository secret CARGO_REGISTRY_TOKEN (publish-new + publish-update) or run './scripts/publish-crates.sh --execute --include-vm' locally." >&2
             exit 1
           fi
-          ./scripts/publish-crates.sh --execute --include-vm
+          cargo publish --locked \
+            -p mzd-boot-layout -p mzd-protocol -p mzdd-core \
+            -p mzd-boot-kexec -p mzd-dmabuf-egl -p mzd-display \
+            -p mzd-boot-menu -p mzd-option-a2-ffx00 \
+            -p mzd-pack -p mzd-check -p mzd-vm

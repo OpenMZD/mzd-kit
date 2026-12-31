@@ -1,30 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Low-level ELF32 section parsers and ABI rule auditors for `mzd-check elf`.
+//! ELF32 ARMv7 parsing and ABI rule auditors for `mzd-check elf`, backed by `goblin`.
 
 use super::{ElfCheckReport, GlibcVersion};
+use goblin::container::{Container, Ctx, Endian};
+use goblin::elf::Elf;
+use goblin::elf::header::{EM_ARM, ET_DYN, ET_EXEC};
+use goblin::elf::program_header::{PF_R, PF_W, PF_X, PT_DYNAMIC, PT_GNU_STACK, PT_INTERP};
+use goblin::elf::section_header::{
+    SHN_UNDEF, SHT_DYNAMIC, SHT_DYNSYM, SHT_GNU_VERNEED, SHT_SYMTAB,
+};
+use goblin::elf::sym::Symtab;
+use goblin::strtab::Strtab;
 
-const ELF_MAGIC: &[u8; 4] = b"\x7fELF";
-const ELFCLASS32: u8 = 1;
-const ELFDATA2LSB: u8 = 1;
-const EM_ARM: u16 = 40;
 const EF_ARM_EABIMASK: u32 = 0xFF00_0000;
 const EF_ARM_EABI_VER5: u32 = 0x0500_0000;
 const EF_ARM_ABI_FLOAT_HARD: u32 = 0x0000_0400;
-
-pub(super) const SHT_SYMTAB: u32 = 2;
-pub(super) const SHT_DYNAMIC: u32 = 6;
-pub(super) const SHT_DYNSYM: u32 = 11;
-pub(super) const SHT_ARM_ATTRIBUTES: u32 = 0x7000_0003;
-pub(super) const SHT_GNU_VERNEED: u32 = 0x6FFF_FFFE;
+const SHT_ARM_ATTRIBUTES: u32 = 0x7000_0003;
 const DT_NEEDED: u32 = 1;
-
-pub(super) struct ElfSection {
-    pub(super) sh_type: u32,
-    pub(super) sh_offset: usize,
-    pub(super) sh_size: usize,
-    pub(super) sh_link: usize,
-    pub(super) sh_entsize: usize,
-}
 
 fn read_u16(b: &[u8], off: usize) -> Option<u16> {
     Some(u16::from_le_bytes(b.get(off..off + 2)?.try_into().ok()?))
@@ -69,27 +61,76 @@ fn parse_glibc_version(sym: &str) -> Option<GlibcVersion> {
     Some(GlibcVersion(major, minor, patch))
 }
 
-/// Verify ELF32 little-endian ARM EABI5 hard-float header.
-/// Returns `false` if the input is not an ARM ELF32 file and section parsing should stop.
-pub(super) fn check_elf_header(bytes: &[u8], report: &mut ElfCheckReport) -> bool {
-    if bytes.len() < 52 || &bytes[0..4] != ELF_MAGIC {
-        report.violations.push("not an ELF binary".to_string());
-        return false;
+fn is_banned_x11_lib(lib: &str) -> bool {
+    const X11_PREFIXES: &[&str] = &[
+        "libX11",
+        "libxcb",
+        "libXext",
+        "libXcursor",
+        "libXi",
+        "libXrandr",
+        "libXfixes",
+        "libXrender",
+        "libXau",
+        "libXdmcp",
+        "libXinerama",
+        "libXxf86vm",
+        "libXcomposite",
+        "libXdamage",
+    ];
+    X11_PREFIXES.iter().any(|p| lib.starts_with(p))
+}
+
+fn record_needed_lib(lib: &str, report: &mut ElfCheckReport) {
+    report.needed_libs.push(lib.to_string());
+    if lib.starts_with("libatomic") {
+        report.violations.push(format!(
+            "forbidden DT_NEEDED `{lib}` (64-bit software atomics prohibited on ARMv7 CMU)"
+        ));
     }
-    if bytes[4] != ELFCLASS32 || bytes[5] != ELFDATA2LSB {
+    if is_banned_x11_lib(lib) {
+        report.violations.push(format!(
+            "forbidden X11 DT_NEEDED `{lib}` (mzd-kit is strictly zero-X11)"
+        ));
+    }
+}
+
+fn record_glibc_name(name: &str, max_glibc: GlibcVersion, report: &mut ElfCheckReport) {
+    let Some(ver) = parse_glibc_version(name) else {
+        return;
+    };
+    if report.max_glibc_found.is_none_or(|cur| ver > cur) {
+        report.max_glibc_found = Some(ver);
+    }
+    if ver > max_glibc {
+        report.violations.push(format!(
+            "GLIBC version `{name}` exceeds target ceiling GLIBC_{max_glibc}"
+        ));
+    }
+}
+
+pub(super) fn parse_arm_elf<'a>(bytes: &'a [u8], report: &mut ElfCheckReport) -> Option<Elf<'a>> {
+    let elf = match Elf::parse(bytes) {
+        Ok(e) => e,
+        Err(_) => {
+            report.violations.push("not an ELF binary".to_string());
+            return None;
+        }
+    };
+    if elf.is_64 || !elf.little_endian {
         report
             .violations
             .push("ELF must be 32-bit little-endian (ELFCLASS32 / ELFDATA2LSB)".to_string());
-        return false;
+        return None;
     }
-    let e_machine = read_u16(bytes, 18).unwrap_or(0);
-    if e_machine != EM_ARM {
+    if elf.header.e_machine != EM_ARM {
         report.violations.push(format!(
-            "ELF machine {e_machine} != EM_ARM (40); guest binaries must target armv7"
+            "ELF machine {} != EM_ARM (40); guest binaries must target armv7",
+            elf.header.e_machine
         ));
-        return false;
+        return None;
     }
-    let e_flags = read_u32(bytes, 36).unwrap_or(0);
+    let e_flags = elf.header.e_flags;
     if (e_flags & EF_ARM_EABIMASK) != EF_ARM_EABI_VER5 {
         report.violations.push(format!(
             "ELF e_flags 0x{e_flags:08x} is not ARM EABI5 (expected 0x05000000)"
@@ -100,43 +141,226 @@ pub(super) fn check_elf_header(bytes: &[u8], report: &mut ElfCheckReport) -> boo
             "ELF e_flags 0x{e_flags:08x} missing EF_ARM_ABI_FLOAT_HARD (must use hard-float armhf)"
         ));
     }
-    true
+    Some(elf)
 }
 
-pub(super) fn parse_sections(bytes: &[u8]) -> Vec<ElfSection> {
-    let shoff = read_u32(bytes, 32).unwrap_or(0) as usize;
-    let shentsize = read_u16(bytes, 46).unwrap_or(0) as usize;
-    let shnum = read_u16(bytes, 48).unwrap_or(0) as usize;
-
-    let mut sections = Vec::new();
-    if shoff == 0 || shentsize < 40 || shnum == 0 {
-        return sections;
+pub(super) fn audit_dynamic_and_verneed(
+    bytes: &[u8],
+    elf: &Elf<'_>,
+    max_glibc: GlibcVersion,
+    report: &mut ElfCheckReport,
+) {
+    if elf.dynamic.is_some() {
+        for lib in &elf.libraries {
+            record_needed_lib(lib, report);
+        }
+    } else {
+        for sh in &elf.section_headers {
+            if sh.sh_type != SHT_DYNAMIC {
+                continue;
+            }
+            let Some(sec_bytes) = sh.file_range().and_then(|r| bytes.get(r)) else {
+                continue;
+            };
+            let Some(strtab) = elf
+                .section_headers
+                .get(sh.sh_link as usize)
+                .and_then(|s| s.file_range())
+                .and_then(|r| bytes.get(r))
+            else {
+                continue;
+            };
+            let mut pos = 0usize;
+            while pos + 8 <= sec_bytes.len() {
+                let d_tag = read_u32(sec_bytes, pos).unwrap_or(0);
+                let d_val = read_u32(sec_bytes, pos + 4).unwrap_or(0) as usize;
+                pos += 8;
+                if d_tag == 0 {
+                    break;
+                }
+                if d_tag == DT_NEEDED
+                    && let Some(lib) = read_cstr(strtab, d_val)
+                {
+                    record_needed_lib(lib, report);
+                }
+            }
+        }
     }
-    for idx in 0..shnum {
-        let Some(off) = idx
-            .checked_mul(shentsize)
-            .and_then(|delta| shoff.checked_add(delta))
+
+    let mut scanned_verneed_sec = false;
+    for sh in &elf.section_headers {
+        if sh.sh_type != SHT_GNU_VERNEED {
+            continue;
+        }
+        let Some(sec_bytes) = sh.file_range().and_then(|r| bytes.get(r)) else {
+            continue;
+        };
+        let Some(strtab) = elf
+            .section_headers
+            .get(sh.sh_link as usize)
+            .and_then(|s| s.file_range())
+            .and_then(|r| bytes.get(r))
         else {
-            break;
+            continue;
         };
-        let Some(end) = off.checked_add(40) else {
-            break;
-        };
-        if end > bytes.len() {
+        scanned_verneed_sec = true;
+        audit_verneed_section(sec_bytes, strtab, max_glibc, report);
+    }
+    if !scanned_verneed_sec && let Some(ref verneed) = elf.verneed {
+        for file in verneed.iter() {
+            for aux in file.iter() {
+                if let Some(name) = elf.dynstrtab.get_at(aux.vna_name) {
+                    record_glibc_name(name, max_glibc, report);
+                }
+            }
+        }
+    }
+}
+
+fn audit_verneed_section(
+    sec_bytes: &[u8],
+    strtab: &[u8],
+    max_glibc: GlibcVersion,
+    report: &mut ElfCheckReport,
+) {
+    let mut vn_pos = 0usize;
+    while vn_pos + 16 <= sec_bytes.len() {
+        let vn_cnt = read_u16(sec_bytes, vn_pos + 2).unwrap_or(0) as usize;
+        let vn_aux = read_u32(sec_bytes, vn_pos + 8).unwrap_or(0) as usize;
+        let vn_next = read_u32(sec_bytes, vn_pos + 12).unwrap_or(0) as usize;
+        let mut aux_pos = vn_pos.saturating_add(vn_aux);
+        for _ in 0..vn_cnt {
+            if aux_pos + 16 > sec_bytes.len() {
+                break;
+            }
+            let vna_name = read_u32(sec_bytes, aux_pos + 8).unwrap_or(0) as usize;
+            let vna_next = read_u32(sec_bytes, aux_pos + 12).unwrap_or(0) as usize;
+            if let Some(name) = read_cstr(strtab, vna_name) {
+                record_glibc_name(name, max_glibc, report);
+            }
+            if vna_next == 0 {
+                break;
+            }
+            aux_pos = aux_pos.saturating_add(vna_next);
+        }
+        if vn_next == 0 {
             break;
         }
-        sections.push(ElfSection {
-            sh_type: read_u32(bytes, off + 4).unwrap_or(0),
-            sh_offset: read_u32(bytes, off + 16).unwrap_or(0) as usize,
-            sh_size: read_u32(bytes, off + 20).unwrap_or(0) as usize,
-            sh_link: read_u32(bytes, off + 24).unwrap_or(0) as usize,
-            sh_entsize: read_u32(bytes, off + 36).unwrap_or(0) as usize,
-        });
+        vn_pos = vn_pos.saturating_add(vn_next);
     }
-    sections
 }
 
-pub(super) fn parse_arm_attributes(data: &[u8], report: &mut ElfCheckReport) {
+fn audit_symtab(syms: &Symtab, strtab: &Strtab<'_>, report: &mut ElfCheckReport) {
+    for sym in syms.iter() {
+        if sym.st_shndx == SHN_UNDEF as usize
+            && let Some(name) = strtab.get_at(sym.st_name)
+            && name.starts_with("__atomic_")
+            && name.ends_with("_8")
+        {
+            report.violations.push(format!(
+                "forbidden 64-bit libatomic symbol `{name}` (avoid AtomicU64 on 32-bit ARMv7 or use 32-bit seqlock)"
+            ));
+        }
+    }
+}
+
+pub(super) fn audit_symbols_and_arm_attrs(
+    bytes: &[u8],
+    elf: &Elf<'_>,
+    report: &mut ElfCheckReport,
+) {
+    let ctx = Ctx::new(Container::Little, Endian::Little);
+    let mut scanned_sym_sec = false;
+    for sh in &elf.section_headers {
+        if sh.sh_type == SHT_DYNSYM || sh.sh_type == SHT_SYMTAB {
+            let Some(str_sh) = elf.section_headers.get(sh.sh_link as usize) else {
+                continue;
+            };
+            let entsize = (sh.sh_entsize as usize).max(16);
+            let count = (sh.sh_size as usize) / entsize;
+            if let (Ok(syms), Ok(strtab)) = (
+                Symtab::parse(bytes, sh.sh_offset as usize, count, ctx),
+                Strtab::parse(bytes, str_sh.sh_offset as usize, str_sh.sh_size as usize, 0),
+            ) {
+                scanned_sym_sec = true;
+                audit_symtab(&syms, &strtab, report);
+            }
+        }
+        if sh.sh_type == SHT_ARM_ATTRIBUTES
+            && let Some(sec_bytes) = sh.file_range().and_then(|r| bytes.get(r))
+        {
+            parse_arm_attributes(sec_bytes, report);
+        }
+    }
+    if !scanned_sym_sec {
+        audit_symtab(&elf.dynsyms, &elf.dynstrtab, report);
+        audit_symtab(&elf.syms, &elf.strtab, report);
+    }
+    validate_arm_attributes(report);
+}
+
+pub(super) fn audit_static_elf_invariants(
+    bytes: &[u8],
+    elf: &Elf<'_>,
+    freestanding_slot_init: bool,
+    max_bytes: Option<usize>,
+    report: &mut ElfCheckReport,
+) {
+    let e_type = elf.header.e_type;
+    if freestanding_slot_init {
+        if e_type != ET_EXEC {
+            report.violations.push(format!(
+                "freestanding slot-init ELF must be ET_EXEC (got e_type={e_type})"
+            ));
+        }
+    } else if e_type != ET_EXEC && e_type != ET_DYN {
+        report.violations.push(format!(
+            "static ARMv7 ELF must be ET_EXEC or ET_DYN (got e_type={e_type})"
+        ));
+    }
+    if elf.program_headers.iter().any(|ph| ph.p_type == PT_INTERP) {
+        report
+            .violations
+            .push("static ARMv7 ELF must not contain PT_INTERP".to_string());
+    }
+    if elf.program_headers.iter().any(|ph| ph.p_type == PT_DYNAMIC) {
+        report
+            .violations
+            .push("static ARMv7 ELF must not contain PT_DYNAMIC".to_string());
+    }
+    if !report.needed_libs.is_empty() {
+        report.violations.push(format!(
+            "static ARMv7 ELF must have zero DT_NEEDED entries (found {})",
+            report.needed_libs.len()
+        ));
+    }
+    if freestanding_slot_init {
+        let gnu_stack = elf
+            .program_headers
+            .iter()
+            .find(|ph| ph.p_type == PT_GNU_STACK);
+        match gnu_stack {
+            Some(ph) if (ph.p_flags & PF_X) == 0 && (ph.p_flags & (PF_R | PF_W)) == (PF_R | PF_W) => {}
+            Some(ph) => report.violations.push(format!(
+                "freestanding slot-init PT_GNU_STACK must be RW non-executable (got p_flags=0x{:x})",
+                ph.p_flags
+            )),
+            None => report
+                .violations
+                .push("freestanding slot-init missing non-executable PT_GNU_STACK".to_string()),
+        }
+    }
+    if let Some(limit) = max_bytes
+        && bytes.len() > limit
+    {
+        report.violations.push(format!(
+            "ELF size {} bytes exceeds --max-bytes limit {limit}",
+            bytes.len()
+        ));
+    }
+}
+
+fn parse_arm_attributes(data: &[u8], report: &mut ElfCheckReport) {
     if data.first() != Some(&b'A') {
         return;
     }
@@ -151,10 +375,8 @@ pub(super) fn parse_arm_attributes(data: &[u8], report: &mut ElfCheckReport) {
         }
         let sec = &data[pos + 4..pos + sec_len];
         pos += sec_len;
-
-        let vendor_end = match sec.iter().position(|&b| b == 0) {
-            Some(i) => i,
-            None => continue,
+        let Some(vendor_end) = sec.iter().position(|&b| b == 0) else {
+            continue;
         };
         if &sec[..vendor_end] != b"aeabi" {
             continue;
@@ -170,7 +392,6 @@ pub(super) fn parse_arm_attributes(data: &[u8], report: &mut ElfCheckReport) {
                 break;
             }
             if tag == 1 {
-                // Tag_File = 1
                 parse_arm_file_attributes(&sec[sub + 5..sub + sub_len], report);
             }
             sub += sub_len;
@@ -184,9 +405,6 @@ fn parse_arm_file_attributes(body: &[u8], report: &mut ElfCheckReport) {
         let Some(attr_tag) = read_uleb128(body, &mut cur) else {
             break;
         };
-        // ARM EABI Addenda §2.5: Tag_CPU_raw_name(4), Tag_CPU_name(5),
-        // Tag_compatibility(32, uleb+ntbs), Tag_also_compatible_with(65) are NTBS;
-        // other standard tags < 32 and even tags are ULEB128 except 4 & 5.
         let is_ntbs = matches!(attr_tag, 4 | 5 | 65 | 67);
         if attr_tag == 32 {
             let _ = read_uleb128(body, &mut cur);
@@ -220,120 +438,7 @@ fn parse_arm_file_attributes(body: &[u8], report: &mut ElfCheckReport) {
     }
 }
 
-fn is_banned_x11_lib(lib: &str) -> bool {
-    const X11_PREFIXES: &[&str] = &[
-        "libX11",
-        "libxcb",
-        "libXext",
-        "libXcursor",
-        "libXi",
-        "libXrandr",
-        "libXfixes",
-        "libXrender",
-        "libXau",
-        "libXdmcp",
-        "libXinerama",
-        "libXxf86vm",
-        "libXcomposite",
-        "libXdamage",
-    ];
-    X11_PREFIXES.iter().any(|p| lib.starts_with(p))
-}
-
-pub(super) fn audit_dynamic_section(sec_bytes: &[u8], strtab: &[u8], report: &mut ElfCheckReport) {
-    let mut pos = 0usize;
-    while pos + 8 <= sec_bytes.len() {
-        let d_tag = read_u32(sec_bytes, pos).unwrap_or(0);
-        let d_val = read_u32(sec_bytes, pos + 4).unwrap_or(0) as usize;
-        pos += 8;
-        if d_tag == 0 {
-            break;
-        }
-        if d_tag == DT_NEEDED
-            && let Some(lib) = read_cstr(strtab, d_val)
-        {
-            report.needed_libs.push(lib.to_string());
-            if lib.starts_with("libatomic") {
-                report.violations.push(format!(
-                    "forbidden DT_NEEDED `{lib}` (64-bit software atomics prohibited on ARMv7 CMU)"
-                ));
-            }
-            if is_banned_x11_lib(lib) {
-                report.violations.push(format!(
-                    "forbidden X11 DT_NEEDED `{lib}` (mzd-kit is strictly zero-X11)"
-                ));
-            }
-        }
-    }
-}
-
-pub(super) fn audit_verneed_section(
-    sec_bytes: &[u8],
-    strtab: &[u8],
-    max_glibc: GlibcVersion,
-    report: &mut ElfCheckReport,
-) {
-    let mut vn_pos = 0usize;
-    while vn_pos + 16 <= sec_bytes.len() {
-        let vn_cnt = read_u16(sec_bytes, vn_pos + 2).unwrap_or(0) as usize;
-        let vn_aux = read_u32(sec_bytes, vn_pos + 8).unwrap_or(0) as usize;
-        let vn_next = read_u32(sec_bytes, vn_pos + 12).unwrap_or(0) as usize;
-        let mut aux_pos = vn_pos.saturating_add(vn_aux);
-        for _ in 0..vn_cnt {
-            if aux_pos + 16 > sec_bytes.len() {
-                break;
-            }
-            let vna_name = read_u32(sec_bytes, aux_pos + 8).unwrap_or(0) as usize;
-            let vna_next = read_u32(sec_bytes, aux_pos + 12).unwrap_or(0) as usize;
-            if let Some(name) = read_cstr(strtab, vna_name)
-                && let Some(ver) = parse_glibc_version(name)
-            {
-                if report.max_glibc_found.is_none_or(|cur| ver > cur) {
-                    report.max_glibc_found = Some(ver);
-                }
-                if ver > max_glibc {
-                    report.violations.push(format!(
-                        "GLIBC version `{name}` exceeds target ceiling GLIBC_{max_glibc}"
-                    ));
-                }
-            }
-            if vna_next == 0 {
-                break;
-            }
-            aux_pos = aux_pos.saturating_add(vna_next);
-        }
-        if vn_next == 0 {
-            break;
-        }
-        vn_pos = vn_pos.saturating_add(vn_next);
-    }
-}
-
-pub(super) fn audit_symtab_section(
-    sec_bytes: &[u8],
-    strtab: &[u8],
-    entsize: usize,
-    report: &mut ElfCheckReport,
-) {
-    let step = if entsize >= 16 { entsize } else { 16 };
-    let mut pos = 0usize;
-    while pos + 16 <= sec_bytes.len() {
-        let st_name = read_u32(sec_bytes, pos).unwrap_or(0) as usize;
-        let st_shndx = read_u16(sec_bytes, pos + 14).unwrap_or(0);
-        if st_shndx == 0
-            && let Some(sym) = read_cstr(strtab, st_name)
-            && sym.starts_with("__atomic_")
-            && sym.ends_with("_8")
-        {
-            report.violations.push(format!(
-                "forbidden 64-bit libatomic symbol `{sym}` (avoid AtomicU64 on 32-bit ARMv7 or use 32-bit seqlock)"
-            ));
-        }
-        pos += step;
-    }
-}
-
-pub(super) fn validate_arm_attributes(report: &mut ElfCheckReport) {
+fn validate_arm_attributes(report: &mut ElfCheckReport) {
     if let Some(arch) = report.cpu_arch
         && arch < 10
     {
@@ -370,7 +475,6 @@ fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
 }
 
 fn banned_device_needles(layer1_daemon: bool) -> Vec<(String, Vec<u8>)> {
-    // Built dynamically so static source scans do not self-trip on forbidden path literals.
     let dev = b"/dev/";
     let guest_specs: &[(&str, &[u8])] = &[
         ("raw SPI device", b"spidev"),
@@ -380,9 +484,6 @@ fn banned_device_needles(layer1_daemon: bool) -> Vec<(String, Vec<u8>)> {
         ("raw physical memory", b"mem\0"),
         ("hardcoded DRM card index", b"dri/card0"),
     ];
-    // Layer-1 daemons still obey strict zero-brick & DRM invariants (never SPI-NOR spidev0 or card0);
-    // raw MTD/OCOTP source-level bans are enforced by Gate [2/20] without false-positiving on
-    // Layer-1 denylist string literals (e.g. mzd-persist's `["mtd", "ubi", "ffx"]`).
     let layer1_specs: &[(&str, &[u8])] = &[
         ("forbidden SPI-NOR bus spidev0", b"spidev0"),
         ("hardcoded DRM card index", b"dri/card0"),
