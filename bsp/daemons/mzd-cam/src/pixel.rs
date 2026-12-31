@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! CPU pixel math for `mzd-cam`: BT.601 studio-range YUV422 -> RGB565 LUT converter and
-//! `V4L2_CAM_DETAIL` 6-region spatial edge-energy diagnostics.
+//! `V4L2_CAM_DETAIL` 25x20 (500-point) sparse spatial edge/comb diagnostics.
+
+use crate::shm::{CAM_RG16_HEIGHT, CAM_RG16_WIDTH};
 
 /// Precomputed BT.601 studio-range (Y 16..235, Cb/Cr 16..240) -> RGB565 lookup tables.
 pub struct CamYuvLut {
@@ -77,85 +79,101 @@ impl Default for CamYuvLut {
     }
 }
 
-/// Spatial edge-energy and comb metrics emitted when `MZD_CAMERA_DIAGNOSTICS=1`.
+/// Sparse 25x20 (500-point) spatial diagnostics emitted when `MZD_CAMERA_DIAGNOSTICS=1`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DetailMetrics {
-    pub full_v: u32,
-    pub full_h: u32,
-    pub full_c: u32,
-    pub top_v: u32,
-    pub mid_v: u32,
-    pub bot_v: u32,
-    pub left_v: u32,
-    pub right_v: u32,
+    pub samples: u32,
+    pub dx_x100: u32,
+    pub dy_x100: u32,
+    pub dy2_x100: u32,
+    pub alternating: u32,
 }
 
 #[inline(always)]
-fn detail_luma_rgb565(px: u16) -> i32 {
-    let r = i32::from((px >> 11) & 0x1F) * 255 / 31;
-    let g = i32::from((px >> 5) & 0x3F) * 255 / 63;
-    let b = i32::from(px & 0x1F) * 255 / 31;
-    (77 * r + 150 * g + 29 * b) >> 8
+fn detail_luma_rgb565(frame: &[u8], off: usize) -> i32 {
+    let v = u32::from(u16::from_le_bytes([frame[off], frame[off + 1]]));
+    let r = (v >> 11) * 255 / 31;
+    let g = ((v >> 5) & 63) * 255 / 63;
+    let b = (v & 31) * 255 / 31;
+    ((77 * r + 150 * g + 29 * b + 128) >> 8) as i32
 }
 
-#[inline(always)]
-fn read_u16_le(frame: &[u8], row_off: usize, x: usize) -> u16 {
-    let idx = row_off + x * 2;
-    u16::from_le_bytes([frame[idx], frame[idx + 1]])
-}
-
-fn compute_detail_box(
-    frame: &[u8],
+fn sample_sparse_grid<F>(
+    width: usize,
+    height: usize,
     bpl: usize,
-    x0: usize,
-    x1: usize,
-    y0: usize,
-    y1: usize,
-) -> (u32, u32, u32) {
-    let (mut v_sum, mut h_sum, mut c_sum, mut n) = (0u64, 0u64, 0u64, 0u64);
-    let mut y = y0;
-    while y < y1 {
-        let (prev_off, cur_off, next_off) = ((y - 1) * bpl, y * bpl, (y + 1) * bpl);
-        let mut x = x0;
-        while x < x1 {
-            let l_prev = detail_luma_rgb565(read_u16_le(frame, prev_off, x));
-            let l_cur = detail_luma_rgb565(read_u16_le(frame, cur_off, x));
-            let l_next = detail_luma_rgb565(read_u16_le(frame, next_off, x));
-            let l_right = detail_luma_rgb565(read_u16_le(frame, cur_off, x + 2));
-            v_sum += (l_next - l_cur).unsigned_abs() as u64;
-            h_sum += (l_right - l_cur).unsigned_abs() as u64;
-            c_sum += (2 * l_cur - l_prev - l_next).unsigned_abs() as u64;
-            n += 1;
-            x += 4;
+    x_step: usize,
+    luma_at: F,
+) -> Option<DetailMetrics>
+where
+    F: Fn(usize) -> i32,
+{
+    if width < 64 || height < 24 || bpl < width.checked_mul(2)? {
+        return None;
+    }
+    let (mut dx, mut dy, mut dy2, mut comb, mut n) = (0u32, 0u32, 0u32, 0u32, 0u32);
+    let mut y = 12usize;
+    while y < height - 2 {
+        let row_y = y + ((y / 24) & 1);
+        if row_y + 2 >= height {
+            break;
         }
-        y += 2;
+        let row_off = row_y * bpl;
+        let mut x = 16usize;
+        while x < width - 1 {
+            let p = row_off + 2 * x;
+            let a = luma_at(p);
+            let b = luma_at(p + bpl);
+            let c = luma_at(p + 2 * bpl);
+            dx += (a - luma_at(p + 2)).unsigned_abs();
+            dy += (a - b).unsigned_abs();
+            dy2 += (a - c).unsigned_abs();
+            if (a - c).abs() <= 8 && (a - b).abs() >= 24 && (c - b).abs() >= 24 {
+                comb += 1;
+            }
+            n += 1;
+            x += x_step;
+        }
+        y += 24;
     }
-    if n == 0 {
-        return (0, 0, 0);
-    }
-    (
-        ((v_sum * 100) / n) as u32,
-        ((h_sum * 100) / n) as u32,
-        ((c_sum * 100) / n) as u32,
-    )
+    (n > 0).then_some(DetailMetrics {
+        samples: n,
+        dx_x100: (dx * 100) / n,
+        dy_x100: (dy * 100) / n,
+        dy2_x100: (dy2 * 100) / n,
+        alternating: comb,
+    })
 }
 
-/// Compute the 6-region `V4L2_CAM_DETAIL` spatial metrics on a full `800x480` RGB565 frame.
-pub fn compute_detail_metrics_rg16(frame: &[u8], bpl: usize) -> DetailMetrics {
-    let (full_v, full_h, full_c) = compute_detail_box(frame, bpl, 80, 720, 48, 432);
-    let (top_v, _, _) = compute_detail_box(frame, bpl, 120, 680, 48, 176);
-    let (mid_v, _, _) = compute_detail_box(frame, bpl, 120, 680, 176, 304);
-    let (bot_v, _, _) = compute_detail_box(frame, bpl, 120, 680, 304, 432);
-    let (left_v, _, _) = compute_detail_box(frame, bpl, 60, 340, 80, 400);
-    let (right_v, _, _) = compute_detail_box(frame, bpl, 460, 740, 80, 400);
-    DetailMetrics {
-        full_v,
-        full_h,
-        full_c,
-        top_v,
-        mid_v,
-        bot_v,
-        left_v,
-        right_v,
+/// Sparse 25x20 (500-point, 2,000-read) spatial diagnostic sampler for `800x480` RGB565 frames.
+///
+/// Returns `None` if `bpl` or `frame.len()` is smaller than an `800x480` RGB565 frame.
+pub fn compute_detail_metrics_rg16(frame: &[u8], bpl: usize) -> Option<DetailMetrics> {
+    let min_bytes = bpl.checked_mul(CAM_RG16_HEIGHT)?;
+    if bpl < CAM_RG16_WIDTH * 2 || frame.len() < min_bytes {
+        return None;
     }
+    sample_sparse_grid(CAM_RG16_WIDTH, CAM_RG16_HEIGHT, bpl, 32, |off| {
+        detail_luma_rgb565(frame, off)
+    })
+}
+
+/// Sparse 25x20 (500-point, 2,000-read) spatial diagnostic sampler for packed YUV422 frames
+/// (`UYVY` or `YUYV`, e.g. `720x480` weave or deinterlaced fallback capture).
+pub fn compute_detail_metrics_yuv422(
+    frame: &[u8],
+    width: usize,
+    height: usize,
+    bpl: usize,
+    is_yuyv: bool,
+) -> Option<DetailMetrics> {
+    let min_bytes = bpl.checked_mul(height)?;
+    if width < 64 || height < 24 || bpl < width.checked_mul(2)? || frame.len() < min_bytes {
+        return None;
+    }
+    let y_off = usize::from(!is_yuyv);
+    let x_step = (width - 16).div_ceil(25).max(2);
+    sample_sparse_grid(width, height, bpl, x_step, |off| {
+        i32::from(frame[off + y_off])
+    })
 }

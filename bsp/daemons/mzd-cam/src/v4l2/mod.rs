@@ -5,7 +5,7 @@ pub mod subdev;
 
 pub(crate) use subdev::cam_log;
 pub use subdev::{
-    Adv7182I2c, check_env_no_vdic_fallback, configure_vdic_high_motion, mono_ms,
+    Adv7182I2c, apply_env_no_vdic_override, configure_vdic_high_motion, mono_ms,
     query_prpvf_sink_field, trigger_vdic_weave_fallback,
 };
 
@@ -30,7 +30,7 @@ use crate::v4l2_sys::{
 use mzd_protocol::dmabuf::CAM_SHM_SLOT_STRIDE_BYTES;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const REQ_SRC_W: u32 = 720;
 const REQ_SRC_H: u32 = 480;
@@ -65,12 +65,15 @@ impl CaptureGeometry {
 }
 
 /// RAII V4L2 capture session owning `/dev/video6`, all `MmapRegion`s, and all DMA-BUF `OwnedFd`s.
+///
+/// Field declaration order guarantees teardown order after `Drop::drop` issues `VIDIOC_STREAMOFF`:
+/// exported DMA-BUF FDs close first, V4L2 MMAP regions unmap next, and `/dev/video6` closes last.
 pub struct V4l2BufferPool {
-    fd: OwnedFd,
     pub geom: CaptureGeometry,
     pub fim_enabled: bool,
-    pub bufs: Vec<MmapRegion>,
     pub dmabuf_fds: Vec<OwnedFd>,
+    pub bufs: Vec<MmapRegion>,
+    fd: OwnedFd,
     streaming: bool,
 }
 
@@ -207,9 +210,9 @@ impl V4l2BufferPool {
         cam_log!(
             "V4L2_CAM_RESYNC: reason={reason} (VIDIOC_STREAMOFF -> re-QBUF -> VIDIOC_STREAMON)"
         );
-        let mut ty = V4L2_BUF_TYPE_VIDEO_CAPTURE as i32;
-        let _ = unsafe { xioctl_ptr(self.fd.as_raw_fd(), VIDIOC_STREAMOFF, &mut ty, stop) };
-        self.streaming = false;
+        self.stream_off(stop).inspect_err(|e| {
+            cam_log!("V4L2_CAM_ERR: resync VIDIOC_STREAMOFF failed: {e}");
+        })?;
         self.qbuf_all(stop)?;
         self.stream_on(stop)?;
         let _ = self.drain_fim_events(stop);
@@ -225,7 +228,16 @@ impl V4l2BufferPool {
                     events: libc::POLLPRI,
                     revents: 0,
                 };
-                unsafe { libc::poll(&mut pfd, 1, 0) > 0 && (pfd.revents & libc::POLLPRI) != 0 }
+                loop {
+                    let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+                    if rc < 0
+                        && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
+                        && !stop.load(Ordering::Relaxed)
+                    {
+                        continue;
+                    }
+                    return rc > 0 && (pfd.revents & libc::POLLPRI) != 0;
+                }
             },
             || {
                 let mut ev = V4l2Event::default();
@@ -304,44 +316,62 @@ fn negotiate_capture_format(
         cam_log!("V4L2_CAM_WARN: VIDIOC_S_STD(NTSC) failed: {e}");
     }
 
-    if !no_dmabuf
-        && set_prpvf_src_pad(
+    if !no_dmabuf {
+        if set_prpvf_src_pad(
             MEDIA_BUS_FMT_ARGB8888_1X32,
             CAM_RG16_WIDTH as u32,
             CAM_RG16_HEIGHT as u32,
             pipe.prpvf_src_field,
             stop,
-        )
-    {
-        match try_s_fmt_with_fallback(
-            fd,
-            CAM_RG16_WIDTH as u32,
-            CAM_RG16_HEIGHT as u32,
-            V4L2_PIX_FMT_RGB565,
-            pipe,
-            stop,
         ) {
-            Ok(fmt) => {
-                let pix = unsafe { fmt.fmt.pix };
-                if pix.pixelformat == V4L2_PIX_FMT_RGB565
-                    && pix.width == CAM_RG16_WIDTH as u32
-                    && pix.height == CAM_RG16_HEIGHT as u32
-                    && capture_field_ok(pipe.mode, pix.field)
-                {
-                    return Ok((fmt, true));
+            match try_s_fmt_with_fallback(
+                fd,
+                CAM_RG16_WIDTH as u32,
+                CAM_RG16_HEIGHT as u32,
+                V4L2_PIX_FMT_RGB565,
+                pipe,
+                stop,
+            ) {
+                Ok(fmt) => {
+                    let pix = unsafe { fmt.fmt.pix };
+                    if pix.pixelformat == V4L2_PIX_FMT_RGB565
+                        && pix.width == CAM_RG16_WIDTH as u32
+                        && pix.height == CAM_RG16_HEIGHT as u32
+                        && pix.bytesperline >= (CAM_RG16_WIDTH * 2) as u32
+                        && capture_field_ok(pipe.mode, pix.field)
+                    {
+                        return Ok((fmt, true));
+                    }
+                    cam_log!(
+                        "V4L2_CAM_WARN: RG16 S_FMT mismatch ({}x{} bpl={} fmt=0x{:08x} field={}); reverting to 720x480 UYVY",
+                        pix.width,
+                        pix.height,
+                        pix.bytesperline,
+                        pix.pixelformat,
+                        pix.field
+                    );
                 }
-                cam_log!(
-                    "V4L2_CAM_WARN: RG16 S_FMT mismatch ({}x{} fmt=0x{:08x} field={}); reverting to 720x480 UYVY",
-                    pix.width,
-                    pix.height,
-                    pix.pixelformat,
-                    pix.field
-                );
+                Err(_) => {
+                    cam_log!(
+                        "V4L2_CAM_WARN: RG16 S_FMT failed on {dev}; reverting to 720x480 UYVY"
+                    );
+                }
             }
-            Err(_) => {
-                cam_log!("V4L2_CAM_WARN: RG16 S_FMT failed on {dev}; reverting to 720x480 UYVY");
-            }
+            let _ = set_prpvf_src_pad(
+                MEDIA_BUS_FMT_AYUV8_1X32,
+                REQ_SRC_W,
+                REQ_SRC_H,
+                pipe.prpvf_src_field,
+                stop,
+            );
+        } else {
+            cam_log!(
+                "V4L2_CAM_WARN: ipu2_ic_prpvf:1 ARGB8888_1X32/800x480 unavailable; using 720x480 UYVY SHM"
+            );
         }
+    } else {
+        // Explicit A/B override (`MZD_CAM_NO_DMABUF=1`): restore `ipu2_ic_prpvf:1` to `AYUV 720x480`
+        // so MC-centric imx-media link_validate does not reject UYVY capture with -EPIPE.
         let _ = set_prpvf_src_pad(
             MEDIA_BUS_FMT_AYUV8_1X32,
             REQ_SRC_W,

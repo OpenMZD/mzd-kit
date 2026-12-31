@@ -102,8 +102,12 @@ impl CamRunner<'_> {
                 PollOutcome::FatalQbuf => return Some("qbuf_err"),
                 PollOutcome::V4l2Error => return Some("poll_err"),
                 PollOutcome::V4l2Ready { pri, readable } => {
-                    if pri && let Err(reason) = self.handle_fim_event(post_demand) {
-                        return Some(reason);
+                    if pri {
+                        match self.handle_fim_event(post_demand) {
+                            Ok(true) => continue,
+                            Ok(false) => {}
+                            Err(reason) => return Some(reason),
+                        }
                     }
                     if readable && let Err(reason) = self.handle_frame() {
                         return Some(reason);
@@ -124,7 +128,7 @@ impl CamRunner<'_> {
 
     fn start_streaming(&mut self, demand: bool) -> Result<(), &'static str> {
         self.rt.has_usable_dma = false;
-        let pre = self.i2c.as_ref().and_then(Adv7182I2c::poll_hw_lock);
+        let pre = self.i2c.as_ref().and_then(|i| i.poll_hw_lock(self.stop));
         self.cap.qbuf_all(self.stop).map_err(|e| {
             cam_log!("V4L2_CAM_ERR: reverse-gate VIDIOC_QBUF failed: {e}");
             "buf_setup_failed"
@@ -334,14 +338,14 @@ impl CamRunner<'_> {
         demand
     }
 
-    fn handle_fim_event(&mut self, demand: bool) -> Result<(), &'static str> {
+    fn handle_fim_event(&mut self, demand: bool) -> Result<bool, &'static str> {
         if !self.cap.drain_fim_events(self.stop) || !demand {
-            return Ok(());
+            return Ok(false);
         }
         let fim_locked = self
             .i2c
             .as_ref()
-            .and_then(Adv7182I2c::poll_hw_lock)
+            .and_then(|i| i.poll_hw_lock(self.stop))
             .map(|(l, _, _)| l);
         if self
             .resync
@@ -349,6 +353,7 @@ impl CamRunner<'_> {
         {
             self.perform_resync_restart("imx_fim_interval_error", false)?;
             self.resync.record_fim(mono_ms());
+            return Ok(true);
         } else if self.resync.fim_cap_reached() && !self.resync.fim_cap_logged() {
             self.resync.mark_fim_cap_logged();
             cam_log!(
@@ -356,7 +361,7 @@ impl CamRunner<'_> {
                 self.resync.fim_resyncs_this_reverse
             );
         }
-        Ok(())
+        Ok(false)
     }
 
     pub(super) fn perform_resync_restart(
@@ -370,13 +375,15 @@ impl CamRunner<'_> {
         if let Some(ipc) = self.ipc.as_mut() {
             if allow_inplace && ipc.is_connected() {
                 let _ = ipc.drain_releases(&mut self.ring, false, |_| Ok(()));
-                if self.ring.can_restart_inplace() {
-                    cam_log!(
-                        "V4L2_CAM_DMABUF_IPC: restart_inplace reason={reason} held={}",
-                        self.ring.held_count
-                    );
-                } else {
-                    ipc.reset_for_stream_restart(&mut self.ring, reason);
+                if ipc.is_connected() {
+                    if self.ring.can_restart_inplace() {
+                        cam_log!(
+                            "V4L2_CAM_DMABUF_IPC: restart_inplace reason={reason} held={}",
+                            self.ring.held_count
+                        );
+                    } else {
+                        ipc.reset_for_stream_restart(&mut self.ring, reason);
+                    }
                 }
             } else {
                 ipc.reset_for_stream_restart(&mut self.ring, reason);

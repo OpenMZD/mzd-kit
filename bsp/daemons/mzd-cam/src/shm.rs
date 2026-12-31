@@ -106,8 +106,13 @@ impl MmapRegion {
         unsafe { slice::from_raw_parts(self.ptr, self.len) }
     }
 
-    pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        unsafe { slice::from_raw_parts_mut(self.ptr, self.len) }
+    /// Borrow a strictly bounded mutable subslice `[start .. start + len]` inside this mapping.
+    pub fn subslice_mut(&mut self, start: usize, len: usize) -> Option<&mut [u8]> {
+        let end = start.checked_add(len)?;
+        if end > self.len {
+            return None;
+        }
+        Some(unsafe { slice::from_raw_parts_mut(self.ptr.add(start), len) })
     }
 }
 
@@ -169,9 +174,11 @@ pub fn publish_header_words(
     words[HDR_W_ACTIVE_SLOT].store(slot & 1, Ordering::Relaxed);
     words[HDR_W_PIXFMT].store(CAM_PIXFMT_RGB565_PINGPONG, Ordering::Relaxed);
     words[HDR_W_SLOT_STRIDE].store(CAM_SHM_SLOT_STRIDE_BYTES as u32, Ordering::Relaxed);
-    words[HDR_W_ACTIVE].store(1, Ordering::Relaxed);
+    // ARMv7 SMP publish barrier: pixel slot writes and metadata MUST be globally visible before
+    // either `frame_seq` or `active = 1` becomes observable to readers.
     fence(Ordering::Release);
     words[HDR_W_FRAME_SEQ].store(*seq, Ordering::Release);
+    words[HDR_W_ACTIVE].store(1, Ordering::Release);
 }
 
 /// Publish a slot directly inside a byte-backed SHM buffer (used by host unit tests).
@@ -192,6 +199,7 @@ pub fn publish_slot_in_buffer(
 
 /// Preallocated L1-cached row buffers reused across frames (zero per-frame heap allocations).
 pub struct ShmScratchRows {
+    pub line_bytes: [u8; CAM_MAX_ROW_BYTES],
     pub line_u16: [u16; CAM_MAX_WIDTH],
     pub rgb565_row: [u16; CAM_MAX_WIDTH],
 }
@@ -199,6 +207,7 @@ pub struct ShmScratchRows {
 impl ShmScratchRows {
     pub const fn new() -> Self {
         Self {
+            line_bytes: [0; CAM_MAX_ROW_BYTES],
             line_u16: [0; CAM_MAX_WIDTH],
             rgb565_row: [0; CAM_MAX_WIDTH],
         }
@@ -307,6 +316,10 @@ impl CamShmMap {
     }
 
     /// Write one captured frame into `meta.slot` using caller-owned L1 row buffers (zero allocs).
+    ///
+    /// Validates all geometry and buffer bounds up front and borrows strictly the inactive pixel
+    /// slot slice (never aliasing the `0..64` header concurrently accessed by `mzdd`). Returns
+    /// `false` without writing if geometry or source length is invalid.
     pub fn write_and_publish_frame(
         &mut self,
         src: &[u8],
@@ -315,12 +328,39 @@ impl CamShmMap {
         scratch: &mut ShmScratchRows,
         meta: ShmPublishMeta,
         seq: &mut u32,
-    ) {
-        let row_bytes = fmt.src_w * 2;
-        let out_row_bytes = fmt.shm_out_w * 2;
+    ) -> bool {
+        let Some(row_bytes) = fmt.src_w.checked_mul(2) else {
+            return false;
+        };
+        let Some(out_row_bytes) = fmt.shm_out_w.checked_mul(2) else {
+            return false;
+        };
+        let Some(src_min_bytes) = fmt.bpl.checked_mul(fmt.src_h) else {
+            return false;
+        };
+        let Some(dst_frame_bytes) = out_row_bytes.checked_mul(fmt.src_h) else {
+            return false;
+        };
+        if fmt.src_w == 0
+            || fmt.src_h == 0
+            || fmt.shm_out_w == 0
+            || fmt.src_w > CAM_MAX_WIDTH
+            || fmt.shm_out_w > CAM_MAX_WIDTH
+            || fmt.bpl < row_bytes
+            || src.len() < src_min_bytes
+            || dst_frame_bytes > CAM_SHM_SLOT_STRIDE_BYTES
+        {
+            return false;
+        }
+
         let half_h = fmt.src_h / 2;
         let slot_base = slot_offset(meta.slot);
-        let dst_bytes = self.region.as_mut_slice();
+        let Some(slot_bytes) = self
+            .region
+            .subslice_mut(slot_base, CAM_SHM_SLOT_STRIDE_BYTES)
+        else {
+            return false;
+        };
 
         for dy in 0..fmt.src_h {
             let sy = match fmt.field {
@@ -342,28 +382,32 @@ impl CamShmMap {
             }
             .min(fmt.src_h - 1);
 
-            let src_row = &src[sy * fmt.bpl..sy * fmt.bpl + row_bytes];
-            let line_bytes: &mut [u8] = unsafe {
-                slice::from_raw_parts_mut(scratch.line_u16.as_mut_ptr().cast::<u8>(), row_bytes)
-            };
-            line_bytes.copy_from_slice(src_row);
+            let line_buf = &mut scratch.line_bytes[..row_bytes];
+            line_buf.copy_from_slice(&src[sy * fmt.bpl..sy * fmt.bpl + row_bytes]);
             if fmt.rg16_capture {
+                let (pairs, _) = line_buf.as_chunks::<2>();
+                for (dst_px, &pair) in scratch.line_u16[..fmt.src_w].iter_mut().zip(pairs) {
+                    *dst_px = u16::from_ne_bytes(pair);
+                }
                 downsample_rgb565_row(
                     &scratch.line_u16[..fmt.src_w],
                     &mut scratch.rgb565_row[..fmt.shm_out_w],
                 );
             } else {
                 yuv_lut.convert_yuv422_row_to_rgb565(
-                    line_bytes,
+                    line_buf,
                     &mut scratch.rgb565_row[..fmt.shm_out_w],
                     fmt.is_yuyv,
                 );
             }
-            let out_slice: &[u8] = unsafe {
-                slice::from_raw_parts(scratch.rgb565_row.as_ptr().cast::<u8>(), out_row_bytes)
-            };
-            let dst_off = slot_base + dy * out_row_bytes;
-            dst_bytes[dst_off..dst_off + out_row_bytes].copy_from_slice(out_slice);
+            let dst_off = dy * out_row_bytes;
+            let (dst_pairs, _) = slot_bytes[dst_off..dst_off + out_row_bytes].as_chunks_mut::<2>();
+            for (dst_pair, &px) in dst_pairs
+                .iter_mut()
+                .zip(&scratch.rgb565_row[..fmt.shm_out_w])
+            {
+                *dst_pair = px.to_ne_bytes();
+            }
         }
         publish_header_words(
             self.header_words(),
@@ -374,6 +418,7 @@ impl CamShmMap {
             meta.sig_state,
             seq,
         );
+        true
     }
 }
 

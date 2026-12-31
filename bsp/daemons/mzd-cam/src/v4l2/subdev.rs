@@ -20,7 +20,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const V4L2_SYSFS_CLASS_DIR: &str = "/sys/class/video4linux";
 const ADV7182_I2C_DEV: &str = "/dev/i2c-1";
@@ -82,7 +82,7 @@ impl Adv7182I2c {
         (rc >= 0).then_some(Self { fd })
     }
 
-    fn read_reg(&self, reg: u8) -> Option<u8> {
+    fn read_reg(&self, reg: u8, stop: &AtomicBool) -> Option<u8> {
         let (mut reg_byte, mut val) = (reg, 0u8);
         let mut msgs = [
             I2cMsg {
@@ -102,14 +102,26 @@ impl Adv7182I2c {
             msgs: msgs.as_mut_ptr(),
             nmsgs: 2,
         };
-        let rc = unsafe { libc::ioctl(self.fd.as_raw_fd(), I2C_RDWR as libc::Ioctl, &mut rdwr) };
-        (rc == 2).then_some(val)
+        loop {
+            let rc =
+                unsafe { libc::ioctl(self.fd.as_raw_fd(), I2C_RDWR as libc::Ioctl, &mut rdwr) };
+            if rc == 2 {
+                return Some(val);
+            }
+            if rc < 0
+                && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
+                && !stop.load(Ordering::Relaxed)
+            {
+                continue;
+            }
+            return None;
+        }
     }
 
     /// Read ADV7182 lock: `STATUS1(0x10)` bit 0 (`IN_LOCK`) == 1 and `STATUS3(0x13)` bit 4 == 0.
-    pub fn poll_hw_lock(&self) -> Option<(bool, u8, u8)> {
-        let s1 = self.read_reg(0x10)?;
-        let s3 = self.read_reg(0x13)?;
+    pub fn poll_hw_lock(&self, stop: &AtomicBool) -> Option<(bool, u8, u8)> {
+        let s1 = self.read_reg(0x10, stop)?;
+        let s3 = self.read_reg(0x13, stop)?;
         Some(((s1 & 0x01) != 0 && (s3 & 0x10) == 0, s1, s3))
     }
 }
@@ -120,7 +132,10 @@ pub fn open_v4l_subdev_by_names(names: &[&str], rw: bool) -> Option<(OwnedFd, St
         let Some(fname_str) = fname.to_str() else {
             continue;
         };
-        if !fname_str.starts_with("v4l-subdev") {
+        let Some(suffix) = fname_str.strip_prefix("v4l-subdev") else {
+            continue;
+        };
+        if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
             continue;
         }
         let Ok(raw) =
@@ -269,10 +284,24 @@ pub fn configure_fim(video_fd: RawFd, stop: &AtomicBool) -> bool {
         Err(_) => None,
     };
     if let Some((cfd, via)) = ctrl_fd {
-        let _ = try_set_ctrl(cfd, V4L2_CID_IMX_FIM_TOL_MIN, 55, stop);
-        let _ = try_set_ctrl(cfd, V4L2_CID_IMX_FIM_TOL_MAX, 2500, stop);
-        let _ = try_set_ctrl(cfd, V4L2_CID_IMX_FIM_SKIP, 8, stop);
-        let ok = try_set_ctrl(cfd, V4L2_CID_IMX_FIM_ENABLE, 1, stop).is_ok();
+        for (cid, val, name) in [
+            (V4L2_CID_IMX_FIM_TOL_MIN, 55, "IMX_FIM_TOL_MIN"),
+            (V4L2_CID_IMX_FIM_TOL_MAX, 2500, "IMX_FIM_TOL_MAX"),
+            (V4L2_CID_IMX_FIM_SKIP, 8, "IMX_FIM_SKIP"),
+        ] {
+            if let Err(e) = try_set_ctrl(cfd, cid, val, stop) {
+                cam_log!("V4L2_CAM_WARN: VIDIOC_S_CTRL {name} (0x{cid:08x}={val}) failed ({e})");
+            }
+        }
+        let ok = match try_set_ctrl(cfd, V4L2_CID_IMX_FIM_ENABLE, 1, stop) {
+            Ok(()) => true,
+            Err(e) => {
+                cam_log!(
+                    "V4L2_CAM_WARN: VIDIOC_S_CTRL IMX_FIM_ENABLE (0x{V4L2_CID_IMX_FIM_ENABLE:08x}=1) failed ({e})"
+                );
+                false
+            }
+        };
         drop(csi_owner);
         if ok {
             return match subscribe_fim_event(video_fd, stop) {
@@ -300,10 +329,13 @@ pub fn configure_fim(video_fd: RawFd, stop: &AtomicBool) -> bool {
 
 /// Re-wire media graph to `weave_30i` via `/init camera-pipeline --mode weave` (zero shell),
 /// verify `ipu2_ic_prpvf:0 == V4L2_FIELD_SEQ_BT`, and re-exec `/proc/self/exe` at most once.
+/// Re-wire media graph to `weave_30i` via `/init camera-pipeline --mode weave` (zero shell),
+/// verify `ipu2_ic_prpvf:0 == V4L2_FIELD_SEQ_BT`, and re-exec `/proc/self/exe` at most once when
+/// `restart_argv` is `Some`.
 pub fn trigger_vdic_weave_fallback(
     reason: &str,
     cfg: &CliConfig,
-    orig_argv: &[String],
+    restart_argv: Option<&[String]>,
     stop: &AtomicBool,
 ) {
     cam_log!("V4L2_CAM_VDIC_FALLBACK: reason={reason} -> switching media graph to weave_30i");
@@ -329,7 +361,10 @@ pub fn trigger_vdic_weave_fallback(
         cam_log!("V4L2_CAM_ERR: weave fallback not confirmed, leaving restart to supervisor");
         return;
     }
-    if stop.load(std::sync::atomic::Ordering::Relaxed) || cfg.flags.fallback_restarted() {
+    let Some(orig_argv) = restart_argv else {
+        return;
+    };
+    if stop.load(Ordering::Relaxed) || cfg.flags.fallback_restarted() {
         cam_log!("V4L2_CAM_FALLBACK: skipped self-reexec (already re-execed once or stopping)");
         return;
     }
@@ -341,13 +376,16 @@ pub fn trigger_vdic_weave_fallback(
     cam_log!("V4L2_CAM_ERR: weave restart failed ({err})");
 }
 
-pub fn check_env_no_vdic_fallback(
+/// Apply `MZD_CAM_NO_VDIC=1` in-place before opening `/dev/video6` (no self-reexec) and re-query
+/// the live `ipu2_ic_prpvf:0` sink field so SHM capture mode reflects the switched weave graph.
+pub fn apply_env_no_vdic_override(
     sink_field: Option<u32>,
     cfg: &CliConfig,
-    orig_argv: &[String],
     stop: &AtomicBool,
-) {
+) -> Option<u32> {
     if cfg.flags.no_vdic() && sink_field == Some(V4L2_FIELD_NONE) {
-        trigger_vdic_weave_fallback("env_no_vdic", cfg, orig_argv, stop);
+        trigger_vdic_weave_fallback("env_no_vdic", cfg, None, stop);
+        return query_prpvf_sink_field(stop);
     }
+    sink_field
 }

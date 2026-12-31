@@ -16,13 +16,14 @@ use mzd_cam::pipeline::{
     capture_mode_shm_code, detect_from_prpvf_sink, should_vdic_fallback_on_err,
     vdic_frame_timed_out,
 };
-use mzd_cam::pixel::{CamYuvLut, compute_detail_metrics_rg16};
+use mzd_cam::pixel::{CamYuvLut, compute_detail_metrics_rg16, compute_detail_metrics_yuv422};
 use mzd_cam::resync::{
     CAM_FIM_DRAIN_MAX_EVENTS, CamResyncState, drain_events_nonblocking, should_poll_i2c_now,
 };
 use mzd_cam::shm::{
     CAM_RG16_HEIGHT, CAM_RG16_WIDTH, CAM_SHM_FALLBACK_H, CAM_SHM_FALLBACK_W, CAM_SHM_SLOT1_OFFSET,
-    measure_fps_x10, next_slot, publish_slot_in_buffer, slot_offset,
+    CamShmMap, ShmFrameFormat, ShmPublishMeta, ShmScratchRows, measure_fps_x10, next_slot,
+    publish_slot_in_buffer, slot_offset,
 };
 use mzd_cam::stream_gate::{
     CAM_ACTIVE_POLL_MS, CAM_IDLE_POLL_MS, CAM_STREAM_COOLDOWN_MS, CamStreamGate,
@@ -626,14 +627,6 @@ fn test_cli_detail_metrics_and_live_state_shm_inode_refresh() {
         CliOutcome::UsageError(_)
     ));
 
-    let bpl = CAM_RG16_WIDTH * 2;
-    let mut frame = vec![0u8; bpl * CAM_RG16_HEIGHT];
-    for y in (0..CAM_RG16_HEIGHT).step_by(2) {
-        frame[y * bpl..(y + 1) * bpl].fill(0xFF);
-    }
-    let m = compute_detail_metrics_rg16(&frame, bpl);
-    assert!(m.full_v > 20_000 && m.full_h == 0 && m.full_c > 40_000);
-
     let dir = unique_test_dir("state-shm");
     let shm_path = dir.join("state.shm");
     let mut live = LiveStateShm::new(&shm_path);
@@ -650,6 +643,103 @@ fn test_cli_detail_metrics_and_live_state_shm_inode_refresh() {
     std::fs::remove_file(&shm_path).unwrap();
     let _writer2 = StateShmWriter::create(&shm_path, &StateSnapshot::default()).unwrap();
     assert!(!live.sync_and_read_reverse(2_000) && live.is_open());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_detail_metrics_and_shm_bounds_safety() {
+    // Sparse 25x20 (500-point) RGB565 comb detection + bounds safety
+    let bpl = CAM_RG16_WIDTH * 2;
+    let mut frame = vec![0u8; bpl * CAM_RG16_HEIGHT];
+    for y in (0..CAM_RG16_HEIGHT).step_by(2) {
+        frame[y * bpl..(y + 1) * bpl].fill(0xFF);
+    }
+    let m = compute_detail_metrics_rg16(&frame, bpl).expect("valid 800x480 RG16");
+    assert_eq!(
+        (m.samples, m.dx_x100, m.dy2_x100, m.alternating),
+        (500, 0, 0, 500)
+    );
+    assert!(m.dy_x100 >= 25_000);
+    assert!(compute_detail_metrics_rg16(&frame[..1024], bpl).is_none());
+    assert!(compute_detail_metrics_rg16(&frame, CAM_RG16_WIDTH).is_none());
+
+    // Sparse 25x20 YUV422 (720x480 UYVY) comb detection + bounds safety
+    let yuv_bpl = CAM_SHM_FALLBACK_W * 2;
+    let mut yuv = vec![128u8; yuv_bpl * CAM_SHM_FALLBACK_H];
+    for y in 0..CAM_SHM_FALLBACK_H {
+        let luma = if (y & 1) == 0 { 235u8 } else { 16u8 };
+        for x in 0..CAM_SHM_FALLBACK_W {
+            yuv[y * yuv_bpl + x * 2 + 1] = luma;
+        }
+    }
+    let ym =
+        compute_detail_metrics_yuv422(&yuv, CAM_SHM_FALLBACK_W, CAM_SHM_FALLBACK_H, yuv_bpl, false)
+            .expect("valid 720x480 UYVY");
+    assert_eq!(
+        (ym.samples, ym.dx_x100, ym.dy2_x100, ym.alternating),
+        (500, 0, 0, 500)
+    );
+    assert!(
+        compute_detail_metrics_yuv422(
+            &yuv[..128],
+            CAM_SHM_FALLBACK_W,
+            CAM_SHM_FALLBACK_H,
+            yuv_bpl,
+            false
+        )
+        .is_none()
+    );
+
+    // CamShmMap safe bounds checks + slot-scoped write without UB
+    let dir = unique_test_dir("cam-shm-bounds");
+    let cam_shm_path = dir.join("camera.shm");
+    let mut cam_shm = CamShmMap::open_or_create(&cam_shm_path).unwrap();
+    let lut = CamYuvLut::new();
+    let mut scratch = ShmScratchRows::new();
+    let mut seq = 0u32;
+    let bad_fmt = ShmFrameFormat {
+        src_w: 9999,
+        src_h: 480,
+        bpl: 19998,
+        shm_out_w: 720,
+        field: V4L2_FIELD_NONE,
+        rg16_capture: true,
+        is_yuyv: false,
+    };
+    assert!(!cam_shm.write_and_publish_frame(
+        &frame,
+        bad_fmt,
+        &lut,
+        &mut scratch,
+        ShmPublishMeta {
+            slot: 0,
+            fps_x10: 600,
+            sig_state: 2
+        },
+        &mut seq,
+    ));
+    let good_fmt = ShmFrameFormat {
+        src_w: CAM_RG16_WIDTH,
+        src_h: CAM_RG16_HEIGHT,
+        bpl,
+        shm_out_w: CAM_SHM_FALLBACK_W,
+        field: V4L2_FIELD_NONE,
+        rg16_capture: true,
+        is_yuyv: false,
+    };
+    assert!(cam_shm.write_and_publish_frame(
+        &frame,
+        good_fmt,
+        &lut,
+        &mut scratch,
+        ShmPublishMeta {
+            slot: 0,
+            fps_x10: 600,
+            sig_state: 2
+        },
+        &mut seq,
+    ));
+    assert_eq!(seq, 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

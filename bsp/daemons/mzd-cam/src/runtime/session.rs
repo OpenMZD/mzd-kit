@@ -14,7 +14,7 @@ use crate::resync::CamResyncState;
 use crate::shm::{CamShmMap, ShmScratchRows, measure_fps_x10};
 use crate::stream_gate::{CAM_STREAM_COOLDOWN_MS, CamStreamGate, LiveStateShm};
 use crate::v4l2::{
-    Adv7182I2c, V4l2BufferPool, cam_log, check_env_no_vdic_fallback, configure_vdic_high_motion,
+    Adv7182I2c, V4l2BufferPool, apply_env_no_vdic_override, cam_log, configure_vdic_high_motion,
     mono_ms, query_prpvf_sink_field, trigger_vdic_weave_fallback,
 };
 use mzd_protocol::dmabuf::{
@@ -110,8 +110,8 @@ struct SessionOutcome {
 /// Top-level Linux runtime entrypoint. Runs one scoped RAII session so every FD, mmap, and socket
 /// is guaranteed closed BEFORE any VDIC -> weave fallback re-exec.
 pub fn run(cfg: &CliConfig, orig_argv: &[String], stop: &AtomicBool) -> i32 {
-    let sink_field = query_prpvf_sink_field(stop);
-    check_env_no_vdic_fallback(sink_field, cfg, orig_argv, stop);
+    let initial_sink = query_prpvf_sink_field(stop);
+    let sink_field = apply_env_no_vdic_override(initial_sink, cfg, stop);
 
     let mode = detect_from_prpvf_sink(
         sink_field.is_some(),
@@ -143,7 +143,7 @@ pub fn run(cfg: &CliConfig, orig_argv: &[String], stop: &AtomicBool) -> i32 {
         trigger_vdic_weave_fallback(
             outcome.vdic_fallback_reason.unwrap_or("capture_failed"),
             cfg,
-            orig_argv,
+            Some(orig_argv),
             stop,
         );
         return 1;
@@ -239,10 +239,7 @@ fn run_scoped_session(
         u8::from(cfg.flags.always_on()),
     );
 
-    let (nbufs, detail_enabled) = (
-        cap.nbufs(),
-        cfg.flags.diagnostics() && cap.geom.rg16_capture,
-    );
+    let (nbufs, detail_enabled) = (cap.nbufs(), cfg.flags.diagnostics());
     let mut runner = CamRunner {
         pipe: *pipe,
         cap,

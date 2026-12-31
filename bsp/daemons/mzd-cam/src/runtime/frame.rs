@@ -6,8 +6,8 @@ use crate::dmabuf_ipc::{
     CAM_WARMUP_GRACE_MS, encode_present_signal, should_suppress_warming_present,
 };
 use crate::ipc_server::{CamIpcServer, IpcStepResult, PresentOutcome};
-use crate::pipeline::{V4L2_FIELD_SEQ_BT, V4L2_FIELD_SEQ_TB, field_name};
-use crate::pixel::compute_detail_metrics_rg16;
+use crate::pipeline::{V4L2_FIELD_SEQ_BT, V4L2_FIELD_SEQ_TB};
+use crate::pixel::{compute_detail_metrics_rg16, compute_detail_metrics_yuv422};
 use crate::resync::should_poll_i2c_now;
 use crate::shm::{CAM_RG16_HEIGHT, CAM_RG16_WIDTH, ShmPublishMeta, measure_fps_x10, next_slot};
 use crate::v4l2::{cam_log, mono_ms};
@@ -142,7 +142,7 @@ impl CamRunner<'_> {
             return Ok(false);
         }
         self.rt.last_i2c_poll_ms = now_ms;
-        let Some((locked, s1, s3)) = i2c.poll_hw_lock() else {
+        let Some((locked, s1, s3)) = i2c.poll_hw_lock(self.stop) else {
             return Ok(false);
         };
         self.rt.last_s1 = s1;
@@ -191,16 +191,15 @@ impl CamRunner<'_> {
             || sig_state != CAM_SHM_SIGNAL_LOCKED
             || (buf.flags & V4L2_BUF_FLAG_ERROR) != 0
             || self.rt.seq == 0
-            || g.src_w != CAM_RG16_WIDTH
-            || g.src_h != CAM_RG16_HEIGHT
             || g.field == V4L2_FIELD_SEQ_BT
             || g.field == V4L2_FIELD_SEQ_TB
         {
             return;
         }
         let region = &self.cap.bufs[buf.index as usize];
-        if g.bpl > region.len() / CAM_RG16_HEIGHT
-            || g.bpl > (buf.bytesused as usize) / CAM_RG16_HEIGHT
+        if g.src_h == 0
+            || g.bpl > region.len() / g.src_h
+            || g.bpl > (buf.bytesused as usize) / g.src_h
         {
             return;
         }
@@ -208,6 +207,16 @@ impl CamRunner<'_> {
         if now < self.rt.next_detail_ms || now < self.rt.streamon_ms.saturating_add(500) {
             return;
         }
+        let m = if g.rg16_capture && g.src_w == CAM_RG16_WIDTH && g.src_h == CAM_RG16_HEIGHT {
+            compute_detail_metrics_rg16(region.as_slice(), g.bpl)
+        } else if !g.rg16_capture {
+            compute_detail_metrics_yuv422(region.as_slice(), g.src_w, g.src_h, g.bpl, g.is_yuyv)
+        } else {
+            None
+        };
+        let Some(m) = m else {
+            return;
+        };
         let det_fps_x10 = if self.rt.detail_prev_ms > 0 && now > self.rt.detail_prev_ms {
             measure_fps_x10(
                 self.rt.dma_frames.saturating_sub(self.rt.detail_prev_dma) as u32,
@@ -226,17 +235,15 @@ impl CamRunner<'_> {
         } else {
             self.rt.last_fps_x10
         };
-        let m = compute_detail_metrics_rg16(region.as_slice(), g.bpl);
         let out_w = if self.ipc.as_ref().is_some_and(CamIpcServer::is_connected) {
             g.src_w
         } else {
             g.shm_out_w
         };
         cam_log!(
-            "V4L2_CAM_DETAIL: seq={} mode={} field={}({}) buf={}x{} out={}x{} bpl={} fps_x10={} target_fps_x10={} full_v={} full_h={} full_c={} top_v={} mid_v={} bot_v={} left_v={} right_v={}",
+            "V4L2_CAM_DETAIL: dma_seq={} deint={} field={} buf={}x{} out={}x{} bpl={} fps_x10={} target_fps_x10={} samples={} dx_x100={} dy_x100={} dy2_x100={} alternating={}",
             buf.sequence,
             self.pipe.mode_name,
-            field_name(g.field),
             g.field,
             g.src_w,
             g.src_h,
@@ -245,14 +252,11 @@ impl CamRunner<'_> {
             g.bpl,
             fps,
             self.pipe.nominal_fps_x10,
-            m.full_v,
-            m.full_h,
-            m.full_c,
-            m.top_v,
-            m.mid_v,
-            m.bot_v,
-            m.left_v,
-            m.right_v,
+            m.samples,
+            m.dx_x100,
+            m.dy_x100,
+            m.dy2_x100,
+            m.alternating,
         );
         self.rt.detail_prev_ms = now;
         self.rt.detail_prev_dma = self.rt.dma_frames;
@@ -328,14 +332,22 @@ impl CamRunner<'_> {
             fps_x10: self.rt.last_fps_x10,
             sig_state,
         };
-        self.shm.write_and_publish_frame(
+        if !self.shm.write_and_publish_frame(
             src,
             self.cap.geom.shm_frame_format(),
             &self.yuv_lut,
             &mut self.scratch,
             meta,
             &mut self.rt.seq,
-        );
+        ) {
+            cam_log!(
+                "V4L2_CAM_WARN: skipped SHM frame publish due to invalid frame geometry ({}x{} bpl={})",
+                self.cap.geom.src_w,
+                self.cap.geom.src_h,
+                self.cap.geom.bpl,
+            );
+            return;
+        }
         self.rt.current_slot = slot;
         if self.rt.seq == 1 || self.rt.seq.is_multiple_of(self.pipe.log_frame_interval) {
             let fps_x10 = self.rt.update_fps_window(mono_ms(), self.rt.seq == 1);

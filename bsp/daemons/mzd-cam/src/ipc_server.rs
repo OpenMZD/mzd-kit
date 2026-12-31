@@ -272,16 +272,38 @@ pub struct CamIpcServer {
     listen_fd: Option<OwnedFd>,
     client_fd: Option<OwnedFd>,
     last_listen_try_ms: u64,
+    last_bind_err: Option<String>,
 }
 
 impl CamIpcServer {
     pub fn new(sock_path: PathBuf) -> Self {
-        let listen_fd = bind_seqpacket_listener(&sock_path).ok();
-        Self {
+        let mut srv = Self {
             sock_path,
-            listen_fd,
+            listen_fd: None,
             client_fd: None,
             last_listen_try_ms: 0,
+            last_bind_err: None,
+        };
+        srv.try_bind_listener();
+        srv
+    }
+
+    fn try_bind_listener(&mut self) {
+        match bind_seqpacket_listener(&self.sock_path) {
+            Ok(fd) => {
+                self.listen_fd = Some(fd);
+                self.last_bind_err = None;
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                if self.last_bind_err.as_deref() != Some(msg.as_str()) {
+                    cam_log!(
+                        "V4L2_CAM_ERR: bind camera.sock {} failed: {msg}",
+                        self.sock_path.display()
+                    );
+                    self.last_bind_err = Some(msg);
+                }
+            }
         }
     }
 
@@ -306,7 +328,7 @@ impl CamIpcServer {
             )
         {
             self.last_listen_try_ms = now_ms;
-            self.listen_fd = bind_seqpacket_listener(&self.sock_path).ok();
+            self.try_bind_listener();
         }
     }
 
