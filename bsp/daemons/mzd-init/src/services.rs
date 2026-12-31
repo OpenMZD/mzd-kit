@@ -66,6 +66,8 @@ pub struct ServiceSection {
     #[serde(default)]
     pub restart: Option<String>,
     #[serde(default)]
+    pub wait_for: Vec<String>,
+    #[serde(default)]
     pub nice: Option<i32>,
 }
 
@@ -231,5 +233,19 @@ impl ServiceManifest {
             .filter_map(|(k, v)| vars.expand(v).map(|ev| (k.clone(), ev)))
             .collect();
         (args, env)
+    }
+
+    /// Verify all declarative `[service] wait_for` prerequisites are present before launch.
+    pub fn wait_for_ready(&self, run_init: &Path, wlan_addr: &Path) -> bool {
+        self.service.wait_for.iter().all(|tok| match tok.as_str() {
+            "wlan_mac" => read_first_line(wlan_addr, 64).is_some(),
+            "wifi_channel" => read_first_line(&run_init.join("wifi-channel"), 16).is_some(),
+            "wifi_psk" => read_first_line(&run_init.join("wifi-psk"), 128).is_some(),
+            "bt_alias" => read_first_line(&run_init.join("bt-alias"), 128).is_some(),
+            "wifi_ssid" => read_first_line(&run_init.join("wifi-ssid"), 128).is_some(),
+            "bt_adapter_mac" => read_first_line(&run_init.join("bt-adapter-mac"), 64).is_some(),
+            p if p.starts_with('/') => Path::new(p).exists(),
+            _ => true,
+        })
     }
 }

@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Standalone `mzd-net` entrypoint supporting `argv[0]` multi-call (`mzd-wifi-ap`,
 //! `mzd-lease-sync`) and direct subcommands (`boot`, `pause`, `resume`, `status`,
-//! `lease-sync`, `check-early-radio`).
+//! `lease-sync`, `post-rw-sync`, `check-early-radio`).
 
 use mzd_net::ap::{WifiApPaths, pause_ap, resume_ap, status_ap};
 use mzd_net::boot::boot_network;
-use mzd_net::dhcp::{DEFAULT_DHCP_LEASES_PERSIST, DEFAULT_UDHCPD_LEASES_BIN, sync_udhcpd_leases};
+use mzd_net::dhcp::{
+    DEFAULT_DHCP_LEASES_PERSIST, DEFAULT_UDHCPD_LEASES_BIN, sync_udhcpd_leases,
+    trigger_udhcpd_lease_sync,
+};
 use mzd_net::identity::check_early_radio;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -34,6 +37,13 @@ fn main() -> ExitCode {
             }
         },
         Some("lease-sync") => cmd_lease_sync(&args[1..]),
+        Some("post-rw-sync") => match trigger_udhcpd_lease_sync() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("mzd-net post-rw-sync: {e}");
+                ExitCode::FAILURE
+            }
+        },
         Some("check-early-radio") => {
             if check_early_radio(
                 Path::new("/etc/mzd/services.d"),
@@ -49,7 +59,9 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         _ => {
-            eprintln!("usage: mzd-net <boot|pause|resume|status|lease-sync|check-early-radio>");
+            eprintln!(
+                "usage: mzd-net <boot|pause|resume|status|lease-sync|post-rw-sync|check-early-radio>"
+            );
             ExitCode::FAILURE
         }
     }

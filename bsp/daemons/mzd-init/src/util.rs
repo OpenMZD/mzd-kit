@@ -4,28 +4,80 @@
 use std::ffi::CString;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 pub const RUN_INIT_DIR: &str = "/run/mzd-init";
 pub const RUN_MZD_DIR: &str = "/run/mzd";
 pub const RUN_BOOT_DIR: &str = "/run/mzd-boot";
 
+static TMP_SEQ: AtomicU32 = AtomicU32::new(1);
+
+#[cfg(target_os = "linux")]
+pub type MountFlags = libc::c_ulong;
+#[cfg(not(target_os = "linux"))]
+pub type MountFlags = u64;
+
 pub fn is_regular(p: &Path) -> bool {
     fs::symlink_metadata(p).is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file())
 }
 
-pub fn is_exec(p: &Path) -> bool {
-    fs::symlink_metadata(p).is_ok_and(|m| {
-        !m.file_type().is_symlink()
-            && m.file_type().is_file()
-            && (m.permissions().mode() & 0o111) != 0
-    })
-}
-
 pub fn is_symlink(p: &Path) -> bool {
     fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+fn uid_allowed(uid: u32) -> bool {
+    // SAFETY: POSIX geteuid(2).
+    uid == 0 || uid == unsafe { libc::geteuid() }
+}
+
+/// Returns `true` for regular executables AND single-hop BusyBox rootfs applet symlinks
+/// (such as `/bin/sh -> busybox`), rejecting traversal and group/world-writable targets.
+pub fn is_exec(p: &Path) -> bool {
+    let Ok(m) = fs::symlink_metadata(p) else {
+        return false;
+    };
+    if m.file_type().is_file() {
+        let mode = m.permissions().mode();
+        return (mode & 0o111) != 0;
+    }
+    if !m.file_type().is_symlink() || !uid_allowed(m.uid()) {
+        return false;
+    }
+    let Ok(target) = fs::read_link(p) else {
+        return false;
+    };
+    let ts = target.to_string_lossy();
+    let Some(parent) = p.parent() else {
+        return false;
+    };
+    if ts.is_empty() || ts.split('/').any(|s| s == "..") {
+        return false;
+    }
+    let resolved = if target.is_absolute() {
+        let ok = target.starts_with(parent)
+            || ["/bin/", "/sbin/", "/usr/bin/", "/usr/sbin/"]
+                .iter()
+                .any(|pfx| target.starts_with(pfx));
+        if !ok {
+            return false;
+        }
+        target
+    } else if target.components().count() == 1 {
+        parent.join(target)
+    } else {
+        return false;
+    };
+    fs::symlink_metadata(&resolved).is_ok_and(|tm| {
+        let mode = tm.permissions().mode();
+        tm.file_type().is_file()
+            && !tm.file_type().is_symlink()
+            && uid_allowed(tm.uid())
+            && (mode & 0o111) != 0
+            && (mode & 0o022) == 0
+    })
 }
 
 pub fn read_file(p: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
@@ -77,7 +129,8 @@ pub fn write_atomic(p: &Path, data: &[u8], mode: u32) -> io::Result<()> {
         .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
     fs::create_dir_all(parent)?;
     let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
-    let tmp = parent.join(format!(".{name}.tmp.{}", std::process::id()));
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{name}.tmp.{}.{seq}", std::process::id()));
     let _ = fs::remove_file(&tmp);
     let mut f = OpenOptions::new()
         .write(true)
@@ -193,7 +246,7 @@ pub fn linux_mount(
     src: Option<&str>,
     tgt: &Path,
     fs: Option<&str>,
-    flags: u64,
+    flags: MountFlags,
     data: Option<&str>,
 ) -> io::Result<()> {
     #[cfg(target_os = "linux")]
@@ -218,7 +271,7 @@ pub fn linux_mount(
                 cs.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
                 ct.as_ptr(),
                 cf.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
-                flags as libc::c_ulong,
+                flags,
                 cd.as_ref().map_or(std::ptr::null(), |s| s.as_ptr().cast()),
             )
         };
@@ -263,32 +316,21 @@ pub fn reboot_system() {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum CmdlineOverride {
+    #[default]
     Default,
     ForceOn,
     ForceOff,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BootCmdline {
     pub live_usb: bool,
     pub camera_diagnostics: bool,
     pub tz_cmdline: Option<String>,
     pub cam_vdic: CmdlineOverride,
     pub mzdd_override: CmdlineOverride,
-}
-
-impl Default for BootCmdline {
-    fn default() -> Self {
-        Self {
-            live_usb: false,
-            camera_diagnostics: false,
-            tz_cmdline: None,
-            cam_vdic: CmdlineOverride::Default,
-            mzdd_override: CmdlineOverride::Default,
-        }
-    }
 }
 
 impl BootCmdline {
@@ -301,20 +343,14 @@ impl BootCmdline {
         for tok in raw.split_ascii_whitespace() {
             match tok {
                 "mzd_boot.live_usb=1" => c.live_usb = true,
-                "mzd.cam_diag=1" | "greenlight.cam_diag=1" | "MZD_CAMERA_DIAGNOSTICS=1" => {
-                    c.camera_diagnostics = true
-                }
-                "mzd.cam_vdic=1" | "greenlight.cam_vdic=1" | "MZD_CAM_VDIC=1" => {
-                    c.cam_vdic = CmdlineOverride::ForceOn
-                }
-                "mzd.cam_vdic=0" | "greenlight.cam_vdic=0" | "MZD_CAM_VDIC=0" => {
-                    c.cam_vdic = CmdlineOverride::ForceOff
-                }
+                "mzd.cam_diag=1" | "MZD_CAMERA_DIAGNOSTICS=1" => c.camera_diagnostics = true,
+                "mzd.cam_vdic=1" | "MZD_CAM_VDIC=1" => c.cam_vdic = CmdlineOverride::ForceOn,
+                "mzd.cam_vdic=0" | "MZD_CAM_VDIC=0" => c.cam_vdic = CmdlineOverride::ForceOff,
                 "mzd.mzdd=0" | "MZD_MZDD=0" => c.mzdd_override = CmdlineOverride::ForceOff,
                 "mzd.mzdd=1" | "MZD_MZDD=1" => c.mzdd_override = CmdlineOverride::ForceOn,
                 _ => {
                     if let Some((k, v)) = tok.split_once('=')
-                        && matches!(k, "mzd.tz" | "greenlight.tz")
+                        && k == "mzd.tz"
                         && validate_posix_tz(v)
                     {
                         c.tz_cmdline = Some(v.to_owned());

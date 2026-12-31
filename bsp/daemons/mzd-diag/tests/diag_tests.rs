@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Focused unit tests for `mzd-diag`: `hw-prefs.cfg` sanitization, `iw`/`wlcore` parsers,
-//! monotonic `boot-NNN` pruning, incremental append, SHA-256 skip, and `prev-shutdown` export.
+//! Focused unit tests for `mzd-diag`: `hw-prefs.cfg` sanitization, declarative sidecar log
+//! discovery, `iw`/`wlcore` parsers, USB probe cache, monotonic `boot-NNN` pruning,
+//! incremental append, SHA-256 skip, and allowlisted `prev-shutdown` export.
 
-use mzd_diag::collector::{FlushState, allocate_boot_dir};
+use mzd_diag::collector::{FlushState, UsbProbeCache, allocate_boot_dir};
 use mzd_diag::probes::{
-    WifiSample, has_fat_boot_sector, parse_iw_station_dump, parse_wlcore_driver_state,
-    sanitize_hw_prefs,
+    WifiSample, discover_sidecar_log_files, has_fat_boot_sector, parse_iw_station_dump,
+    parse_wlcore_driver_state, sanitize_hw_prefs,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -40,7 +41,7 @@ bad_val=1;rm -rf /
 }
 
 #[test]
-fn iw_and_wlcore_parsers_produce_valid_json() {
+fn iw_wlcore_parsers_and_usb_probe_cache() {
     let mut s = WifiSample {
         ts_s: 42,
         event: "tick",
@@ -57,12 +58,24 @@ fn iw_and_wlcore_parsers_produce_valid_json() {
     assert_eq!(s.signal_dbm, Some(-52));
     assert_eq!(s.wlcore_recovery, 2);
     assert!(s.tx_queue_stopped);
-    let json = serde_json::to_string(&s).unwrap();
-    assert!(json.contains("\"stations\":1"));
+    assert!(
+        serde_json::to_string(&s)
+            .unwrap()
+            .contains("\"stations\":1")
+    );
+
+    let mut cache = UsbProbeCache::default();
+    let sda1 = PathBuf::from("/dev/sda1");
+    assert!(cache.should_probe(&sda1, 1024));
+    cache.mark_non_diag(sda1.clone(), 1024);
+    assert!(!cache.should_probe(&sda1, 1024));
+    // Hotplug detach clears cache so re-insertion re-probes.
+    cache.retain_present(&[]);
+    assert!(cache.should_probe(&sda1, 1024));
 }
 
 #[test]
-fn boot_dir_pruning_incremental_flush_and_prev_shutdown() {
+fn boot_dir_pruning_incremental_flush_sidecar_and_prev_shutdown() {
     let d = tmp_dir("flush");
     let logs = d.join("mzd-drive-logs");
     assert_eq!(
@@ -81,33 +94,59 @@ fn boot_dir_pruning_incremental_flush_and_prev_shutdown() {
     assert!(logs.join("boot-002").exists());
     assert!(logs.join("boot-003").exists());
 
+    let svcs = d.join("services.d");
+    fs::create_dir_all(&svcs).unwrap();
+    fs::write(
+        svcs.join("demo.toml"),
+        "[service]\nlog_file = \"/tmp/demo-sidecar.log\"\n",
+    )
+    .unwrap();
+    fs::write(
+        svcs.join("bad.toml"),
+        "[service]\nlog_file = \"/etc/shadow\"\n",
+    )
+    .unwrap();
+    let discovered = discover_sidecar_log_files(&svcs);
+    assert_eq!(
+        discovered,
+        vec![(
+            PathBuf::from("/tmp/demo-sidecar.log"),
+            "demo-sidecar.log".into()
+        )]
+    );
+
     let usb = d.join("usb");
     let stage = d.join("stage");
     let prev = d.join("prev-shutdown");
     fs::create_dir_all(&stage).unwrap();
     fs::create_dir_all(&prev).unwrap();
     fs::write(stage.join("wifi-1hz.jsonl"), "{\"ts_s\":1}\n").unwrap();
-    fs::write(stage.join("camera-pipe.txt"), "mode=weave_30i\n").unwrap();
+    fs::write(stage.join("drive-diag-heavy-cam.txt"), "mode=weave_30i\n").unwrap();
     fs::write(prev.join("meta.txt"), "reason=acc_off\n").unwrap();
+    fs::write(prev.join("unallowlisted-secret.key"), "DO_NOT_COPY\n").unwrap();
 
     let mut st = FlushState::default();
-    let b1 = st.flush_to_root(&usb, &stage, &prev, false).unwrap();
+    let b1 = st.flush_to_root(&usb, &stage, &prev, &svcs, false).unwrap();
     assert!(b1.join("prev-shutdown/meta.txt").is_file());
+    assert!(!b1.join("prev-shutdown/unallowlisted-secret.key").exists());
     assert!(
-        !prev.exists(),
-        "prev-shutdown must unlink after verified non-live-usb flush"
+        !prev.join("meta.txt").exists(),
+        "allowlisted file unlinked after verified flush"
+    );
+    assert!(
+        prev.join("unallowlisted-secret.key").exists(),
+        "unallowlisted file untouched"
     );
 
-    // Incremental append on second flush
+    // Incremental append on second flush.
     fs::write(stage.join("wifi-1hz.jsonl"), "{\"ts_s\":1}\n{\"ts_s\":2}\n").unwrap();
-    let b2 = st.flush_to_root(&usb, &stage, &prev, false).unwrap();
+    let b2 = st.flush_to_root(&usb, &stage, &prev, &svcs, false).unwrap();
     assert_eq!(b1, b2);
     assert_eq!(
         fs::read_to_string(b2.join("wifi-1hz.jsonl")).unwrap(),
         "{\"ts_s\":1}\n{\"ts_s\":2}\n"
     );
 
-    // Synthetic FAT32 signature check
     let mut fat = vec![0u8; 512];
     fat[82..87].copy_from_slice(b"FAT32");
     fat[510] = 0x55;

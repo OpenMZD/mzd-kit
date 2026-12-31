@@ -1,19 +1,24 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! BusyBox `udhcpd` config generation, `-a 0` fast-ARP detection, and zero-write lease sync.
 
-use crate::identity::{normalize_unicast_mac, validate_ap_dhcp_ip};
+use crate::identity::{normalize_unicast_mac, read_first_line, validate_ap_dhcp_ip};
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::thread;
+use std::time::Duration;
 
 pub const DEFAULT_DHCP_LEASES_PERSIST: &str = "/var/lib/mzd/system/dhcp-leases.txt";
 pub const DEFAULT_UDHCPD_LEASES_BIN: &str = "/var/lib/misc/udhcpd.leases";
 pub const DEFAULT_UDHCPD_NOTIFY_BIN: &str = "/usr/sbin/mzd-lease-sync";
 pub const UDHCPD_CONF_PATH: &str = "/tmp/udhcpd.conf";
 pub const UDHCPD_PID_PATH: &str = "/run/mzd-init/udhcpd.pid";
+
+static TMP_SEQ: AtomicU32 = AtomicU32::new(1);
 
 pub fn write_atomic(p: &Path, data: &[u8], mode: u32) -> std::io::Result<()> {
     if fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink() || m.file_type().is_dir()) {
@@ -24,7 +29,8 @@ pub fn write_atomic(p: &Path, data: &[u8], mode: u32) -> std::io::Result<()> {
         .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
     fs::create_dir_all(parent)?;
     let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
-    let tmp = parent.join(format!(".{name}.tmp.{}", std::process::id()));
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{name}.tmp.{}.{seq}", std::process::id()));
     let _ = fs::remove_file(&tmp);
     let mut f = OpenOptions::new()
         .write(true)
@@ -32,10 +38,15 @@ pub fn write_atomic(p: &Path, data: &[u8], mode: u32) -> std::io::Result<()> {
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .mode(mode)
         .open(&tmp)?;
-    f.write_all(data)?;
+    if let Err(e) = f.write_all(data) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
     drop(f);
     let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(mode));
-    fs::rename(&tmp, p)
+    fs::rename(&tmp, p).inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })
 }
 
 pub fn generate_udhcpd_conf(
@@ -183,6 +194,26 @@ pub fn sync_udhcpd_leases(
         unsafe { libc::sync() };
     }
     Ok(())
+}
+
+/// Signal verified `udhcpd` (`SIGUSR1`) to flush leases issued during RO boot, then persist them.
+pub fn trigger_udhcpd_lease_sync() -> Result<(), String> {
+    if let Some(pid) = read_first_line(Path::new(UDHCPD_PID_PATH), 32)
+        .and_then(|s| s.parse::<libc::pid_t>().ok())
+        .filter(|&p| p > 1)
+        && read_first_line(&Path::new("/proc").join(pid.to_string()).join("comm"), 64)
+            .is_some_and(|c| c.starts_with("udhcpd"))
+    {
+        // SAFETY: Verified udhcpd PID > 1 matching /proc/<pid>/comm.
+        unsafe { libc::kill(pid, libc::SIGUSR1) };
+        thread::sleep(Duration::from_millis(50));
+    }
+    sync_udhcpd_leases(
+        Path::new(DEFAULT_UDHCPD_LEASES_BIN),
+        Path::new(DEFAULT_DHCP_LEASES_PERSIST),
+        Path::new("/run/mzd-init"),
+        8,
+    )
 }
 
 pub fn open_append_log(p: &Path) -> Stdio {

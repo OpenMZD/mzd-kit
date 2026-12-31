@@ -19,12 +19,18 @@ pub struct WifiApPaths {
     pub run_init_dir: PathBuf,
     pub proc_dir: PathBuf,
     pub sys_net_dir: PathBuf,
+    pub debugfs_ieee80211: PathBuf,
+    pub hostapd_ctrl_dir: PathBuf,
     pub hostapd_bin: PathBuf,
     pub hostapd_conf: PathBuf,
+    pub hostapd_log: PathBuf,
     pub udhcpd_bin: PathBuf,
     pub udhcpd_conf: PathBuf,
+    pub udhcpd_conf_fallback: PathBuf,
+    pub udhcpd_log: PathBuf,
     pub ip_bin: PathBuf,
     pub iw_bin: PathBuf,
+    pub carrier_timeout_ms: u64,
 }
 
 impl Default for WifiApPaths {
@@ -33,12 +39,18 @@ impl Default for WifiApPaths {
             run_init_dir: PathBuf::from("/run/mzd-init"),
             proc_dir: PathBuf::from("/proc"),
             sys_net_dir: PathBuf::from("/sys/class/net"),
+            debugfs_ieee80211: PathBuf::from("/sys/kernel/debug/ieee80211"),
+            hostapd_ctrl_dir: PathBuf::from("/var/run/hostapd"),
             hostapd_bin: PathBuf::from("/usr/sbin/hostapd"),
             hostapd_conf: PathBuf::from(HOSTAPD_CONF),
+            hostapd_log: PathBuf::from("/tmp/hostapd.log"),
             udhcpd_bin: PathBuf::from("/bin/udhcpd"),
             udhcpd_conf: PathBuf::from(UDHCPD_CONF_PATH),
+            udhcpd_conf_fallback: PathBuf::from("/etc/udhcpd.conf"),
+            udhcpd_log: PathBuf::from("/tmp/udhcpd.log"),
             ip_bin: PathBuf::from("ip"),
             iw_bin: PathBuf::from("/usr/bin/iw"),
+            carrier_timeout_ms: 1_000,
         }
     }
 }
@@ -126,7 +138,9 @@ pub(crate) fn write_sysctl(p: &Path, val: &str) {
     }
 }
 
-fn pid_alive(proc_dir: &Path, pid: libc::pid_t, comm: Option<&str>) -> bool {
+/// Fail-closed PID liveness and `comm` verification: returns `false` if `/proc/<pid>/comm`
+/// is unreadable when `comm` is requested (never signals an unverified PID).
+pub fn pid_alive(proc_dir: &Path, pid: libc::pid_t, comm: Option<&str>) -> bool {
     if pid <= 1 {
         return false;
     }
@@ -146,7 +160,7 @@ fn pid_alive(proc_dir: &Path, pid: libc::pid_t, comm: Option<&str>) -> bool {
     }
     comm.is_none_or(|want| {
         read_first_line(&proc_dir.join(pid.to_string()).join("comm"), 64)
-            .is_none_or(|a| a.starts_with(want))
+            .is_some_and(|a| a.starts_with(want))
     })
 }
 
@@ -160,6 +174,9 @@ impl WifiApLock {
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut no_pid: Option<Instant> = None;
         loop {
+            if fs::symlink_metadata(lock_dir).is_ok_and(|m| m.file_type().is_symlink()) {
+                return Err(format!("refusing symlink lock {}", lock_dir.display()));
+            }
             match fs::create_dir(lock_dir) {
                 Ok(()) => {
                     let _ = write_atomic(
@@ -233,8 +250,8 @@ fn flush_sta_ipv4(ip_bin: &Path, iface: &str) {
     let _ = run_quiet(ip_bin, &["-4", "addr", "flush", "dev", iface]);
 }
 
-fn set_sleep_auth_zero() {
-    if let Ok(rd) = fs::read_dir("/sys/kernel/debug/ieee80211") {
+fn set_sleep_auth_zero(debugfs_ieee80211: &Path) {
+    if let Ok(rd) = fs::read_dir(debugfs_ieee80211) {
         for e in rd.flatten() {
             if e.file_name().to_str().is_some_and(|s| s.starts_with("phy")) {
                 write_sysctl(&e.path().join("wlcore/sleep_auth"), "0");
@@ -261,7 +278,7 @@ pub fn pause_ap(p: &WifiApPaths, iface: &str, sta_iface: &str) -> Result<String,
     .map_err(|e| e.to_string())?;
     stop_daemon(&p.run_init_dir.join("hostapd.pid"), "hostapd", &p.proc_dir);
     stop_daemon(&p.run_init_dir.join("udhcpd.pid"), "udhcpd", &p.proc_dir);
-    let _ = fs::remove_file(Path::new("/var/run/hostapd").join(iface));
+    let _ = fs::remove_file(p.hostapd_ctrl_dir.join(iface));
     flush_sta_ipv4(&p.ip_bin, iface);
     let msg = format!("MZD_WIFI_AP_PAUSED: iface={iface}");
     println!("{msg}");
@@ -286,7 +303,7 @@ pub fn resume_ap(p: &WifiApPaths, iface: &str, sta_iface: &str) -> Result<String
     let hap_pid = p.run_init_dir.join("hostapd.pid");
     stop_daemon(&hap_pid, "hostapd", &p.proc_dir);
     stop_daemon(&p.run_init_dir.join("udhcpd.pid"), "udhcpd", &p.proc_dir);
-    let _ = fs::remove_file(Path::new("/var/run/hostapd").join(iface));
+    let _ = fs::remove_file(p.hostapd_ctrl_dir.join(iface));
 
     let _ = run_quiet(&p.ip_bin, &["link", "set", iface, "down"]);
     flush_sta_ipv4(&p.ip_bin, iface);
@@ -296,11 +313,10 @@ pub fn resume_ap(p: &WifiApPaths, iface: &str, sta_iface: &str) -> Result<String
     let v6 = p.proc_dir.join(format!("sys/net/ipv6/conf/{iface}"));
     write_sysctl(&v6.join("accept_ra"), "0");
     write_sysctl(&v6.join("disable_ipv6"), "1");
-    set_sleep_auth_zero();
+    set_sleep_auth_zero(&p.debugfs_ieee80211);
     if !run_quiet(&p.ip_bin, &["addr", "replace", AP_CIDR, "dev", iface]) {
         let _ = run_quiet(&p.ip_bin, &["addr", "add", AP_CIDR, "dev", iface]);
     }
-    let hlog = Path::new("/tmp/hostapd.log");
     let ok = Command::new(&p.hostapd_bin)
         .args([
             "-B",
@@ -309,8 +325,8 @@ pub fn resume_ap(p: &WifiApPaths, iface: &str, sta_iface: &str) -> Result<String
             &p.hostapd_conf.to_string_lossy(),
         ])
         .stdin(Stdio::null())
-        .stdout(open_append_log(hlog))
-        .stderr(open_append_log(hlog))
+        .stdout(open_append_log(&p.hostapd_log))
+        .stderr(open_append_log(&p.hostapd_log))
         .status()
         .is_ok_and(|s| s.success());
     if !ok {
@@ -321,39 +337,51 @@ pub fn resume_ap(p: &WifiApPaths, iface: &str, sta_iface: &str) -> Result<String
     if p.iw_bin.exists() {
         let _ = run_quiet(&p.iw_bin, &["dev", iface, "set", "power_save", "off"]);
     }
-    set_sleep_auth_zero();
+    set_sleep_auth_zero(&p.debugfs_ieee80211);
 
-    let uconf = [&p.udhcpd_conf, Path::new("/etc/udhcpd.conf")]
+    let uconf = [&p.udhcpd_conf, &p.udhcpd_conf_fallback]
         .into_iter()
         .find(|c| fs::symlink_metadata(c).is_ok_and(|m| m.file_type().is_file()));
-    if let Some(conf) = uconf
-        && is_safe_exec_bin(&p.udhcpd_bin)
-    {
+    if let Some(conf) = uconf {
+        if !is_safe_exec_bin(&p.udhcpd_bin) {
+            return Err(format!(
+                "unsafe or missing udhcpd binary {}",
+                p.udhcpd_bin.display()
+            ));
+        }
         let mut cmd = Command::new(&p.udhcpd_bin);
         if udhcpd_supports_fast_arp(&p.udhcpd_bin) {
             cmd.args(["-a", "0"]);
         }
-        let ulog = Path::new("/tmp/udhcpd.log");
-        let _ = cmd
+        let u_ok = cmd
             .arg(conf)
             .stdin(Stdio::null())
-            .stdout(open_append_log(ulog))
-            .stderr(open_append_log(ulog))
-            .status();
+            .stdout(open_append_log(&p.udhcpd_log))
+            .stderr(open_append_log(&p.udhcpd_log))
+            .status()
+            .is_ok_and(|s| s.success());
+        if !u_ok {
+            return Err("udhcpd restart failed".into());
+        }
     }
-    let _ = fs::remove_file(p.run_init_dir.join("wifi-ap-sta-paused"));
 
     let carrier = p.sys_net_dir.join(iface).join("carrier");
-    let end = Instant::now() + Duration::from_secs(1);
+    let end = Instant::now() + Duration::from_millis(p.carrier_timeout_ms);
+    let mut carrier_up = false;
     while Instant::now() <= end {
         if read_first_line(&carrier, 16).as_deref() == Some("1") {
-            let msg = format!("MZD_WIFI_AP_RESUMED: iface={iface}");
-            println!("{msg}");
-            return Ok(msg);
+            carrier_up = true;
+            break;
         }
         thread::sleep(Duration::from_millis(20));
     }
-    Err(format!("no {iface} carrier after resume"))
+    if !carrier_up {
+        return Err(format!("no {iface} carrier after resume"));
+    }
+    let _ = fs::remove_file(p.run_init_dir.join("wifi-ap-sta-paused"));
+    let msg = format!("MZD_WIFI_AP_RESUMED: iface={iface}");
+    println!("{msg}");
+    Ok(msg)
 }
 
 pub fn status_ap(p: &WifiApPaths, iface: &str) -> Result<String, String> {

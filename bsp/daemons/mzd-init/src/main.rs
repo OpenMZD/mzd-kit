@@ -4,11 +4,16 @@
 use mzd_init::hardware::{
     CameraPipelineMode, DEFAULT_CAM_MODE_FILE, DEFAULT_GPIO_ROOT, apply_irq_affinity,
     configure_camera_pipeline, discover_imx_drm_node, init_alsa_mixer, init_cold_gpio_safety,
-    spawn_early_wdi_kicker, tune_early_sysctls,
+    parse_camera_boot_mode_token, spawn_early_wdi_kicker, tune_early_sysctls,
 };
-use mzd_init::mounts::{mount_early_filesystems, mount_p4_persist, promote_p4_rw};
+use mzd_init::mounts::{
+    SHADER_MAX_BYTES, SHADER_PERSIST_DIR, SHADER_TMPFS_DIR, mount_early_filesystems,
+    mount_p4_persist, promote_p4_rw, stage_mesa_shader_cache, sync_mesa_shader_cache,
+};
 use mzd_init::services::{GuestManifest, ServiceManifest, TemplateVars};
-use mzd_init::supervisor::{RestartPolicy, ServiceSpec, Supervisor, SupervisorCmd};
+use mzd_init::supervisor::{
+    RestartPolicy, ServiceSpec, Supervisor, SupervisorCmd, SupervisorHandle, create_wakeup_channel,
+};
 use mzd_init::util::{
     BootCmdline, CmdlineOverride, RUN_INIT_DIR, RUN_MZD_DIR, boot_stage, ensure_dir, is_exec,
     is_regular, read_file, read_first_line, run_capture, run_quiet, sync_all_fs, validate_posix_tz,
@@ -16,7 +21,6 @@ use mzd_init::util::{
 };
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::mpsc::{self, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -48,6 +52,19 @@ fn main() -> ExitCode {
             init_alsa_mixer();
             ExitCode::SUCCESS
         }
+        Some("boot-shader-sync") => {
+            for delay in [8u64, 22] {
+                thread::sleep(Duration::from_secs(delay));
+                if is_regular(&Path::new(RUN_INIT_DIR).join("p4-rw-ready")) {
+                    let _ = sync_mesa_shader_cache(
+                        Path::new(SHADER_TMPFS_DIR),
+                        Path::new(SHADER_PERSIST_DIR),
+                        SHADER_MAX_BYTES,
+                    );
+                }
+            }
+            ExitCode::SUCCESS
+        }
         Some("settle-boot") => cmd_settle_boot(),
         Some("--version" | "-V") => {
             println!("mzd-init {}", env!("CARGO_PKG_VERSION"));
@@ -73,10 +90,10 @@ fn cmd_settle_boot() -> ExitCode {
                 .any(|l| matches!(l.trim(), "ready" | "status=healthy"))
         {
             let boot = Path::new("/bin/mzd-boot");
-            if is_exec(boot)
-                && run_quiet(boot, &["mzb1", "read"])
-                && run_quiet(boot, &["mzb1", "settle"])
-            {
+            if is_exec(boot) && run_quiet(boot, &["mzb1", "read"]) {
+                if !run_quiet(boot, &["mzb1", "settle"]) {
+                    return ExitCode::FAILURE;
+                }
                 sync_all_fs();
                 let _ = write_atomic(&Path::new(RUN_INIT_DIR).join("settled"), b"mzb1\n", 0o644);
                 boot_stage("path_a_boot_settled");
@@ -86,6 +103,25 @@ fn cmd_settle_boot() -> ExitCode {
         thread::sleep(Duration::from_millis(250));
     }
     ExitCode::FAILURE
+}
+
+/// Resolve `(MZD_CAM_VDIC, MZD_CAM_BOOT_PREFERENCE, MZD_CAM_ACCESS)` from cmdline and `mzdd`.
+fn resolve_camera_boot_env(
+    cam_vdic: CmdlineOverride,
+    launch_mzdd: bool,
+    p4_active: bool,
+) -> (&'static str, &'static str, &'static str) {
+    match cam_vdic {
+        CmdlineOverride::ForceOn => ("1", "progressive", "override"),
+        CmdlineOverride::ForceOff => ("0", "standard", "override"),
+        CmdlineOverride::Default if launch_mzdd && p4_active && is_exec(Path::new("/bin/mzdd")) => {
+            let tok =
+                run_capture(Path::new("/bin/mzdd"), &["--camera-boot-mode"]).unwrap_or_default();
+            let (vdic, pref) = parse_camera_boot_mode_token(&tok);
+            (vdic, pref, "persistent")
+        }
+        CmdlineOverride::Default => ("0", "standard", "volatile"),
+    }
 }
 
 fn run_pid1() {
@@ -100,11 +136,21 @@ fn run_pid1() {
     );
 
     let (p4_active, deferred_rw) = mount_p4_persist(cmd.live_usb);
+    if p4_active {
+        let _ = stage_mesa_shader_cache(
+            Path::new(SHADER_PERSIST_DIR),
+            Path::new(SHADER_TMPFS_DIR),
+            SHADER_MAX_BYTES,
+        );
+    }
     let drm = discover_imx_drm_node(Path::new("/sys/class/drm"), Path::new("/dev/dri"));
-    let stock = ["/boot/stock-3.0.35.toob", "/run/mzd-boot/stock-3.0.35.toob"]
-        .into_iter()
-        .map(PathBuf::from)
-        .find(|p| is_regular(p));
+    let stock = [
+        "/lib/stock/ffx00-stock.bin",
+        "/run/mzd-boot/ffx00-stock.bin",
+    ]
+    .into_iter()
+    .map(PathBuf::from)
+    .find(|p| is_regular(p));
     let tz = cmd
         .tz_cmdline
         .clone()
@@ -116,26 +162,20 @@ fn run_pid1() {
             .filter(|t| validate_posix_tz(t))
         })
         .unwrap_or_else(|| "UTC0".into());
+    // Publish /run/mzd-init/timezone (target of /etc/TZ symlink).
+    let _ = write_atomic(
+        &Path::new(RUN_INIT_DIR).join("timezone"),
+        format!("{tz}\n").as_bytes(),
+        0o644,
+    );
 
     let guest = GuestManifest::load(Path::new("/etc/mzd/guest.toml"));
     let launch_mzdd = cmd.should_launch_mzdd(
         Path::new("/etc/mzd/mzdd-disabled"),
         guest.as_ref().is_none_or(GuestManifest::wants_mzdd),
     );
-    let vdic = match cmd.cam_vdic {
-        CmdlineOverride::ForceOn => "1",
-        CmdlineOverride::ForceOff => "0",
-        CmdlineOverride::Default if launch_mzdd && p4_active && is_exec(Path::new("/bin/mzdd")) => {
-            if run_capture(Path::new("/bin/mzdd"), &["--camera-boot-mode"])
-                .is_some_and(|s| s.contains("MZD_CAM_VDIC=1"))
-            {
-                "1"
-            } else {
-                "0"
-            }
-        }
-        CmdlineOverride::Default => "0",
-    };
+    let (cam_vdic, cam_pref, cam_access) =
+        resolve_camera_boot_env(cmd.cam_vdic, launch_mzdd, p4_active);
     let mut env: Vec<(String, String)> = [
         (
             "PATH",
@@ -146,11 +186,13 @@ fn run_pid1() {
             "/usr/lib:/usr/lib/arm-linux-gnueabihf:/lib/arm-linux-gnueabihf",
         ),
         ("LIBGL_DRIVERS_PATH", "/usr/lib/arm-linux-gnueabihf/dri"),
-        ("MESA_SHADER_CACHE_DIR", "/var/cache/mesa-shader-cache"),
+        ("MESA_SHADER_CACHE_DIR", SHADER_TMPFS_DIR),
         ("MESA_SHADER_CACHE_MAX_SIZE", "32M"),
         ("XDG_CACHE_HOME", "/tmp"),
         ("MZD_GUEST_LOG_DIR", "/tmp/mzd-guest-logs"),
-        ("MZD_CAM_VDIC", vdic),
+        ("MZD_CAM_VDIC", cam_vdic),
+        ("MZD_CAM_BOOT_PREFERENCE", cam_pref),
+        ("MZD_CAM_ACCESS", cam_access),
         ("MZD_LIVE_USB_BOOT", if cmd.live_usb { "1" } else { "0" }),
         (
             "MZD_CAMERA_DIAGNOSTICS",
@@ -181,12 +223,16 @@ fn run_pid1() {
         deferred_rw,
         early_radio,
     };
-    let (tx, rx) = mpsc::channel();
+    let (handle, rx, wake_rd, wake_wr) = create_wakeup_channel();
     let _ = thread::Builder::new()
         .name("mzd-boot".into())
-        .spawn(move || orchestrate(tx, plan));
-    Supervisor::new(PathBuf::from("/proc"), PathBuf::from("/bin/mzd-carrier"))
-        .run_loop(rx, std::process::id() == 1);
+        .spawn(move || orchestrate(handle, plan));
+    Supervisor::new(PathBuf::from("/proc"), PathBuf::from("/bin/mzd-carrier")).run_loop(
+        rx,
+        wake_rd,
+        wake_wr,
+        std::process::id() == 1,
+    );
 }
 
 struct BootPlan {
@@ -203,7 +249,7 @@ struct BootPlan {
 impl BootPlan {
     fn daemon(
         &self,
-        tx: &Sender<SupervisorCmd>,
+        sup: &SupervisorHandle,
         name: &str,
         exec: &str,
         args: &[&str],
@@ -213,7 +259,7 @@ impl BootPlan {
         if !is_exec(Path::new(exec)) {
             return;
         }
-        let _ = tx.send(SupervisorCmd::AddAndStart(ServiceSpec {
+        sup.send(SupervisorCmd::AddAndStart(ServiceSpec {
             name: name.into(),
             exec: PathBuf::from(exec),
             args: args.iter().map(|s| (*s).to_owned()).collect(),
@@ -229,7 +275,7 @@ impl BootPlan {
 
     fn oneshot(
         &self,
-        tx: &Sender<SupervisorCmd>,
+        sup: &SupervisorHandle,
         name: &str,
         exec: &str,
         args: &[&str],
@@ -238,7 +284,7 @@ impl BootPlan {
         if !is_exec(Path::new(exec)) {
             return;
         }
-        let _ = tx.send(SupervisorCmd::AddAndStart(ServiceSpec {
+        sup.send(SupervisorCmd::AddAndStart(ServiceSpec {
             name: name.into(),
             exec: PathBuf::from(exec),
             args: args.iter().map(|s| (*s).to_owned()).collect(),
@@ -260,32 +306,55 @@ fn wait_for(timeout_ms: u64, step_ms: u64, mut cond: impl FnMut() -> bool) {
     }
 }
 
-fn orchestrate(tx: Sender<SupervisorCmd>, p: BootPlan) {
+fn orchestrate(sup: SupervisorHandle, p: BootPlan) {
     if p.launch_mzdd {
         let stock_str = p.stock.as_ref().map(|s| s.to_string_lossy().into_owned());
         let args: Vec<&str> = stock_str
             .as_deref()
             .map_or(vec![], |s| vec!["--stock-backup", s]);
-        p.daemon(&tx, "mzdd", "/bin/mzdd", &args, Some("/tmp/mzdd.log"), 0);
+        p.daemon(&sup, "mzdd", "/bin/mzdd", &args, Some("/tmp/mzdd.log"), 0);
     }
     p.daemon(
-        &tx,
+        &sup,
         "mzd-vpu",
-        "/bin/mzd-vpu",
+        "/usr/bin/mzd-vpu",
         &[],
-        Some("/tmp/mzd-vpu.log"),
+        Some("/tmp/vpu-daemon.log"),
         10,
     );
+    // Run camera-pipeline asynchronously so Frame-1 Guest launch is never blocked by media-ctl.
     p.oneshot(
-        &tx,
+        &sup,
         "camera-pipeline",
         "/init",
         &["camera-pipeline"],
         Some("/tmp/camera-pipe.log"),
     );
+    let cam_sup = sup.clone();
+    let cam_env = p.env.clone();
+    let _ = thread::Builder::new()
+        .name("mzd-cam-start".into())
+        .spawn(move || {
+            wait_for(1_500, 10, || is_regular(Path::new(DEFAULT_CAM_MODE_FILE)));
+            if is_exec(Path::new("/usr/bin/mzd-cam")) {
+                cam_sup.send(SupervisorCmd::AddAndStart(ServiceSpec {
+                    name: "mzd-cam".into(),
+                    exec: PathBuf::from("/usr/bin/mzd-cam"),
+                    args: vec![],
+                    env: cam_env,
+                    log_file: Some(PathBuf::from("/tmp/v4l2_cam.log")),
+                    max_log_bytes: 4 * 1024 * 1024,
+                    restart: RestartPolicy::Always,
+                    nice: 10,
+                    crash_rescue_stock: None,
+                    console_tty: None,
+                }));
+            }
+        });
+
     if p.early_radio {
         p.daemon(
-            &tx,
+            &sup,
             "dbus",
             "/usr/bin/dbus-daemon",
             &["--system", "--nofork", "--nopidfile"],
@@ -293,7 +362,7 @@ fn orchestrate(tx: Sender<SupervisorCmd>, p: BootPlan) {
             0,
         );
         p.oneshot(
-            &tx,
+            &sup,
             "mzd-net-boot",
             "/usr/sbin/mzd-net",
             &["boot"],
@@ -301,23 +370,12 @@ fn orchestrate(tx: Sender<SupervisorCmd>, p: BootPlan) {
         );
     }
 
-    // Wait briefly for camera media-ctl pipeline so mzd-cam never opens /dev/video6 mid-reset.
-    wait_for(500, 10, || is_regular(Path::new(DEFAULT_CAM_MODE_FILE)));
-    p.daemon(
-        &tx,
-        "mzd-cam",
-        "/bin/mzd-cam",
-        &[],
-        Some("/tmp/mzd-cam.log"),
-        10,
-    );
-
     if p.launch_mzdd {
         wait_for(200, 10, || {
             Path::new("/run/mzd/state.shm").exists() && Path::new("/run/mzd/hal.sock").exists()
         });
     }
-    spawn_guest(&tx, &p.env, p.guest.as_ref());
+    spawn_guest(&sup, &p);
 
     wait_for(2_300, 20, || {
         is_regular(Path::new("/run/mzd/reverse-early"))
@@ -328,27 +386,41 @@ fn orchestrate(tx: Sender<SupervisorCmd>, p: BootPlan) {
         b"1\n",
         0o644,
     );
-    let _ = tx.send(SupervisorCmd::PromoteNice0("mzd-cam".into()));
-    let _ = tx.send(SupervisorCmd::PromoteNice0("mzd-vpu".into()));
-    start_post_frame1(&tx, p);
+    sup.send(SupervisorCmd::PromoteNice0("mzd-cam".into()));
+    sup.send(SupervisorCmd::PromoteNice0("mzd-vpu".into()));
+    start_post_frame1(&sup, p);
 }
 
-fn start_post_frame1(tx: &Sender<SupervisorCmd>, p: BootPlan) {
-    if p.deferred_rw {
-        let _ = promote_p4_rw();
-    }
-    if !p.p4_active {
+fn start_post_frame1(sup: &SupervisorHandle, p: BootPlan) {
+    if p.deferred_rw && promote_p4_rw() {
         p.oneshot(
-            tx,
+            sup,
+            "mzd-lease-post-rw",
+            "/usr/sbin/mzd-net",
+            &["post-rw-sync"],
+            None,
+        );
+    }
+    if p.p4_active {
+        p.oneshot(
+            sup,
+            "boot-shader-sync",
+            "/init",
+            &["boot-shader-sync"],
+            None,
+        );
+    } else {
+        p.oneshot(
+            sup,
             "mzd-persist-restore",
-            "/bin/mzd-persist",
+            "/usr/bin/mzd-persist",
             &["restore", "--wifi-psk-out", "/run/mzd-init/wifi-psk"],
             Some("/tmp/mzd-persist.log"),
         );
     }
     if !p.early_radio {
         p.daemon(
-            tx,
+            sup,
             "dbus",
             "/usr/bin/dbus-daemon",
             &["--system", "--nofork", "--nopidfile"],
@@ -356,42 +428,79 @@ fn start_post_frame1(tx: &Sender<SupervisorCmd>, p: BootPlan) {
             0,
         );
         p.oneshot(
-            tx,
+            sup,
             "mzd-net-boot",
             "/usr/sbin/mzd-net",
             &["boot"],
             Some("/tmp/mzd-net.log"),
         );
     }
-    // Wait for mzd-net to program deterministic WL1285Q BD_ADDR before bluetoothd claims hci0.
     wait_for(8_000, 25, || {
         is_regular(&Path::new(RUN_INIT_DIR).join("bt-addr-ready"))
+            && Path::new("/run/dbus/system_bus_socket").exists()
     });
     p.daemon(
-        tx,
+        sup,
         "bluetoothd",
         "/usr/libexec/bluetooth/bluetoothd",
-        &["-n", "--compat"],
+        &["-n"],
         Some("/tmp/bluetoothd.log"),
         0,
     );
 
-    if !p.services.is_empty() {
-        wait_for(6_000, 50, || {
-            is_regular(&Path::new(RUN_INIT_DIR).join("wifi-psk"))
-                && is_regular(&Path::new(RUN_INIT_DIR).join("bt-alias"))
-        });
-    }
-    let vars = TemplateVars::from_runtime(
-        Path::new(RUN_INIT_DIR),
-        Path::new("/sys/class/net/wlan0/address"),
+    spawn_declarative_services(sup, &p);
+    p.oneshot(sup, "boot-alsa", "/init", &["boot-alsa"], None);
+    p.oneshot(
+        sup,
+        "settle-boot",
+        "/init",
+        &["settle-boot"],
+        Some("/tmp/boot-settle.log"),
     );
+    apply_irq_affinity(Path::new("/proc"));
+    p.daemon(
+        sup,
+        "mzd-diag",
+        "/usr/sbin/mzd-diag",
+        &["--auto-scan"],
+        Some("/tmp/drive-diag.log"),
+        5,
+    );
+    if Path::new("/dev/console").exists() && is_exec(Path::new("/bin/sh")) {
+        sup.send(SupervisorCmd::AddAndStart(ServiceSpec {
+            name: "console".into(),
+            exec: PathBuf::from("/bin/sh"),
+            args: vec!["-l".into()],
+            env: p.env,
+            log_file: None,
+            max_log_bytes: 0,
+            restart: RestartPolicy::Always,
+            nice: 0,
+            crash_rescue_stock: None,
+            console_tty: Some(PathBuf::from("/dev/console")),
+        }));
+    }
+}
+
+fn spawn_declarative_services(sup: &SupervisorHandle, p: &BootPlan) {
+    if p.services.is_empty() {
+        return;
+    }
+    let run_init = Path::new(RUN_INIT_DIR);
+    let wlan_addr = Path::new("/sys/class/net/wlan0/address");
+    wait_for(8_000, 50, || {
+        is_regular(&run_init.join("wifi-ap-ready"))
+            && p.services
+                .iter()
+                .all(|s| s.wait_for_ready(run_init, wlan_addr))
+    });
+    let vars = TemplateVars::from_runtime(run_init, wlan_addr);
     for svc in &p.services {
         if let Some(exec) = svc.resolve_exec(Path::new("/")) {
             let _ = svc.prepare_dirs(Path::new("/"));
             let (args, mut env) = svc.render_launch(&vars);
             env.extend(p.env.iter().cloned());
-            let _ = tx.send(SupervisorCmd::AddAndStart(ServiceSpec {
+            sup.send(SupervisorCmd::AddAndStart(ServiceSpec {
                 name: svc.service.name.clone(),
                 exec,
                 args,
@@ -409,43 +518,12 @@ fn start_post_frame1(tx: &Sender<SupervisorCmd>, p: BootPlan) {
             }));
         }
     }
-    p.oneshot(tx, "boot-alsa", "/init", &["boot-alsa"], None);
-    p.oneshot(tx, "settle-boot", "/init", &["settle-boot"], None);
-    apply_irq_affinity(Path::new("/proc"));
-    p.daemon(
-        tx,
-        "mzd-diag",
-        "/usr/sbin/mzd-diag",
-        &["--auto-scan"],
-        Some("/tmp/mzd-diag.log"),
-        5,
-    );
-    if Path::new("/dev/console").exists() && is_exec(Path::new("/bin/sh")) {
-        let _ = tx.send(SupervisorCmd::AddAndStart(ServiceSpec {
-            name: "console".into(),
-            exec: PathBuf::from("/bin/sh"),
-            args: vec!["-l".into()],
-            env: p.env,
-            log_file: None,
-            max_log_bytes: 0,
-            restart: RestartPolicy::Always,
-            nice: 0,
-            crash_rescue_stock: None,
-            console_tty: Some(PathBuf::from("/dev/console")),
-        }));
-    }
 }
 
-fn spawn_guest(
-    tx: &Sender<SupervisorCmd>,
-    base_env: &[(String, String)],
-    guest: Option<&GuestManifest>,
-) {
-    let mut env = base_env.to_vec();
-    let (exec, args) = if let Some(m) = guest
-        && let Some(ref ep) = m.guest.entrypoint
-        && is_exec(Path::new(ep))
-    {
+fn spawn_guest(sup: &SupervisorHandle, p: &BootPlan) {
+    let mut env = p.env.clone();
+    let mut args = Vec::new();
+    let exec = if let Some(ref m) = p.guest {
         let gdir = format!("/var/lib/mzd/guest/{}", m.guest.id);
         let _ = ensure_dir(Path::new(&gdir), 0o700, true);
         env.extend([
@@ -453,13 +531,22 @@ fn spawn_guest(
             ("MZD_GUEST_DIR".into(), gdir),
             ("MZD_RUN_DIR".into(), RUN_MZD_DIR.into()),
         ]);
-        (PathBuf::from(ep), m.guest.args.clone())
+        args.clone_from(&m.guest.args);
+        if let Some(ref ep) = m.guest.entrypoint
+            && is_exec(Path::new(ep))
+        {
+            PathBuf::from(ep)
+        } else if is_exec(Path::new("/bin/mzd-guest")) {
+            PathBuf::from("/bin/mzd-guest")
+        } else {
+            return;
+        }
     } else if is_exec(Path::new("/bin/mzd-guest")) {
-        (PathBuf::from("/bin/mzd-guest"), vec![])
+        PathBuf::from("/bin/mzd-guest")
     } else {
         return;
     };
-    let _ = tx.send(SupervisorCmd::AddAndStart(ServiceSpec {
+    sup.send(SupervisorCmd::AddAndStart(ServiceSpec {
         name: "mzd-guest".into(),
         exec,
         args,
@@ -467,8 +554,8 @@ fn spawn_guest(
         log_file: Some(PathBuf::from("/tmp/mzd-guest.log")),
         max_log_bytes: 4 * 1024 * 1024,
         restart: RestartPolicy::Always,
-        nice: 0,
-        crash_rescue_stock: None,
+        nice: -5,
+        crash_rescue_stock: (!p.launch_mzdd).then(|| p.stock.clone()).flatten(),
         console_tty: None,
     }));
 }

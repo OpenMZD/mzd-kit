@@ -1,13 +1,28 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Hardware probe captures, `serde_json` telemetry/Wi-Fi samples, allowlisted
-//! `hw-prefs.cfg` sanitization, and removable FAT `/dev/sd*` trigger discovery.
+//! `hw-prefs.cfg` sanitization, declarative sidecar log discovery, and removable FAT discovery.
 
-use serde::Serialize;
-use std::fs::{self, File, OpenOptions};
-use std::io::Read;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+pub const DEFAULT_STAGE_DIR: &str = "/tmp";
+pub const MAX_READ_BYTES: usize = 4 * 1024 * 1024;
+
+pub const RAM_STAGE_FILES: &[&str] = &[
+    "telemetry.jsonl",
+    "wifi-1hz.jsonl",
+    "drive-diag-adv7180.log",
+    "drive-diag-heavy-cam.txt",
+    "drive-diag-heavy-hw.txt",
+    "drive-diag-wlcore-post90.txt",
+    "drive-diag-mzdctl.txt",
+    "drive-diag-hw-prefs.cfg",
+];
 
 const HW_PREFS_ALLOWLIST: &[&str] = &[
     "display_brightness",
@@ -34,6 +49,17 @@ const HW_PREFS_ALLOWLIST: &[&str] = &[
     "tts_volume_offset",
 ];
 
+#[derive(Deserialize)]
+struct ServiceLogDoc {
+    service: ServiceLogSection,
+}
+
+#[derive(Deserialize)]
+struct ServiceLogSection {
+    #[serde(default)]
+    log_file: Option<String>,
+}
+
 #[derive(Debug, Default, Serialize)]
 pub struct WifiSample {
     pub ts_s: u64,
@@ -58,12 +84,71 @@ pub struct TelemetrySample {
     pub alsa_running: bool,
 }
 
+/// Open `path` with `O_NOFOLLOW | O_CLOEXEC`, verify it is a regular file, seek to `offset`,
+/// and read at most `max_bytes`. Returns `(bytes, total_file_len)`.
+pub fn read_file_bounded_nofollow(
+    path: &Path,
+    offset: u64,
+    max_bytes: usize,
+) -> std::io::Result<(Vec<u8>, u64)> {
+    let mut f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    let meta = f.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+    }
+    let len = meta.len();
+    let start = if offset <= len { offset } else { 0 };
+    if start > 0 {
+        f.seek(SeekFrom::Start(start))?;
+    }
+    let mut buf = Vec::new();
+    f.take(max_bytes as u64).read_to_end(&mut buf)?;
+    Ok((buf, len))
+}
+
+/// Discover safe sidecar log files declaratively from `/etc/mzd/services.d/*.toml`
+/// (strictly under `/tmp/` with no traversal), avoiding hardcoded Layer-2 service names.
+pub fn discover_sidecar_log_files(services_dir: &Path) -> Vec<(PathBuf, String)> {
+    let Ok(rd) = fs::read_dir(services_dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("toml"))
+        .collect();
+    files.sort();
+    let mut out = Vec::new();
+    for p in files {
+        let Ok((bytes, _)) = read_file_bounded_nofollow(&p, 0, 64 * 1024) else {
+            continue;
+        };
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+        let Ok(doc) = toml::from_str::<ServiceLogDoc>(text) else {
+            continue;
+        };
+        if let Some(log) = doc.service.log_file
+            && log.starts_with("/tmp/")
+            && !log.contains("..")
+            && let Some(name) = Path::new(&log).file_name().and_then(|n| n.to_str())
+            && !name.is_empty()
+        {
+            out.push((PathBuf::from(&log), name.to_owned()));
+        }
+    }
+    out
+}
+
 /// Filter `hw-prefs.cfg` strictly to allowlisted non-PII hardware preference keys.
 pub fn sanitize_hw_prefs(raw: &str) -> String {
     let mut out = String::new();
     for line in raw.lines() {
-        let trimmed = line.trim();
-        let Some((k, v)) = trimmed.split_once('=') else {
+        let Some((k, v)) = line.trim().split_once('=') else {
             continue;
         };
         let (k, v) = (k.trim(), v.trim());
@@ -178,6 +263,7 @@ pub fn is_alsa_running(status: &Path) -> bool {
     fs::read_to_string(status).is_ok_and(|s| s.contains("state: RUNNING"))
 }
 
+/// Capture heavy snapshots using the canonical filenames consumed by RAM log bundlers and USB export.
 pub fn capture_heavy_snapshot(out_dir: &Path, reason: &str) {
     let _ = fs::create_dir_all(out_dir);
     let mut pipe = format!("# reason={reason}\n");
@@ -187,13 +273,10 @@ pub fn capture_heavy_snapshot(out_dir: &Path, reason: &str) {
     if let Some(t) = capture(Path::new("/usr/bin/media-ctl"), &["-p"]) {
         pipe.push_str(&t);
     }
-    let _ = fs::write(out_dir.join("camera-pipe.txt"), pipe);
+    let _ = fs::write(out_dir.join("drive-diag-heavy-cam.txt"), pipe);
 
-    if let Some(i2c) = capture(
-        Path::new("/usr/sbin/i2cdump"),
-        &["-f", "-y", "1", "0x20", "b"],
-    ) {
-        let _ = fs::write(out_dir.join("adv7180-regs.txt"), i2c);
+    if let Some(i2c) = capture(Path::new("/bin/i2cdump"), &["-f", "-y", "1", "0x20", "b"]) {
+        let _ = fs::write(out_dir.join("drive-diag-adv7180.log"), i2c);
     }
     let mut net = format!("# reason={reason}\n");
     for (bin, args) in [
@@ -206,13 +289,18 @@ pub fn capture_heavy_snapshot(out_dir: &Path, reason: &str) {
             net.push_str(&format!("=== {bin} {} ===\n{o}\n", args.join(" ")));
         }
     }
-    let _ = fs::write(out_dir.join("bt-wifi-alsa.txt"), net);
+    let _ = fs::write(out_dir.join("drive-diag-heavy-hw.txt"), net);
 
-    if let Some(d) = capture(Path::new("/bin/mzdctl"), &["diag"]) {
-        let _ = fs::write(out_dir.join("mzdctl-diag.txt"), d);
+    if let Some(d) = capture(Path::new("/usr/bin/mzdctl"), &["diag"]) {
+        let _ = fs::write(out_dir.join("drive-diag-mzdctl.txt"), d);
     }
-    if let Ok(raw) = fs::read_to_string("/var/lib/mzd/system/hw-prefs.cfg") {
-        let _ = fs::write(out_dir.join("hw-prefs.cfg"), sanitize_hw_prefs(&raw));
+    if let Ok((bytes, _)) =
+        read_file_bounded_nofollow(Path::new("/var/lib/mzd/system/hw-prefs.cfg"), 0, 64 * 1024)
+    {
+        let _ = fs::write(
+            out_dir.join("drive-diag-hw-prefs.cfg"),
+            sanitize_hw_prefs(&String::from_utf8_lossy(&bytes)),
+        );
     }
 }
 
@@ -242,39 +330,52 @@ pub fn capture_wlcore_post90(out_path: &Path) {
     }
 }
 
-/// Strictly removable writable `/dev/sd[a-z][0-9]*` FAT partition candidates (never eMMC/MTD).
-pub fn list_removable_fat_sd_devs(dev_dir: &Path, sys_block: &Path) -> Vec<PathBuf> {
+/// Strictly removable writable `/dev/sd[a-z][0-9]*` FAT partition candidates with sysfs sector counts.
+pub fn list_removable_fat_sd_devs(dev_dir: &Path, sys_block: &Path) -> Vec<(PathBuf, u64)> {
     let Ok(rd) = fs::read_dir(dev_dir) else {
         return Vec::new();
     };
-    let mut out: Vec<PathBuf> = rd
+    let mut out: Vec<(PathBuf, u64)> = rd
         .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            let Some(base) = p.file_name().and_then(|n| n.to_str()) else {
-                return false;
-            };
+        .filter_map(|e| {
+            let p = e.path();
+            let base = p.file_name()?.to_str()?;
             let b = base.as_bytes();
             if b.len() < 3
                 || &b[..2] != b"sd"
                 || !b[2].is_ascii_lowercase()
                 || !b[3..].iter().all(u8::is_ascii_digit)
             {
-                return false;
+                return None;
             }
-            if !fs::symlink_metadata(p)
+            if !fs::symlink_metadata(&p)
                 .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_block_device())
             {
-                return false;
+                return None;
             }
             let disk = &base[..3];
             let d = sys_block.join(disk);
-            fs::read_to_string(d.join("removable")).is_ok_and(|s| s.trim() == "1")
-                && !fs::read_to_string(d.join("ro")).is_ok_and(|s| s.trim() == "1")
-                && has_fat_boot_sector(p)
+            if !fs::read_to_string(d.join("removable")).is_ok_and(|s| s.trim() == "1")
+                || fs::read_to_string(d.join("ro")).is_ok_and(|s| s.trim() == "1")
+            {
+                return None;
+            }
+            let size_path = if base != disk {
+                d.join(base).join("size")
+            } else {
+                d.join("size")
+            };
+            let sectors = fs::read_to_string(size_path)
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            if sectors == 0 || !has_fat_boot_sector(&p) {
+                return None;
+            }
+            Some((p, sectors))
         })
         .collect();
-    out.sort();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
     out
 }
 
@@ -329,12 +430,27 @@ pub fn file_exists_regular(p: &Path) -> bool {
     fs::symlink_metadata(p).is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file())
 }
 
-pub fn read_bounded(p: &Path, max: usize) -> Option<Vec<u8>> {
-    let f = File::open(p).ok()?;
-    if !file_exists_regular(p) {
-        return None;
+/// Cache of already-probed non-diagnostic FAT partitions so dormant scans never re-mount every 5 s.
+#[derive(Default)]
+pub struct UsbProbeCache {
+    seen_non_diag: HashMap<PathBuf, u64>,
+}
+
+impl UsbProbeCache {
+    pub fn should_probe(&self, dev: &Path, sectors: u64) -> bool {
+        self.seen_non_diag.get(dev).copied() != Some(sectors)
     }
-    let mut buf = Vec::new();
-    f.take(max as u64).read_to_end(&mut buf).ok()?;
-    Some(buf)
+
+    pub fn mark_non_diag(&mut self, dev: PathBuf, sectors: u64) {
+        self.seen_non_diag.insert(dev, sectors);
+    }
+
+    pub fn forget(&mut self, dev: &Path) {
+        self.seen_non_diag.remove(dev);
+    }
+
+    pub fn retain_present(&mut self, present: &[(PathBuf, u64)]) {
+        let set: HashSet<&Path> = present.iter().map(|(p, _)| p.as_path()).collect();
+        self.seen_non_diag.retain(|p, _| set.contains(p.as_path()));
+    }
 }

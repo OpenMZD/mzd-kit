@@ -156,13 +156,15 @@ pub fn boot_network() -> Result<(), String> {
     }
     let _ = write_atomic(&run_init.join("bt-addr-ready"), b"1\n", 0o644);
 
-    let psk = ensure_wifi_psk(run_init)?;
+    // Resolve and publish wifi-channel BEFORE wifi-psk and hostapd so declarative sidecars
+    // never observe a stale default channel.
     let ch = resolve_wifi_channel(run_init);
     let _ = write_atomic(
         &run_init.join("wifi-channel"),
         format!("{ch}\n").as_bytes(),
         0o644,
     );
+    let psk = ensure_wifi_psk(run_init)?;
     let vendor_ie = build_vendor_ie(wlan_addr, bt_mac.as_deref());
     let _ = generate_udhcpd_conf(
         Path::new(UDHCPD_CONF_PATH),
@@ -177,19 +179,29 @@ pub fn boot_network() -> Result<(), String> {
     )
     .map_err(|e| e.to_string())?;
     if Path::new("/sys/class/net/wlan0").is_dir() {
-        let _ = resume_ap(&WifiApPaths::default(), "wlan0", "wlan0");
+        resume_ap(&WifiApPaths::default(), "wlan0", "wlan0")?;
     }
+    apply_wireless_tcp_sysctls();
+    let _ = write_atomic(&run_init.join("wifi-ap-ready"), b"1\n", 0o644);
+    setup_bench_eth0();
+    Ok(())
+}
+
+fn apply_wireless_tcp_sysctls() {
     for (p, v) in [
         ("/proc/sys/net/ipv4/tcp_low_latency", "1"),
         ("/proc/sys/net/ipv4/tcp_ecn", "0"),
         ("/proc/sys/net/ipv4/tcp_slow_start_after_idle", "0"),
         ("/proc/sys/net/ipv4/tcp_autocorking", "0"),
         ("/proc/sys/net/ipv4/tcp_thin_linear_timeouts", "1"),
+        ("/proc/sys/net/ipv4/tcp_no_metrics_save", "1"),
+        ("/proc/sys/net/ipv4/tcp_rmem", "4096 262144 1048576"),
+        ("/proc/sys/net/ipv4/tcp_wmem", "4096 65536 770048"),
+        ("/proc/sys/net/core/rmem_max", "4194304"),
+        ("/proc/sys/net/core/wmem_max", "4194304"),
     ] {
         write_sysctl(Path::new(p), v);
     }
-    setup_bench_eth0();
-    Ok(())
 }
 
 fn ensure_wifi_psk(run_init: &Path) -> Result<String, String> {
@@ -202,9 +214,9 @@ fn ensure_wifi_psk(run_init: &Path) -> Result<String, String> {
         let _ = write_atomic(&run_psk, format!("{p}\n").as_bytes(), 0o600);
         return Ok(p);
     }
-    if Path::new("/bin/mzd-persist").exists() {
+    if Path::new("/usr/bin/mzd-persist").exists() {
         let _ = run_quiet(
-            Path::new("/bin/mzd-persist"),
+            Path::new("/usr/bin/mzd-persist"),
             &["wifi-psk", "--out", &run_psk.to_string_lossy()],
         );
         if let Some(p) = read_first_line(&run_psk, 128).filter(|s| validate_wifi_psk(s)) {
@@ -233,21 +245,19 @@ fn resolve_wifi_channel(run_init: &Path) -> u8 {
     let cmd = fs::read_to_string("/proc/cmdline").unwrap_or_default();
     for tok in cmd.split_ascii_whitespace() {
         if let Some((k, v)) = tok.split_once('=')
-            && matches!(k, "mzd.wifi_channel" | "greenlight.wifi_channel")
+            && matches!(k, "mzd.wifi_channel" | "MZD_WIFI_CHANNEL")
             && let Ok(ch @ (1 | 6 | 11)) = v.parse::<u8>()
         {
             return ch;
         }
     }
-    if cmd.split_ascii_whitespace().any(|t| {
-        matches!(
-            t,
-            "mzd.wifi_auto_channel=1" | "greenlight.wifi_auto_channel=1"
-        )
-    }) && let Ok(o) = Command::new("/usr/bin/iw")
-        .args(["dev", "wlan0", "scan"])
-        .stdin(Stdio::null())
-        .output()
+    if cmd
+        .split_ascii_whitespace()
+        .any(|t| matches!(t, "mzd.wifi_auto_channel=1" | "MZD_WIFI_AUTO_CHANNEL=1"))
+        && let Ok(o) = Command::new("/usr/bin/iw")
+            .args(["dev", "wlan0", "scan"])
+            .stdin(Stdio::null())
+            .output()
         && o.status.success()
     {
         return select_quiet_wifi_channel(&String::from_utf8_lossy(&o.stdout));
@@ -298,20 +308,27 @@ fn setup_bench_eth0() {
     let cmd = fs::read_to_string("/proc/cmdline").unwrap_or_default();
     let (mut ip, mut gw, mut telnet) = (None, None, false);
     for tok in cmd.split_ascii_whitespace() {
-        if matches!(tok, "mzd.telnet=1" | "greenlight.telnet=1") {
+        if tok == "mzd.telnet=1" {
             telnet = true;
         }
         if let Some((k, v)) = tok.split_once('=') {
-            if matches!(k, "mzd.bench_ip" | "greenlight.bench_ip") {
+            if k == "mzd.bench_ip" {
                 ip = Some(v.to_owned());
             }
-            if matches!(k, "mzd.bench_gw" | "greenlight.bench_gw") {
+            if k == "mzd.bench_gw" {
                 gw = Some(v.to_owned());
             }
         }
     }
     let Some(ref cidr) = ip else { return };
-    if !Path::new("/sys/class/net/eth0").is_dir() {
+    let eth0 = Path::new("/sys/class/net/eth0");
+    for _ in 0..6 {
+        if eth0.is_dir() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+    if !eth0.is_dir() {
         return;
     }
     let Some((addr, pfx)) = cidr.split_once('/') else {
@@ -328,10 +345,18 @@ fn setup_bench_eth0() {
     {
         let _ = run_quiet(Path::new("ip"), &["route", "add", "default", "via", g]);
     }
-    if telnet && Path::new("/bin/telnetd").exists() {
-        let _ = run_quiet(
-            Path::new("/bin/telnetd"),
-            &["-b", addr, "-l", "/bin/sh", "-p", "2323"],
-        );
+    let telnetd = Path::new("/bin/telnetd");
+    if telnet
+        && telnetd.exists()
+        && Command::new(telnetd)
+            .arg("--help")
+            .stdin(Stdio::null())
+            .output()
+            .is_ok_and(|o| {
+                String::from_utf8_lossy(&o.stdout).contains("-b")
+                    || String::from_utf8_lossy(&o.stderr).contains("-b")
+            })
+    {
+        let _ = run_quiet(telnetd, &["-b", addr, "-l", "/bin/sh", "-p", "2323"]);
     }
 }

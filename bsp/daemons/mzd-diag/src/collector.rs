@@ -1,21 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Incremental `mzd-drive-logs/boot-NNN` allocator, SHA-256 unchanged-snapshot skip,
-//! log byte-offset delta append, `prev-shutdown/` export, and `flock(2)` USB flush.
+//! bounded `O_NOFOLLOW` delta append, cached USB hotplug scanning, and `< 5 ms` signal wakeup.
 
+pub use crate::probes::UsbProbeCache;
 use crate::probes::{
-    capture_heavy_snapshot, capture_wlcore_post90, file_exists_regular, is_alsa_running,
-    is_reverse_active, list_removable_fat_sd_devs, read_uptime_secs, sample_telemetry,
-    sample_wifi_1hz,
+    DEFAULT_STAGE_DIR, MAX_READ_BYTES, RAM_STAGE_FILES, capture_heavy_snapshot,
+    capture_wlcore_post90, discover_sidecar_log_files, file_exists_regular, is_alsa_running,
+    is_reverse_active, list_removable_fat_sd_devs, read_file_bounded_nofollow, read_uptime_secs,
+    sample_telemetry, sample_wifi_1hz,
 };
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::ffi::CString;
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::unix::io::AsRawFd;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::io::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
 pub const PID_FILE: &str = "/run/mzd-init/drive-diag.pid";
@@ -27,20 +28,82 @@ const TELEM_JSONL_CAP: u64 = 16 * 1024 * 1024;
 
 const ALLOWLIST_LOGS: &[(&str, &str)] = &[
     ("/tmp/init.log", "init.log"),
+    ("/tmp/boot-stages.log", "boot-stages.log"),
     ("/tmp/mzdd.log", "mzdd.log"),
     ("/tmp/mzd-guest.log", "mzd-guest.log"),
-    ("/tmp/mzd-cam.log", "mzd-cam.log"),
-    ("/tmp/mzd-vpu.log", "mzd-vpu.log"),
+    ("/tmp/v4l2_cam.log", "v4l2_cam.log"),
+    ("/tmp/vpu-daemon.log", "vpu-daemon.log"),
     ("/tmp/mzd-net.log", "mzd-net.log"),
-    ("/tmp/cprxd.log", "cprxd.log"),
+    ("/tmp/dbus.log", "dbus.log"),
     ("/tmp/bluetoothd.log", "bluetoothd.log"),
     ("/tmp/hostapd.log", "hostapd.log"),
     ("/tmp/udhcpd.log", "udhcpd.log"),
+    ("/tmp/boot-settle.log", "boot-settle.log"),
+    ("/tmp/drive-diag.log", "drive-diag.log"),
     ("/tmp/mzdd-flight-recorder.txt", "mzdd-flight-recorder.txt"),
+];
+
+const SHUTDOWN_TAIL_BASE_ALLOWLIST: &[&str] = &[
+    "meta.txt",
+    "mzdd-flight-recorder.txt",
+    "mzdd.log",
+    "mzd-guest.log",
+    "dmesg.txt",
 ];
 
 pub static FLUSH_REQ: AtomicBool = AtomicBool::new(false);
 pub static STOP_REQ: AtomicBool = AtomicBool::new(false);
+pub static WAKE_WR_FD: AtomicI32 = AtomicI32::new(-1);
+
+pub fn notify_signal_wake() {
+    let fd = WAKE_WR_FD.load(Ordering::Relaxed);
+    if fd >= 0 {
+        let byte = 1u8;
+        // SAFETY: Async-signal-safe 1-byte write to non-blocking self-pipe.
+        unsafe {
+            libc::write(fd, (&raw const byte).cast(), 1);
+        }
+    }
+}
+
+pub fn create_signal_pipe() -> (RawFd, RawFd) {
+    let mut fds = [-1i32; 2];
+    // SAFETY: Standard POSIX non-blocking CLOEXEC self-pipe.
+    unsafe {
+        if libc::pipe(fds.as_mut_ptr()) == 0 {
+            for fd in fds {
+                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                let fl = libc::fcntl(fd, libc::F_GETFL);
+                if fl >= 0 {
+                    libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
+                }
+            }
+        }
+    }
+    (fds[0], fds[1])
+}
+
+/// Interruptible sleep via `poll(2)` on the signal self-pipe (`< 1 ms` wake on `SIGUSR1`/`SIGTERM`).
+pub fn sleep_interruptible(wake_rd: RawFd, timeout_ms: libc::c_int) {
+    if FLUSH_REQ.load(Ordering::Relaxed) || STOP_REQ.load(Ordering::Relaxed) {
+        return;
+    }
+    if wake_rd < 0 {
+        std::thread::sleep(Duration::from_millis(timeout_ms.max(0) as u64));
+        return;
+    }
+    let mut pfd = libc::pollfd {
+        fd: wake_rd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: Valid pollfd pointing to open non-blocking signal pipe read end.
+    unsafe {
+        libc::poll(&raw mut pfd, 1, timeout_ms);
+        let mut drain = [0u8; 64];
+        while libc::read(wake_rd, drain.as_mut_ptr().cast(), drain.len()) > 0 {}
+    }
+}
 
 /// Allocate next monotonic `boot-NNN` folder under `<logs_root>` and prune oldest `> max_boots`.
 pub fn allocate_boot_dir(logs_root: &Path, max_boots: usize) -> Result<PathBuf, String> {
@@ -69,7 +132,7 @@ pub fn allocate_boot_dir(logs_root: &Path, max_boots: usize) -> Result<PathBuf, 
     Ok(dir)
 }
 
-/// Incremental log/snapshot syncer with byte-offset delta append and SHA-256 skip.
+/// Incremental log/snapshot syncer with bounded `O_NOFOLLOW` delta append and SHA-256 skip.
 #[derive(Default)]
 pub struct FlushState {
     offsets: HashMap<String, u64>,
@@ -84,6 +147,7 @@ impl FlushState {
         root_dir: &Path,
         stage_dir: &Path,
         prev_shutdown_src: &Path,
+        services_dir: &Path,
         live_usb: bool,
     ) -> Result<PathBuf, String> {
         let logs_root = root_dir.join("mzd-drive-logs");
@@ -102,6 +166,7 @@ impl FlushState {
         let latest = logs_root.join("latest");
         let _ = fs::create_dir_all(&latest);
 
+        let sidecar_logs = discover_sidecar_log_files(services_dir);
         for &(src, dst_name) in ALLOWLIST_LOGS {
             self.append_delta(
                 Path::new(src),
@@ -109,20 +174,18 @@ impl FlushState {
                 &latest.join(dst_name),
             );
         }
-        if let Ok(rd) = fs::read_dir(stage_dir) {
-            for e in rd.flatten() {
-                let p = e.path();
-                let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
-                    continue;
-                };
-                if !file_exists_regular(&p) {
-                    continue;
-                }
-                if name.ends_with(".jsonl") {
-                    self.append_delta(&p, &boot_dir.join(name), &latest.join(name));
-                } else {
-                    self.copy_if_changed(&p, &boot_dir.join(name), &latest.join(name));
-                }
+        for (src, dst_name) in &sidecar_logs {
+            self.append_delta(src, &boot_dir.join(dst_name), &latest.join(dst_name));
+        }
+        for &name in RAM_STAGE_FILES {
+            let p = stage_dir.join(name);
+            if !file_exists_regular(&p) {
+                continue;
+            }
+            if name.ends_with(".jsonl") {
+                self.append_delta(&p, &boot_dir.join(name), &latest.join(name));
+            } else {
+                self.copy_if_changed(&p, &boot_dir.join(name), &latest.join(name));
             }
         }
         if let Ok(rd) = fs::read_dir("/tmp") {
@@ -137,14 +200,18 @@ impl FlushState {
                 }
             }
         }
-        if !self.prev_shutdown_exported && prev_shutdown_src.is_dir() {
-            let dst_prev = boot_dir.join("prev-shutdown");
-            if copy_dir_regular(prev_shutdown_src, &dst_prev) > 0 {
-                // SAFETY: Ensure USB writes hit media before unlinking p4 shutdown tail.
-                unsafe { libc::sync() };
-                if !live_usb {
-                    let _ = fs::remove_dir_all(prev_shutdown_src);
-                }
+        if !self.prev_shutdown_exported {
+            let mut allow: Vec<String> = SHUTDOWN_TAIL_BASE_ALLOWLIST
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect();
+            allow.extend(sidecar_logs.into_iter().map(|(_, n)| n));
+            if export_prev_shutdown(
+                prev_shutdown_src,
+                &boot_dir.join("prev-shutdown"),
+                &allow,
+                live_usb,
+            ) {
                 self.prev_shutdown_exported = true;
             }
         }
@@ -154,22 +221,13 @@ impl FlushState {
     }
 
     fn append_delta(&mut self, src: &Path, dst: &Path, latest: &Path) {
-        if !file_exists_regular(src) {
-            return;
-        }
-        let Ok(mut f) = File::open(src) else { return };
-        let len = f.metadata().map_or(0, |m| m.len());
         let key = src.to_string_lossy().into_owned();
         let prev = self.offsets.get(&key).copied().unwrap_or(0);
-        let start = if len < prev { 0 } else { prev };
-        if len == start {
+        let Ok((buf, len)) = read_file_bounded_nofollow(src, prev, MAX_READ_BYTES) else {
             return;
-        }
-        if f.seek(SeekFrom::Start(start)).is_err() {
-            return;
-        }
-        let mut buf = Vec::new();
-        if f.read_to_end(&mut buf).is_err() {
+        };
+        let start = if prev <= len { prev } else { 0 };
+        if buf.is_empty() {
             return;
         }
         let write_target = |t: &Path| {
@@ -191,7 +249,9 @@ impl FlushState {
     }
 
     fn copy_if_changed(&mut self, src: &Path, dst: &Path, latest: &Path) {
-        let Ok(data) = fs::read(src) else { return };
+        let Ok((data, _)) = read_file_bounded_nofollow(src, 0, MAX_READ_BYTES) else {
+            return;
+        };
         let digest: [u8; 32] = Sha256::digest(&data).into();
         let key = src.to_string_lossy().into_owned();
         if self.hashes.get(&key) == Some(&digest) {
@@ -203,26 +263,57 @@ impl FlushState {
     }
 }
 
-fn copy_dir_regular(src: &Path, dst: &Path) -> usize {
-    let Ok(rd) = fs::read_dir(src) else { return 0 };
-    let mut n = 0;
-    for e in rd.flatten() {
-        let p = e.path();
-        if file_exists_regular(&p)
-            && let Some(name) = p.file_name()
-        {
-            let _ = fs::create_dir_all(dst);
-            if fs::copy(&p, dst.join(name)).is_ok() {
-                n += 1;
-            }
+/// Export strictly allowlisted regular files from `prev_shutdown_src`, verify written sizes after
+/// `sync(2)`, and unlink ONLY those verified regular source files (never `remove_dir_all`).
+fn export_prev_shutdown(
+    src_dir: &Path,
+    dst_dir: &Path,
+    allowlist: &[String],
+    live_usb: bool,
+) -> bool {
+    let Ok(m) = fs::symlink_metadata(src_dir) else {
+        return false;
+    };
+    if m.file_type().is_symlink() || !m.file_type().is_dir() {
+        return false;
+    }
+    let mut copied: Vec<(PathBuf, PathBuf, usize)> = Vec::new();
+    for name in allowlist {
+        if name.contains('/') || name.contains("..") {
+            continue;
+        }
+        let sp = src_dir.join(name);
+        let Ok((data, _)) = read_file_bounded_nofollow(&sp, 0, MAX_READ_BYTES) else {
+            continue;
+        };
+        let _ = fs::create_dir_all(dst_dir);
+        let dp = dst_dir.join(name);
+        if fs::write(&dp, &data).is_ok() {
+            copied.push((sp, dp, data.len()));
         }
     }
-    n
+    if copied.is_empty() {
+        return false;
+    }
+    // SAFETY: Ensure destination copies reach media before removing persisted tail files.
+    unsafe { libc::sync() };
+    let all_verified = copied.iter().all(|(_, dp, sz)| {
+        file_exists_regular(dp) && fs::metadata(dp).is_ok_and(|dm| dm.len() == *sz as u64)
+    });
+    if all_verified && !live_usb {
+        for (sp, _, _) in &copied {
+            if file_exists_regular(sp) {
+                let _ = fs::remove_file(sp);
+            }
+        }
+        let _ = fs::remove_dir(src_dir);
+    }
+    all_verified
 }
 
 fn append_jsonl_capped(path: &Path, line: &str, cap: u64) {
     if fs::metadata(path).is_ok_and(|m| m.len() > cap)
-        && let Ok(raw) = fs::read(path)
+        && let Ok((raw, _)) = read_file_bounded_nofollow(path, 0, cap as usize + 65_536)
     {
         let keep_from = raw.len() / 4;
         let cut = raw[keep_from..]
@@ -242,81 +333,120 @@ pub enum DiagTarget {
     RamOnly,
 }
 
+fn dev_diag_ram_active() -> bool {
+    file_exists_regular(Path::new("/var/lib/mzd/system/dev-diag-ram"))
+        || file_exists_regular(Path::new("/run/mzd-init/dev-diag-ram"))
+}
+
+struct SampleCadence {
+    last_wifi: Instant,
+    last_telem: Instant,
+    flags: u8,
+}
+
+impl SampleCadence {
+    const HEAVY: u8 = 1 << 0;
+    const POST90: u8 = 1 << 1;
+    const ALSA: u8 = 1 << 2;
+    const REV_EXIT: u8 = 1 << 3;
+    const PREV_REV: u8 = 1 << 4;
+
+    fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            last_wifi: now.checked_sub(Duration::from_secs(2)).unwrap_or(now),
+            last_telem: now.checked_sub(Duration::from_secs(12)).unwrap_or(now),
+            flags: 0,
+        }
+    }
+
+    fn tick(&mut self, stage: &Path, up: u64, once: bool, wake_rd: RawFd) {
+        if is_reverse_active(Path::new("/sys/class/gpio/gpio43/value")) {
+            self.flags |= Self::PREV_REV;
+            return;
+        }
+        if (self.flags & Self::PREV_REV) != 0 && (self.flags & Self::REV_EXIT) == 0 {
+            sleep_interruptible(wake_rd, 2_000);
+            if !FLUSH_REQ.load(Ordering::Relaxed) && !STOP_REQ.load(Ordering::Relaxed) {
+                capture_heavy_snapshot(stage, "reverse_exit");
+                self.flags |= Self::REV_EXIT;
+            }
+        }
+        self.flags &= !Self::PREV_REV;
+        if (self.flags & Self::HEAVY) == 0 && (up >= 15 || once) {
+            capture_heavy_snapshot(stage, "startup");
+            self.flags |= Self::HEAVY;
+        }
+        if (self.flags & Self::POST90) == 0 && up >= 90 {
+            capture_wlcore_post90(&stage.join("drive-diag-wlcore-post90.txt"));
+            self.flags |= Self::POST90;
+        }
+        if (self.flags & Self::ALSA) == 0
+            && is_alsa_running(Path::new("/proc/asound/card0/pcm0p/sub0/status"))
+        {
+            capture_heavy_snapshot(stage, "alsa_running");
+            self.flags |= Self::ALSA;
+        }
+        if self.last_wifi.elapsed() >= Duration::from_secs(1) {
+            if let Ok(line) = serde_json::to_string(&sample_wifi_1hz(up, "tick")) {
+                append_jsonl_capped(&stage.join("wifi-1hz.jsonl"), &line, WIFI_JSONL_CAP);
+            }
+            self.last_wifi = Instant::now();
+        }
+        if self.last_telem.elapsed() >= Duration::from_secs(10) {
+            if let Ok(line) = serde_json::to_string(&sample_telemetry(up)) {
+                append_jsonl_capped(&stage.join("telemetry.jsonl"), &line, TELEM_JSONL_CAP);
+            }
+            self.last_telem = Instant::now();
+        }
+    }
+}
+
 pub fn run_collector(
     initial_target: Option<PathBuf>,
     auto_scan: bool,
     once: bool,
+    wake_rd: RawFd,
 ) -> Result<(), String> {
-    let stage = PathBuf::from("/tmp/mzd-diag-stage");
-    let _ = fs::create_dir_all(&stage);
+    let stage = PathBuf::from(DEFAULT_STAGE_DIR);
+    let mut cache = UsbProbeCache::default();
     let mut target = initial_target.map(DiagTarget::ExplicitDir);
-
     if auto_scan {
         let _ = fs::create_dir_all("/run/mzd-init");
         let _ = fs::write(PID_FILE, format!("{}\n", std::process::id()));
-        while target.is_none() && !STOP_REQ.load(Ordering::Relaxed) {
-            target = detect_diag_target();
-            if target.is_none() {
-                if once {
-                    return Ok(());
-                }
-                thread::sleep(Duration::from_secs(5));
-            }
-        }
     }
-    let Some(target) = target else { return Ok(()) };
 
     let mut state = FlushState::default();
-    let mut last_wifi = Instant::now()
-        .checked_sub(Duration::from_secs(2))
-        .unwrap_or_else(Instant::now);
-    let mut last_telem = Instant::now()
-        .checked_sub(Duration::from_secs(12))
-        .unwrap_or_else(Instant::now);
+    let mut cadence = SampleCadence::new();
     let mut last_flush = Instant::now();
-    let (mut heavy_done, mut post90_done, mut alsa_done, mut rev_exit_done, mut prev_rev) =
-        (false, false, false, false, false);
+    let mut last_rescan = Instant::now();
 
     loop {
-        let up = read_uptime_secs();
-        let rev = is_reverse_active(Path::new("/sys/class/gpio/gpio43/value"));
-        if !rev {
-            if prev_rev && !rev_exit_done {
-                thread::sleep(Duration::from_secs(2));
-                capture_heavy_snapshot(&stage, "reverse_exit");
-                rev_exit_done = true;
+        if target.is_none() && auto_scan {
+            if STOP_REQ.load(Ordering::Relaxed) {
+                break;
             }
-            if !heavy_done && (up >= 15 || once) {
-                capture_heavy_snapshot(&stage, "startup");
-                heavy_done = true;
-            }
-            if !post90_done && up >= 90 {
-                capture_wlcore_post90(&stage.join("wlcore-post90.txt"));
-                post90_done = true;
-            }
-            if !alsa_done && is_alsa_running(Path::new("/proc/asound/card0/pcm0p/sub0/status")) {
-                capture_heavy_snapshot(&stage, "alsa_running");
-                alsa_done = true;
-            }
-            if last_wifi.elapsed() >= Duration::from_secs(1) {
-                if let Ok(line) = serde_json::to_string(&sample_wifi_1hz(up, "tick")) {
-                    append_jsonl_capped(&stage.join("wifi-1hz.jsonl"), &line, WIFI_JSONL_CAP);
+            target = detect_diag_target(&mut cache);
+            if target.is_none() {
+                if FLUSH_REQ.swap(false, Ordering::Relaxed) {
+                    let _ = fs::write(FLUSHED_FILE, format!("{}\n", read_uptime_secs()));
                 }
-                last_wifi = Instant::now();
-            }
-            if last_telem.elapsed() >= Duration::from_secs(10) {
-                if let Ok(line) = serde_json::to_string(&sample_telemetry(up)) {
-                    append_jsonl_capped(&stage.join("telemetry.jsonl"), &line, TELEM_JSONL_CAP);
+                if once {
+                    break;
                 }
-                last_telem = Instant::now();
+                sleep_interruptible(wake_rd, 5_000);
+                continue;
             }
         }
-        prev_rev = rev;
+        let Some(ref cur) = target else { break };
+
+        let up = read_uptime_secs();
+        cadence.tick(&stage, up, once, wake_rd);
 
         let sig_flush = FLUSH_REQ.swap(false, Ordering::Relaxed);
         let stopping = STOP_REQ.load(Ordering::Relaxed);
         if once || sig_flush || stopping || last_flush.elapsed() >= Duration::from_secs(30) {
-            let _ = flush_target(&target, &mut state, &stage);
+            let flush_res = flush_target(cur, &mut state, &stage);
             if sig_flush || stopping {
                 let _ = fs::write(FLUSHED_FILE, format!("{up}\n"));
             }
@@ -324,8 +454,30 @@ pub fn run_collector(
             if once || stopping {
                 break;
             }
+            if flush_res.is_err()
+                && auto_scan
+                && let DiagTarget::UsbDev(ref dev) = *cur
+            {
+                cache.forget(dev);
+                target = None;
+                continue;
+            }
         }
-        thread::sleep(Duration::from_millis(500));
+
+        // Re-scan hotplug / dev-diag-ram toggle every 5 s while in RamOnly without re-mounting cached drives.
+        if auto_scan
+            && matches!(cur, DiagTarget::RamOnly)
+            && last_rescan.elapsed() >= Duration::from_secs(5)
+        {
+            last_rescan = Instant::now();
+            if let Some(usb) = detect_usb_diag_target(&mut cache) {
+                target = Some(usb);
+            } else if !dev_diag_ram_active() {
+                target = None;
+                continue;
+            }
+        }
+        sleep_interruptible(wake_rd, 500);
     }
     if auto_scan {
         let _ = fs::remove_file(PID_FILE);
@@ -333,38 +485,44 @@ pub fn run_collector(
     Ok(())
 }
 
-fn detect_diag_target() -> Option<DiagTarget> {
+fn detect_usb_diag_target(cache: &mut UsbProbeCache) -> Option<DiagTarget> {
+    let devs = list_removable_fat_sd_devs(Path::new("/dev"), Path::new("/sys/block"));
+    cache.retain_present(&devs);
     let mnt = Path::new("/tmp/mzd-diag-probe");
-    for dev in list_removable_fat_sd_devs(Path::new("/dev"), Path::new("/sys/block")) {
-        if with_usb_mount(&dev, mnt, false, || {
+    for (dev, sectors) in devs {
+        if !cache.should_probe(&dev, sectors) {
+            continue;
+        }
+        let found = with_usb_mount(&dev, mnt, false, || {
             Ok(file_exists_regular(&mnt.join("MZD_DRIVE_DIAG")))
         })
-        .unwrap_or(false)
-        {
+        .unwrap_or(false);
+        if found {
             return Some(DiagTarget::UsbDev(dev));
         }
-    }
-    if file_exists_regular(Path::new("/var/lib/mzd/system/dev-diag-ram"))
-        || file_exists_regular(Path::new("/run/mzd-init/dev-diag-ram"))
-    {
-        return Some(DiagTarget::RamOnly);
+        cache.mark_non_diag(dev, sectors);
     }
     None
 }
 
+fn detect_diag_target(cache: &mut UsbProbeCache) -> Option<DiagTarget> {
+    detect_usb_diag_target(cache).or_else(|| dev_diag_ram_active().then_some(DiagTarget::RamOnly))
+}
+
 fn flush_target(target: &DiagTarget, state: &mut FlushState, stage: &Path) -> Result<(), String> {
     let prev_src = Path::new("/mnt/p3-persist/diag-tail/last-shutdown");
+    let svcs = Path::new("/etc/mzd/services.d");
     let live_usb = file_exists_regular(Path::new("/run/mzd-init/live-usb-zero-write"));
     match target {
         DiagTarget::ExplicitDir(dir) => state
-            .flush_to_root(dir, stage, prev_src, live_usb)
+            .flush_to_root(dir, stage, prev_src, svcs, live_usb)
             .map(|_| ()),
         DiagTarget::RamOnly => Ok(()),
         DiagTarget::UsbDev(dev) => {
             let mnt = Path::new("/tmp/mzd-diag-usb");
             with_usb_mount(dev, mnt, true, || {
                 state
-                    .flush_to_root(mnt, stage, prev_src, live_usb)
+                    .flush_to_root(mnt, stage, prev_src, svcs, live_usb)
                     .map(|_| ())
             })
         }
@@ -392,11 +550,11 @@ fn with_usb_mount<T>(
     let _ = fs::create_dir_all(mnt);
     #[cfg(target_os = "linux")]
     let mounted = {
-        let flags = (libc::MS_NOATIME
+        let flags: libc::c_ulong = libc::MS_NOATIME
             | libc::MS_NOSUID
             | libc::MS_NODEV
             | libc::MS_NOEXEC
-            | if rw { 0 } else { libc::MS_RDONLY }) as libc::c_ulong;
+            | if rw { 0 } else { libc::MS_RDONLY };
         let cd = CString::new(dev.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
         let cm = CString::new(mnt.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
         let cf = CString::new("vfat").map_err(|e| e.to_string())?;
@@ -423,8 +581,12 @@ fn with_usb_mount<T>(
     };
     #[cfg(target_os = "linux")]
     if mounted && let Ok(cm) = CString::new(mnt.to_string_lossy().as_bytes()) {
-        // SAFETY: Unmount transient diag mountpoint before releasing lock.
-        unsafe { libc::umount2(cm.as_ptr(), libc::MNT_DETACH) };
+        // SAFETY: Try synchronous umount2(0) first so FAT32 completes flush cleanly; fall back to MNT_DETACH.
+        unsafe {
+            if libc::umount2(cm.as_ptr(), 0) != 0 {
+                libc::umount2(cm.as_ptr(), libc::MNT_DETACH);
+            }
+        }
     }
     // SAFETY: Unlock descriptor before drop.
     unsafe { libc::flock(lk.as_raw_fd(), libc::LOCK_UN) };

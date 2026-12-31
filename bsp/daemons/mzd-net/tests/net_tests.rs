@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Focused unit tests for `mzd-net`: identity/MAC derivation, quiet channel scoring,
-//! DHCP lease merge, BusyBox symlink exec guard, and `mzd-wifi-ap` pause/resume/status.
+//! DHCP lease merge, BusyBox symlink exec guard, fail-closed `pid_alive`, and `mzd-wifi-ap`.
 
-use mzd_net::ap::{WifiApPaths, is_safe_exec_bin, pause_ap, status_ap, validate_iface_name};
+use mzd_net::ap::{
+    WifiApPaths, is_safe_exec_bin, pause_ap, pid_alive, resume_ap, status_ap, validate_iface_name,
+};
 use mzd_net::boot::{render_hostapd_conf, select_quiet_wifi_channel};
 use mzd_net::dhcp::{generate_udhcpd_conf, merge_dhcp_leases};
 use mzd_net::identity::{
@@ -12,7 +14,7 @@ use mzd_net::identity::{
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 fn tmp_dir(tag: &str) -> PathBuf {
     let ts = SystemTime::now()
@@ -26,8 +28,8 @@ fn tmp_dir(tag: &str) -> PathBuf {
 #[test]
 fn identity_mac_and_ssid_derivation() {
     assert_eq!(
-        derive_mazda_name("Greenlight OS v2.0.0", 32).as_deref(),
-        Some("Mazda Greenlight")
+        derive_mazda_name("Amber OS v2.0.0", 32).as_deref(),
+        Some("Mazda Amber")
     );
     assert_eq!(
         derive_mazda_name("Mazda Connect", 32).as_deref(),
@@ -43,10 +45,10 @@ fn identity_mac_and_ssid_derivation() {
     assert!(!validate_ap_dhcp_ip("192.168.100.1"));
 
     let d = tmp_dir("ssid");
-    fs::write(d.join("guest.toml"), "[guest]\nname = \"Test OS v1.2\"\n").unwrap();
+    fs::write(d.join("guest.toml"), "[guest]\nname = \"Amber OS v1.2\"\n").unwrap();
     let mac = d.join("addr");
     fs::write(&mac, "aa:bb:cc:dd:12:ab\n").unwrap();
-    assert_eq!(resolve_wifi_ssid(&d, &mac), "Mazda Test-12AB");
+    assert_eq!(resolve_wifi_ssid(&d, &mac), "Mazda Amber-12AB");
     let _ = fs::remove_dir_all(&d);
 }
 
@@ -89,7 +91,7 @@ BSS 00:11:22:33:44:66(on wlan0)
 }
 
 #[test]
-fn safe_exec_bin_allows_busybox_symlink_and_blocks_traversal() {
+fn safe_exec_bin_and_fail_closed_pid_alive() {
     let d = tmp_dir("exec");
     let bb = d.join("busybox");
     fs::write(&bb, "#!/bin/sh\n").unwrap();
@@ -105,23 +107,47 @@ fn safe_exec_bin_allows_busybox_symlink_and_blocks_traversal() {
 
     fs::set_permissions(&bb, fs::Permissions::from_mode(0o777)).unwrap();
     assert!(!is_safe_exec_bin(&udh));
+
+    // Unreadable /proc/<pid>/comm MUST fail closed when a comm name is required.
+    let self_pid = std::process::id() as libc::pid_t;
+    assert!(!pid_alive(&d.join("empty_proc"), self_pid, Some("hostapd")));
     let _ = fs::remove_dir_all(&d);
 }
 
 #[test]
-fn wifi_ap_pause_noop_and_status() {
+fn wifi_ap_pause_resume_fail_closed_and_symlink_lock() {
     assert!(validate_iface_name("wlan0"));
     assert!(!validate_iface_name("../wlan0"));
     let d = tmp_dir("ap");
-    let paths = WifiApPaths {
+    let ok_bin = d.join("ok_bin");
+    let fail_bin = d.join("fail_bin");
+    fs::write(&ok_bin, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::write(&fail_bin, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&ok_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&fail_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(d.join("hostapd.conf"), "interface=wlan0\n").unwrap();
+    fs::write(d.join("udhcpd.conf"), "interface wlan0\n").unwrap();
+
+    let mut paths = WifiApPaths {
         run_init_dir: d.join("run"),
         proc_dir: d.join("proc"),
         sys_net_dir: d.join("net"),
-        ip_bin: PathBuf::from("/usr/bin/true"),
-        ..WifiApPaths::default()
+        debugfs_ieee80211: d.join("debugfs"),
+        hostapd_ctrl_dir: d.join("ctrl"),
+        hostapd_bin: ok_bin.clone(),
+        hostapd_conf: d.join("hostapd.conf"),
+        hostapd_log: d.join("hostapd.log"),
+        udhcpd_bin: fail_bin.clone(),
+        udhcpd_conf: d.join("udhcpd.conf"),
+        udhcpd_conf_fallback: d.join("missing.conf"),
+        udhcpd_log: d.join("udhcpd.log"),
+        ip_bin: ok_bin.clone(),
+        iw_bin: ok_bin.clone(),
+        carrier_timeout_ms: 80,
     };
     fs::create_dir_all(paths.sys_net_dir.join("wlan0")).unwrap();
-    fs::write(paths.sys_net_dir.join("wlan0/carrier"), "1\n").unwrap();
+    fs::write(paths.sys_net_dir.join("wlan0/carrier"), "0\n").unwrap();
+
     assert!(
         pause_ap(&paths, "wlan0", "wlan1")
             .unwrap()
@@ -132,10 +158,35 @@ fn wifi_ap_pause_noop_and_status() {
             .unwrap()
             .contains("MZD_WIFI_AP_PAUSED")
     );
-    let st = status_ap(&paths, "wlan0").unwrap();
-    assert!(st.contains("paused=1"));
-    assert!(st.contains("hostapd=down"));
-    assert!(st.contains("carrier=1"));
+
+    // udhcpd failure must fail loudly and keep pause marker intact.
+    assert!(resume_ap(&paths, "wlan0", "wlan0").is_err());
+    assert!(paths.run_init_dir.join("wifi-ap-sta-paused").is_file());
+
+    // carrier=0 must fail loudly and keep pause marker intact until carrier=1.
+    paths.udhcpd_bin = ok_bin.clone();
+    assert!(resume_ap(&paths, "wlan0", "wlan0").is_err());
+    assert!(paths.run_init_dir.join("wifi-ap-sta-paused").is_file());
+
+    // carrier=1 succeeds and clears pause marker.
+    fs::write(paths.sys_net_dir.join("wlan0/carrier"), "1\n").unwrap();
+    assert!(
+        resume_ap(&paths, "wlan0", "wlan0")
+            .unwrap()
+            .contains("MZD_WIFI_AP_RESUMED")
+    );
+    assert!(!paths.run_init_dir.join("wifi-ap-sta-paused").exists());
+    assert!(status_ap(&paths, "wlan0").unwrap().contains("paused=0"));
+
+    // Symlink lock_dir fails closed immediately (not after 5 s spin).
+    symlink(
+        d.join("target"),
+        paths.run_init_dir.join("wifi-ap-ctl.lock"),
+    )
+    .unwrap();
+    let t0 = Instant::now();
+    assert!(pause_ap(&paths, "wlan0", "wlan0").is_err());
+    assert!(t0.elapsed().as_millis() < 500);
     let _ = fs::remove_dir_all(&d);
 }
 
@@ -144,7 +195,7 @@ fn early_radio_checks_real_toml_and_bluez() {
     let d = tmp_dir("early");
     let svcs = d.join("services.d");
     let bz = d.join("bluetooth");
-    let store = d.join("homekit.bin");
+    let store = d.join("store.bin");
     fs::create_dir_all(bz.join("AA:BB:CC:DD:EE:FF/11:22:33:44:55:66")).unwrap();
     fs::create_dir_all(&svcs).unwrap();
     fs::write(
@@ -155,7 +206,10 @@ fn early_radio_checks_real_toml_and_bluez() {
     fs::write(&store, r#"{"device":"11:22:33:44:55:66"}"#).unwrap();
     fs::write(
         svcs.join("test.toml"),
-        format!("[early_radio]\nenabled = true\nrequire_bluez_bonded = true\nrequire_json_store = {:?}\n", store.to_string_lossy()),
+        format!(
+            "[early_radio]\nenabled = true\nrequire_bluez_bonded = true\nrequire_json_store = {:?}\n",
+            store.to_string_lossy()
+        ),
     )
     .unwrap();
     assert!(check_early_radio(&svcs, &bz));

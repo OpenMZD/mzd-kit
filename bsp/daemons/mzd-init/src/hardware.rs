@@ -380,6 +380,17 @@ fn apply_mctl(mctl: &Path, sensor: &str, steps: &[&str]) -> bool {
     })
 }
 
+/// Map `mzdd --camera-boot-mode` token (`standard`, `progressive`, `auto-standard`,
+/// `auto-progressive`) to `(MZD_CAM_VDIC, MZD_CAM_BOOT_PREFERENCE)`.
+pub fn parse_camera_boot_mode_token(tok: &str) -> (&'static str, &'static str) {
+    match tok.trim() {
+        "progressive" => ("1", "progressive"),
+        "auto-progressive" => ("1", "auto"),
+        "auto-standard" => ("0", "auto"),
+        _ => ("0", "standard"),
+    }
+}
+
 pub fn configure_camera_pipeline(
     req: CameraPipelineMode,
     vdic_enabled: bool,
@@ -441,7 +452,9 @@ pub fn configure_camera_pipeline(
         init_log(&msg);
         return Ok(msg);
     }
-    let _ = apply_mctl(mctl, sensor, WEAVE);
+    if !apply_mctl(mctl, sensor, WEAVE) {
+        return Err(format!("media-ctl weave pipeline failed for {sensor}"));
+    }
     let _ = write_atomic(mode_file, b"weave_30i\n", 0o644);
     let msg = format!("CAMERA_PIPELINE_MODE: mode=weave_30i sensor={sensor}");
     init_log(&msg);
