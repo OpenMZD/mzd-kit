@@ -315,6 +315,7 @@ pub fn parse_iw_station_dump(raw: &str, sample: &mut WifiSample) {
             .strip_prefix("signal:")
             .and_then(|s| s.split_ascii_whitespace().next())
             .and_then(|n| n.parse::<i32>().ok())
+            .filter(|&v| v < 0)
         {
             sample.signal_dbm = Some(v);
         } else if sample.signal_dbm.is_none()
@@ -322,6 +323,7 @@ pub fn parse_iw_station_dump(raw: &str, sample: &mut WifiSample) {
                 .strip_prefix("signal avg:")
                 .and_then(|s| s.split_ascii_whitespace().next())
                 .and_then(|n| n.parse::<i32>().ok())
+                .filter(|&v| v < 0)
         {
             sample.signal_dbm = Some(v);
         } else if let Some(v) = t.strip_prefix("tx bitrate:") {

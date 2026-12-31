@@ -149,6 +149,36 @@ fn iw_station_dump_parser_uses_verbatim_format() {
 }
 
 #[test]
+fn iw_station_dump_ignores_zero_signal_and_falls_back_to_negative_signal_avg() {
+    // Live WL1285Q SR (Rev 7.3.10.0.142) emits `signal: 0 dBm` followed by `signal avg: -36 dBm`.
+    let sr_dump = "\
+Station 02:00:5e:00:53:71 (on wlan0)
+\tinactive time:\t20 ms
+\trx bytes:\t16384
+\trx packets:\t120
+\ttx bytes:\t65536
+\ttx packets:\t410
+\ttx retries:\t2
+\ttx failed:\t0
+\trx drop misc:\t0
+\tsignal:  \t0 dBm
+\tsignal avg:\t-36 dBm
+\trx bitrate:\t65.0 MBit/s MCS 7
+";
+    let mut s = WifiSample::default();
+    parse_iw_station_dump(sr_dump, &mut s);
+    assert_eq!(s.signal_dbm, Some(-36));
+
+    // If both `signal:` and `signal avg:` are non-negative (0 dBm), signal_dbm stays None.
+    let mut invalid = WifiSample::default();
+    parse_iw_station_dump(
+        "Station 02:00:5e:00:53:71 (on wlan0)\n\tsignal:  \t0 dBm\n\tsignal avg:\t0 dBm\n",
+        &mut invalid,
+    );
+    assert_eq!(invalid.signal_dbm, None);
+}
+
+#[test]
 fn wlcore_driver_state_parser_uses_verbatim_format() {
     let mut s = WifiSample {
         ts_s: 42,
