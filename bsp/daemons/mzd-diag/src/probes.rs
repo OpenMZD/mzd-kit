@@ -292,6 +292,7 @@ pub fn capture_heavy_snapshot(out_dir: &Path, reason: &str) {
         ("ip", &["-4", "addr"][..]),
         ("/usr/bin/iw", &["dev", "wlan0", "info"]),
         ("/usr/bin/iw", &["dev", "wlan0", "station", "dump"]),
+        ("/usr/bin/iw", &["dev", "wlan0", "survey", "dump"]),
         ("/usr/bin/amixer", &["-D", "hw:0", "contents"]),
     ] {
         if let Some(o) = capture(Path::new(bin), args) {
@@ -473,17 +474,6 @@ pub fn scan_removable_sd_devs(dev_dir: &Path, sys_block: &Path) -> Vec<SdDevScan
     out
 }
 
-/// Strictly removable writable `/dev/sd[a-z]+[0-9]*` FAT partition candidates with sysfs sector counts.
-pub fn list_removable_fat_sd_devs(dev_dir: &Path, sys_block: &Path) -> Vec<(PathBuf, u64)> {
-    scan_removable_sd_devs(dev_dir, sys_block)
-        .into_iter()
-        .filter_map(|entry| match entry {
-            SdDevScan::FatCandidate { dev, sectors } => Some((dev, sectors)),
-            _ => None,
-        })
-        .collect()
-}
-
 pub fn is_fat_boot_sector(sec: &[u8; 512]) -> bool {
     sec[510] == 0x55 && sec[511] == 0xAA && (&sec[82..87] == b"FAT32" || &sec[54..58] == b"FAT1")
 }
@@ -499,10 +489,6 @@ pub fn probe_fat_boot_sector(dev: &Path) -> std::io::Result<bool> {
         Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
         Err(e) => Err(e),
     }
-}
-
-pub fn has_fat_boot_sector(dev: &Path) -> bool {
-    probe_fat_boot_sector(dev).unwrap_or(false)
 }
 
 fn find_wlcore_dir() -> Option<PathBuf> {

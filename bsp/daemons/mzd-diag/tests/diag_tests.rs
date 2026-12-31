@@ -5,9 +5,9 @@
 
 use mzd_diag::collector::{EdgeLogCache, FlushState, UsbProbeCache, allocate_boot_dir};
 use mzd_diag::probes::{
-    WifiSample, discover_sidecar_log_files, has_fat_boot_sector, is_fat_boot_sector,
-    is_sd_disk_name, is_sd_partition_of, parse_iw_station_dump, parse_wlcore_driver_state,
-    probe_fat_boot_sector, sanitize_hw_prefs,
+    WifiSample, discover_sidecar_log_files, is_fat_boot_sector, is_sd_disk_name,
+    is_sd_partition_of, parse_iw_station_dump, parse_wlcore_driver_state, probe_fat_boot_sector,
+    sanitize_hw_prefs,
 };
 use std::collections::HashSet;
 use std::fs;
@@ -101,25 +101,28 @@ fn iw_wlcore_parsers_and_usb_probe_cache() {
 }
 
 #[test]
-fn edge_log_cache_dedups_and_evicts_unplugged_devices() {
+fn edge_log_cache_dedups_separates_probe_and_flush_and_evicts_unplugged_devices() {
     let mut log = EdgeLogCache::default();
     assert!(log.should_emit("target", "ram_only"));
     assert!(!log.should_emit("target", "ram_only"));
 
-    assert!(log.should_emit("/dev/sda1", "skip:ro=1:1024"));
-    assert!(!log.should_emit("/dev/sda1", "skip:ro=1:1024"));
-    // State change on same device emits once.
-    assert!(log.should_emit("/dev/sda1", "probe_err:EBUSY"));
-    assert!(!log.should_emit("/dev/sda1", "probe_err:EBUSY"));
-    assert!(log.should_emit("/dev/sda1", "discovered:1024"));
-    assert!(log.should_emit("/dev/sda1", "flush_ok:boot-001"));
-    assert!(!log.should_emit("/dev/sda1", "flush_ok:boot-001"));
+    // Separate probe and flush keys never clobber each other (preventing ping-pong).
+    assert!(log.should_emit("probe:/dev/sda1", "discovered:1024"));
+    assert!(log.should_emit("flush:/dev/sda1", "flush_err:periodic:remount rw"));
+    assert!(!log.should_emit("probe:/dev/sda1", "discovered:1024"));
+    assert!(!log.should_emit("flush:/dev/sda1", "flush_err:periodic:remount rw"));
+    assert!(log.should_emit("flush:/dev/sda1", "flush_ok:boot-001"));
+    assert!(!log.should_emit("flush:/dev/sda1", "flush_ok:boot-001"));
 
-    // Unplug evicts `/dev/sda1` without touching non-device `"target"` key.
-    let present: HashSet<String> = ["/dev/sdb1".to_owned()].into_iter().collect();
-    log.retain_prefixed("/dev/", &present);
+    // Unplug evicts both probe:/dev/sda1 and flush:/dev/sda1 without touching "target".
+    let present: HashSet<String> = ["probe:/dev/sdb1".to_owned(), "flush:/dev/sdb1".to_owned()]
+        .into_iter()
+        .collect();
+    log.retain_prefixed("probe:", &present);
+    log.retain_prefixed("flush:", &present);
     assert!(!log.should_emit("target", "ram_only"));
-    assert!(log.should_emit("/dev/sda1", "flush_ok:boot-001"));
+    assert!(log.should_emit("probe:/dev/sda1", "discovered:1024"));
+    assert!(log.should_emit("flush:/dev/sda1", "flush_ok:boot-001"));
 
     log.clear("target");
     assert!(log.should_emit("target", "ram_only"));
@@ -238,6 +241,66 @@ fn boot_dir_pruning_incremental_flush_sidecar_and_prev_shutdown() {
     fat[511] = 0xAA;
     let img = d.join("fat.img");
     fs::write(&img, &fat).unwrap();
-    assert!(has_fat_boot_sector(&img));
+    assert!(probe_fat_boot_sector(&img).unwrap());
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn flush_propagates_dst_write_errors_and_preserves_offsets_and_hashes() {
+    let d = tmp_dir("write-err");
+    let usb = d.join("usb");
+    let stage = d.join("stage");
+    let prev = d.join("prev");
+    let svcs = d.join("svcs");
+    fs::create_dir_all(&stage).unwrap();
+    fs::create_dir_all(&prev).unwrap();
+    fs::create_dir_all(&svcs).unwrap();
+
+    fs::write(stage.join("wifi-1hz.jsonl"), "{\"ts_s\":1}\n").unwrap();
+    fs::write(stage.join("drive-diag-heavy-cam.txt"), "mode=initial\n").unwrap();
+
+    let mut st = FlushState::default();
+    let boot_dir = st.flush_to_root(&usb, &stage, &prev, &svcs, false).unwrap();
+
+    // Update both delta (.jsonl) and snapshot (.txt) stage files, then obstruct dst writes
+    // with directories (fails with EISDIR even when tests run as root).
+    fs::write(stage.join("wifi-1hz.jsonl"), "{\"ts_s\":1}\n{\"ts_s\":2}\n").unwrap();
+    fs::write(stage.join("drive-diag-heavy-cam.txt"), "mode=updated\n").unwrap();
+
+    let wifi_dst = boot_dir.join("wifi-1hz.jsonl");
+    let saved_wifi = fs::read(&wifi_dst).unwrap();
+    fs::remove_file(&wifi_dst).unwrap();
+    fs::create_dir(&wifi_dst).unwrap();
+
+    let err = st
+        .flush_to_root(&usb, &stage, &prev, &svcs, false)
+        .expect_err("append_delta dst failure must propagate");
+    assert!(err.contains("wifi-1hz.jsonl"), "unexpected err: {err}");
+
+    // Restore wifi dst, then obstruct snapshot dst to prove copy_if_changed also preserves hashes.
+    fs::remove_dir(&wifi_dst).unwrap();
+    fs::write(&wifi_dst, &saved_wifi).unwrap();
+
+    let cam_dst = boot_dir.join("drive-diag-heavy-cam.txt");
+    fs::remove_file(&cam_dst).unwrap();
+    fs::create_dir(&cam_dst).unwrap();
+
+    let err2 = st
+        .flush_to_root(&usb, &stage, &prev, &svcs, false)
+        .expect_err("copy_if_changed dst failure must propagate");
+    assert!(
+        err2.contains("drive-diag-heavy-cam.txt"),
+        "unexpected err: {err2}"
+    );
+
+    // Clear obstruction: both preserved delta bytes and updated snapshot flush cleanly!
+    fs::remove_dir(&cam_dst).unwrap();
+    let boot_dir2 = st.flush_to_root(&usb, &stage, &prev, &svcs, false).unwrap();
+    assert_eq!(boot_dir, boot_dir2);
+    assert_eq!(
+        fs::read_to_string(&wifi_dst).unwrap(),
+        "{\"ts_s\":1}\n{\"ts_s\":2}\n"
+    );
+    assert_eq!(fs::read_to_string(&cam_dst).unwrap(), "mode=updated\n");
     let _ = fs::remove_dir_all(&d);
 }
