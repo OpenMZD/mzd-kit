@@ -11,6 +11,9 @@ use mzd_net::identity::{
     check_early_radio, compute_bt_mac_from_wlan_mac, derive_mazda_name, resolve_wifi_ssid,
     validate_ap_dhcp_ip, validate_wifi_psk,
 };
+use mzd_net::udhcpc::{
+    UdhcpcEnv, parse_dns_servers, parse_subnet_prefix, run_udhcpc_hook_with, write_resolv_conf,
+};
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
@@ -214,5 +217,94 @@ fn early_radio_checks_real_toml_and_bluez() {
     .unwrap();
     assert!(check_early_radio(&svcs, &bz));
     assert!(!check_early_radio(&svcs, Path::new("/nonexistent")));
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn udhcpc_hook_plans_routes_dns_and_rejects_symlinks() {
+    assert_eq!(parse_subnet_prefix("255.255.255.0"), Some(24));
+    assert_eq!(parse_subnet_prefix("255.255.0.0"), Some(16));
+    assert_eq!(parse_subnet_prefix("255.255.255.255"), Some(32));
+    assert_eq!(parse_subnet_prefix("0.0.0.0"), Some(0));
+    assert_eq!(parse_subnet_prefix("255.0.255.0"), None);
+    assert_eq!(parse_subnet_prefix("not-a-mask"), None);
+    assert_eq!(
+        parse_dns_servers("1.1.1.1 bad 8.8.8.8 9.9.9.9 4.2.2.2").len(),
+        3
+    );
+
+    let d = tmp_dir("udhcpc");
+    let rc = d.join("resolv.conf");
+    let mut cmds: Vec<Vec<String>> = Vec::new();
+    let env = UdhcpcEnv {
+        interface: "eth0",
+        ip: Some("10.94.70.12"),
+        mask: None,
+        subnet: Some("255.255.255.0"),
+        broadcast: Some("10.94.70.255"),
+        router: Some("bad 10.94.70.1 10.94.70.2"),
+        dns: Some("1.1.1.1 8.8.8.8 9.9.9.9 4.2.2.2"),
+        resolv_conf_path: &rc,
+    };
+    run_udhcpc_hook_with("bound", &env, |args| {
+        cmds.push(args.iter().map(|s| (*s).to_owned()).collect());
+        // Simulate 1 existing default route removed, then none left.
+        if args.starts_with(&["-4", "route", "del"]) {
+            return cmds
+                .iter()
+                .filter(|c| {
+                    c.starts_with(&["-4".to_string(), "route".to_string(), "del".to_string()])
+                })
+                .count()
+                == 1;
+        }
+        true
+    })
+    .unwrap();
+    assert!(cmds.iter().any(|c| {
+        c == &[
+            "-4",
+            "addr",
+            "add",
+            "10.94.70.12/24",
+            "broadcast",
+            "10.94.70.255",
+            "dev",
+            "eth0",
+        ]
+    }));
+    assert!(cmds.iter().any(|c| {
+        c == &[
+            "-4",
+            "route",
+            "add",
+            "default",
+            "via",
+            "10.94.70.1",
+            "dev",
+            "eth0",
+        ]
+    }));
+    assert!(!cmds.iter().any(|c| c.contains(&"10.94.70.2".to_string())));
+    assert_eq!(
+        fs::read_to_string(&rc).unwrap(),
+        "nameserver 1.1.1.1\nnameserver 8.8.8.8\nnameserver 9.9.9.9\n"
+    );
+
+    // deconfig flushes address and removes resolv.conf.
+    run_udhcpc_hook_with("deconfig", &env, |_| false).unwrap();
+    assert!(!rc.exists());
+
+    // Reject invalid interface (including leading dash) and symlink resolv.conf.
+    let bad_if = UdhcpcEnv {
+        interface: "-eth0",
+        ..env.clone()
+    };
+    assert!(run_udhcpc_hook_with("deconfig", &bad_if, |_| true).is_err());
+    let target = d.join("real");
+    fs::write(&target, "keep").unwrap();
+    symlink(&target, &rc).unwrap();
+    assert!(write_resolv_conf(&rc, Some("1.1.1.1")).is_err());
+    assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
     let _ = fs::remove_dir_all(&d);
 }

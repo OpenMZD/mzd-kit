@@ -96,13 +96,11 @@ jobs:
         with:
           shared-key: ci
 
-      - name: Install BusyBox, D-Bus, ShellCheck & Host C/C++ Toolchains
+      - name: Install D-Bus & Host C/C++ Toolchains
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            busybox-static \
             dbus \
-            shellcheck \
             gcc \
             g++
           test -x /usr/bin/dbus-daemon
@@ -115,22 +113,6 @@ jobs:
           cargo clippy --locked --workspace --all-targets -- -D warnings
           cargo test --locked --workspace
           cargo run --locked -p xtask -- docs --check
-
-      - name: Verify On-CMU Target POSIX Scripts (BusyBox ash + ShellCheck)
-        run: |
-          set -euo pipefail
-          shellcheck -S warning -x -P . -s sh \
-            bsp/mazda-gen1/init/init \
-            bsp/mazda-gen1/init/drive-diag.sh \
-            bsp/mazda-gen1/init/mzd-wifi-ap.sh \
-            bsp/mazda-gen1/layers/cprxd/etc/mzd/services.d/cprxd.sh
-          shellcheck -S warning -e SC2034,SC2154 -x -P . -s sh bsp/mazda-gen1/init/lib-*.sh
-          for f in \
-            bsp/mazda-gen1/init/init \
-            bsp/mazda-gen1/init/*.sh \
-            bsp/mazda-gen1/layers/cprxd/etc/mzd/services.d/cprxd.sh; do
-            busybox sh -n "$f"
-          done
 
       - name: Run Host C/C++ Daemon Unit Tests (mzd-cam & mzd-vpu)
         run: |

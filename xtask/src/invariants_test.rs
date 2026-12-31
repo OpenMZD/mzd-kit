@@ -117,12 +117,7 @@ fn dts_and_kconfig_enforce_zero_brick_hardware_locks() {
 #[test]
 fn repo_has_zero_host_shell_or_python_scripts() {
     let root = repo_root();
-    const ALLOWED_SH_PREFIXES: &[&str] = &[
-        "bsp/mazda-gen1/init/",
-        "bsp/mazda-gen1/layers/cprxd/",
-        "scripts/tests/offline_init/",
-        "boot/usb-bootstrapper/tweaks.sh",
-    ];
+    const SOLE_ALLOWED_SH: &str = "boot/usb-bootstrapper/tweaks.sh";
     let mut violations = Vec::new();
     for ent in WalkDir::new(&root)
         .into_iter()
@@ -143,13 +138,13 @@ fn repo_has_zero_host_shell_or_python_scripts() {
             .replace('\\', "/");
         if rel.ends_with(".py") {
             violations.push(format!("forbidden Python file: {rel}"));
-        } else if rel.ends_with(".sh") && !ALLOWED_SH_PREFIXES.iter().any(|p| rel.starts_with(p)) {
-            violations.push(format!("forbidden host shell script: {rel}"));
+        } else if rel.ends_with(".script") || (rel.ends_with(".sh") && rel != SOLE_ALLOWED_SH) {
+            violations.push(format!("forbidden shell script: {rel}"));
         }
     }
     assert!(
         violations.is_empty(),
-        "host .sh/.py files found outside target allowlist:\n{}",
+        "forbidden .sh/.script/.py files found outside {SOLE_ALLOWED_SH}:\n{}",
         violations.join("\n")
     );
 }
@@ -562,7 +557,6 @@ fn static_bsp_config_files_exist_and_are_non_empty() {
         "group",
         "nsswitch.conf",
         "udhcpd.conf",
-        "udhcpc-default.script",
     ] {
         let p = cfg_dir.join(name);
         let data = fs::read_to_string(&p)
@@ -573,6 +567,18 @@ fn static_bsp_config_files_exist_and_are_non_empty() {
             p.display()
         );
     }
+    let cprxd_toml = fs::read_to_string(
+        repo_root().join("bsp/mazda-gen1/layers/cprxd/etc/mzd/services.d/cprxd.toml"),
+    )
+    .expect("missing declarative cprxd.toml");
+    let parsed: toml::Value = toml::from_str(&cprxd_toml).expect("cprxd.toml must be valid TOML");
+    assert!(
+        parsed
+            .get("service")
+            .and_then(toml::Value::as_table)
+            .is_some(),
+        "cprxd.toml missing [service] table"
+    );
 }
 
 #[test]

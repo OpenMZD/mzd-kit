@@ -43,6 +43,7 @@ pub struct PackExtras {
 
 fn layer1_override_cpio_path(name: &str) -> Result<String, PackError> {
     let target = match name {
+        "mzd-init" => "init",
         "mzdd" => "bin/mzdd",
         "mzd-boot" => "bin/mzd-boot",
         "mzd-carrier" => "bin/mzd-carrier",
@@ -51,6 +52,8 @@ fn layer1_override_cpio_path(name: &str) -> Result<String, PackError> {
         "mzd-persist" => "usr/bin/mzd-persist",
         "mzdctl" => "usr/bin/mzdctl",
         "mzd-check" => "usr/bin/mzd-check",
+        "mzd-net" => "usr/sbin/mzd-net",
+        "mzd-diag" => "usr/sbin/mzd-diag",
         other => other.trim_start_matches('/'),
     };
     if target.is_empty()

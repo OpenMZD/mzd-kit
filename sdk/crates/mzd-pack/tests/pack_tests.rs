@@ -467,10 +467,11 @@ fn pack_composable_sidecar_layer_and_multi_file_rootfs_under_500ms() {
 
     // Build an external `cprxd` composable sidecar layer tarball (outside mzd-kit-base!)
     let cprxd_bin = make_arm32_elf(8192);
-    let cprxd_hook = b"#!/bin/sh\nexport CPRX_RUN_DIR=/run/cprxd\nexec /usr/bin/cprxd --vpu-sock /run/mzd/vpu-stream.sock --bt-coex-path=none\n";
+    let cprxd_toml = b"[service]\nname = \"cprxd\"\nexec = \"/usr/bin/cprxd\"\n\n[env]\nCPRX_HOMEKIT = \"/var/lib/greenlight/carplay/homekit.bin\"\nCPRX_NAME = \"{bt_alias}\"\n";
+    let toml_rel = "cprxd-0.2.0/etc/mzd/services.d/cprxd.toml";
     let layer_tar_bytes = build_ustar_tar_with_modes(&[
         ("cprxd-0.2.0/usr/bin/cprxd", 0o755, &cprxd_bin),
-        ("cprxd-0.2.0/etc/mzd/services.d/cprxd.sh", 0o755, cprxd_hook),
+        (toml_rel, 0o644, cprxd_toml),
         ("cprxd-0.2.0/etc/mzd/wifi-ssid", 0o644, b"CarPlay-AP\n"),
     ]);
     let layer_path = tmp.path().join("cprxd-armv7.tar");
@@ -556,10 +557,10 @@ fn pack_composable_sidecar_layer_and_multi_file_rootfs_under_500ms() {
     assert_eq!(
         layer_entries
             .iter()
-            .find(|e| e.name == "etc/mzd/services.d/cprxd.sh")
-            .expect("cprxd service hook in layer CPIO")
+            .find(|e| e.name == "etc/mzd/services.d/cprxd.toml")
+            .expect("cprxd service manifest in layer CPIO")
             .mode,
-        CPIO_MODE_REG_EXEC
+        CPIO_MODE_REG_RO
     );
     assert!(
         layer_entries

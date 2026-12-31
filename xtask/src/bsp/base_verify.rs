@@ -56,6 +56,12 @@ fn is_elf_file(path: &Path) -> bool {
 
 fn collect_stage_elfs(stage: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
+    let init_bin = stage.join("init");
+    if let Ok(m) = fs::symlink_metadata(&init_bin) {
+        if !m.file_type().is_symlink() && m.is_file() && is_elf_file(&init_bin) {
+            found.push(init_bin);
+        }
+    }
     for rel_dir in [
         "bin",
         "sbin",
@@ -501,15 +507,15 @@ pub fn verify_compiled_dtb_and_pack_zimage(
     )?;
     let mut new_bootargs = base_bootargs.clone();
     if bench_mode {
-        new_bootargs.push_str(" greenlight.bench=1 greenlight.telnet=1");
+        new_bootargs.push_str(" mzd.bench=1 mzd.telnet=1");
         if let Ok(ip) = std::env::var("GREENLIGHT_BENCH_ETH0_IP") {
             if !ip.is_empty() {
-                new_bootargs.push_str(&format!(" greenlight.bench_ip={ip}"));
+                new_bootargs.push_str(&format!(" mzd.bench_ip={ip}"));
             }
         }
         if let Ok(gw) = std::env::var("GREENLIGHT_BENCH_ETH0_GW") {
             if !gw.is_empty() {
-                new_bootargs.push_str(&format!(" greenlight.bench_gw={gw}"));
+                new_bootargs.push_str(&format!(" mzd.bench_gw={gw}"));
             }
         }
     }
@@ -539,6 +545,8 @@ pub fn verify_compiled_dtb_and_pack_zimage(
     )?;
     if !bench_mode {
         for tok in [
+            "mzd.bench=1",
+            "mzd.telnet=1",
             "greenlight.bench=1",
             "greenlight.bench_overlay=1",
             "greenlight.telnet=1",

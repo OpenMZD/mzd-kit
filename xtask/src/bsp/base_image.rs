@@ -316,11 +316,7 @@ fn stage_ovl_userspace(root_canon: &Path, ovl: &Path) -> Result<(), String> {
             0o755,
         )?;
     }
-    copy_file_mode(
-        Path::new("/gl/bsp/mazda-gen1/configs/udhcpc-default.script"),
-        &ovl.join("usr/share/udhcpc/default.script"),
-        0o755,
-    )
+    Ok(())
 }
 
 fn stage_initramfs_skeleton_and_runtime(root_canon: &Path, stage: &Path) -> Result<(), String> {
@@ -333,7 +329,6 @@ fn stage_initramfs_skeleton_and_runtime(root_canon: &Path, stage: &Path) -> Resu
         "usr/libexec/openssh",
         "etc/dbus-1",
         "etc/bluetooth",
-        "etc/mzd/init",
         "etc/mzd/services.d",
         "etc/ssl/certs",
         "etc/udhcpc",
@@ -445,6 +440,7 @@ fn stage_initramfs_dirs_and_bins(
     stage: &Path,
 ) -> Result<(), String> {
     stage_initramfs_skeleton_and_runtime(root_canon, stage)?;
+    copy_file_mode(Path::new("/preview/mzd-init"), &stage.join("init"), 0o755)?;
     for b in ["mzdd", "mzd-carrier", "mzd-boot"] {
         copy_file_mode(
             &Path::new("/preview").join(b),
@@ -452,6 +448,16 @@ fn stage_initramfs_dirs_and_bins(
             0o755,
         )?;
     }
+    for b in ["mzd-net", "mzd-diag"] {
+        copy_file_mode(
+            &Path::new("/preview").join(b),
+            &stage.join("usr/sbin").join(b),
+            0o755,
+        )?;
+    }
+    symlink_force("mzd-net", &stage.join("usr/sbin/mzd-wifi-ap"))?;
+    symlink_force("mzd-net", &stage.join("usr/sbin/mzd-lease-sync"))?;
+    symlink_force("mzd-net", &stage.join("usr/sbin/mzd-udhcpc-hook"))?;
     for rel in [
         "usr/sbin/hostapd",
         "usr/sbin/wpa_supplicant",
@@ -497,10 +503,9 @@ fn stage_initramfs_dirs_and_bins(
         &stage.join("etc/ssl/certs/ca-certificates.crt"),
         0o644,
     )?;
-    copy_file_mode(
-        &ovl.join("usr/share/udhcpc/default.script"),
+    symlink_force(
+        "../../sbin/mzd-net",
         &stage.join("usr/share/udhcpc/default.script"),
-        0o755,
     )?;
     symlink_force(
         "../../usr/share/udhcpc/default.script",
@@ -664,26 +669,7 @@ fn stage_mesa_config_firmware_and_init(stage: &Path, allow_no_fw: bool) -> Resul
 
     stage_runtime_firmware(stage, allow_no_fw)?;
 
-    // Stage /init + bsp/mazda-gen1/init/*.sh + calibration/allowlist JSONs
-    copy_file_mode(
-        Path::new("/gl/bsp/mazda-gen1/init/init"),
-        &stage.join("init"),
-        0o755,
-    )?;
-    let mut sh_files: Vec<PathBuf> = fs::read_dir("/gl/bsp/mazda-gen1/init")
-        .map_err(|e| format!("read init dir: {e}"))?
-        .filter_map(|e| e.ok().map(|x| x.path()))
-        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("sh"))
-        .collect();
-    sh_files.sort();
-    for f in sh_files {
-        let bn = f.file_name().unwrap();
-        copy_file_mode(&f, &stage.join("etc/mzd/init").join(bn), 0o755)?;
-    }
-    symlink_force(
-        "../../etc/mzd/init/mzd-wifi-ap.sh",
-        &stage.join("usr/sbin/mzd-wifi-ap"),
-    )?;
+    // Stage hardware calibration and MTD allowlist JSONs
     copy_file_mode(
         Path::new("/gl/bsp/mazda-gen1/atod-calibration.json"),
         &stage.join("etc/mzd/atod-calibration.json"),
@@ -1268,7 +1254,7 @@ pub fn run(repo: &Path, args: &BuildBaseArgs) -> Result<(), String> {
     armhf::run(
         repo,
         &BuildArmhfArgs {
-            targets: "mzdd,mzdctl,mzd-persist,mzd-boot,mzd-carrier,option-a2-ffx00,mzd-cam,mzd-vpu"
+            targets: "mzdd,mzdctl,mzd-persist,mzd-init,mzd-net,mzd-diag,mzd-boot,mzd-carrier,option-a2-ffx00,mzd-cam,mzd-vpu"
                 .to_string(),
             out_dir: Some(out_dir.clone()),
             max_glibc: "2.34".to_string(),

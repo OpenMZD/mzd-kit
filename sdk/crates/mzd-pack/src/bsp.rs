@@ -1227,11 +1227,7 @@ pub fn pack_layer_tarball(
         };
         #[cfg(not(unix))]
         let host_exec = false;
-        let mode = if host_exec
-            || rel.starts_with("usr/bin/")
-            || rel.starts_with("bin/")
-            || rel.starts_with("etc/mzd/services.d/")
-        {
+        let mode = if host_exec || rel.starts_with("usr/bin/") || rel.starts_with("bin/") {
             0o755u32
         } else {
             0o644u32

@@ -107,6 +107,13 @@ pub fn validate_overlay_target_path(cpio_path: &str) -> Result<(), PackError> {
             | "usr/bin/mzd-check"
             | "usr/bin/arecord"
             | "usr/sbin/bluetoothd"
+            | "usr/sbin/mzd-net"
+            | "usr/sbin/mzd-diag"
+            | "usr/sbin/mzd-wifi-ap"
+            | "usr/sbin/mzd-lease-sync"
+            | "usr/sbin/mzd-udhcpc-hook"
+            | "usr/share/udhcpc/default.script"
+            | "etc/udhcpc/default.script"
             | "etc/mzd-sysroot"
             | "etc/mzd/atod-calibration.json"
             | "etc/mzd/mtd-allowlist.json"
@@ -188,7 +195,6 @@ fn file_cpio_mode(meta: &fs::Metadata, cpio_path: &str) -> u32 {
         || cpio_path.starts_with("sbin/")
         || cpio_path.starts_with("usr/bin/")
         || cpio_path.starts_with("usr/sbin/")
-        || cpio_path.starts_with("etc/mzd/services.d/")
     {
         CPIO_MODE_REG_EXEC
     } else {
@@ -352,7 +358,6 @@ pub fn build_layers_overlay_cpio(
                 )));
             }
             let mode = if (tf.mode & 0o111) != 0
-                || target.starts_with("etc/mzd/services.d/")
                 || target.starts_with("usr/bin/")
                 || target.starts_with("bin/")
             {

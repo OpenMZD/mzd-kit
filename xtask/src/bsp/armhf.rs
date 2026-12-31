@@ -16,6 +16,9 @@ pub const ALL_TARGETS: &[&str] = &[
     "mzdd",
     "mzdctl",
     "mzd-persist",
+    "mzd-init",
+    "mzd-net",
+    "mzd-diag",
     "mzd-check",
     "mzd-boot",
     "mzd-carrier",
@@ -112,13 +115,15 @@ fn parse_glibc(raw: &str) -> Result<GlibcVersion, String> {
 
 fn audit_built_target(out_bin: &Path, target: &str, max_glibc: GlibcVersion) -> Result<(), String> {
     let rep = match target {
-        "mzdd" | "mzd-persist" | "mzd-cam" | "mzd-vpu" => check_elf_file_with_options(
-            out_bin,
-            ElfCheckOptions {
-                max_glibc,
-                layer1_daemon: true,
-            },
-        )?,
+        "mzdd" | "mzd-persist" | "mzd-init" | "mzd-net" | "mzd-diag" | "mzd-cam" | "mzd-vpu" => {
+            check_elf_file_with_options(
+                out_bin,
+                ElfCheckOptions {
+                    max_glibc,
+                    layer1_daemon: true,
+                },
+            )?
+        }
         "mzd-boot" | "mzd-carrier" | "option-a2-ffx00" => {
             let l1 = check_elf_file_with_options(
                 out_bin,
@@ -228,15 +233,17 @@ fn build_one_target_in_container(
     max_glibc: GlibcVersion,
 ) -> Result<(), String> {
     match target {
-        "mzdd" | "mzdctl" | "mzd-persist" | "mzd-check" => build_cargo_armhf_bin(
-            repo,
-            out_root,
-            target_dir,
-            "armv7-unknown-linux-gnueabihf",
-            target,
-            target,
-            offline,
-        )?,
+        "mzdd" | "mzdctl" | "mzd-persist" | "mzd-init" | "mzd-net" | "mzd-diag" | "mzd-check" => {
+            build_cargo_armhf_bin(
+                repo,
+                out_root,
+                target_dir,
+                "armv7-unknown-linux-gnueabihf",
+                target,
+                target,
+                offline,
+            )?
+        }
         "mzd-boot" => build_cargo_armhf_bin(
             repo,
             out_root,

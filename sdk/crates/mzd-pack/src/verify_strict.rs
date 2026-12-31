@@ -5,7 +5,7 @@
 //! - `slot-initramfs`: valid non-XZ stream, static ARM32 `/init`, and required early-probe
 //!   firmware (including exact 1,113-byte `wl128x-nvs.bin`).
 //! - Guest `initramfs`: valid multi-frame stream, WL128x radio NVS/firmware sanity, Mesa
-//!   `shader_cache=enabled` profile, vaulted `cprxd.sh`, and `cprxd` BlueZ D-Bus non-lobotomy.
+//!   `shader_cache=enabled` profile, vaulted `cprxd.toml`, and `cprxd` BlueZ D-Bus non-lobotomy.
 
 #![forbid(unsafe_code)]
 
@@ -45,7 +45,8 @@ const MESA_PROFILE_PATHS: &[&str] = &[
     "usr/share/greenlight/mesa-profile.txt",
 ];
 
-const CPRXD_HOOK_PATH: &str = "etc/mzd/services.d/cprxd.sh";
+const CPRXD_MANIFEST_PATH: &str = "etc/mzd/services.d/cprxd.toml";
+const RETIRED_CPRXD_SH_PATH: &str = "etc/mzd/services.d/cprxd.sh";
 
 fn norm_rel(raw: &str) -> Option<String> {
     let mut parts: Vec<&str> = Vec::new();
@@ -291,16 +292,22 @@ fn verify_cprxd_hook_if_present(
     files: &BTreeMap<String, Vec<u8>>,
     symlinks: &BTreeMap<String, String>,
 ) -> Result<(), PackError> {
-    if symlinks.contains_key(CPRXD_HOOK_PATH) {
+    if files.contains_key(RETIRED_CPRXD_SH_PATH) || symlinks.contains_key(RETIRED_CPRXD_SH_PATH) {
         return Err(PackError::Safety(format!(
-            "initramfs:/{CPRXD_HOOK_PATH} must be a regular file, not a symlink"
+            "initramfs:/{RETIRED_CPRXD_SH_PATH} is retired; ship declarative /{CPRXD_MANIFEST_PATH} instead"
         )));
     }
-    let Some(raw) = files.get(CPRXD_HOOK_PATH) else {
+    if symlinks.contains_key(CPRXD_MANIFEST_PATH) {
+        return Err(PackError::Safety(format!(
+            "initramfs:/{CPRXD_MANIFEST_PATH} must be a regular file, not a symlink"
+        )));
+    }
+    let Some(raw) = files.get(CPRXD_MANIFEST_PATH) else {
         return Ok(());
     };
-    let text = std::str::from_utf8(raw)
-        .map_err(|_| PackError::Safety(format!("initramfs:/{CPRXD_HOOK_PATH} invalid UTF-8")))?;
+    let text = std::str::from_utf8(raw).map_err(|_| {
+        PackError::Safety(format!("initramfs:/{CPRXD_MANIFEST_PATH} invalid UTF-8"))
+    })?;
     let active: String = text
         .lines()
         .filter(|l| !l.trim_start().starts_with('#'))
@@ -308,17 +315,38 @@ fn verify_cprxd_hook_if_present(
         .join("\n");
     if active.contains("/var/lib/mzd/cprxd") {
         return Err(PackError::Safety(format!(
-            "initramfs:/{CPRXD_HOOK_PATH} references retired unpersisted /var/lib/mzd/cprxd"
+            "initramfs:/{CPRXD_MANIFEST_PATH} references retired unpersisted /var/lib/mzd/cprxd"
         )));
     }
-    if !active.contains("/var/lib/greenlight/carplay") || !active.contains("CPRX_HOMEKIT") {
+    let doc: toml::Value = toml::from_str(text).map_err(|e| {
+        PackError::Safety(format!(
+            "initramfs:/{CPRXD_MANIFEST_PATH} invalid TOML: {e}"
+        ))
+    })?;
+    let env = doc
+        .get("env")
+        .and_then(toml::Value::as_table)
+        .ok_or_else(|| {
+            PackError::Safety(format!(
+                "initramfs:/{CPRXD_MANIFEST_PATH} missing [env] table"
+            ))
+        })?;
+    let homekit = env
+        .get("CPRX_HOMEKIT")
+        .and_then(toml::Value::as_str)
+        .unwrap_or("");
+    if !homekit.starts_with("/var/lib/greenlight/carplay") {
         return Err(PackError::Safety(format!(
-            "initramfs:/{CPRXD_HOOK_PATH} must point CPRX_HOMEKIT into /var/lib/greenlight/carplay"
+            "initramfs:/{CPRXD_MANIFEST_PATH} must point CPRX_HOMEKIT into /var/lib/greenlight/carplay"
         )));
     }
-    if !active.contains("CPRX_NAME=") {
+    let name = env
+        .get("CPRX_NAME")
+        .and_then(toml::Value::as_str)
+        .unwrap_or("");
+    if name.trim().is_empty() {
         return Err(PackError::Safety(format!(
-            "initramfs:/{CPRXD_HOOK_PATH} missing CPRX_NAME export"
+            "initramfs:/{CPRXD_MANIFEST_PATH} missing CPRX_NAME entry in [env]"
         )));
     }
     Ok(())
@@ -365,7 +393,7 @@ fn verify_mesa_profile_if_drivers_present(
 }
 
 /// Strictly verify guest `initramfs`: valid multi-frame stream, WL128x radio firmware/NVS,
-/// Mesa `shader_cache=enabled` profile, vaulted `cprxd.sh`, and `cprxd` BlueZ D-Bus ELF check.
+/// Mesa `shader_cache=enabled` profile, vaulted `cprxd.toml`, and `cprxd` BlueZ D-Bus ELF check.
 pub fn verify_guest_initramfs_strict(ir_bytes: &[u8]) -> Result<(), PackError> {
     let entries = decode_initramfs_stream(ir_bytes, MAX_DECOMPRESSED_BYTES, false)?;
     let (files, symlinks) = index_cpio_entries(entries)?;
@@ -401,4 +429,55 @@ pub fn verify_guest_initramfs_strict(ir_bytes: &[u8]) -> Result<(), PackError> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::verify_guest_initramfs_strict;
+    use option_a2_ffx00::cpio::{CpioEntry, build_newc_archive};
+
+    #[test]
+    fn verifies_declarative_cprxd_toml_and_rejects_retired_sh() {
+        let good_toml = b"[service]\nname = \"cprxd\"\nexec = \"/usr/bin/cprxd\"\n\n[env]\nCPRX_HOMEKIT = \"/var/lib/greenlight/carplay/homekit.bin\"\nCPRX_NAME = \"{bt_alias}\"\n";
+        let ok_cpio = build_newc_archive(&[CpioEntry {
+            name: "etc/mzd/services.d/cprxd.toml",
+            mode: 0o100_644,
+            data: good_toml,
+        }])
+        .unwrap();
+        verify_guest_initramfs_strict(&ok_cpio).unwrap();
+
+        let retired_cpio = build_newc_archive(&[CpioEntry {
+            name: "etc/mzd/services.d/cprxd.sh",
+            mode: 0o100_755,
+            data: b"#!/bin/sh\n",
+        }])
+        .unwrap();
+        let err = verify_guest_initramfs_strict(&retired_cpio).unwrap_err();
+        assert!(err.to_string().contains("retired"), "got: {err}");
+
+        let bad_path_cpio = build_newc_archive(&[CpioEntry {
+            name: "etc/mzd/services.d/cprxd.toml",
+            mode: 0o100_644,
+            data: b"[env]\nCPRX_HOMEKIT = \"/var/lib/mzd/cprxd/homekit.bin\"\nCPRX_NAME = \"Mazda\"\n",
+        }])
+        .unwrap();
+        assert!(verify_guest_initramfs_strict(&bad_path_cpio).is_err());
+
+        let missing_name_cpio = build_newc_archive(&[CpioEntry {
+            name: "etc/mzd/services.d/cprxd.toml",
+            mode: 0o100_644,
+            data: b"[env]\nCPRX_HOMEKIT = \"/var/lib/greenlight/carplay/homekit.bin\"\n",
+        }])
+        .unwrap();
+        assert!(verify_guest_initramfs_strict(&missing_name_cpio).is_err());
+
+        let sym_cpio = build_newc_archive(&[CpioEntry {
+            name: "etc/mzd/services.d/cprxd.toml",
+            mode: 0o120_777,
+            data: b"/tmp/evil.toml",
+        }])
+        .unwrap();
+        assert!(verify_guest_initramfs_strict(&sym_cpio).is_err());
+    }
 }

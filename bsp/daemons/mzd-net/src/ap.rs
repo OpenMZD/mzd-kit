@@ -58,6 +58,7 @@ impl Default for WifiApPaths {
 pub fn validate_iface_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 15
+        && !name.starts_with('-')
         && !matches!(name, "." | "..")
         && name
             .bytes()

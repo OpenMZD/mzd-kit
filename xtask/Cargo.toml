@@ -20,5 +20,8 @@ mzd-vm = { path = "../sdk/crates/mzd-vm", default-features = false }
 sha2.workspace = true
 walkdir.workspace = true
 
+[dev-dependencies]
+toml.workspace = true
+
 [lints]
 workspace = true
