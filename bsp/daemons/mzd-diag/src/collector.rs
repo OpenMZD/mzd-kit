@@ -441,10 +441,12 @@ pub fn run_collector(
         let Some(ref cur) = target else { break };
 
         let up = read_uptime_secs();
-        cadence.tick(&stage, up, once, wake_rd);
-
         let sig_flush = FLUSH_REQ.swap(false, Ordering::Relaxed);
         let stopping = STOP_REQ.load(Ordering::Relaxed);
+        if once || (!sig_flush && !stopping) {
+            cadence.tick(&stage, up, once, wake_rd);
+        }
+
         if once || sig_flush || stopping || last_flush.elapsed() >= Duration::from_secs(30) {
             let flush_res = flush_target(cur, &mut state, &stage);
             if sig_flush || stopping {
@@ -459,6 +461,7 @@ pub fn run_collector(
                 && let DiagTarget::UsbDev(ref dev) = *cur
             {
                 cache.forget(dev);
+                state = FlushState::default();
                 target = None;
                 continue;
             }

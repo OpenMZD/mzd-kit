@@ -8,9 +8,10 @@ use mzd_init::hardware::{
     parse_camera_boot_mode_token, verify_vdic_topology,
 };
 use mzd_init::mounts::{stage_mesa_shader_cache, sync_mesa_shader_cache};
-use mzd_init::services::{ServiceManifest, TemplateVars};
+use mzd_init::services::{GuestManifest, ServiceManifest, TemplateVars};
 use mzd_init::supervisor::{
-    next_backoff_secs, record_crash_and_check_rescue, rotate_log_if_needed,
+    Supervisor, SupervisorCmd, create_wakeup_channel, next_backoff_secs,
+    record_crash_and_check_rescue, rotate_log_if_needed,
 };
 use mzd_init::util::{BootCmdline, CmdlineOverride, is_exec, validate_posix_tz};
 use std::fs;
@@ -256,5 +257,58 @@ fn supervisor_backoff_rotation_and_crash_rescue() {
     fs::write(&log, "0123456789abcdef").unwrap();
     rotate_log_if_needed(&log, 8);
     assert!(d.join("svc.log.prev").is_file());
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn supervisor_shutdown_cmd_exits_run_loop_promptly() {
+    let (handle, rx, wake_rd, wake_wr) = create_wakeup_channel();
+    let t0 = Instant::now();
+    let jh = std::thread::spawn(move || {
+        Supervisor::new(PathBuf::from("/proc"), PathBuf::from("/bin/mzd-carrier"))
+            .run_loop(rx, wake_rd, wake_wr, false);
+    });
+    handle.send(SupervisorCmd::Shutdown);
+    jh.join().expect("supervisor run_loop must return cleanly");
+    assert!(t0.elapsed() < Duration::from_secs(1));
+}
+
+#[test]
+fn guest_manifest_validates_id_and_entrypoint() {
+    let d = tmp_dir("guest-val");
+    let ok_path = d.join("ok.toml");
+    fs::write(
+        &ok_path,
+        "[guest]\nid = \"amber-os\"\nname = \"Amber OS\"\nentrypoint = \"/usr/bin/amber\"\nargs = [\"--cmu\"]\n",
+    )
+    .unwrap();
+    assert!(GuestManifest::load(&ok_path).is_some());
+
+    for (name, body) in [
+        (
+            "bad_id_slash.toml",
+            "[guest]\nid = \"../escape\"\nname = \"Bad\"\n",
+        ),
+        (
+            "bad_id_space.toml",
+            "[guest]\nid = \"amber os\"\nname = \"Bad\"\n",
+        ),
+        ("bad_id_empty.toml", "[guest]\nid = \"\"\nname = \"Bad\"\n"),
+        (
+            "bad_ep_rel.toml",
+            "[guest]\nid = \"ok\"\nname = \"Bad\"\nentrypoint = \"bin/app\"\n",
+        ),
+        (
+            "bad_ep_trav.toml",
+            "[guest]\nid = \"ok\"\nname = \"Bad\"\nentrypoint = \"/usr/../bin/app\"\n",
+        ),
+    ] {
+        let p = d.join(name);
+        fs::write(&p, body).unwrap();
+        assert!(
+            GuestManifest::load(&p).is_none(),
+            "expected rejection for {name}"
+        );
+    }
     let _ = fs::remove_dir_all(&d);
 }

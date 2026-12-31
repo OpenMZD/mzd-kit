@@ -33,8 +33,30 @@ pub struct GuestRuntimeSection {
 impl GuestManifest {
     pub fn load(path: &Path) -> Option<Self> {
         let b = read_file(path, 64 * 1024).ok()?;
-        toml::from_str(std::str::from_utf8(&b).ok()?).ok()
+        let parsed: Self = toml::from_str(std::str::from_utf8(&b).ok()?).ok()?;
+        parsed.validate().ok()?;
+        Some(parsed)
     }
+
+    pub fn validate(&self) -> Result<(), String> {
+        let id = self.guest.id.as_str();
+        if id.is_empty()
+            || id.len() > 64
+            || matches!(id, "." | "..")
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return Err(format!("invalid guest id {id:?}"));
+        }
+        if let Some(ref ep) = self.guest.entrypoint
+            && (!ep.starts_with('/') || ep.contains('\0') || ep.split('/').any(|s| s == ".."))
+        {
+            return Err(format!("unsafe guest entrypoint {ep:?}"));
+        }
+        Ok(())
+    }
+
     pub fn wants_mzdd(&self) -> bool {
         self.runtime.mzdd.unwrap_or(true)
     }

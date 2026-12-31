@@ -498,8 +498,9 @@ fn spawn_declarative_services(sup: &SupervisorHandle, p: &BootPlan) {
     for svc in &p.services {
         if let Some(exec) = svc.resolve_exec(Path::new("/")) {
             let _ = svc.prepare_dirs(Path::new("/"));
-            let (args, mut env) = svc.render_launch(&vars);
-            env.extend(p.env.iter().cloned());
+            let (args, svc_env) = svc.render_launch(&vars);
+            let mut env = p.env.clone();
+            env.extend(svc_env);
             sup.send(SupervisorCmd::AddAndStart(ServiceSpec {
                 name: svc.service.name.clone(),
                 exec,

@@ -190,7 +190,7 @@ impl Supervisor {
     ) {
         WAKE_WR_FD.store(wake_wr, Ordering::Release);
         install_signals();
-        loop {
+        'main: loop {
             loop {
                 match rx.try_recv() {
                     Ok(SupervisorCmd::AddAndStart(spec)) => self.add_and_start(spec),
@@ -206,14 +206,14 @@ impl Supervisor {
                     }
                     Ok(SupervisorCmd::Shutdown) => {
                         self.shutdown_all(wake_rd, reboot_on_exit);
-                        break;
+                        break 'main;
                     }
                     Err(mpsc::TryRecvError::Empty | mpsc::TryRecvError::Disconnected) => break,
                 }
             }
             if SHUTDOWN_FLAG.swap(false, Ordering::Relaxed) {
                 self.shutdown_all(wake_rd, reboot_on_exit);
-                break;
+                break 'main;
             }
             self.reap_all_nonblocking();
             let now = Instant::now();
