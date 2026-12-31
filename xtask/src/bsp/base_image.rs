@@ -9,7 +9,8 @@ use crate::bsp::base_verify::{
 use crate::bsp::cpio_pack::write_reproducible_newc_cpio;
 use crate::bsp::slim_radio::verify_slim_radio_profile;
 use crate::bsp::sysroot::{
-    verify_busybox_initramfs, USB_WIFI_FW, WL128X_NVS_BYTES, WL128X_SR_FW_SHA256,
+    stage_wl128x_nvs_24ghz_only, verify_busybox_initramfs, verify_wl128x_nvs_24ghz_only,
+    USB_WIFI_FW, WL128X_SR_FW_SHA256,
 };
 use crate::bsp::{
     chown_from_env, copy_file_mode, ensure_container_xtask, ensure_safe_out_dir, host_uid_gid,
@@ -585,19 +586,11 @@ fn stage_runtime_firmware(stage: &Path, allow_no_fw: bool) -> Result<(), String>
         0o644,
     )?;
     let nvs_dst = ti_fw.join("wl128x-nvs.bin");
-    copy_file_mode(
+    stage_wl128x_nvs_24ghz_only(
         Path::new("/scratch/cmu-bins/lib/firmware/ti-connectivity/wl128x-nvs.bin"),
         &nvs_dst,
-        0o644,
     )?;
-    let nvs_len = fs::metadata(&nvs_dst)
-        .map_err(|e| format!("stat wl128x-nvs.bin: {e}"))?
-        .len() as usize;
-    if nvs_len != WL128X_NVS_BYTES {
-        return Err(format!(
-            "wl128x-nvs.bin is {nvs_len} bytes, expected {WL128X_NVS_BYTES}"
-        ));
-    }
+    verify_wl128x_nvs_24ghz_only(&nvs_dst)?;
     symlink_force("wl1271-nvs.bin", &ti_fw.join("wl127x-nvs.bin"))?;
 
     let bt_src = Path::new("/scratch/cmu-bins/lib/firmware/TI128x_INIT.bts");

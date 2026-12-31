@@ -263,13 +263,19 @@ fn bsp_stage1_stage2_slot_base_bundle_and_guest_zip_strict_verify() {
     pack_layer_tarball(&layer_src, "cprxd", Some("0.4.9"), &layer_tar).unwrap();
 
     let guest_dir = tmp.path().join("guest");
-    fs::create_dir_all(&guest_dir).unwrap();
+    let guest_rootfs = guest_dir.join("rootfs");
+    fs::create_dir_all(guest_rootfs.join("etc/mzd/services.d")).unwrap();
+    fs::write(
+        guest_rootfs.join("etc/mzd/services.d/cprxd.toml"),
+        "[service]\nname = \"cprxd\"\nexec = \"/usr/bin/cprxd\"\n\n[env]\nCPRX_HOMEKIT = \"/var/lib/greenlight/carplay/homekit.bin\"\nCPRX_NAME = \"{bt_alias}\"\n",
+    )
+    .unwrap();
     let guest_bin = guest_dir.join("demo-app");
     fs::write(&guest_bin, make_static_arm32_elf(512)).unwrap();
     let guest_toml = guest_dir.join("mzd-guest.toml");
     fs::write(
         &guest_toml,
-        "schema = 1\nid = \"demo-app\"\nname = \"Demo\"\nentrypoint = \"/usr/bin/demo-app\"\n\n[[layers]]\nid = \"cprxd\"\n",
+        "schema = 1\nid = \"demo-app\"\nname = \"Demo\"\nentrypoint = \"/usr/bin/demo-app\"\nrootfs = \"rootfs\"\n\n[[layers]]\nid = \"cprxd\"\n",
     )
     .unwrap();
     let lock_path = guest_dir.join("mzd-kit.lock");
