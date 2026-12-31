@@ -305,7 +305,11 @@ fn staged_jump_module_cap_and_arm_zimage_requirement_enforced() {
     // 1. Staged mode jump .ko exceeding 512 KiB is rejected BEFORE Step 5!
     let fix = Fixture::create("staged-jump-cap", SafetyPolicy::default());
     let manifest = BootManifest::from_file(&fix.manifest_path).unwrap();
-    let ko_path = manifest.kexec_module.join_under(fix.boot_dir());
+    let ko_path = manifest
+        .kexec_module
+        .as_ref()
+        .expect("kexec_module")
+        .join_under(fix.boot_dir());
     let f = fs::File::create(&ko_path).unwrap();
     f.set_len(MAX_STAGED_JUMP_MODULE_BYTES + 1).unwrap();
     assert!(matches!(

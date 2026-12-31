@@ -24,7 +24,6 @@
 //!     - `data[data_len]` (raw payload bytes)
 //!
 //! Security & fail-closed invariants:
-//! - Zero external crates (`std` + `libc` only).
 //! - Secret buffers are scrubbed with `write_volatile` + `compiler_fence` on `Drop` and redacted
 //!   in `Debug` (keys/passphrases are never logged).
 //! - All unpacked paths are strictly validated via `validate_vault_rel_path` (allowing POSIX
@@ -84,18 +83,7 @@ pub const LEGACY_VAULT_CACHE_FILENAME: &str = "greenlight-vault.bin";
 
 /// Standard IEEE 802.3 CRC32 (matches `greenlight-persist`).
 pub fn crc32_ieee(bytes: &[u8]) -> u32 {
-    crc32_update(0xffff_ffffu32, bytes) ^ 0xffff_ffffu32
-}
-
-pub(super) fn crc32_update(mut crc: u32, bytes: &[u8]) -> u32 {
-    for &b in bytes {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xedb8_8320u32 & mask);
-        }
-    }
-    crc
+    crc32fast::hash(bytes)
 }
 
 /// Scrub a mutable byte slice in place with volatile writes so the compiler cannot elide it.
@@ -114,6 +102,16 @@ pub(super) struct ZeroizingRawBuf(pub(super) Vec<u8>);
 impl Drop for ZeroizingRawBuf {
     fn drop(&mut self) {
         zeroize_bytes(&mut self.0);
+    }
+}
+
+/// RAII zeroizing UTF-8 string ensuring decrypted secret JSON/base64 payloads are scrubbed on
+/// EVERY exit path.
+pub(super) struct ZeroizingString(pub(super) String);
+
+impl Drop for ZeroizingString {
+    fn drop(&mut self) {
+        unsafe { zeroize_bytes(self.0.as_bytes_mut()) };
     }
 }
 

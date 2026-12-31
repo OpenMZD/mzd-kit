@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Strictly read-only Mazda Connect Gen-1 CMU internal storage classifier (`Guard #3`).
 //!
-//! Pure, `#![forbid(unsafe_code)]`, zero-dependency classifier that inspects a read-only
+//! Pure, `#![forbid(unsafe_code)]` classifier that inspects a read-only
 //! [`CmuStorageSnapshot`] (eMMC MBR + total sectors, `mmcblk0boot1` state, `/dev/ffx00` Sector 0 +
 //! capacity, and optional incomplete recovery journal flag) strictly upfront on Stage 2 entry.
 //!

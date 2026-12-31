@@ -36,6 +36,7 @@ repository = "https://github.com/OpenMZD/mzd-kit"
 rust-version = "1.75"
 
 [workspace.dependencies]
+base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 crc32fast = "1"
 flate2 = "1"
@@ -46,6 +47,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 tar = { version = "0.4", default-features = false }
+thiserror = "2"
 toml = "0.8"
 walkdir = "2"
 zip = { version = "2", default-features = false, features = ["deflate-flate2", "flate2"] }
@@ -66,13 +68,14 @@ codegen-units = 1
 panic = "abort"
 strip = true
 
-# Keep unified Layer-0 FIPS 180-4 SHA-256 (`mzd_boot_layout::sha256`, shared by
-# `option-a2-ffx00`, `mzd-boot`, and `mzd-carrier`) at full Cortex-A9 speed while letting
-# `mzd-option-a2-ffx00` and `mzd-boot-kexec` inherit workspace `opt-level = "z"`. Explicitly
-# repeat `strip = true` because Cargo package overrides otherwise fall back to `strip = "debuginfo"`.
-[profile.release.package.mzd-boot-layout]
+# Keep SHA-256 and IEEE CRC-32 hashing (shared by `option-a2-ffx00`, `mzd-boot`, and
+# `mzd-carrier`) at full Cortex-A9 speed while letting the boot crates inherit workspace
+# `opt-level = "z"`.
+[profile.release.package.sha2]
 opt-level = 3
-strip = true
+
+[profile.release.package.crc32fast]
+opt-level = 3
 
 # Keep desktop `mzd-vm --gui` software HiDPI rendering fast under `--release` (strictly host-only
 # crates; zero effect on ARMv7 Layer-1 or Guest `opt-level = "z"` binaries).

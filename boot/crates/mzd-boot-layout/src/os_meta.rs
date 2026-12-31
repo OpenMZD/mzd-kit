@@ -18,10 +18,11 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashSet;
+use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
+use std::ops::Range;
 use std::path::Path;
 
 /// Supported `meta.toml` schema version.
@@ -117,10 +118,21 @@ impl fmt::Display for OsMetaError {
 
 impl std::error::Error for OsMetaError {}
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawOsMeta {
+    schema: Option<u32>,
+    id: Option<String>,
+    name: Option<String>,
+    version: Option<String>,
+    rootfs_tar_sha256: Option<String>,
+    mzd_boot_version: Option<String>,
+}
+
 /// Immutable identity metadata for the single installed OS at `p4:/mzd-boot/os/meta.toml`.
 ///
 /// Serialized strictly as flat top-level `key = "value"` lines (no TOML sections) so
-/// `bsp/mazda-gen1/init/slot-init` can parse it in pure POSIX shell with zero forks.
+/// `slot-init` can parse it cleanly without nested table state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OsMeta {
     pub id: Option<String>,
@@ -172,33 +184,15 @@ impl OsMeta {
                 });
             }
         }
-        let name = self.name.trim();
-        if name.is_empty() || name.len() > 64 || name.chars().any(char::is_control) {
-            return Err(OsMetaError::InvalidField {
-                field: "name",
-                detail: "must be 1..=64 printable bytes".to_string(),
-            });
-        }
+        validate_printable_field("name", &self.name, 64)?;
         if let Some(ref ver) = self.version {
-            let v = ver.trim();
-            if v.is_empty() || v.len() > 48 || v.chars().any(char::is_control) {
-                return Err(OsMetaError::InvalidField {
-                    field: "version",
-                    detail: "must be 1..=48 printable bytes".to_string(),
-                });
-            }
+            validate_printable_field("version", ver, 48)?;
         }
         if let Some(ref sha) = self.rootfs_tar_sha256 {
             validate_sha256_hex("rootfs_tar_sha256", sha)?;
         }
         if let Some(ref mbv) = self.mzd_boot_version {
-            let v = mbv.trim();
-            if v.is_empty() || v.len() > 32 || v.chars().any(char::is_control) {
-                return Err(OsMetaError::InvalidField {
-                    field: "mzd_boot_version",
-                    detail: "must be 1..=32 printable bytes".to_string(),
-                });
-            }
+            validate_printable_field("mzd_boot_version", mbv, 32)?;
         }
         Ok(())
     }
@@ -206,29 +200,27 @@ impl OsMeta {
     /// Serialize to canonical deterministic flat TOML.
     pub fn to_toml(&self) -> Result<String, OsMetaError> {
         self.validate()?;
-        let mut out = String::new();
-        out.push_str("# mzd-boot single-slot OS metadata (immutable per install)\n");
-        out.push_str(&format!("schema = {OS_META_SCHEMA}\n"));
-        if let Some(ref id) = self.id {
-            out.push_str(&format!("id = \"{}\"\n", escape_toml(id)));
-        }
-        out.push_str(&format!("name = \"{}\"\n", escape_toml(self.name.trim())));
-        if let Some(ref ver) = self.version {
-            out.push_str(&format!("version = \"{}\"\n", escape_toml(ver.trim())));
-        }
-        if let Some(ref sha) = self.rootfs_tar_sha256 {
-            out.push_str(&format!(
-                "rootfs_tar_sha256 = \"{}\"\n",
-                escape_toml(&sha.to_ascii_lowercase())
-            ));
-        }
-        if let Some(ref mbv) = self.mzd_boot_version {
-            out.push_str(&format!(
-                "mzd_boot_version = \"{}\"\n",
-                escape_toml(mbv.trim())
-            ));
-        }
-        Ok(out)
+        let raw = RawOsMeta {
+            schema: Some(OS_META_SCHEMA),
+            id: self.id.clone(),
+            name: Some(self.name.trim().to_string()),
+            version: self.version.as_deref().map(|v| v.trim().to_string()),
+            rootfs_tar_sha256: self
+                .rootfs_tar_sha256
+                .as_deref()
+                .map(str::to_ascii_lowercase),
+            mzd_boot_version: self
+                .mzd_boot_version
+                .as_deref()
+                .map(|v| v.trim().to_string()),
+        };
+        let body = toml::to_string(&raw).map_err(|e| OsMetaError::Parse {
+            line: 0,
+            detail: e.to_string(),
+        })?;
+        Ok(format!(
+            "# mzd-boot single-slot OS metadata (immutable per install)\n{body}"
+        ))
     }
 
     /// Strictly parse flat `meta.toml` (rejects sections, unknown keys, duplicate keys, bad schema).
@@ -239,77 +231,12 @@ impl OsMeta {
                 max: MAX_OS_META_BYTES,
             });
         }
-        let mut schema: Option<u32> = None;
-        let mut id: Option<String> = None;
-        let mut name: Option<String> = None;
-        let mut version: Option<String> = None;
-        let mut rootfs_tar_sha256: Option<String> = None;
-        let mut mzd_boot_version: Option<String> = None;
-        let mut seen = HashSet::new();
+        let parsed: RawOsMeta = toml::from_str(raw).map_err(|e| OsMetaError::Parse {
+            line: line_from_span(raw, e.span()),
+            detail: e.message().to_string(),
+        })?;
 
-        for (idx, raw_line) in raw.lines().enumerate() {
-            let line_no = idx + 1;
-            let line = strip_toml_comment(raw_line).trim();
-            if line.is_empty() {
-                continue;
-            }
-            if line.starts_with('[') && line.ends_with(']') {
-                return Err(OsMetaError::Parse {
-                    line: line_no,
-                    detail: format!("unexpected section `{line}` in flat meta.toml"),
-                });
-            }
-            let Some((k_raw, v_raw)) = line.split_once('=') else {
-                return Err(OsMetaError::Parse {
-                    line: line_no,
-                    detail: "expected `key = value`".to_string(),
-                });
-            };
-            let key = k_raw.trim();
-            let val = v_raw.trim();
-            if !seen.insert(key.to_string()) {
-                return Err(OsMetaError::Parse {
-                    line: line_no,
-                    detail: format!("duplicate key `{key}`"),
-                });
-            }
-            match key {
-                "schema" => schema = Some(parse_u32(val, line_no, "schema")?),
-                "id" => {
-                    let s = parse_quoted(val, line_no, "id")?;
-                    if !s.is_empty() {
-                        id = Some(s);
-                    }
-                }
-                "name" => name = Some(parse_quoted(val, line_no, "name")?),
-                "version" => {
-                    let s = parse_quoted(val, line_no, "version")?;
-                    if !s.is_empty() {
-                        version = Some(s);
-                    }
-                }
-                "rootfs_tar_sha256" => {
-                    let s = parse_quoted(val, line_no, "rootfs_tar_sha256")?;
-                    if !s.is_empty() {
-                        rootfs_tar_sha256 = Some(s.to_ascii_lowercase());
-                    }
-                }
-                "mzd_boot_version" => {
-                    let s = parse_quoted(val, line_no, "mzd_boot_version")?;
-                    if !s.is_empty() {
-                        mzd_boot_version = Some(s);
-                    }
-                }
-                other => {
-                    return Err(OsMetaError::Parse {
-                        line: line_no,
-                        detail: format!("unknown key `{other}`"),
-                    });
-                }
-            }
-        }
-
-        let schema_v = schema.ok_or(OsMetaError::InvalidField {
+        let schema_v = parsed.schema.ok_or(OsMetaError::InvalidField {
             field: "schema",
             detail: "missing required `schema = 1`".to_string(),
         })?;
@@ -317,11 +244,31 @@ impl OsMeta {
             return Err(OsMetaError::InvalidSchema(schema_v));
         }
 
+        let name = match parsed.name {
+            Some(s) => validate_printable_field("name", &s, 64)?.to_string(),
+            None => DEFAULT_UNNAMED_OS.to_string(),
+        };
+        let version = match parsed.version {
+            Some(s) if !s.is_empty() => {
+                Some(validate_printable_field("version", &s, 48)?.to_string())
+            }
+            _ => None,
+        };
+        let mzd_boot_version = match parsed.mzd_boot_version {
+            Some(s) if !s.is_empty() => {
+                Some(validate_printable_field("mzd_boot_version", &s, 32)?.to_string())
+            }
+            _ => None,
+        };
+
         let meta = Self {
-            id,
-            name: name.unwrap_or_else(|| DEFAULT_UNNAMED_OS.to_string()),
+            id: parsed.id.filter(|s| !s.is_empty()),
+            name,
             version,
-            rootfs_tar_sha256,
+            rootfs_tar_sha256: parsed
+                .rootfs_tar_sha256
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_ascii_lowercase()),
             mzd_boot_version,
         };
         meta.validate()?;
@@ -413,90 +360,34 @@ pub fn save_os_meta_atomic(path: &Path, meta: &OsMeta) -> Result<(), OsMetaError
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Shared Zero-Dependency Flat TOML Helpers (used by os_meta & recovery)
-// ---------------------------------------------------------------------------
-
-pub(crate) fn strip_toml_comment(line: &str) -> &str {
-    let mut in_quotes = false;
-    let mut escaped = false;
-    for (idx, ch) in line.char_indices() {
-        if in_quotes {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_quotes = false;
-            }
-        } else if ch == '"' {
-            in_quotes = true;
-        } else if ch == '#' {
-            return &line[..idx];
-        }
-    }
-    line
+pub(crate) fn line_from_span(input: &str, span: Option<Range<usize>>) -> usize {
+    let offset = span.map(|r| r.start).unwrap_or(0).min(input.len());
+    input.as_bytes()[..offset]
+        .iter()
+        .filter(|&&b| b == b'\n')
+        .count()
+        + 1
 }
 
-pub(crate) fn escape_toml(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c => out.push(c),
-        }
-    }
-    out
-}
-
-pub(crate) fn parse_quoted(val: &str, line: usize, key: &str) -> Result<String, OsMetaError> {
-    if !val.starts_with('"') || !val.ends_with('"') || val.len() < 2 {
-        return Err(OsMetaError::Parse {
-            line,
-            detail: format!("`{key}` must be a quoted string"),
+fn validate_printable_field<'a>(
+    field: &'static str,
+    raw: &'a str,
+    max_len: usize,
+) -> Result<&'a str, OsMetaError> {
+    if raw.chars().any(char::is_control) {
+        return Err(OsMetaError::InvalidField {
+            field,
+            detail: "must not contain control characters".to_string(),
         });
     }
-    let inner = &val[1..val.len() - 1];
-    let mut out = String::with_capacity(inner.len());
-    let mut chars = inner.chars();
-    while let Some(ch) = chars.next() {
-        if ch == '\\' {
-            match chars.next() {
-                Some('\\') => out.push('\\'),
-                Some('"') => out.push('"'),
-                Some('n') => out.push('\n'),
-                Some('r') => out.push('\r'),
-                Some('t') => out.push('\t'),
-                _ => {
-                    return Err(OsMetaError::Parse {
-                        line,
-                        detail: format!("unsupported escape sequence in `{key}`"),
-                    });
-                }
-            }
-        } else {
-            out.push(ch);
-        }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > max_len {
+        return Err(OsMetaError::InvalidField {
+            field,
+            detail: format!("must be 1..={max_len} printable bytes"),
+        });
     }
-    Ok(out)
-}
-
-pub(crate) fn parse_u32(val: &str, line: usize, key: &str) -> Result<u32, OsMetaError> {
-    val.parse::<u32>().map_err(|_| OsMetaError::Parse {
-        line,
-        detail: format!("`{key}` must be an unsigned integer"),
-    })
-}
-
-pub(crate) fn parse_u64(val: &str, line: usize, key: &str) -> Result<u64, OsMetaError> {
-    val.parse::<u64>().map_err(|_| OsMetaError::Parse {
-        line,
-        detail: format!("`{key}` must be an unsigned 64-bit integer"),
-    })
+    Ok(trimmed)
 }
 
 pub(crate) fn validate_sha256_hex(field: &'static str, s: &str) -> Result<(), OsMetaError> {
@@ -552,7 +443,7 @@ mod tests {
         let loaded = load_os_meta(&path).expect("load back");
         assert_eq!(loaded, meta);
 
-        // Flat TOML (zero section headers) so slot-init can parse with 0 forks.
+        // Flat TOML (zero section headers) so slot-init can parse cleanly.
         let txt = fs::read_to_string(&path).unwrap();
         assert!(!txt.contains('['));
         assert!(txt.contains("schema = 1\n"));
@@ -564,8 +455,13 @@ mod tests {
     #[test]
     fn os_meta_rejects_bad_id_bad_sha_sections_unknown_keys_and_symlinks() {
         assert!(OsMeta::parse("schema = 1\n[slot_a]\nname = \"X\"\n").is_err());
-        assert!(OsMeta::parse("schema = 2\nname = \"X\"\n").is_err());
+        assert!(OsMeta::parse("schema = 1\n[name]\nfoo = \"X\"\n").is_err());
+        assert!(matches!(
+            OsMeta::parse("schema = 2\nname = \"X\"\n"),
+            Err(OsMetaError::InvalidSchema(2))
+        ));
         assert!(OsMeta::parse("schema = 1\nunknown = \"X\"\n").is_err());
+        assert!(OsMeta::parse("schema = 1\nname = \"A\"\nname = \"B\"\n").is_err());
         assert!(OsMeta::parse("schema = 1\nid = \"Bad_ID\"\nname = \"X\"\n").is_err());
         assert!(OsMeta::parse("schema = 1\nrootfs_tar_sha256 = \"short\"\n").is_err());
 
@@ -582,5 +478,62 @@ mod tests {
             save_os_meta_atomic(&link, &OsMeta::default()),
             Err(OsMetaError::SymlinkRejected(_))
         ));
+    }
+
+    #[test]
+    fn os_meta_rejects_leading_trailing_control_chars_and_multiline_strings() {
+        for bad in [
+            "schema = 1\nname = \"Greenlight\\n\"\n",
+            "schema = 1\nname = \"\\tGreenlight\"\n",
+            "schema = 1\nname = \"\"\"\nGreenlight\n\"\"\"\n",
+            "schema = 1\nname = \"Greenlight\"\nversion = \"2.0.0\\r\"\n",
+            "schema = 1\nname = \"Greenlight\"\nversion = \"\"\"\n2.0.0\n\"\"\"\n",
+            "schema = 1\nname = \"Greenlight\"\nmzd_boot_version = \"\\u000b0.5.0\"\n",
+            "schema = 1\nname = \"Greenlight\"\nmzd_boot_version = \"\"\"\n0.5.0\n\"\"\"\n",
+        ] {
+            assert!(
+                matches!(OsMeta::parse(bad), Err(OsMetaError::InvalidField { .. })),
+                "expected InvalidField for {bad:?}"
+            );
+        }
+
+        let trimmed = OsMeta::parse(
+            "schema = 1\nname = \"  Greenlight  \"\nversion = \" 2.0.0 \"\nmzd_boot_version = \" 0.5.0 \"\n",
+        )
+        .expect("printable surrounding spaces trim cleanly");
+        assert_eq!(trimmed.name, "Greenlight");
+        assert_eq!(trimmed.version.as_deref(), Some("2.0.0"));
+        assert_eq!(trimmed.mzd_boot_version.as_deref(), Some("0.5.0"));
+
+        for (field, meta) in [
+            (
+                "name",
+                OsMeta {
+                    name: "Greenlight\n".to_string(),
+                    ..OsMeta::default()
+                },
+            ),
+            (
+                "version",
+                OsMeta {
+                    name: "Greenlight".to_string(),
+                    version: Some("\t2.0.0".to_string()),
+                    ..OsMeta::default()
+                },
+            ),
+            (
+                "mzd_boot_version",
+                OsMeta {
+                    name: "Greenlight".to_string(),
+                    mzd_boot_version: Some("0.5.0\r".to_string()),
+                    ..OsMeta::default()
+                },
+            ),
+        ] {
+            assert!(matches!(
+                meta.validate(),
+                Err(OsMetaError::InvalidField { field: got, .. }) if got == field
+            ));
+        }
     }
 }

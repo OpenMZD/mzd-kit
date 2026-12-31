@@ -430,4 +430,14 @@ mod tests {
         );
         assert!(plan_mzd_boot_overwrite(None, "not-hex").is_err());
     }
+
+    #[test]
+    fn recovery_journal_rejects_unknown_keys_sections_and_duplicates() {
+        let base = "schema = 1\noperation = \"install\"\nstage = \"install_backup_p1_started\"\nos_name = \"Greenlight\"\n";
+        assert!(RecoveryJournal::parse_toml(base).is_ok());
+        assert!(RecoveryJournal::parse_toml(&format!("{base}extra = \"nope\"\n")).is_err());
+        assert!(RecoveryJournal::parse_toml(&format!("{base}[sec]\nfoo = 1\n")).is_err());
+        assert!(RecoveryJournal::parse_toml(&format!("schema = 1\n{base}")).is_err());
+        assert!(RecoveryJournal::parse_toml(&base.replace("install", "bogus")).is_err());
+    }
 }

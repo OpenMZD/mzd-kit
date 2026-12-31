@@ -199,7 +199,7 @@ fn two_stage_stage1_bin_and_stage2_overlay_must_be_paired() {
             ),
         );
     let err1 = parse_manifest(&only_stage1).expect_err("stage1_bin without stage2_overlay");
-    assert!(err1.0.contains("stage1_bin"), "{}", err1.0);
+    assert!(err1.to_string().contains("stage1_bin"), "{err1}");
 
     let only_overlay = VALID_DRIVE10_TOML
         .replace(
@@ -213,5 +213,37 @@ fn two_stage_stage1_bin_and_stage2_overlay_must_be_paired() {
             ),
         );
     let err2 = parse_manifest(&only_overlay).expect_err("stage2_overlay without stage1_bin");
-    assert!(err2.0.contains("stage2_overlay"), "{}", err2.0);
+    assert!(err2.to_string().contains("stage2_overlay"), "{err2}");
+}
+
+#[test]
+fn rejects_duplicate_table_unknown_table_and_control_chars_while_accepting_bom_crlf() {
+    let bom_crlf = format!("\u{feff}{}", VALID_DRIVE10_TOML.replace('\n', "\r\n"));
+    let parsed = parse_manifest(&bom_crlf).expect("BOM + CRLF manifest parses");
+    assert_eq!(parsed.schema, 1);
+
+    let dup_table = format!("{VALID_DRIVE10_TOML}\n[safety]\ndefer_on_reverse = false\n");
+    assert!(matches!(
+        BootManifest::parse(&dup_table),
+        Err(ManifestError::Toml(ref msg)) if msg.contains("duplicate")
+    ));
+
+    let dup_key = format!("schema = 1\n{VALID_DRIVE10_TOML}");
+    assert!(matches!(
+        BootManifest::parse(&dup_key),
+        Err(ManifestError::Toml(ref msg)) if msg.contains("duplicate")
+    ));
+
+    let unknown_table = format!("{VALID_DRIVE10_TOML}\n[extra]\nfoo = \"bar\"\n");
+    assert!(matches!(
+        BootManifest::parse(&unknown_table),
+        Err(ManifestError::Toml(ref msg)) if msg.contains("extra")
+    ));
+
+    let esc_ctrl = format!("{VALID_DRIVE10_TOML}\ncmdline = \"quiet\\u0007\"\n");
+    assert!(parse_manifest(&esc_ctrl).is_err());
+
+    let boot = BootManifest::parse(VALID_DRIVE10_TOML).expect("BootManifest round-trip");
+    let roundtrip = BootManifest::parse(&boot.to_toml_string()).expect("reparse to_toml_string");
+    assert_eq!(roundtrip, boot);
 }

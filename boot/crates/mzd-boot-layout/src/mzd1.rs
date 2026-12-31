@@ -3,7 +3,7 @@
 //!
 //! Matches `boot/stage1/pack_stage1.py` and `boot/stage1/board/mazda/cmu_gen1/cmu_gen1.c`
 //! byte-for-byte so `option-a2-ffx00`, `mzd-boot-kexec`, `mzd-boot-cli`, and `mzd-pack` share
-//! a single zero-dependency source of truth for `mzd-stage1.bin` validation.
+//! a single source of truth for `mzd-stage1.bin` validation.
 
 #![forbid(unsafe_code)]
 

@@ -4,7 +4,7 @@
 use super::{
     MAX_VAULT_ENTRY_COUNT, MAX_VAULT_HANDOFF_BYTES, MAX_VAULT_PAYLOAD_BYTES, VAULT_HEADER_LEN,
     VAULT_MAGIC, VAULT_VERSION, VaultBundle, VaultEntry, VaultEntryKind, VaultHandoffError,
-    crc32_update, validate_entry, zeroize_bytes,
+    validate_entry, zeroize_bytes,
 };
 
 impl VaultBundle {
@@ -55,7 +55,10 @@ impl VaultBundle {
         out.extend_from_slice(&VAULT_VERSION.to_le_bytes());
         out.extend_from_slice(&(self.entries.len() as u16).to_le_bytes());
         out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        let crc = crc32_update(crc32_update(0xffff_ffffu32, &out[..12]), &payload) ^ 0xffff_ffffu32;
+        let mut crc_hasher = crc32fast::Hasher::new();
+        crc_hasher.update(&out[..12]);
+        crc_hasher.update(&payload);
+        let crc = crc_hasher.finalize();
         out.extend_from_slice(&crc.to_le_bytes());
         out.extend_from_slice(&payload);
         zeroize_bytes(&mut payload);
@@ -104,8 +107,10 @@ impl VaultBundle {
         }
         let expected_crc = u32::from_le_bytes(raw[12..16].try_into().unwrap());
         let payload = &raw[VAULT_HEADER_LEN..VAULT_HEADER_LEN + payload_len];
-        let actual_crc =
-            crc32_update(crc32_update(0xffff_ffffu32, &raw[..12]), payload) ^ 0xffff_ffffu32;
+        let mut crc_hasher = crc32fast::Hasher::new();
+        crc_hasher.update(&raw[..12]);
+        crc_hasher.update(payload);
+        let actual_crc = crc_hasher.finalize();
         if actual_crc != expected_crc {
             return Err(VaultHandoffError::CrcMismatch {
                 expected: expected_crc,

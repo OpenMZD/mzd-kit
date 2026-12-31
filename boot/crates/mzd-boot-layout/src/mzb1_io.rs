@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Zero-dependency, `#![forbid(unsafe_code)]` atomic `MZB1` block-device I/O on
+//! Safe (`#![forbid(unsafe_code)]`) atomic `MZB1` block-device I/O on
 //! `/dev/mmcblk0boot1` sectors `1` (`0x0200`) and `5` (`0x0A00`).
 //!
 //! Shared by both Stage 2 (`option-a2-ffx00` `Mzb1BootControlStore` + Two-Stage Install/Swap)

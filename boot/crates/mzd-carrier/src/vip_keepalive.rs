@@ -9,7 +9,7 @@
 //! cleanly joins the worker thread and closes `/dev/spidev1.0` strictly BEFORE `SYS_kexec_load` /
 //! `reboot(LINUX_REBOOT_CMD_KEXEC)`.
 //!
-//! Zero external dependencies beyond `libc` (already required by `mzd-carrier`).
+//! Uses only `std` and `libc` ioctls (no SPI helper crates).
 //! Strictly permits ONLY `/dev/spidev1.0` (`ecspi2`); refuses `spidev0.*` (SPI-NOR).
 
 use std::collections::VecDeque;

@@ -13,17 +13,9 @@ use super::{
 };
 use crate::os_meta::DefaultOs;
 
-/// Pure safe Rust IEEE 802.3 CRC-32 (`0xEDB88320` reflected polynomial, matching `mzb1_crc32_ieee`).
+/// Standard IEEE 802.3 CRC-32 (`0xEDB88320` reflected polynomial, matching `mzb1_crc32_ieee`).
 pub fn crc32_ieee(bytes: &[u8]) -> u32 {
-    let mut crc: u32 = 0xFFFF_FFFF;
-    for &b in bytes {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    !crc
+    crc32fast::hash(bytes)
 }
 
 /// Fail-closed detector for a valid-CRC retired legacy `MZB1` `schema_ver == 1` sector

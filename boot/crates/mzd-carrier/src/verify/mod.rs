@@ -15,7 +15,9 @@ mod containment;
 
 pub use containment::{open_contained_file, resolve_contained_file};
 
-use crate::manifest::{BootManifest, KexecMode, PayloadKind, SafeRelPath};
+use crate::manifest::{
+    BootManifest, DEFAULT_MANIFEST_FILENAME, KexecMode, PayloadKind, SafeRelPath,
+};
 use crate::sha256::{Digest, Sha256};
 use crate::stager::{
     MAX_STAGED_JUMP_MODULE_BYTES, MAX_STAGED_PAYLOAD_BYTES, StagedPayloadPlan,
@@ -441,6 +443,12 @@ pub fn verify_and_load_boot_payloads(
     boot_dir: &Path,
     manifest: &BootManifest,
 ) -> Result<VerifiedBootPayloads, VerifyError> {
+    if manifest.kexec_module.is_none() || manifest.sha256.kexec_module.is_none() {
+        return Err(VerifyError::Missing {
+            kind: PayloadKind::KexecModule,
+            path: boot_dir.join(DEFAULT_MANIFEST_FILENAME),
+        });
+    }
     let mut verified = Vec::with_capacity(4);
     let mut total_bytes = 0u64;
     let mut kexec_bytes: Option<Vec<u8>> = None;
@@ -489,7 +497,10 @@ pub fn verify_and_load_boot_payloads(
         verified.push(item);
     }
 
-    let module_bytes = kexec_bytes.expect("PayloadKind::KexecModule is always verified");
+    let module_bytes = kexec_bytes.ok_or_else(|| VerifyError::Missing {
+        kind: PayloadKind::KexecModule,
+        path: boot_dir.join(DEFAULT_MANIFEST_FILENAME),
+    })?;
     let kb = kernel_bytes.expect("PayloadKind::Kernel is always verified");
     let db = dtb_bytes.expect("PayloadKind::Dtb is always verified");
     let plan = plan_staged_payload_from_slices(&kb, &db)

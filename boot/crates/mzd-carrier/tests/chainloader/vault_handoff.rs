@@ -774,3 +774,34 @@ fn vault_stage_prefers_mzd_vault_and_falls_back_to_legacy() {
         Some(primary_bytes.as_slice())
     );
 }
+
+#[test]
+fn vault_glp1_rejects_u32_overflow_crc32_without_truncation() {
+    use mzd_carrier::{VaultHandoffError, VaultPackSources, collect_vault_bundle, crc32_ieee};
+
+    let work = TempDir::new("vault-crc32-overflow");
+    let vaults_dir = work.path().join("greenlight-data/vaults");
+    fs::create_dir_all(&vaults_dir).unwrap();
+
+    let payload = b"[LinkKey]\nKey=00112233445566778899AABBCCDDEEFF\n";
+    let truncated_match_crc: u64 = (1u64 << 32) | u64::from(crc32_ieee(payload));
+    let bad_json = format!(
+        r#"{{"vault_name":"bluez","content_crc32":0,"total_raw_bytes":{},"files":[{{"rel_path":"11:22:33:44:55:66/AA:BB:CC:DD:EE:FF/info","mode":384,"size_bytes":{},"crc32":{},"data_b64":"{}"}}]}}"#,
+        payload.len(),
+        payload.len(),
+        truncated_match_crc,
+        b64_encode_test(payload)
+    );
+    fs::write(
+        vaults_dir.join("bluez.vault"),
+        encode_glp1_frame(&bad_json, 1, 1, 1765000010),
+    )
+    .unwrap();
+
+    let err = collect_vault_bundle(&VaultPackSources {
+        data_dir: Some(work.path().to_path_buf()),
+        ..VaultPackSources::default()
+    })
+    .expect_err("crc32 > u32::MAX must fail closed rather than silently truncate");
+    assert!(matches!(err, VaultHandoffError::InvalidEntry(_)), "{err:?}");
+}

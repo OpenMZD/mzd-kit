@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Shared zero-dependency `MZB1` v2 512-byte atomic single-slot boot-control block for
+//! Shared `MZB1` v2 512-byte atomic single-slot boot-control block for
 //! Two-Stage `mzd-boot` (Issue #38).
 //!
 //! Storage layout inside eMMC hardware partition 2 (`/dev/mmcblk0boot1`, `1,024 KiB` on

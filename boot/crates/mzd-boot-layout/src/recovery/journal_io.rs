@@ -7,13 +7,34 @@ use super::{
     RecoveryError, RecoveryJournal, RecoveryOperation, RecoveryStage, MAX_RECOVERY_JOURNAL_BYTES,
     RECOVERY_JOURNAL_SCHEMA,
 };
-use crate::os_meta::{
-    escape_toml, parse_quoted, parse_u32, parse_u64, strip_toml_comment, validate_sha256_hex,
-};
-use std::collections::HashSet;
+use crate::os_meta::{line_from_span, validate_sha256_hex};
+use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::Path;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRecoveryJournal {
+    schema: Option<u32>,
+    operation: Option<String>,
+    stage: Option<String>,
+    os_name: Option<String>,
+    p1_tar_sha256: Option<String>,
+    p1_tree_sha256: Option<String>,
+    #[serde(default)]
+    p1_file_count: u64,
+    #[serde(default)]
+    p1_total_bytes: u64,
+    mbr_factory_sha256: Option<String>,
+    ffx00_sector0_sha256: Option<String>,
+    #[serde(default)]
+    target_p1_sectors: u64,
+    #[serde(default)]
+    target_p3_start: u64,
+    #[serde(default)]
+    target_p3_sectors: u64,
+}
 
 impl RecoveryJournal {
     pub fn new(operation: RecoveryOperation, os_name: impl Into<String>) -> Self {
@@ -45,10 +66,26 @@ impl RecoveryJournal {
                 self.schema
             )));
         }
-        if self.os_name.len() > 64 || !self.os_name.is_ascii() {
+        if self.os_name.len() > 64
+            || !self.os_name.is_ascii()
+            || self.os_name.bytes().any(|b| b < 0x20 || b == 0x7f)
+        {
             return Err(RecoveryError(
-                "recovery journal os_name must be ASCII <= 64 bytes".to_string(),
+                "recovery journal os_name must be printable ASCII <= 64 bytes".to_string(),
             ));
+        }
+        for (field, val) in [
+            ("p1_file_count", self.p1_file_count),
+            ("p1_total_bytes", self.p1_total_bytes),
+            ("target_p1_sectors", self.target_p1_sectors),
+            ("target_p3_start", self.target_p3_start),
+            ("target_p3_sectors", self.target_p3_sectors),
+        ] {
+            if val > i64::MAX as u64 {
+                return Err(RecoveryError(format!(
+                    "recovery journal `{field}` exceeds TOML signed 64-bit integer range"
+                )));
+            }
         }
         if let Some(ref s) = self.p1_tar_sha256 {
             validate_sha256_hex("p1_tar_sha256", s)?;
@@ -80,30 +117,23 @@ impl RecoveryJournal {
     }
 
     pub fn to_toml_string(&self) -> String {
-        let mut out = String::with_capacity(512);
-        out.push_str("# mzd-boot MZD_RECOVERY journal (do not delete until operation completes)\n");
-        out.push_str(&format!("schema = {}\n", self.schema));
-        out.push_str(&format!("operation = \"{}\"\n", self.operation.as_str()));
-        out.push_str(&format!("stage = \"{}\"\n", self.stage.as_str()));
-        out.push_str(&format!("os_name = \"{}\"\n", escape_toml(&self.os_name)));
-        if let Some(ref s) = self.p1_tar_sha256 {
-            out.push_str(&format!("p1_tar_sha256 = \"{}\"\n", escape_toml(s)));
-        }
-        if let Some(ref s) = self.p1_tree_sha256 {
-            out.push_str(&format!("p1_tree_sha256 = \"{}\"\n", escape_toml(s)));
-        }
-        out.push_str(&format!("p1_file_count = {}\n", self.p1_file_count));
-        out.push_str(&format!("p1_total_bytes = {}\n", self.p1_total_bytes));
-        if let Some(ref s) = self.mbr_factory_sha256 {
-            out.push_str(&format!("mbr_factory_sha256 = \"{}\"\n", escape_toml(s)));
-        }
-        if let Some(ref s) = self.ffx00_sector0_sha256 {
-            out.push_str(&format!("ffx00_sector0_sha256 = \"{}\"\n", escape_toml(s)));
-        }
-        out.push_str(&format!("target_p1_sectors = {}\n", self.target_p1_sectors));
-        out.push_str(&format!("target_p3_start = {}\n", self.target_p3_start));
-        out.push_str(&format!("target_p3_sectors = {}\n", self.target_p3_sectors));
-        out
+        let raw = RawRecoveryJournal {
+            schema: Some(self.schema),
+            operation: Some(self.operation.as_str().to_string()),
+            stage: Some(self.stage.as_str().to_string()),
+            os_name: Some(self.os_name.clone()),
+            p1_tar_sha256: self.p1_tar_sha256.clone(),
+            p1_tree_sha256: self.p1_tree_sha256.clone(),
+            p1_file_count: self.p1_file_count,
+            p1_total_bytes: self.p1_total_bytes,
+            mbr_factory_sha256: self.mbr_factory_sha256.clone(),
+            ffx00_sector0_sha256: self.ffx00_sector0_sha256.clone(),
+            target_p1_sectors: self.target_p1_sectors,
+            target_p3_start: self.target_p3_start,
+            target_p3_sectors: self.target_p3_sectors,
+        };
+        let body = toml::to_string(&raw).expect("RecoveryJournal fields fit in TOML");
+        format!("# mzd-boot MZD_RECOVERY journal (do not delete until operation completes)\n{body}")
     }
 
     pub fn parse_toml(text: &str) -> Result<Self, RecoveryError> {
@@ -112,103 +142,46 @@ impl RecoveryJournal {
                 "journal.toml exceeds maximum {MAX_RECOVERY_JOURNAL_BYTES} bytes"
             )));
         }
-        let mut seen = HashSet::new();
-        let mut schema = None;
-        let mut operation = None;
-        let mut stage = None;
-        let mut os_name = String::from("<unnamed>");
-        let mut p1_tar_sha256 = None;
-        let mut p1_tree_sha256 = None;
-        let mut p1_file_count = 0u64;
-        let mut p1_total_bytes = 0u64;
-        let mut mbr_factory_sha256 = None;
-        let mut ffx00_sector0_sha256 = None;
-        let mut target_p1_sectors = 0u64;
-        let mut target_p3_start = 0u64;
-        let mut target_p3_sectors = 0u64;
+        let parsed: RawRecoveryJournal = toml::from_str(text).map_err(|e| {
+            RecoveryError(format!(
+                "line {}: {}",
+                line_from_span(text, e.span()),
+                e.message()
+            ))
+        })?;
 
-        for (idx, raw_line) in text.lines().enumerate() {
-            let line_no = idx + 1;
-            let line = strip_toml_comment(raw_line).trim();
-            if line.is_empty() {
-                continue;
-            }
-            let (k_raw, v_raw) = line
-                .split_once('=')
-                .ok_or_else(|| RecoveryError(format!("line {line_no}: expected `key = value`")))?;
-            let key = k_raw.trim();
-            let val = v_raw.trim();
-            if !seen.insert(key.to_string()) {
-                return Err(RecoveryError(format!(
-                    "line {line_no}: duplicate key `{key}`"
-                )));
-            }
-            match key {
-                "schema" => schema = Some(parse_u32(val, line_no, key)?),
-                "operation" => {
-                    let s = parse_quoted(val, line_no, key)?;
-                    operation = Some(RecoveryOperation::parse(&s).ok_or_else(|| {
-                        RecoveryError(format!("line {line_no}: invalid operation `{s}`"))
-                    })?);
-                }
-                "stage" => {
-                    let s = parse_quoted(val, line_no, key)?;
-                    stage = Some(RecoveryStage::parse(&s).ok_or_else(|| {
-                        RecoveryError(format!("line {line_no}: invalid stage `{s}`"))
-                    })?);
-                }
-                "os_name" => os_name = parse_quoted(val, line_no, key)?,
-                "p1_tar_sha256" => {
-                    let s = parse_quoted(val, line_no, key)?;
-                    if !s.is_empty() {
-                        p1_tar_sha256 = Some(s.to_ascii_lowercase());
-                    }
-                }
-                "p1_tree_sha256" => {
-                    let s = parse_quoted(val, line_no, key)?;
-                    if !s.is_empty() {
-                        p1_tree_sha256 = Some(s.to_ascii_lowercase());
-                    }
-                }
-                "p1_file_count" => p1_file_count = parse_u64(val, line_no, key)?,
-                "p1_total_bytes" => p1_total_bytes = parse_u64(val, line_no, key)?,
-                "mbr_factory_sha256" => {
-                    let s = parse_quoted(val, line_no, key)?;
-                    if !s.is_empty() {
-                        mbr_factory_sha256 = Some(s.to_ascii_lowercase());
-                    }
-                }
-                "ffx00_sector0_sha256" => {
-                    let s = parse_quoted(val, line_no, key)?;
-                    if !s.is_empty() {
-                        ffx00_sector0_sha256 = Some(s.to_ascii_lowercase());
-                    }
-                }
-                "target_p1_sectors" => target_p1_sectors = parse_u64(val, line_no, key)?,
-                "target_p3_start" => target_p3_start = parse_u64(val, line_no, key)?,
-                "target_p3_sectors" => target_p3_sectors = parse_u64(val, line_no, key)?,
-                other => {
-                    return Err(RecoveryError(format!(
-                        "line {line_no}: unknown recovery journal key `{other}`"
-                    )));
-                }
-            }
-        }
+        let schema = parsed
+            .schema
+            .ok_or_else(|| RecoveryError("missing `schema`".to_string()))?;
+        let op_raw = parsed
+            .operation
+            .ok_or_else(|| RecoveryError("missing `operation`".to_string()))?;
+        let operation = RecoveryOperation::parse(&op_raw)
+            .ok_or_else(|| RecoveryError(format!("invalid operation `{op_raw}`")))?;
+        let stage_raw = parsed
+            .stage
+            .ok_or_else(|| RecoveryError("missing `stage`".to_string()))?;
+        let stage = RecoveryStage::parse(&stage_raw)
+            .ok_or_else(|| RecoveryError(format!("invalid stage `{stage_raw}`")))?;
 
+        let normalize_sha = |opt: Option<String>| {
+            opt.filter(|s| !s.is_empty())
+                .map(|s| s.to_ascii_lowercase())
+        };
         let journal = Self {
-            schema: schema.ok_or_else(|| RecoveryError("missing `schema`".to_string()))?,
-            operation: operation.ok_or_else(|| RecoveryError("missing `operation`".to_string()))?,
-            stage: stage.ok_or_else(|| RecoveryError("missing `stage`".to_string()))?,
-            os_name,
-            p1_tar_sha256,
-            p1_tree_sha256,
-            p1_file_count,
-            p1_total_bytes,
-            mbr_factory_sha256,
-            ffx00_sector0_sha256,
-            target_p1_sectors,
-            target_p3_start,
-            target_p3_sectors,
+            schema,
+            operation,
+            stage,
+            os_name: parsed.os_name.unwrap_or_else(|| "<unnamed>".to_string()),
+            p1_tar_sha256: normalize_sha(parsed.p1_tar_sha256),
+            p1_tree_sha256: normalize_sha(parsed.p1_tree_sha256),
+            p1_file_count: parsed.p1_file_count,
+            p1_total_bytes: parsed.p1_total_bytes,
+            mbr_factory_sha256: normalize_sha(parsed.mbr_factory_sha256),
+            ffx00_sector0_sha256: normalize_sha(parsed.ffx00_sector0_sha256),
+            target_p1_sectors: parsed.target_p1_sectors,
+            target_p3_start: parsed.target_p3_start,
+            target_p3_sectors: parsed.target_p3_sectors,
         };
         journal.validate()?;
         Ok(journal)

@@ -54,7 +54,7 @@ pub const MBR_TYPE_LINUX: u8 = 0x83;
 /// Minimum safe 12 V automotive battery rail (`11.0 V` = `11_000 mV`) required before any
 /// flash-writing install, update, or factory-restore operation (mirrors
 /// `mzd-protocol::MIN_SAFE_BATTERY_MV`, `sdk/include/mzd.h::MZD_MIN_SAFE_BATTERY_MV`, and
-/// `mzd-oem-prompt.sh` `11000000 uV` while keeping Layer-0 `boot/` strictly zero-dep).
+/// `mzd-oem-prompt.sh` `11000000 uV` while keeping Layer-0 `boot/` decoupled from `mzd-protocol`).
 pub const MIN_SAFE_BATTERY_MV: u16 = 11_000;
 
 /// Supported Stage 1 `slot_initramfs` archive formats (single-source across `mzd-pack`,

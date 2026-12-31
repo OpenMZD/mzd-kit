@@ -14,7 +14,10 @@ use mzd_carrier::pack::{PackOptions, discover_artifacts, pack_boot_dir};
 use mzd_carrier::platform::{MockPlatform, PlatformEvent};
 use mzd_carrier::sha256::{Digest, Sha256};
 use mzd_carrier::state::{BootStatus, load_state, state_file_path};
-use mzd_carrier::verify::{MAX_DTB_BYTES, UIMAGE_MAGIC_BE, VerifyError, verify_all_streaming};
+use mzd_carrier::verify::{
+    MAX_DTB_BYTES, UIMAGE_MAGIC_BE, VerifyError, verify_all_streaming,
+    verify_and_load_boot_payloads,
+};
 use mzd_carrier::{BootOutcome, DryRunOutcome, FallthroughReason, dry_run, execute_boot};
 use std::fs;
 use std::io::Cursor;
@@ -220,21 +223,28 @@ initramfs = \"{h}\"
     let unknown_table = format!("{base}\n[extra]\nfoo = \"bar\"\n");
     assert!(matches!(
         BootManifest::parse(&unknown_table),
-        Err(ManifestError::UnknownTable { .. })
+        Err(ManifestError::Toml(ref msg)) if msg.contains("extra")
     ));
 
     // Unknown key
     let unknown_key = format!("{base}\nextra_key = \"nope\"\n");
     assert!(matches!(
         BootManifest::parse(&unknown_key),
-        Err(ManifestError::UnknownKey { .. })
+        Err(ManifestError::Toml(ref msg)) if msg.contains("extra_key")
     ));
 
     // Duplicate key
     let dup_key = format!("schema = 1\n{base}");
     assert!(matches!(
         BootManifest::parse(&dup_key),
-        Err(ManifestError::DuplicateKey { .. })
+        Err(ManifestError::Toml(ref msg)) if msg.contains("duplicate")
+    ));
+
+    // Duplicate table
+    let dup_table = format!("{base}\n[sha256]\nextra = \"{h}\"\n");
+    assert!(matches!(
+        BootManifest::parse(&dup_table),
+        Err(ManifestError::Toml(ref msg)) if msg.contains("duplicate")
     ));
 
     // Path traversal inside manifest
@@ -255,7 +265,7 @@ initramfs = \"{h}\"
     let bad_hatch = format!("{base}\n[safety]\nescape_hatch = \"magic-button\"\n");
     assert!(matches!(
         BootManifest::parse(&bad_hatch),
-        Err(ManifestError::InvalidValue { .. })
+        Err(ManifestError::Toml(ref msg)) if msg.contains("magic-button")
     ));
 }
 
@@ -268,7 +278,10 @@ fn verifier_detects_bad_hash_on_every_payload() {
         );
         let manifest = BootManifest::from_file(&fix.manifest_path).unwrap();
         let rel = match kind {
-            PayloadKind::KexecModule => &manifest.kexec_module,
+            PayloadKind::KexecModule => manifest
+                .kexec_module
+                .as_ref()
+                .expect("fixture includes kexec_module"),
             PayloadKind::Kernel => &manifest.kernel,
             PayloadKind::Dtb => &manifest.dtb,
             PayloadKind::Initramfs => manifest
@@ -574,7 +587,14 @@ fn pack_in_place_and_missing_manifest_fallthrough() {
         in_place: true,
     })
     .unwrap();
-    assert_eq!(packed.manifest.kexec_module.as_str(), "boot/oc_kexec.ko");
+    assert_eq!(
+        packed
+            .manifest
+            .kexec_module
+            .as_ref()
+            .map(SafeRelPath::as_str),
+        Some("boot/oc_kexec.ko")
+    );
     assert_eq!(packed.state.status, BootStatus::Settled);
 
     // Boot succeeds after in-place pack
@@ -601,9 +621,13 @@ fn verifier_rejects_empty_payload_oversized_dtb_and_invalid_magic_before_step_5(
     // 1. 0-byte kexec_module (even with matching SHA-256 of empty bytes) must fail closed before Step 5!
     let fix_empty = Fixture::create("empty-kexec", SafetyPolicy::default());
     let mut m_empty = BootManifest::from_file(&fix_empty.manifest_path).unwrap();
-    let kexec_path = m_empty.kexec_module.join_under(fix_empty.boot_dir());
+    let kexec_path = m_empty
+        .kexec_module
+        .as_ref()
+        .expect("kexec_module")
+        .join_under(fix_empty.boot_dir());
     fs::write(&kexec_path, b"").unwrap();
-    m_empty.sha256.kexec_module = Sha256::hash_bytes(b"");
+    m_empty.sha256.kexec_module = Some(Sha256::hash_bytes(b""));
     fs::write(&fix_empty.manifest_path, m_empty.to_toml_string()).unwrap();
 
     let mut mock = MockPlatform::with_state_inspection(fix_empty.boot_dir());
@@ -630,11 +654,15 @@ fn verifier_rejects_empty_payload_oversized_dtb_and_invalid_magic_before_step_5(
     let mut m_magic = BootManifest::from_file(&fix_magic.manifest_path).unwrap();
     let bad_ko = b"NOT-AN-ELF-MODULE".repeat(16);
     fs::write(
-        m_magic.kexec_module.join_under(fix_magic.boot_dir()),
+        m_magic
+            .kexec_module
+            .as_ref()
+            .expect("kexec_module")
+            .join_under(fix_magic.boot_dir()),
         &bad_ko,
     )
     .unwrap();
-    m_magic.sha256.kexec_module = Sha256::hash_bytes(&bad_ko);
+    m_magic.sha256.kexec_module = Some(Sha256::hash_bytes(&bad_ko));
     assert!(matches!(
         verify_all_streaming(fix_magic.boot_dir(), &m_magic),
         Err(VerifyError::InvalidMagic {
@@ -726,7 +754,7 @@ initramfs = \"{h}\"
     let bad_cmdline_raw = bad_cmdline_esc.replace("\\u0007", "\x07");
     assert!(matches!(
         BootManifest::parse(&bad_cmdline_raw),
-        Err(ManifestError::Syntax { .. })
+        Err(ManifestError::Toml(_))
     ));
 
     // Pack with --boot-subdir "/" normalizes cleanly to root of out_dir
@@ -756,7 +784,14 @@ initramfs = \"{h}\"
         in_place: false,
     })
     .expect("pack with boot_subdir '/' should succeed");
-    assert_eq!(packed.manifest.kexec_module.as_str(), "oc_kexec.ko");
+    assert_eq!(
+        packed
+            .manifest
+            .kexec_module
+            .as_ref()
+            .map(SafeRelPath::as_str),
+        Some("oc_kexec.ko")
+    );
 
     // CLI dry-run with explicit nonexistent --reverse-gpio MUST fail closed with exit code 13
     let bin = env!("CARGO_BIN_EXE_mzd-carrier");
@@ -905,7 +940,7 @@ fn assert_partial_initramfs_and_embedded_manifest_rejections() {
     );
     assert!(matches!(
         BootManifest::parse(&embedded_rejected),
-        Err(ManifestError::InvalidValue { ref field, .. }) if field == "kexec_mode"
+        Err(ManifestError::Toml(ref msg)) if msg.contains("embedded")
     ));
 }
 
@@ -1056,14 +1091,14 @@ fn manifest_rejects_retired_mzd_boot_initramfs_key_fail_closed() {
 
     assert!(matches!(
         BootManifest::parse(&manifest_txt),
-        Err(ManifestError::UnknownKey { ref key, .. }) if key == "mzd_boot_initramfs"
+        Err(ManifestError::Toml(ref msg)) if msg.contains("mzd_boot_initramfs")
     ));
 
     let sha_only =
         manifest_txt.replace("mzd_boot_initramfs = \"mzd-boot-initramfs.cpio.zst\"\n", "");
     assert!(matches!(
         BootManifest::parse(&sha_only),
-        Err(ManifestError::UnknownKey { ref key, .. }) if key == "sha256.mzd_boot_initramfs"
+        Err(ManifestError::Toml(ref msg)) if msg.contains("mzd_boot_initramfs")
     ));
 }
 
@@ -1184,5 +1219,37 @@ fn manifest_two_stage_stage1_bin_and_stage2_overlay_must_be_paired() {
     assert!(
         err2.to_string().contains("stage1_bin and stage2_overlay"),
         "{err2}"
+    );
+}
+
+#[test]
+fn verify_and_load_boot_payloads_fails_closed_without_kexec_module() {
+    let dir = TempDir::new("missing-kexec-module");
+    let kernel_bytes = synthetic_zimage_bytes(b"LIVE-USB-NO-KO");
+    let dtb_bytes = synthetic_dtb_bytes(b"LIVE-USB-DTB");
+    fs::write(dir.path().join("zImage"), &kernel_bytes).unwrap();
+    fs::write(dir.path().join("board.dtb"), &dtb_bytes).unwrap();
+
+    let toml = format!(
+        "schema = 1\nname = \"LiveUSB\"\nboard = \"mazda-gen1-imx6q\"\n\
+         kernel = \"zImage\"\ndtb = \"board.dtb\"\n\
+         [sha256]\nkernel = \"{}\"\ndtb = \"{}\"\n",
+        Sha256::hash_bytes(&kernel_bytes),
+        Sha256::hash_bytes(&dtb_bytes),
+    );
+    let live_manifest = BootManifest::parse_live_usb(&toml).expect("live-usb manifest parses");
+    assert!(live_manifest.kexec_module.is_none());
+
+    let err = verify_and_load_boot_payloads(dir.path(), &live_manifest)
+        .expect_err("carrier loader must fail closed when kexec_module is omitted");
+    assert!(
+        matches!(
+            err,
+            VerifyError::Missing {
+                kind: PayloadKind::KexecModule,
+                ..
+            }
+        ),
+        "{err:?}"
     );
 }

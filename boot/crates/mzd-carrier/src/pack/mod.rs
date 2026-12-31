@@ -120,7 +120,7 @@ pub fn pack_boot_dir(opts: &PackOptions) -> Result<PackResult, PackError> {
         mzd_boot_version: None,
         board: opts.board.clone(),
         kexec_mode: resolved_mode,
-        kexec_module: kexec_rel,
+        kexec_module: Some(kexec_rel),
         kernel: kernel_rel,
         dtb: dtb_rel,
         initramfs: initramfs_rel,
@@ -129,7 +129,7 @@ pub fn pack_boot_dir(opts: &PackOptions) -> Result<PackResult, PackError> {
         slot_initramfs: None,
         cmdline: opts.cmdline.clone(),
         sha256: Sha256Manifest {
-            kexec_module: kexec_sha,
+            kexec_module: Some(kexec_sha),
             kernel: kernel_sha,
             dtb: dtb_sha,
             initramfs: initramfs_sha,
