@@ -4,7 +4,7 @@
 
 use super::wire::validate_slot0_1b_mask;
 use mzd_protocol::IgnitionState;
-use mzdd_core::bus::HwBusEvent;
+use mzdd_core::bus::{HwBusEvent, VipGpioStatusSnapshot, VipPowerDiagEvent};
 
 /// Decode Mazda Gen-1 VIP `0x00E0` (`MSG_CAN_DAY_MODE`) payload byte 0 into `night_mode`:
 /// `bit 0 == 1` is `BrightMode_Day` (`night_mode = false`), `bit 0 == 0` is `BrightMode_Night` (`true`).
@@ -179,9 +179,53 @@ pub(super) fn rx_ignition_timer_5sec(p: &[u8], out: &mut Vec<HwBusEvent>) {
     }
 }
 
+pub(super) fn rx_vip_self_reset(p: &[u8], out: &mut Vec<HwBusEvent>) {
+    if p.len() >= 2 {
+        out.push(HwBusEvent::VipPowerDiag(
+            VipPowerDiagEvent::SelfResetReason(u16::from_le_bytes([p[0], p[1]])),
+        ));
+    }
+}
+
+pub(super) fn rx_public_can_status(p: &[u8], out: &mut Vec<HwBusEvent>) {
+    if p.len() >= 2 {
+        out.push(HwBusEvent::VipPowerDiag(
+            VipPowerDiagEvent::PublicCanStatus {
+                state: p[0],
+                aux: p[1],
+            },
+        ));
+    }
+}
+
+pub(super) fn rx_private_can_status(p: &[u8], out: &mut Vec<HwBusEvent>) {
+    if p.len() >= 2 {
+        out.push(HwBusEvent::VipPowerDiag(
+            VipPowerDiagEvent::PrivateCanStatus {
+                state: p[0],
+                aux: p[1],
+            },
+        ));
+    }
+}
+
+pub(super) fn rx_power_hold_ack(p: &[u8], out: &mut Vec<HwBusEvent>) {
+    if let Some(&raw) = p.first() {
+        out.push(HwBusEvent::VipPowerDiag(VipPowerDiagEvent::PowerHoldAck(
+            raw,
+        )));
+    }
+}
+
 pub(super) fn rx_gpio_status(p: &[u8], out: &mut Vec<HwBusEvent>) {
-    // Verified live Mazda Gen-1 `0x00c0` layout: byte[1]=cam_pg, byte[3]=reverse.
+    // Verified live Mazda Gen-1 `0x00c0` layout: b0=mic_pg, b1=cam_pg, b2=usb_pg,
+    // b3=debounced reverse, b6=usb_en_fb, b7=can_inhibit.
     if let Some(&rev) = p.get(3) {
         out.push(HwBusEvent::ReverseRaw(rev == 1));
+    }
+    if let Some(raw) = p.get(..8).and_then(|s| <[u8; 8]>::try_from(s).ok()) {
+        out.push(HwBusEvent::VipPowerDiag(VipPowerDiagEvent::GpioStatus(
+            VipGpioStatusSnapshot { raw },
+        )));
     }
 }

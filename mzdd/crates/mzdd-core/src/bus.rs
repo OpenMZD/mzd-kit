@@ -7,7 +7,8 @@ mod snapshots;
 pub use snapshots::{
     format_hex_bytes, AmpStatus1Snapshot, AmpStatus2Snapshot, EcoBusDelta, MaintBusDelta,
     SafetyTrimBusDelta, SoundSelectStatusSnapshot, TauStatusSnapshot, VehicleSettingsBusDelta,
-    TAU_CONNECT_CONNECTED, TAU_CONNECT_DISCONNECTED, TAU_CONNECT_STANDBY,
+    VipGpioStatusSnapshot, VipPowerDiagEvent, TAU_CONNECT_CONNECTED, TAU_CONNECT_DISCONNECTED,
+    TAU_CONNECT_STANDBY,
 };
 
 use mzd_protocol::{
@@ -51,6 +52,8 @@ pub enum HwBusEvent {
         pressed: bool,
     },
     ReverseRaw(bool),
+    /// Strictly read-only VIP reset/CAN/power-hold/GPIO telemetry (`0x0037`/`0x0041`/`0x0044`/`0x0047`/`0x00C0`).
+    VipPowerDiag(VipPowerDiagEvent),
     AccChanged(bool),
     IgnitionChanged(IgnitionState),
     SafeShutdown,

@@ -456,6 +456,64 @@ impl VehicleSettingsBusDelta {
     }
 }
 
+/// Decoded Mazda Gen-1 `0x00C0` (`MSG_GPIO_STATUS`, `8 B`) discrete GPIO snapshot.
+///
+/// Byte map: `raw[0]` mic PG, `raw[1]` cam PG, `raw[2]` USB PG, `raw[3]` debounced Reverse,
+/// `raw[6]` USB enable feedback, `raw[7]` CAN inhibit sense (`1` when Public CAN sleeps).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VipGpioStatusSnapshot {
+    pub raw: [u8; 8],
+}
+
+impl VipGpioStatusSnapshot {
+    #[inline]
+    pub const fn mic_pg(&self) -> u8 {
+        self.raw[0]
+    }
+
+    #[inline]
+    pub const fn cam_pg(&self) -> u8 {
+        self.raw[1]
+    }
+
+    #[inline]
+    pub const fn usb_pg(&self) -> u8 {
+        self.raw[2]
+    }
+
+    #[inline]
+    pub const fn reverse(&self) -> u8 {
+        self.raw[3]
+    }
+
+    #[inline]
+    pub const fn usb_en(&self) -> u8 {
+        self.raw[6]
+    }
+
+    #[inline]
+    pub const fn can_inhibit(&self) -> u8 {
+        self.raw[7]
+    }
+}
+
+/// Strictly read-only VIP power, reset, CAN bus, and discrete GPIO telemetry events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VipPowerDiagEvent {
+    /// `0x0037` (`VipSelfResetReason`, `2 B` `u16 LE`): VIP self-imposed reset / watchdog reason.
+    SelfResetReason(u16),
+    /// `0x0041` (`PublicCanStatus`, `[state, aux]`): Public HS-CAN bus state
+    /// (`0=Idle, 1=Active, 2=Sleep, 3=Error`; NEVER drives `acc_on` or shutdown).
+    PublicCanStatus { state: u8, aux: u8 },
+    /// `0x0044` (`PrivateCanStatus`, `[state, aux]`): Private MS-CAN bus state
+    /// (`0=Idle, 1=Active, 2=Sleep, 3=Error`; NEVER drives `acc_on` or shutdown).
+    PrivateCanStatus { state: u8, aux: u8 },
+    /// `0x0047` (`PowerHoldAck`, `1 B`): VIP power-manager state acknowledgement / wake notify.
+    PowerHoldAck(u8),
+    /// `0x00C0` (`MSG_GPIO_STATUS`, `8 B`): full discrete GPIO power/CAN snapshot.
+    GpioStatus(VipGpioStatusSnapshot),
+}
+
 /// Format raw wire bytes as compact lowercase hex (e.g. `a04d0201`) for flight-recorder logs.
 pub fn format_hex_bytes(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";

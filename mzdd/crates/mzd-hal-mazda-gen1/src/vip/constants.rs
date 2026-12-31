@@ -25,6 +25,8 @@ pub const FRAME_NACK: [u8; VIP_FRAME_LEN] = [
 pub const MSG_SYS_HELLO: u16 = 0x0002;
 pub const MSG_HB_RESP: u16 = 0x0030;
 pub const MSG_HB_REQ: u16 = 0x0031;
+/// 2 B `u16 LE` VIP self-imposed reset / watchdog diagnostic reason word (read-only telemetry).
+pub const MSG_VIP_SELF_RESET: u16 = 0x0037;
 /// Stock `74.00.324A` Public CAN bus status notification (NOT ACC power state; retained name
 /// for API compatibility — never decode as `AccChanged`).
 pub const MSG_SYS_POWER_STATE: u16 = 0x0041;
@@ -32,6 +34,8 @@ pub const MSG_POWER_HOLD: u16 = 0x0043;
 /// Stock `74.00.324A` Private CAN bus status notification (NOT ACC power state; retained name
 /// for API compatibility — never decode as `AccChanged`).
 pub const MSG_POWER_MODE: u16 = 0x0044;
+/// 1 B VIP power-manager state acknowledgement / wake notify (read-only telemetry).
+pub const MSG_POWER_HOLD_ACK: u16 = 0x0047;
 pub const MSG_MIC_PWR_EN: u16 = 0x004a;
 pub const MSG_CAM_PWR_EN: u16 = 0x004b;
 pub const MSG_MAP_NORMAL_MODE: u16 = 0x0050;

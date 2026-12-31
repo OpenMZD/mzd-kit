@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
-use crate::bus::{HwBusCommand, HwBusEvent};
+use crate::bus::{HwBusCommand, HwBusEvent, VipGpioStatusSnapshot, VipPowerDiagEvent};
 use crate::power::{ACC_OFF_DEBOUNCE_MS, SAFE_SHUTDOWN_CRANK_DEBOUNCE_MS};
 use crate::reverse::DualSourceReverse;
 use mzd_protocol::*;
@@ -1613,4 +1613,94 @@ fn virtual_cmu_powering_down_door_wake_recovers_while_real_hw_rejects_quiescing(
     assert!(!hw_snap.has_flag(MzdFlags::STEALTH_DARK));
     assert!(!hw_snap.has_flag(MzdFlags::PREWAKE_ACTIVE));
     assert_eq!(hw_snap.display_power_mode(), DisplayPowerMode::Quiescing);
+}
+
+#[test]
+fn vip_power_and_can_diag_telemetry_logs_edges_without_mutating_power_state() {
+    let mut eng = MzdCoreEngine::new(
+        EngineConfig {
+            allow_sim_inject: false,
+            ..EngineConfig::default()
+        },
+        Arc::new(DualSourceReverse::new()),
+    );
+    let _ = eng.on_bus_alive(100);
+    let gpio_awake = VipGpioStatusSnapshot {
+        raw: [1, 0, 1, 0, 1, 0, 1, 0],
+    };
+    let gpio_inhibit = VipGpioStatusSnapshot {
+        raw: [1, 0, 0, 0, 1, 0, 0, 1],
+    };
+
+    let initial = [
+        HwBusEvent::VipPowerDiag(VipPowerDiagEvent::SelfResetReason(0x0004)),
+        HwBusEvent::VipPowerDiag(VipPowerDiagEvent::PublicCanStatus { state: 0, aux: 0 }),
+        HwBusEvent::VipPowerDiag(VipPowerDiagEvent::PrivateCanStatus { state: 3, aux: 2 }),
+        HwBusEvent::VipPowerDiag(VipPowerDiagEvent::PowerHoldAck(0x01)),
+        HwBusEvent::VipPowerDiag(VipPowerDiagEvent::GpioStatus(gpio_awake)),
+    ];
+    let out1 = eng.on_bus_events(&initial, 1_000);
+    assert!(out1.bus_tx.is_empty());
+    assert!(out1.hal_events.is_empty());
+    assert!(eng.power.acc_on());
+    assert_eq!(eng.power.power_phase(), crate::power::PowerPhase::Running);
+    assert_eq!(
+        out1.power_logs,
+        vec![
+            "VIP_RESET_REASON raw=0x0004",
+            "VIP_CAN_STATUS bus=public state=0(idle) aux=0x00",
+            "VIP_CAN_STATUS bus=private state=3(error) aux=0x02",
+            "VIP_POWER_HOLD_ACK raw=0x01",
+            "VIP_GPIO_STATUS mic_pg=1 cam_pg=0 usb_pg=1 rev=0 usb_en=1 can_inhibit=0 raw=0100010001000100",
+        ]
+    );
+
+    // Identical periodic frames are fully suppressed.
+    let out_dup = eng.on_bus_events(&initial, 1_500);
+    assert!(out_dup.power_logs.is_empty());
+    assert!(out_dup.bus_tx.is_empty());
+    assert!(out_dup.hal_events.is_empty());
+
+    // Value changes emit new edges, including unknown CAN state codes and can_inhibit=1,
+    // without touching ACC or triggering Quiescing.
+    let changed = [
+        HwBusEvent::VipPowerDiag(VipPowerDiagEvent::SelfResetReason(0x0008)),
+        HwBusEvent::VipPowerDiag(VipPowerDiagEvent::PublicCanStatus { state: 2, aux: 0 }),
+        HwBusEvent::VipPowerDiag(VipPowerDiagEvent::PrivateCanStatus {
+            state: 0x09,
+            aux: 0xff,
+        }),
+        HwBusEvent::VipPowerDiag(VipPowerDiagEvent::PowerHoldAck(0x00)),
+        HwBusEvent::VipPowerDiag(VipPowerDiagEvent::GpioStatus(gpio_inhibit)),
+    ];
+    let out2 = eng.on_bus_events(&changed, 2_000);
+    assert!(out2.bus_tx.is_empty());
+    assert!(out2.hal_events.is_empty());
+    assert!(eng.power.acc_on());
+    assert!(!eng.power.is_quiescing());
+    assert_eq!(
+        out2.power_logs,
+        vec![
+            "VIP_RESET_REASON raw=0x0008",
+            "VIP_CAN_STATUS bus=public state=2(sleep) aux=0x00",
+            "VIP_CAN_STATUS bus=private state=9(unknown) aux=0xff",
+            "VIP_POWER_HOLD_ACK raw=0x00",
+            "VIP_GPIO_STATUS mic_pg=1 cam_pg=0 usb_pg=0 rev=0 usb_en=0 can_inhibit=1 raw=0100000001000001",
+        ]
+    );
+
+    let flight = eng.flight.dump_text();
+    for expected in [
+        "VIP_RESET_REASON raw=0x0004",
+        "VIP_RESET_REASON raw=0x0008",
+        "VIP_CAN_STATUS bus=public state=0(idle) aux=0x00",
+        "VIP_CAN_STATUS bus=public state=2(sleep) aux=0x00",
+        "VIP_CAN_STATUS bus=private state=3(error) aux=0x02",
+        "VIP_CAN_STATUS bus=private state=9(unknown) aux=0xff",
+        "VIP_POWER_HOLD_ACK raw=0x01",
+        "VIP_POWER_HOLD_ACK raw=0x00",
+        "VIP_GPIO_STATUS mic_pg=1 cam_pg=0 usb_pg=0 rev=0 usb_en=0 can_inhibit=1 raw=0100000001000001",
+    ] {
+        assert!(flight.contains(expected), "flight missing: {expected}");
+    }
 }

@@ -28,13 +28,15 @@ use super::constants::{
     MSG_IELOOP_BARS, MSG_IELOOP_FLOW, MSG_IELOOP_TOTALS, MSG_IGNITION_STATUS_5SEC,
     MSG_KEYLESS_CONTROL_STATUS, MSG_LAST_MODE_STATUS, MSG_MIC_PWR_EN, MSG_PARKING_ASSISTANCE,
     MSG_PARKING_SENSOR_INFO, MSG_PCM_WARNING_STATUS_1, MSG_PCM_WARNING_STATUS_2,
-    MSG_POWERTRAIN_DATA, MSG_POWERTRAIN_WARNINGS, MSG_PT_BMS_INFO, MSG_RADIO_CHANNEL,
-    MSG_RADIO_STATUS, MSG_RBCM_CUSTOMISED, MSG_RCM_AIRBAG_SEATBELT_STATUS, MSG_REGEN_CONTROL,
-    MSG_SAFE_SHUTDOWN, MSG_SCBS_CONTROL_STATUS, MSG_SISS_GROUP, MSG_SMART_BRAKE_SYSTEM_STATUS,
-    MSG_SMART_KEYLESS_KEY_ID, MSG_SOUND_SELECT_STATUS, MSG_SPI_COMM_READY, MSG_SSU_CUSTOMISED,
-    MSG_SYS_HELLO, MSG_TAU_STATUS, MSG_TPMS_LAMP_CONTROL, MSG_TRANS_GEAR_ENGINE_INFO,
-    MSG_TSR_CONTROL, MSG_VBS_READY, MSG_VOLUME_ROTARY_CCW, MSG_VOLUME_ROTARY_CW, MSG_WHEEL_SPEED,
-    MSG_WIPER_LIGHTS_TURN_STATUS, MSG_YAW_RATE_BRAKE_CONTROL,
+    MSG_POWERTRAIN_DATA, MSG_POWERTRAIN_WARNINGS, MSG_POWER_HOLD_ACK, MSG_POWER_MODE,
+    MSG_PT_BMS_INFO, MSG_RADIO_CHANNEL, MSG_RADIO_STATUS, MSG_RBCM_CUSTOMISED,
+    MSG_RCM_AIRBAG_SEATBELT_STATUS, MSG_REGEN_CONTROL, MSG_SAFE_SHUTDOWN, MSG_SCBS_CONTROL_STATUS,
+    MSG_SISS_GROUP, MSG_SMART_BRAKE_SYSTEM_STATUS, MSG_SMART_KEYLESS_KEY_ID,
+    MSG_SOUND_SELECT_STATUS, MSG_SPI_COMM_READY, MSG_SSU_CUSTOMISED, MSG_SYS_HELLO,
+    MSG_SYS_POWER_STATE, MSG_TAU_STATUS, MSG_TPMS_LAMP_CONTROL, MSG_TRANS_GEAR_ENGINE_INFO,
+    MSG_TSR_CONTROL, MSG_VBS_READY, MSG_VIP_SELF_RESET, MSG_VOLUME_ROTARY_CCW,
+    MSG_VOLUME_ROTARY_CW, MSG_WHEEL_SPEED, MSG_WIPER_LIGHTS_TURN_STATUS,
+    MSG_YAW_RATE_BRAKE_CONTROL,
 };
 use super::eco::{
     rx_battery_soc, rx_dcdc_control, rx_idm_cyl_state, rx_ieloop_bars, rx_ieloop_flow,
@@ -49,7 +51,8 @@ use super::hud_settings::{
 };
 use super::ignition_illum::{
     decode_can_day_mode, decode_hec_ignition_ctrl, rx_can_ignition, rx_gpio_status,
-    rx_ignition_timer_5sec, rx_safe_shutdown, rx_vbs_ready, HecIlluminationStatus,
+    rx_ignition_timer_5sec, rx_power_hold_ack, rx_private_can_status, rx_public_can_status,
+    rx_safe_shutdown, rx_vbs_ready, rx_vip_self_reset, HecIlluminationStatus,
 };
 use super::parking_dynamics::{
     rx_lateral_accel_dynamics, rx_parking_sensor_info, rx_yaw_brake_dynamics,
@@ -75,6 +78,22 @@ struct RxHandler {
 
 /// Strictly ascending dispatch table of all stateless VIP RX frame decoders (`O(log n)` lookup).
 const STATELESS_RX_HANDLERS: &[RxHandler] = &[
+    RxHandler {
+        msg_id: MSG_VIP_SELF_RESET,
+        decode: rx_vip_self_reset,
+    },
+    RxHandler {
+        msg_id: MSG_SYS_POWER_STATE,
+        decode: rx_public_can_status,
+    },
+    RxHandler {
+        msg_id: MSG_POWER_MODE,
+        decode: rx_private_can_status,
+    },
+    RxHandler {
+        msg_id: MSG_POWER_HOLD_ACK,
+        decode: rx_power_hold_ack,
+    },
     RxHandler {
         msg_id: MSG_GPIO_STATUS,
         decode: rx_gpio_status,

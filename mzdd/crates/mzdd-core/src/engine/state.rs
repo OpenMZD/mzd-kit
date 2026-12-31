@@ -11,6 +11,7 @@ use super::telemetry::TelemetryController;
 use super::types::{
     BtBackendUpdate, DrmFailoverMode, EngineConfig, EngineStepOutput, FirstCommanderRx,
 };
+use super::vip_diag::VipPowerDiagTracker;
 use super::warnings::WarningController;
 use crate::audio::AudioController;
 use crate::backlight::BacklightController;
@@ -59,6 +60,7 @@ pub struct MzdCoreEngine {
     pub(super) guest: GuestSessionController,
     pub(super) drm: DrmFailoverController,
     pub(super) audio_sync: AudioSyncState,
+    pub(super) vip_diag: VipPowerDiagTracker,
 }
 
 impl MzdCoreEngine {
@@ -134,6 +136,7 @@ impl MzdCoreEngine {
             guest: GuestSessionController::new(init_rev),
             drm: DrmFailoverController::default(),
             audio_sync: AudioSyncState::default(),
+            vip_diag: VipPowerDiagTracker::default(),
         }
     }
 

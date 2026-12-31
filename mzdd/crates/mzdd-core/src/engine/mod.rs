@@ -21,6 +21,7 @@ mod telemetry;
 mod tick;
 mod types;
 mod usb_prompt;
+mod vip_diag;
 mod virtual_cmu;
 mod warnings;
 

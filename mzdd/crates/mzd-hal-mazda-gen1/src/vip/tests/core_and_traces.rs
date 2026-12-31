@@ -455,19 +455,36 @@ fn assert_golden_reverse_and_acc_quiesce(link: &mut VipLinkState, eng: &mut MzdC
     assert!(!eng.snapshot(19_000).is_reverse());
     assert_eq!(eng.drm_failover_mode(), DrmFailoverMode::Off);
 
-    assert!(link
-        .handle_rx(
-            parse_vip_hex("4400020200000000000000000000000000000048"),
-            19_980,
-        )
-        .is_empty());
-    assert!(link
-        .handle_rx(
-            parse_vip_hex("4100020200000000000000000000000000000045"),
-            19_990,
-        )
-        .is_empty());
+    let priv_can_evs = link.handle_rx(
+        parse_vip_hex("4400020200000000000000000000000000000048"),
+        19_980,
+    );
+    assert_eq!(
+        priv_can_evs,
+        vec![HwBusEvent::VipPowerDiag(
+            VipPowerDiagEvent::PrivateCanStatus {
+                state: 0x02,
+                aux: 0x00,
+            }
+        )]
+    );
+    let _ = eng.on_bus_events(&priv_can_evs, 19_980);
+    let pub_can_evs = link.handle_rx(
+        parse_vip_hex("4100020200000000000000000000000000000045"),
+        19_990,
+    );
+    assert_eq!(
+        pub_can_evs,
+        vec![HwBusEvent::VipPowerDiag(
+            VipPowerDiagEvent::PublicCanStatus {
+                state: 0x02,
+                aux: 0x00,
+            }
+        )]
+    );
+    let _ = eng.on_bus_events(&pub_can_evs, 19_990);
     assert!(eng.snapshot(19_990).is_acc_on());
+    assert!(!eng.power.is_quiescing());
 
     let _ = eng.on_gpio106_acc(false, 20_000);
     assert!(!eng.snapshot(20_020).is_acc_on());
@@ -1268,4 +1285,146 @@ fn decode_real_car_tier1_powertrain_telemetry_frames() {
             epas_assist_power: Some(6),
         })
     );
+}
+
+#[test]
+fn vip_reset_can_power_hold_and_gpio_wire_decode_fails_closed() {
+    let mut link = VipLinkState::new();
+
+    // Short/truncated payloads fail closed without fabricating events.
+    for msg in [
+        roundtrip_wire(MSG_VIP_SELF_RESET, &[]),
+        roundtrip_wire(MSG_VIP_SELF_RESET, &[0x01]),
+        roundtrip_wire(MSG_SYS_POWER_STATE, &[]),
+        roundtrip_wire(MSG_SYS_POWER_STATE, &[0x02]),
+        roundtrip_wire(MSG_POWER_MODE, &[]),
+        roundtrip_wire(MSG_POWER_MODE, &[0x02]),
+        roundtrip_wire(MSG_POWER_HOLD_ACK, &[]),
+        roundtrip_wire(MSG_GPIO_STATUS, &[1, 0, 1]),
+    ] {
+        assert!(
+            link.handle_rx(msg, 200).is_empty(),
+            "short payload must fail closed"
+        );
+    }
+
+    // 4-byte and 7-byte 0x00C0 preserve ReverseRaw without fabricating 8-byte VipGpioStatus.
+    assert_eq!(
+        link.handle_rx(roundtrip_wire(MSG_GPIO_STATUS, &[0, 1, 0, 1]), 210),
+        vec![HwBusEvent::ReverseRaw(true)]
+    );
+    assert_eq!(
+        link.handle_rx(roundtrip_wire(MSG_GPIO_STATUS, &[1, 0, 1, 0, 1, 0, 1]), 220),
+        vec![HwBusEvent::ReverseRaw(false)]
+    );
+
+    // Valid wire payloads decode cleanly into read-only bus telemetry events.
+    assert_eq!(
+        link.handle_rx(roundtrip_wire(MSG_VIP_SELF_RESET, &[0x34, 0x12]), 300),
+        vec![HwBusEvent::VipPowerDiag(
+            VipPowerDiagEvent::SelfResetReason(0x1234)
+        )]
+    );
+    assert_eq!(
+        link.handle_rx(roundtrip_wire(MSG_SYS_POWER_STATE, &[0x02, 0x00]), 310),
+        vec![HwBusEvent::VipPowerDiag(
+            VipPowerDiagEvent::PublicCanStatus {
+                state: 0x02,
+                aux: 0x00
+            }
+        )]
+    );
+    assert_eq!(
+        link.handle_rx(roundtrip_wire(MSG_POWER_MODE, &[0x01, 0x05]), 320),
+        vec![HwBusEvent::VipPowerDiag(
+            VipPowerDiagEvent::PrivateCanStatus {
+                state: 0x01,
+                aux: 0x05
+            }
+        )]
+    );
+    assert_eq!(
+        link.handle_rx(roundtrip_wire(MSG_POWER_HOLD_ACK, &[0x01]), 330),
+        vec![HwBusEvent::VipPowerDiag(VipPowerDiagEvent::PowerHoldAck(
+            0x01
+        ))]
+    );
+    let gpio_raw = [1, 0, 1, 0, 1, 0, 1, 1];
+    assert_eq!(
+        link.handle_rx(roundtrip_wire(MSG_GPIO_STATUS, &gpio_raw), 340),
+        vec![
+            HwBusEvent::ReverseRaw(false),
+            HwBusEvent::VipPowerDiag(VipPowerDiagEvent::GpioStatus(VipGpioStatusSnapshot {
+                raw: gpio_raw
+            })),
+        ]
+    );
+}
+
+#[test]
+fn vip_reset_can_power_hold_and_gpio_engine_replay_dedups_without_mutating_power() {
+    let mut link = VipLinkState::new();
+    let mut eng = MzdCoreEngine::new(
+        EngineConfig {
+            allow_sim_inject: false,
+            ..EngineConfig::default()
+        },
+        Arc::new(DualSourceReverse::new()),
+    );
+    let _ = eng.on_bus_alive(100);
+
+    let mut batch = Vec::new();
+    batch.extend(link.handle_rx(roundtrip_wire(MSG_VIP_SELF_RESET, &[0x34, 0x12]), 300));
+    batch.extend(link.handle_rx(roundtrip_wire(MSG_SYS_POWER_STATE, &[0x02, 0x00]), 310));
+    batch.extend(link.handle_rx(roundtrip_wire(MSG_POWER_MODE, &[0x01, 0x05]), 320));
+    batch.extend(link.handle_rx(roundtrip_wire(MSG_POWER_HOLD_ACK, &[0x01]), 330));
+    batch.extend(link.handle_rx(
+        roundtrip_wire(MSG_GPIO_STATUS, &[1, 0, 1, 0, 1, 0, 1, 1]),
+        340,
+    ));
+
+    let out1 = eng.on_bus_events(&batch, 400);
+    assert!(out1.bus_tx.is_empty());
+    assert!(out1.hal_events.is_empty());
+    assert!(eng.power.acc_on());
+    assert!(!eng.power.is_quiescing());
+    assert_eq!(
+        out1.power_logs,
+        vec![
+            "VIP_RESET_REASON raw=0x1234",
+            "VIP_CAN_STATUS bus=public state=2(sleep) aux=0x00",
+            "VIP_CAN_STATUS bus=private state=1(active) aux=0x05",
+            "VIP_POWER_HOLD_ACK raw=0x01",
+            "VIP_GPIO_STATUS mic_pg=1 cam_pg=0 usb_pg=1 rev=0 usb_en=1 can_inhibit=1 raw=0100010001000101",
+        ]
+    );
+
+    // Repeating identical wire frames produces zero duplicate power_logs.
+    let out_dup = eng.on_bus_events(&batch, 500);
+    assert!(out_dup.power_logs.is_empty());
+    assert!(out_dup.bus_tx.is_empty());
+    assert!(out_dup.hal_events.is_empty());
+
+    // Value-change edge on CAN sleep / can_inhibit logs a fresh transition.
+    let mut changed = Vec::new();
+    changed.extend(link.handle_rx(roundtrip_wire(MSG_SYS_POWER_STATE, &[0x01, 0x00]), 600));
+    changed.extend(link.handle_rx(
+        roundtrip_wire(MSG_GPIO_STATUS, &[1, 0, 1, 0, 1, 0, 1, 0]),
+        610,
+    ));
+    let out2 = eng.on_bus_events(&changed, 610);
+    assert_eq!(
+        out2.power_logs,
+        vec![
+            "VIP_CAN_STATUS bus=public state=1(active) aux=0x00",
+            "VIP_GPIO_STATUS mic_pg=1 cam_pg=0 usb_pg=1 rev=0 usb_en=1 can_inhibit=0 raw=0100010001000100",
+        ]
+    );
+    let flight = eng.flight.dump_text();
+    assert!(flight.contains("VIP_RESET_REASON raw=0x1234"));
+    assert!(flight.contains("VIP_CAN_STATUS bus=public state=2(sleep) aux=0x00"));
+    assert!(flight.contains("VIP_CAN_STATUS bus=public state=1(active) aux=0x00"));
+    assert!(flight.contains("VIP_POWER_HOLD_ACK raw=0x01"));
+    assert!(flight.contains("can_inhibit=1 raw=0100010001000101"));
+    assert!(flight.contains("can_inhibit=0 raw=0100010001000100"));
 }

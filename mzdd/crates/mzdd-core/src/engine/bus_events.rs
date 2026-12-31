@@ -353,6 +353,7 @@ impl MzdCoreEngine {
                 self.handle_bus_vip_switch(*m, *k, *p, t);
             }
             E::ReverseRaw(raw) => self.handle_bus_reverse_raw(*raw, t, o),
+            E::VipPowerDiag(d) => self.vip_diag.observe(*d, t, f, o),
             E::AccChanged(on) => self.handle_bus_acc(*on, t, o, nl),
             E::IgnitionChanged(ign) => self.handle_bus_ignition_changed(*ign, t, o, nl),
             E::IgnitionCtrlRaw(raw) => self.warnings.on_ignition_ctrl_raw(*raw, t, f, o),

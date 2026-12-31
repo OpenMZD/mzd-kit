@@ -3,7 +3,9 @@
 
 pub(super) use super::*;
 pub(super) use mzd_protocol::*;
-pub(super) use mzdd_core::bus::{AmpStatus2Snapshot, HwBusCommand, HwBusEvent};
+pub(super) use mzdd_core::bus::{
+    AmpStatus2Snapshot, HwBusCommand, HwBusEvent, VipGpioStatusSnapshot, VipPowerDiagEvent,
+};
 
 mod audio_and_hud;
 mod body_adas_warnings;
