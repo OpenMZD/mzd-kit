@@ -19,9 +19,10 @@ pub(crate) use manifest::parse_verify_bundle_json;
 pub use manifest::{verify_bundle_dir, BootedOsIdentity, VerifiedUsbBundle};
 
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::io::AsRawFd;
 use std::path::{Component, Path, PathBuf};
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -30,6 +31,8 @@ pub const DEFAULT_SYS_BLOCK_DIR: &str = "/sys/block";
 pub const DEFAULT_MZD_BOOT_BIN: &str = "/bin/mzd-boot";
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub const DEFAULT_USB_MOUNT_ROOT: &str = "/run/mzd/usb-bundle";
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub const DEFAULT_USB_FAT32_LOCK_FILE: &str = "/run/mzd-init/usb-fat32.lock";
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub const DEFAULT_P3_BOOTED_FILE: &str = "/run/mzd-boot/p3-booted";
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -198,7 +201,21 @@ pub(super) fn read_regular_bounded(path: &Path, max_bytes: usize) -> Result<Vec<
     Ok(buf)
 }
 
-/// Parse `/proc/mounts` lines into `dev_path -> mount_point` (unescaping `\040` spaces).
+/// Returns `true` iff `mnt` is a transient mountpoint owned by `mzd-diag`, `mzd-persist`, or
+/// early boot helpers that `mzdd` must never adopt as a persistent OS bundle mountpoint.
+pub fn is_ephemeral_usb_mount(mnt: &Path) -> bool {
+    let Some(s) = mnt.to_str() else {
+        return false;
+    };
+    s == "/mnt/liveusb"
+        || s.starts_with("/mnt/liveusb/")
+        || s.starts_with("/tmp/mzd-diag-")
+        || s == "/tmp/cmuboot-diag"
+        || s == "/tmp/mzd-boot-usb"
+}
+
+/// Parse `/proc/mounts` lines into `dev_path -> mount_point` (unescaping octal escapes safely
+/// and ignoring ephemeral `mzd-diag` / `mzd-persist` mountpoints).
 pub fn parse_proc_mounts(contents: &str) -> HashMap<String, PathBuf> {
     let mut map = HashMap::new();
     for line in contents.lines() {
@@ -209,37 +226,110 @@ pub fn parse_proc_mounts(contents: &str) -> HashMap<String, PathBuf> {
         let Some(mnt) = parts.next() else {
             continue;
         };
-        if dev.starts_with("/dev/sd") {
-            map.entry(dev.to_owned())
-                .or_insert_with(|| PathBuf::from(unescape_mount_path(mnt)));
+        let dev_path = unescape_mount_path(dev);
+        if !dev_path.starts_with("/dev/sd") {
+            continue;
         }
+        let mnt_path = PathBuf::from(unescape_mount_path(mnt));
+        if is_ephemeral_usb_mount(&mnt_path) {
+            continue;
+        }
+        map.entry(dev_path).or_insert(mnt_path);
     }
     map
 }
 
 fn unescape_mount_path(s: &str) -> String {
     let bytes = s.as_bytes();
-    let mut out = String::with_capacity(s.len());
+    let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'\\' && i + 3 < bytes.len() {
             let d0 = bytes[i + 1];
             let d1 = bytes[i + 2];
             let d2 = bytes[i + 3];
-            if (b'0'..=b'7').contains(&d0)
+            if (b'0'..=b'3').contains(&d0)
                 && (b'0'..=b'7').contains(&d1)
                 && (b'0'..=b'7').contains(&d2)
             {
-                let v = ((d0 - b'0') << 6) | ((d1 - b'0') << 3) | (d2 - b'0');
-                out.push(v as char);
+                out.push(((d0 - b'0') << 6) | ((d1 - b'0') << 3) | (d2 - b'0'));
                 i += 4;
                 continue;
             }
         }
-        out.push(bytes[i] as char);
+        out.push(bytes[i]);
         i += 1;
     }
-    out
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Exclusive non-blocking cross-process `flock(2)` guard coordinating with `mzd-diag` and
+/// `mzd-persist` on `/run/mzd-init/usb-fat32.lock`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug)]
+pub(crate) struct UsbFat32LockGuard {
+    file: File,
+}
+
+impl Drop for UsbFat32LockGuard {
+    fn drop(&mut self) {
+        // SAFETY: Valid open lock descriptor owned by `self.file`.
+        unsafe {
+            libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug)]
+pub(crate) enum UsbLockTryResult {
+    Acquired(UsbFat32LockGuard),
+    Busy,
+    Error(String),
+}
+
+/// Non-blocking `flock(LOCK_EX | LOCK_NB)` acquisition on `lock_path` with symlink rejection.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn try_acquire_usb_fat32_lock(lock_path: &Path) -> UsbLockTryResult {
+    if let Some(parent) = lock_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Ok(m) = fs::symlink_metadata(parent) {
+                if m.file_type().is_symlink() {
+                    return UsbLockTryResult::Error("lock parent is a symlink".to_owned());
+                }
+            } else if let Err(e) = fs::create_dir_all(parent) {
+                return UsbLockTryResult::Error(format!("mkdir {}: {e}", parent.display()));
+            }
+        }
+    }
+    let file = match OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(lock_path)
+    {
+        Ok(f) => f,
+        Err(e) => return UsbLockTryResult::Error(format!("open {}: {e}", lock_path.display())),
+    };
+    match file.metadata() {
+        Ok(m) if m.file_type().is_file() => {}
+        Ok(_) => return UsbLockTryResult::Error("lock path is not a regular file".to_owned()),
+        Err(e) => return UsbLockTryResult::Error(format!("stat {}: {e}", lock_path.display())),
+    }
+    // SAFETY: Valid open lock descriptor.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return UsbLockTryResult::Acquired(UsbFat32LockGuard { file });
+    }
+    let err = std::io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(e) if e == libc::EWOULDBLOCK || e == libc::EAGAIN || e == libc::EINTR => {
+            UsbLockTryResult::Busy
+        }
+        _ => UsbLockTryResult::Error(format!("flock {}: {err}", lock_path.display())),
+    }
 }
 
 /// Decide whether `EvtUsbBundleReady.can_install` should be advertised:
@@ -256,11 +346,13 @@ pub(crate) fn resolve_usb_bundle_can_install(stock_backup: &Path, path_a_install
 pub struct UsbBundleProbe {
     sys_block_dir: PathBuf,
     mount_root: PathBuf,
+    lock_file: PathBuf,
     mzd_boot_bin: PathBuf,
     stock_backup: PathBuf,
     path_a_installed: bool,
     booted_os: BootedOsIdentity,
     negative_cache: HashSet<String>,
+    lock_warned: bool,
     active: Option<ActiveUsbMount>,
 }
 
@@ -271,6 +363,13 @@ struct ActiveUsbMount {
     mount_point: PathBuf,
     owned_mount: bool,
     verified: VerifiedUsbBundle,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+enum ProbeStepOutcome {
+    BundleFound(Box<VerifiedUsbBundle>),
+    LockBusy,
+    Continue,
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -291,11 +390,13 @@ impl UsbBundleProbe {
         Self {
             sys_block_dir: PathBuf::from(DEFAULT_SYS_BLOCK_DIR),
             mount_root: PathBuf::from(DEFAULT_USB_MOUNT_ROOT),
+            lock_file: PathBuf::from(DEFAULT_USB_FAT32_LOCK_FILE),
             mzd_boot_bin: PathBuf::from(DEFAULT_MZD_BOOT_BIN),
             stock_backup,
             path_a_installed,
             booted_os,
             negative_cache: HashSet::new(),
+            lock_warned: false,
             active: None,
         }
     }
@@ -327,75 +428,123 @@ impl UsbBundleProbe {
             return Some(None);
         }
 
+        let uncached: Vec<UsbBlockCandidate> = candidates
+            .into_iter()
+            .filter(|c| !self.negative_cache.contains(&c.device_key))
+            .collect();
+        if uncached.is_empty() {
+            return None;
+        }
+
+        let can_install = resolve_usb_bundle_can_install(&self.stock_backup, self.path_a_installed);
+        for cand in uncached {
+            match self.probe_candidate(cand, can_install) {
+                ProbeStepOutcome::BundleFound(bundle) => return Some(Some(*bundle)),
+                ProbeStepOutcome::LockBusy => return None,
+                ProbeStepOutcome::Continue => {}
+            }
+        }
+
+        None
+    }
+
+    fn probe_candidate(&mut self, cand: UsbBlockCandidate, can_install: bool) -> ProbeStepOutcome {
+        let lock = match try_acquire_usb_fat32_lock(&self.lock_file) {
+            UsbLockTryResult::Acquired(guard) => {
+                self.lock_warned = false;
+                guard
+            }
+            UsbLockTryResult::Busy => return ProbeStepOutcome::LockBusy,
+            UsbLockTryResult::Error(err) => {
+                if !self.lock_warned {
+                    self.lock_warned = true;
+                    eprintln!(
+                        "mzdd: usb-probe deferring (lock {} unavailable: {err})",
+                        self.lock_file.display()
+                    );
+                }
+                return ProbeStepOutcome::LockBusy;
+            }
+        };
+
         let existing_mounts = fs::read_to_string("/proc/mounts")
             .map(|s| parse_proc_mounts(&s))
             .unwrap_or_default();
-        let can_install = resolve_usb_bundle_can_install(&self.stock_backup, self.path_a_installed);
-
-        for cand in candidates {
-            if self.negative_cache.contains(&cand.device_key) {
-                continue;
-            }
-            let dev_path = format!("/dev/{}", cand.dev_name);
-            let (mount_point, owned_mount) = if let Some(mnt) = existing_mounts.get(&dev_path) {
-                (mnt.clone(), false)
-            } else {
-                #[cfg(target_os = "linux")]
-                {
-                    let target = self.mount_root.join(&cand.dev_name);
-                    if !linux_mount_ro(&dev_path, &target) {
+        let dev_path = format!("/dev/{}", cand.dev_name);
+        let (mount_point, owned_mount) = if let Some(mnt) = existing_mounts.get(&dev_path) {
+            (mnt.clone(), false)
+        } else {
+            #[cfg(target_os = "linux")]
+            {
+                let target = self.mount_root.join(&cand.dev_name);
+                match linux_mount_ro(&dev_path, &target) {
+                    RoMountResult::Mounted => (target, true),
+                    RoMountResult::TransientBusy => return ProbeStepOutcome::Continue,
+                    RoMountResult::Failed => {
                         self.negative_cache.insert(cand.device_key);
-                        continue;
+                        return ProbeStepOutcome::Continue;
                     }
-                    (target, true)
                 }
-                #[cfg(not(target_os = "linux"))]
-                {
-                    self.negative_cache.insert(cand.device_key);
-                    continue;
-                }
-            };
-
-            let verified = find_bundle_manifest_dir(&mount_point)
-                .and_then(|dir| verify_bundle_dir(&self.mzd_boot_bin, &dir, can_install));
-
-            if let Some(bundle) = verified {
-                if self.booted_os.matches_bundle(&bundle) {
-                    eprintln!(
-                        "mzdd: suppressing USB bundle prompt (matches booted OS id={} version={} rootfs_tar_sha256={})",
-                        bundle.id.as_deref().unwrap_or(""),
-                        bundle.info.version,
-                        bundle
-                            .rootfs_tar_sha256
-                            .as_deref()
-                            .or(bundle.initramfs_sha256.as_deref())
-                            .unwrap_or(""),
-                    );
-                    if owned_mount {
-                        #[cfg(target_os = "linux")]
-                        linux_umount_clean(&mount_point);
-                    }
-                    self.negative_cache.insert(cand.device_key);
-                    continue;
-                }
-                self.active = Some(ActiveUsbMount {
-                    dev_name: cand.dev_name,
-                    device_key: cand.device_key,
-                    mount_point,
-                    owned_mount,
-                    verified: bundle.clone(),
-                });
-                return Some(Some(bundle));
             }
+            #[cfg(not(target_os = "linux"))]
+            {
+                self.negative_cache.insert(cand.device_key);
+                return ProbeStepOutcome::Continue;
+            }
+        };
 
+        let Some(manifest_dir) = find_bundle_manifest_dir(&mount_point) else {
             if owned_mount {
                 #[cfg(target_os = "linux")]
                 linux_umount_clean(&mount_point);
             }
             self.negative_cache.insert(cand.device_key);
+            return ProbeStepOutcome::Continue;
+        };
+
+        // Release shared FAT32 lock before SHA-256 verification (~30-200 ms) so ACC-OFF flushes
+        // in `mzd-diag` / `mzd-persist` are never blocked behind bundle hashing.
+        drop(lock);
+
+        let verified = verify_bundle_dir(&self.mzd_boot_bin, &manifest_dir, can_install);
+        if let Some(bundle) = verified {
+            if self.booted_os.matches_bundle(&bundle) {
+                eprintln!(
+                    "mzdd: suppressing USB bundle prompt (matches booted OS id={} version={} rootfs_tar_sha256={})",
+                    bundle.id.as_deref().unwrap_or(""),
+                    bundle.info.version,
+                    bundle
+                        .rootfs_tar_sha256
+                        .as_deref()
+                        .or(bundle.initramfs_sha256.as_deref())
+                        .unwrap_or(""),
+                );
+                if owned_mount {
+                    #[cfg(target_os = "linux")]
+                    linux_umount_clean(&mount_point);
+                }
+                self.negative_cache.insert(cand.device_key);
+                return ProbeStepOutcome::Continue;
+            }
+            self.active = Some(ActiveUsbMount {
+                dev_name: cand.dev_name,
+                device_key: cand.device_key,
+                mount_point,
+                owned_mount,
+                verified: bundle.clone(),
+            });
+            return ProbeStepOutcome::BundleFound(Box::new(bundle));
         }
 
-        None
+        if owned_mount {
+            #[cfg(target_os = "linux")]
+            linux_umount_clean(&mount_point);
+        } else if !manifest_dir.is_dir() {
+            // External mount vanished mid-verify; retry cleanly on next poll instead of caching.
+            return ProbeStepOutcome::Continue;
+        }
+        self.negative_cache.insert(cand.device_key);
+        ProbeStepOutcome::Continue
     }
 
     pub fn release_active_mount(&mut self) {
@@ -416,17 +565,28 @@ impl Drop for UsbBundleProbe {
 }
 
 #[cfg(target_os = "linux")]
-fn linux_mount_ro(dev_path: &str, target: &Path) -> bool {
+enum RoMountResult {
+    Mounted,
+    TransientBusy,
+    Failed,
+}
+
+#[cfg(target_os = "linux")]
+fn linux_mount_ro(dev_path: &str, target: &Path) -> RoMountResult {
     use std::ffi::CString;
 
-    if fs::create_dir_all(target).is_err() {
-        return false;
+    if let Ok(m) = fs::symlink_metadata(target) {
+        if m.file_type().is_symlink() || !m.file_type().is_dir() {
+            return RoMountResult::Failed;
+        }
+    } else if fs::create_dir_all(target).is_err() {
+        return RoMountResult::Failed;
     }
     let Ok(c_src) = CString::new(dev_path) else {
-        return false;
+        return RoMountResult::Failed;
     };
     let Ok(c_dst) = CString::new(target.to_string_lossy().as_bytes()) else {
-        return false;
+        return RoMountResult::Failed;
     };
     let flags = libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
     for fstype in ["vfat", "ext4", "ext2"] {
@@ -443,11 +603,18 @@ fn linux_mount_ro(dev_path: &str, target: &Path) -> bool {
             )
         };
         if rc == 0 {
-            return true;
+            return RoMountResult::Mounted;
+        }
+        if matches!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(e) if e == libc::EBUSY || e == libc::EAGAIN
+        ) {
+            let _ = fs::remove_dir(target);
+            return RoMountResult::TransientBusy;
         }
     }
     let _ = fs::remove_dir(target);
-    false
+    RoMountResult::Failed
 }
 
 #[cfg(target_os = "linux")]

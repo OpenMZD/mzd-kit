@@ -1,29 +1,31 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Focused unit and integration tests for `mzd-diag`: RO-mounted bundle USB remount lifecycle,
-//! cross-process flock/symlink safety, non-caching of transient probe errors, edge-deduplicated
-//! discovery/skip/error logging, sysfs/FAT inspection, `rx_bitrate` + `iw survey dump` capture,
+//! Focused unit and integration tests for `mzd-diag`: unified RO-first USB mount/remount RAII
+//! lifecycle, already-RW superblock handling, stale-mount recovery, cross-process flock/symlink
+//! safety, non-caching of transient probe errors, edge-deduplicated discovery/skip/error logging,
+//! ACC-OFF `SIGUSR1` quiesce budgets, sysfs/FAT inspection, `rx_bitrate` + `iw survey dump`,
 //! `hw-prefs.cfg` sanitization, declarative sidecar logs, monotonic `boot-NNN` pruning,
 //! incremental append, SHA-256 skip, and allowlisted `prev-shutdown` export.
 
 use mzd_diag::collector::{
     EdgeLogger, FlushState, MarkerCheck, UsbProbeCache, allocate_boot_dir, check_diag_marker,
-    probe_usb_entries_with,
+    flush_lock_timeout, probe_usb_entries_with,
 };
 use mzd_diag::mount::{
-    MountFailure, MountMode, MountOps, acquire_usb_lock, ensure_mount_dir_nofollow,
-    is_dev_mounted_ro, is_mountpoint_active, unescape_proc_mount_field, with_mount_ops,
+    DEFAULT_LOCK_TIMEOUT, MountFailure, MountMode, MountOps, SHUTDOWN_LOCK_TIMEOUT, USB_MOUNT_DIR,
+    acquire_usb_lock, ensure_mount_dir_nofollow, is_dev_mounted_ro, is_dev_mounted_rw,
+    is_mountpoint_active, unescape_proc_mount_field, with_mount_ops,
 };
 use mzd_diag::probes::{
     FatBootSector, SdSysfsEntry, WifiSample, capture_wlcore_post90_with,
-    discover_sidecar_log_files, filter_sd_device_names, has_fat_boot_sector,
-    inspect_fat_boot_sector, inspect_sd_sysfs_entry, parse_iw_station_dump,
-    parse_wlcore_driver_state, sanitize_hw_prefs,
+    discover_sidecar_log_files, filter_sd_device_names, inspect_fat_boot_sector,
+    inspect_sd_sysfs_entry, parse_iw_station_dump, parse_wlcore_driver_state, sanitize_hw_prefs,
 };
 use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::io::AsRawFd;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -129,9 +131,9 @@ bad_val=1;rm -rf /
 
 #[test]
 fn iw_wlcore_parsers_capture_rx_and_tx_bitrates_and_usb_probe_cache() {
-    // Exact format observed on real-car Mazda CMU where `tx bitrate:` is absent and `rx bitrate:` is present.
-    let real_car_dump = "\
-Station bt#8650bb4e (on wlan0)
+    // Realistic iw station dump where `tx bitrate:` is absent and `rx bitrate:` is present.
+    let dump = "\
+Station aa:bb:cc:dd:ee:ff (on wlan0)
 \tinactive time:\t6 ms
 \trx bytes:\t12027390
 \ttx retries:\t649
@@ -147,7 +149,7 @@ Station bt#8650bb4e (on wlan0)
         event: "tick",
         ..WifiSample::default()
     };
-    parse_iw_station_dump(real_car_dump, &mut s);
+    parse_iw_station_dump(dump, &mut s);
     parse_wlcore_driver_state("recovery_count = 2\ntx_queue_stopped = 1\n", &mut s);
     assert_eq!(s.stations, 1);
     assert_eq!(s.tx_retries, 649);
@@ -212,13 +214,13 @@ fn wlcore_post90_appends_iw_survey_dump_and_reports_errors_loudly() {
     assert!(body.contains("rx bitrate:\t65.0 MBit/s MCS 7"));
     assert!(body.contains("=== survey_dump ==="));
     assert!(body.contains("channel busy time:\t3400 ms"));
-    assert!(
-        !d.join(format!(
-            "drive-diag-wlcore-post90.txt.tmp.{}",
-            std::process::id()
-        ))
-        .exists()
-    );
+    // Verify zero leftover atomic temp files.
+    let leftovers: Vec<_> = fs::read_dir(&d)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+        .collect();
+    assert!(leftovers.is_empty());
 
     // Non-zero exit from `survey dump` must be reported loudly rather than silently omitted.
     let iw_err = d.join("iw-err");
@@ -240,20 +242,23 @@ fn wlcore_post90_appends_iw_survey_dump_and_reports_errors_loudly() {
 }
 
 #[test]
-fn ro_mounted_bundle_uses_ro_remount_rw_flush_remount_ro_umount() {
+fn ro_mounted_bundle_verifies_ro_then_promotes_rw_syncs_remounts_ro_umounts() {
     let mut ops = RecordingMountOps::with_proc_mounts(
         "/dev/sda1 /run/mzd/usb-bundle/sda1 vfat ro,nosuid,nodev,noexec,relatime 0 0\n",
     );
     let mut warnings = Vec::new();
-    let res: Result<bool, MountFailure> = with_mount_ops(
+    let shared_ro: Result<bool, MountFailure> = with_mount_ops(
         &mut ops,
         Path::new("/dev/sda1"),
-        Path::new("/tmp/mzd-diag-usb"),
-        MountMode::ReadWrite,
+        Path::new(USB_MOUNT_DIR),
         &mut |w| warnings.push(w.to_owned()),
-        |info| Ok(info.used_ro_remount),
+        |session| {
+            let shared = session.shared_ro_mount();
+            session.promote_rw()?;
+            Ok(shared)
+        },
     );
-    assert!(res.unwrap());
+    assert!(shared_ro.unwrap());
     assert!(warnings.is_empty());
     assert_eq!(
         ops.events,
@@ -268,32 +273,95 @@ fn ro_mounted_bundle_uses_ro_remount_rw_flush_remount_ro_umount() {
 }
 
 #[test]
-fn rw_mount_ebusy_race_falls_back_to_ro_remount_rw_and_cleans_up() {
+fn unarmed_swapped_card_never_promotes_rw_and_performs_zero_writes() {
     let mut ops = RecordingMountOps::with_proc_mounts("");
-    ops.mount_results.push_back(Err(MountFailure {
-        step: "mount_rw",
+    let mut warnings = Vec::new();
+    let err: MountFailure = with_mount_ops::<(), MountFailure>(
+        &mut ops,
+        Path::new("/dev/sda1"),
+        Path::new(USB_MOUNT_DIR),
+        &mut |w| warnings.push(w.to_owned()),
+        |_session| Err(MountFailure::new("marker_missing", "MZD_DRIVE_DIAG absent")),
+    )
+    .unwrap_err();
+    assert_eq!(err.step, "marker_missing");
+    assert!(warnings.is_empty());
+    assert_eq!(
+        ops.events,
+        vec![
+            "mount(/dev/sda1,/tmp/mzd-diag-usb,ro)",
+            "umount(/tmp/mzd-diag-usb,detach=false)",
+        ]
+    );
+}
+
+#[test]
+fn read_only_probe_handles_already_rw_superblock_and_ebusy_without_wedging() {
+    // Subcase A: `/proc/mounts` already lists `/dev/sda1` RW -> attaches RW with mounted_rw=false,
+    // probes with zero writes, and unmounts without touching `remount_ro` on external mount.
+    let mut ops_rw =
+        RecordingMountOps::with_proc_mounts("/dev/sda1 /mnt/operator vfat rw,noatime 0 0\n");
+    let mut warnings = Vec::new();
+    let res: Result<(), MountFailure> = with_mount_ops(
+        &mut ops_rw,
+        Path::new("/dev/sda1"),
+        Path::new(USB_MOUNT_DIR),
+        &mut |w| warnings.push(w.to_owned()),
+        |_session| Ok(()),
+    );
+    assert!(res.is_ok());
+    assert!(warnings.is_empty());
+    assert_eq!(
+        ops_rw.events,
+        vec![
+            "mount(/dev/sda1,/tmp/mzd-diag-usb,rw)",
+            "umount(/tmp/mzd-diag-usb,detach=false)",
+        ]
+    );
+
+    // Subcase B: Race where superblock becomes RW after `/proc/mounts` check -> `mount_ro` hits
+    // EBUSY -> falls back to `mount_rw` cleanly without wedging probe.
+    let mut ops_race = RecordingMountOps::with_proc_mounts("");
+    ops_race.mount_results.push_back(Err(MountFailure {
+        step: "mount_ro",
         errno: Some(libc::EBUSY),
         detail: "Device or resource busy".into(),
     }));
-    ops.mount_results.push_back(Ok(()));
-
-    let mut warnings = Vec::new();
-    let res: Result<bool, MountFailure> = with_mount_ops(
-        &mut ops,
+    ops_race.mount_results.push_back(Ok(()));
+    let res_race: Result<(), MountFailure> = with_mount_ops(
+        &mut ops_race,
         Path::new("/dev/sda1"),
-        Path::new("/tmp/mzd-diag-usb"),
-        MountMode::ReadWrite,
+        Path::new(USB_MOUNT_DIR),
         &mut |w| warnings.push(w.to_owned()),
-        |info| Ok(info.used_ro_remount),
+        |_session| Ok(()),
     );
-    assert!(res.unwrap());
-    assert!(warnings.is_empty());
+    assert!(res_race.is_ok());
     assert_eq!(
-        ops.events,
+        ops_race.events,
+        vec![
+            "mount(/dev/sda1,/tmp/mzd-diag-usb,ro)",
+            "mount(/dev/sda1,/tmp/mzd-diag-usb,rw)",
+            "umount(/tmp/mzd-diag-usb,detach=false)",
+        ]
+    );
+
+    // Subcase C: Flush on a leaked-RW bundle superblock skips redundant `remount_rw` and
+    // self-heals the superblock back to RO on drop (`sync_fs -> remount_ro -> umount`).
+    let mut ops_heal = RecordingMountOps::with_proc_mounts(
+        "/dev/sda1 /run/mzd/usb-bundle/sda1 vfat rw,nosuid,nodev,noexec 0 0\n",
+    );
+    let res_heal: Result<(), MountFailure> = with_mount_ops(
+        &mut ops_heal,
+        Path::new("/dev/sda1"),
+        Path::new(USB_MOUNT_DIR),
+        &mut |w| warnings.push(w.to_owned()),
+        |session| session.promote_rw(),
+    );
+    assert!(res_heal.is_ok());
+    assert_eq!(
+        ops_heal.events,
         vec![
             "mount(/dev/sda1,/tmp/mzd-diag-usb,rw)",
-            "mount(/dev/sda1,/tmp/mzd-diag-usb,ro)",
-            "remount_rw(/tmp/mzd-diag-usb)",
             "sync_fs(/tmp/mzd-diag-usb)",
             "remount_ro(/tmp/mzd-diag-usb)",
             "umount(/tmp/mzd-diag-usb,detach=false)",
@@ -302,7 +370,37 @@ fn rw_mount_ebusy_race_falls_back_to_ro_remount_rw_and_cleans_up() {
 }
 
 #[test]
-fn remount_rw_failure_unmounts_ro_mount_cleanly_without_remount_ro() {
+fn stale_rw_mount_on_unified_mountpoint_recovers_on_restart_probe() {
+    // Simulates crash mid-flush leaving `/dev/sda1` RW at `/tmp/mzd-diag-usb`.
+    // Fresh restart probe shares `/tmp/mzd-diag-usb`, clears the stale RW mount (`remount_ro ->
+    // umount`), re-reads `/proc/mounts`, and mounts RO cleanly.
+    let mut ops = RecordingMountOps::default();
+    ops.proc_mounts_reads
+        .push_back("/dev/sda1 /tmp/mzd-diag-usb vfat rw,noatime 0 0\n".into());
+    ops.proc_mounts_reads.push_back(String::new());
+    let mut warnings = Vec::new();
+    let res: Result<(), MountFailure> = with_mount_ops(
+        &mut ops,
+        Path::new("/dev/sda1"),
+        Path::new(USB_MOUNT_DIR),
+        &mut |w| warnings.push(w.to_owned()),
+        |_session| Ok(()),
+    );
+    assert!(res.is_ok());
+    assert!(warnings.is_empty());
+    assert_eq!(
+        ops.events,
+        vec![
+            "remount_ro(/tmp/mzd-diag-usb)",
+            "umount(/tmp/mzd-diag-usb,detach=false)",
+            "mount(/dev/sda1,/tmp/mzd-diag-usb,ro)",
+            "umount(/tmp/mzd-diag-usb,detach=false)",
+        ]
+    );
+}
+
+#[test]
+fn remount_rw_failure_and_panic_unwinding_always_run_raii_cleanup() {
     let mut ops = RecordingMountOps::with_proc_mounts(
         "/dev/sda1 /run/mzd/usb-bundle/sda1 vfat ro,nosuid,nodev,noexec 0 0\n",
     );
@@ -311,20 +409,17 @@ fn remount_rw_failure_unmounts_ro_mount_cleanly_without_remount_ro() {
         errno: Some(libc::EROFS),
         detail: "Read-only file system".into(),
     }));
-
     let mut warnings = Vec::new();
     let err = with_mount_ops::<(), MountFailure>(
         &mut ops,
         Path::new("/dev/sda1"),
-        Path::new("/tmp/mzd-diag-usb"),
-        MountMode::ReadWrite,
+        Path::new(USB_MOUNT_DIR),
         &mut |w| warnings.push(w.to_owned()),
-        |_| unreachable!("body must not run when remount_rw fails"),
+        |session| session.promote_rw(),
     )
     .unwrap_err();
     assert_eq!(err.step, "remount_rw");
     assert_eq!(err.errno, Some(libc::EROFS));
-    assert!(warnings.is_empty());
     assert_eq!(
         ops.events,
         vec![
@@ -333,82 +428,155 @@ fn remount_rw_failure_unmounts_ro_mount_cleanly_without_remount_ro() {
             "umount(/tmp/mzd-diag-usb,detach=false)",
         ]
     );
+
+    // Unwinding panic after promote_rw must STILL flush, remount_ro, and unmount via Drop.
+    let mut panic_ops = RecordingMountOps::with_proc_mounts("");
+    let mut panic_warns = Vec::new();
+    let caught = catch_unwind(AssertUnwindSafe(|| {
+        let _ = with_mount_ops::<(), MountFailure>(
+            &mut panic_ops,
+            Path::new("/dev/sda1"),
+            Path::new(USB_MOUNT_DIR),
+            &mut |w| panic_warns.push(w.to_owned()),
+            |session| {
+                session.promote_rw()?;
+                panic!("simulated mid-flush panic");
+            },
+        );
+    }));
+    assert!(caught.is_err());
+    assert!(panic_warns.is_empty());
+    assert_eq!(
+        panic_ops.events,
+        vec![
+            "mount(/dev/sda1,/tmp/mzd-diag-usb,ro)",
+            "remount_rw(/tmp/mzd-diag-usb)",
+            "sync_fs(/tmp/mzd-diag-usb)",
+            "remount_ro(/tmp/mzd-diag-usb)",
+            "umount(/tmp/mzd-diag-usb,detach=false)",
+        ]
+    );
 }
 
 #[test]
-fn stale_mount_cleanup_and_remount_umount_fallbacks_emit_warnings() {
-    let mut ops = RecordingMountOps::default();
-    ops.proc_mounts_reads
-        .push_back("/dev/sda1 /tmp/mzd-diag-usb vfat rw,noatime 0 0\n".into());
-    ops.proc_mounts_reads.push_back(String::new());
-    // Stale remount_ro + umount succeed, then body runs, then cleanup remount_ro fails 3x
-    // (triggering global_sync) and cleanup umount(false) fails 3x (triggering MNT_DETACH).
-    ops.remount_ro_results.push_back(Ok(())); // stale cleanup
+fn cleanup_retries_only_transient_errnos_and_emits_fallback_warnings() {
+    // Retryable EBUSY retries 3x with 2 pauses before falling back.
+    let mut busy_ops = RecordingMountOps::with_proc_mounts("");
     for _ in 0..3 {
-        ops.remount_ro_results.push_back(Err(MountFailure {
+        busy_ops.remount_ro_results.push_back(Err(MountFailure {
             step: "remount_ro",
             errno: Some(libc::EBUSY),
             detail: "busy".into(),
         }));
     }
-    ops.umount_results.push_back(Ok(())); // stale cleanup
     for _ in 0..3 {
-        ops.umount_results.push_back(Err(MountFailure {
+        busy_ops.umount_results.push_back(Err(MountFailure {
             step: "umount",
             errno: Some(libc::EBUSY),
             detail: "busy".into(),
         }));
     }
-    ops.umount_results.push_back(Ok(())); // MNT_DETACH succeeds
-
-    let mut warnings = Vec::new();
-    let res: Result<(), MountFailure> = with_mount_ops(
-        &mut ops,
+    busy_ops.umount_results.push_back(Ok(())); // MNT_DETACH succeeds
+    let mut busy_warns = Vec::new();
+    let _ = with_mount_ops::<(), MountFailure>(
+        &mut busy_ops,
         Path::new("/dev/sda1"),
-        Path::new("/tmp/mzd-diag-usb"),
-        MountMode::ReadWrite,
-        &mut |w| warnings.push(w.to_owned()),
-        |info| {
-            assert!(!info.used_ro_remount);
-            Err(MountFailure::new("body", "simulated write error"))
-        },
+        Path::new(USB_MOUNT_DIR),
+        &mut |w| busy_warns.push(w.to_owned()),
+        |session| session.promote_rw(),
     );
-    assert_eq!(res.unwrap_err().step, "body");
-    assert!(ops.events.contains(&"global_sync".to_owned()));
+    assert_eq!(
+        busy_ops
+            .events
+            .iter()
+            .filter(|e| e.as_str() == "retry_pause")
+            .count(),
+        4
+    );
+    assert!(busy_ops.events.contains(&"global_sync".to_owned()));
     assert!(
-        ops.events
+        busy_ops
+            .events
             .contains(&"umount(/tmp/mzd-diag-usb,detach=true)".to_owned())
     );
-    assert!(warnings.iter().any(|w| w.contains("step=remount_ro")));
-    assert!(warnings.iter().any(|w| w.contains("fallback=MNT_DETACH")));
+    assert!(busy_warns.iter().any(|w| w.contains("step=remount_ro")));
+    assert!(busy_warns.iter().any(|w| w.contains("fallback=MNT_DETACH")));
+
+    // Terminal EIO / EINVAL must NOT waste 100 ms sleeping on retries.
+    let mut term_ops = RecordingMountOps::with_proc_mounts("");
+    term_ops.remount_ro_results.push_back(Err(MountFailure {
+        step: "remount_ro",
+        errno: Some(libc::EIO),
+        detail: "I/O error".into(),
+    }));
+    term_ops.umount_results.push_back(Err(MountFailure {
+        step: "umount",
+        errno: Some(libc::EINVAL),
+        detail: "Invalid argument".into(),
+    }));
+    term_ops.umount_results.push_back(Ok(()));
+    let mut term_warns = Vec::new();
+    let _ = with_mount_ops::<(), MountFailure>(
+        &mut term_ops,
+        Path::new("/dev/sda1"),
+        Path::new(USB_MOUNT_DIR),
+        &mut |w| term_warns.push(w.to_owned()),
+        |session| session.promote_rw(),
+    );
+    assert_eq!(
+        term_ops
+            .events
+            .iter()
+            .filter(|e| e.as_str() == "retry_pause")
+            .count(),
+        0,
+        "terminal errors must fail fast without sleeping"
+    );
+    assert!(term_ops.events.contains(&"global_sync".to_owned()));
+    assert!(
+        term_ops
+            .events
+            .contains(&"umount(/tmp/mzd-diag-usb,detach=true)".to_owned())
+    );
 }
 
 #[test]
-fn proc_mounts_parsing_handles_ro_tokens_prefixes_and_octal_escapes() {
+fn proc_mounts_parsing_handles_ro_rw_utf8_and_high_octal_without_overflow() {
     let table = "\
 /dev/mmcblk0p4 /mnt/p3-persist ext4 rw,noatime,errors=remount-ro 0 0
 /dev/sda10 /run/mzd/usb-bundle/sda10 vfat ro,nosuid,nodev,noexec 0 0
-/dev/sda1 /run/mzd/usb-bundle/my\\040card vfat ro,nosuid,nodev,noexec 0 0
-/dev/sdb1 /tmp/mzd-diag-usb vfat rw,sync,noatime 0 0
+/dev/sda1 /run/mzd/usb-bundle/my\\040caf\\303\\251 vfat ro,nosuid,nodev,noexec 0 0
+/dev/sdb1 /tmp/mzd-diag-usb vfat rw,noatime 0 0
 ";
     assert_eq!(
-        unescape_proc_mount_field("/run/mzd/usb-bundle/my\\040card"),
-        "/run/mzd/usb-bundle/my card"
+        unescape_proc_mount_field("/run/mzd/usb-bundle/my\\040caf\\303\\251"),
+        "/run/mzd/usb-bundle/my café"
     );
+    // Raw UTF-8 passes through unchanged; out-of-range octal (> \377) does not overflow u8.
+    assert_eq!(unescape_proc_mount_field("/mnt/café"), "/mnt/café");
+    assert_eq!(unescape_proc_mount_field("/mnt/\\777"), "/mnt/\\777");
+
     assert!(is_dev_mounted_ro(table, Path::new("/dev/sda1")));
     assert!(is_dev_mounted_ro(table, Path::new("/dev/sda10")));
     assert!(!is_dev_mounted_ro(table, Path::new("/dev/sdb1")));
+    assert!(is_dev_mounted_rw(table, Path::new("/dev/sdb1")));
+    assert!(!is_dev_mounted_rw(table, Path::new("/dev/sda1")));
     assert!(!is_dev_mounted_ro(table, Path::new("/dev/mmcblk0p4")));
-    assert!(!is_dev_mounted_ro(table, Path::new("/dev/sda2")));
     assert!(is_mountpoint_active(
         table,
-        Path::new("/run/mzd/usb-bundle/my card")
+        Path::new("/run/mzd/usb-bundle/my café")
     ));
-    assert!(is_mountpoint_active(table, Path::new("/tmp/mzd-diag-usb")));
+    assert!(is_mountpoint_active(table, Path::new(USB_MOUNT_DIR)));
     assert!(!is_mountpoint_active(
         table,
         Path::new("/tmp/mzd-diag-probe")
     ));
+
+    // Both SIGUSR1 ACC-OFF quiesce and SIGTERM shutdown enforce SHUTDOWN_LOCK_TIMEOUT (250 ms).
+    assert_eq!(flush_lock_timeout(true, false), SHUTDOWN_LOCK_TIMEOUT);
+    assert_eq!(flush_lock_timeout(false, true), SHUTDOWN_LOCK_TIMEOUT);
+    assert_eq!(flush_lock_timeout(true, true), SHUTDOWN_LOCK_TIMEOUT);
+    assert_eq!(flush_lock_timeout(false, false), DEFAULT_LOCK_TIMEOUT);
 }
 
 #[test]
@@ -848,6 +1016,6 @@ fn boot_dir_pruning_incremental_flush_sidecar_and_prev_shutdown() {
     fat[511] = 0xAA;
     let img = d.join("fat.img");
     fs::write(&img, &fat).unwrap();
-    assert!(has_fat_boot_sector(&img));
+    assert_eq!(inspect_fat_boot_sector(&img), FatBootSector::Fat);
     let _ = fs::remove_dir_all(&d);
 }

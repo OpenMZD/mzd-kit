@@ -5,7 +5,7 @@
 
 pub use crate::mount::LOCK_FILE;
 use crate::mount::{
-    DEFAULT_LOCK_TIMEOUT, MountFailure, MountMode, SHUTDOWN_LOCK_TIMEOUT, sync_dir_or_global,
+    DEFAULT_LOCK_TIMEOUT, MountFailure, SHUTDOWN_LOCK_TIMEOUT, USB_MOUNT_DIR, sync_dir_or_global,
     with_usb_mount,
 };
 pub use crate::probes::UsbProbeCache;
@@ -261,6 +261,25 @@ impl FlushState {
         services_dir: &Path,
         live_usb: bool,
     ) -> Result<PathBuf, String> {
+        self.flush_to_root_inner(
+            root_dir,
+            stage_dir,
+            prev_shutdown_src,
+            services_dir,
+            live_usb,
+            true,
+        )
+    }
+
+    fn flush_to_root_inner(
+        &mut self,
+        root_dir: &Path,
+        stage_dir: &Path,
+        prev_shutdown_src: &Path,
+        services_dir: &Path,
+        live_usb: bool,
+        sync_after: bool,
+    ) -> Result<PathBuf, String> {
         let logs_root = root_dir.join("mzd-drive-logs");
         let boot_dir = match self.boot_dir_name {
             Some(ref name) => {
@@ -335,7 +354,9 @@ impl FlushState {
                 self.prev_shutdown_exported = true;
             }
         }
-        sync_dir_or_global(&boot_dir);
+        if sync_after {
+            sync_dir_or_global(&boot_dir);
+        }
         if let Some(err) = first_err {
             return Err(err);
         }
@@ -697,7 +718,7 @@ fn detect_usb_diag_target(
     mode: &str,
 ) -> Option<DiagTarget> {
     let entries = list_removable_sd_entries(Path::new("/dev"), Path::new("/sys/block"));
-    let mnt = Path::new("/tmp/mzd-diag-probe");
+    let mnt = Path::new(USB_MOUNT_DIR);
     let mut warnings = Vec::new();
     let found = probe_usb_entries_with(
         &entries,
@@ -710,14 +731,9 @@ fn detect_usb_diag_target(
             let mut warn = |msg: &str| {
                 warnings.push(format!("dev={} {msg}", dev.display()));
             };
-            with_usb_mount(
-                dev,
-                mnt,
-                MountMode::ReadOnly,
-                DEFAULT_LOCK_TIMEOUT,
-                &mut warn,
-                |_| check_diag_marker(mnt),
-            )
+            with_usb_mount(dev, mnt, DEFAULT_LOCK_TIMEOUT, &mut warn, |_| {
+                check_diag_marker(mnt)
+            })
         },
     );
     for w in warnings {
@@ -743,11 +759,22 @@ fn detect_diag_target(
     None
 }
 
+/// Select bounded lock timeout for USB flushes: enforce `SHUTDOWN_LOCK_TIMEOUT` (250 ms) on
+/// both ACC-OFF `SIGUSR1` quiesce and pre-reboot `SIGTERM` so `mzd-diag` never exceeds `mzdd`'s
+/// powerdown window.
+pub fn flush_lock_timeout(sig_flush: bool, stopping: bool) -> Duration {
+    if sig_flush || stopping {
+        SHUTDOWN_LOCK_TIMEOUT
+    } else {
+        DEFAULT_LOCK_TIMEOUT
+    }
+}
+
 fn flush_target(
     target: &DiagTarget,
     state: &mut FlushState,
     stage: &Path,
-    stopping: bool,
+    fast_quiesce: bool,
     warnings: &mut Vec<String>,
 ) -> Result<Option<FlushSuccess>, FlushError> {
     let prev_src = Path::new("/mnt/p3-persist/diag-tail/last-shutdown");
@@ -773,39 +800,33 @@ fn flush_target(
             if let Some(reason) = usb_sysfs_gone_reason(dev, *sectors) {
                 return Err(FlushError::DeviceGone(reason));
             }
-            let mnt = Path::new("/tmp/mzd-diag-usb");
-            let lock_timeout = if stopping {
-                SHUTDOWN_LOCK_TIMEOUT
-            } else {
-                DEFAULT_LOCK_TIMEOUT
-            };
+            let mnt = Path::new(USB_MOUNT_DIR);
+            let lock_timeout = flush_lock_timeout(fast_quiesce, fast_quiesce);
             let mut warn = |msg: &str| {
                 warnings.push(format!("dev={} {msg}", dev.display()));
             };
-            with_usb_mount(
-                dev,
-                mnt,
-                MountMode::ReadWrite,
-                lock_timeout,
-                &mut warn,
-                |info| {
-                    if !matches!(check_diag_marker(mnt)?, MarkerCheck::Present) {
-                        return Err(FlushError::MarkerMissing);
-                    }
-                    let boot_dir = state
-                        .flush_to_root(mnt, stage, prev_src, svcs, live_usb)
-                        .map_err(FlushError::Write)?;
-                    let name = boot_dir
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("boot")
-                        .to_owned();
-                    Ok(Some(FlushSuccess {
-                        boot_dir_name: name,
-                        used_ro_remount: info.used_ro_remount,
-                    }))
-                },
-            )
+            with_usb_mount(dev, mnt, lock_timeout, &mut warn, |session| {
+                // Verify regular MZD_DRIVE_DIAG marker while still strictly RO so a swapped
+                // unarmed card experiences zero writes and zero FAT32 dirty-bit changes.
+                if !matches!(check_diag_marker(mnt)?, MarkerCheck::Present) {
+                    return Err(FlushError::MarkerMissing);
+                }
+                let shared_ro = session.shared_ro_mount();
+                session.promote_rw()?;
+                // MountSession::Drop runs syncfs + remount_ro + umount once; skip redundant syncfs.
+                let boot_dir = state
+                    .flush_to_root_inner(mnt, stage, prev_src, svcs, live_usb, false)
+                    .map_err(FlushError::Write)?;
+                let name = boot_dir
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("boot")
+                    .to_owned();
+                Ok(Some(FlushSuccess {
+                    boot_dir_name: name,
+                    used_ro_remount: shared_ro,
+                }))
+            })
         }
     }
 }
@@ -849,7 +870,8 @@ fn run_flush_step(
     ctx: FlushContext,
 ) -> FlushAction {
     let mut warnings = Vec::new();
-    let flush_res = flush_target(cur, state, stage, ctx.stopping, &mut warnings);
+    let fast_quiesce = ctx.sig_flush || ctx.stopping;
+    let flush_res = flush_target(cur, state, stage, fast_quiesce, &mut warnings);
     for w in warnings {
         log.emit(format!("DRIVE_DIAG_WARN: t={}s {w}", ctx.up));
     }
@@ -965,10 +987,18 @@ pub fn run_collector(
 
     loop {
         if target.is_none() && auto_scan {
+            let up = read_uptime_secs();
             if STOP_REQ.load(Ordering::Relaxed) {
+                let _ = fs::write(FLUSHED_FILE, format!("{up}\n"));
                 break;
             }
-            let up = read_uptime_secs();
+            if !once && FLUSH_REQ.swap(false, Ordering::Relaxed) {
+                // Acknowledge ACC-OFF SIGUSR1 in < 1 ms without probing USB or starting a flush
+                // while dormant.
+                let _ = fs::write(FLUSHED_FILE, format!("{up}\n"));
+                sleep_interruptible(wake_rd, 5_000);
+                continue;
+            }
             target = detect_diag_target(&mut cache, &mut log, up);
             if matches!(target, Some(DiagTarget::UsbDev { .. })) {
                 attach_flush_due = true;

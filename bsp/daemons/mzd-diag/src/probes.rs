@@ -5,10 +5,13 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub const DEFAULT_STAGE_DIR: &str = "/tmp";
 pub const MAX_READ_BYTES: usize = 4 * 1024 * 1024;
@@ -292,9 +295,15 @@ pub fn capture_heavy_snapshot(out_dir: &Path, reason: &str) {
         ("ip", &["-4", "addr"][..]),
         ("/usr/bin/iw", &["dev", "wlan0", "info"]),
         ("/usr/bin/iw", &["dev", "wlan0", "station", "dump"]),
+        ("/usr/bin/iw", &["dev", "wlan0", "survey", "dump"]),
         ("/usr/bin/amixer", &["-D", "hw:0", "contents"]),
     ] {
-        if let Some(o) = capture(Path::new(bin), args) {
+        let out = if args == ["dev", "wlan0", "survey", "dump"] {
+            capture_with_status(Path::new(bin), args)
+        } else {
+            capture(Path::new(bin), args)
+        };
+        if let Some(o) = out {
             net.push_str(&format!("=== {bin} {} ===\n{o}\n", args.join(" ")));
         }
     }
@@ -350,8 +359,19 @@ pub fn capture_wlcore_post90_with(out_path: &Path, wlcore_dir: Option<&Path>, iw
     if fs::symlink_metadata(out_path).is_ok_and(|m| m.file_type().is_symlink()) {
         return;
     }
-    let tmp = PathBuf::from(format!("{}.tmp.{}", out_path.display(), std::process::id()));
-    if fs::write(&tmp, &body).is_err() || fs::rename(&tmp, out_path).is_err() {
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = PathBuf::from(format!(
+        "{}.tmp.{}.{seq}",
+        out_path.display(),
+        std::process::id()
+    ));
+    let written = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(body.as_bytes()));
+    if written.is_err() || fs::rename(&tmp, out_path).is_err() {
         let _ = fs::remove_file(&tmp);
     }
 }
@@ -480,15 +500,6 @@ pub fn probe_sd_dev_sysfs(dev: &Path, sys_block: &Path) -> Option<SdSysfsEntry> 
     inspect_sd_sysfs_entry(dev.to_path_buf(), base, disk, sys_block)
 }
 
-/// Strictly removable writable `/dev/sd[a-z][0-9]*` FAT partition candidates with sysfs sector counts.
-pub fn list_removable_fat_sd_devs(dev_dir: &Path, sys_block: &Path) -> Vec<(PathBuf, u64)> {
-    list_removable_sd_entries(dev_dir, sys_block)
-        .into_iter()
-        .filter(|e| !e.write_protected && has_fat_boot_sector(&e.dev))
-        .map(|e| (e.dev, e.sectors))
-        .collect()
-}
-
 /// Classify a block device's boot sector into FAT12/16/32, confirmed non-FAT, or transient read error.
 pub fn inspect_fat_boot_sector(dev: &Path) -> FatBootSector {
     let mut f = match OpenOptions::new()
@@ -529,10 +540,6 @@ pub fn inspect_fat_boot_sector(dev: &Path) -> FatBootSector {
         return FatBootSector::NonFat("extfs");
     }
     FatBootSector::NonFat("unknown")
-}
-
-pub fn has_fat_boot_sector(dev: &Path) -> bool {
-    matches!(inspect_fat_boot_sector(dev), FatBootSector::Fat)
 }
 
 fn find_wlcore_dir() -> Option<PathBuf> {

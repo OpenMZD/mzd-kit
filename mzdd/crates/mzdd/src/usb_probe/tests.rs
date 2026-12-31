@@ -166,17 +166,100 @@ fn parse_verify_bundle_json_rejects_traversal_bad_status_and_music_sticks() {
 }
 
 #[test]
-fn proc_mounts_parser_only_maps_sd_devices_and_unescapes_spaces() {
+fn proc_mounts_parser_ignores_ephemeral_mounts_and_unescapes_utf8_safely() {
     let mounts = "\
 /dev/mmcblk0p2 / ext4 ro 0 0\n\
-/dev/sda1 /media/My\\040USB vfat ro 0 0\n\
+/dev/sda1 /tmp/mzd-diag-usb vfat rw 0 0\n\
+/dev/sdb1 /tmp/mzd-diag-probe vfat ro 0 0\n\
+/dev/sdc1 /mnt/liveusb vfat rw 0 0\n\
+/dev/sdd1 /tmp/mzd-diag-usb vfat rw 0 0\n\
+/dev/sdd1 /run/mzd/usb-bundle/sdd1 vfat ro 0 0\n\
+/dev/sde1 /media/My\\040Caf\\303\\251 vfat ro 0 0\n\
 tmpfs /run tmpfs rw 0 0\n";
     let map = parse_proc_mounts(mounts);
-    assert_eq!(map.len(), 1);
+    assert_eq!(map.len(), 2);
+    assert!(!map.contains_key("/dev/sda1"));
+    assert!(!map.contains_key("/dev/sdb1"));
+    assert!(!map.contains_key("/dev/sdc1"));
     assert_eq!(
-        map.get("/dev/sda1").map(|p| p.as_path()),
-        Some(Path::new("/media/My USB"))
+        map.get("/dev/sdd1").map(|p| p.as_path()),
+        Some(Path::new("/run/mzd/usb-bundle/sdd1"))
     );
+    assert_eq!(
+        map.get("/dev/sde1").map(|p| p.as_path()),
+        Some(Path::new("/media/My Café"))
+    );
+    assert!(is_ephemeral_usb_mount(Path::new("/tmp/mzd-diag-usb")));
+    assert!(is_ephemeral_usb_mount(Path::new("/tmp/mzd-diag-probe")));
+    assert!(is_ephemeral_usb_mount(Path::new("/mnt/liveusb")));
+    assert!(!is_ephemeral_usb_mount(Path::new(
+        "/run/mzd/usb-bundle/sda1"
+    )));
+    // Out-of-range octal escapes (> \377) must not panic with u8 shift overflow.
+    assert_eq!(unescape_mount_path("/media/\\777"), "/media/\\777");
+}
+
+#[test]
+fn usb_fat32_lock_defers_without_negative_caching_when_busy_and_rejects_symlinks() {
+    let root = mktemp("usb-lock");
+    let sys = root.join("sys_block");
+    let lock_path = root.join("usb-fat32.lock");
+    fs::create_dir_all(sys.join("sda/sda1")).unwrap();
+    fs::write(sys.join("sda/removable"), "1\n").unwrap();
+    fs::write(sys.join("sda/size"), "10000\n").unwrap();
+    fs::write(sys.join("sda/sda1/size"), "9000\n").unwrap();
+    fs::write(sys.join("sda/sda1/dev"), "8:1\n").unwrap();
+
+    // Hold LOCK_EX externally (simulating `mzd-diag` or `mzd-persist` mid-flush).
+    let held = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    // SAFETY: Valid open fd owned by `held`.
+    assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX) }, 0);
+    assert!(matches!(
+        try_acquire_usb_fat32_lock(&lock_path),
+        UsbLockTryResult::Busy
+    ));
+
+    let mut probe = UsbBundleProbe::with_booted_os(
+        root.join("missing-stock.bin"),
+        true,
+        BootedOsIdentity::default(),
+    );
+    probe.sys_block_dir = sys;
+    probe.lock_file = lock_path.clone();
+
+    // While lock is busy, poll_once must defer without poisoning `negative_cache`.
+    assert!(probe.poll_once().is_none());
+    assert!(
+        probe.negative_cache.is_empty(),
+        "busy usb-fat32.lock must never negative-cache removable candidates"
+    );
+
+    // Once released, lock acquisition succeeds immediately.
+    drop(held);
+    let guard = match try_acquire_usb_fat32_lock(&lock_path) {
+        UsbLockTryResult::Acquired(g) => g,
+        other => panic!("expected lock acquisition after release, got {other:?}"),
+    };
+    drop(guard);
+
+    // Symlink lock path must be rejected fail-closed.
+    #[cfg(unix)]
+    {
+        let link = root.join("link.lock");
+        std::os::unix::fs::symlink(&lock_path, &link).unwrap();
+        assert!(matches!(
+            try_acquire_usb_fat32_lock(&link),
+            UsbLockTryResult::Error(_)
+        ));
+    }
+
+    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]

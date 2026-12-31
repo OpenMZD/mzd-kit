@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Cross-process `flock(2)`-serialized FAT32 USB mount lifecycle with RO-mounted bundle support.
 //!
-//! When another consumer (e.g. `mzdd` holding `/run/mzd/usb-bundle/sdXN` RO) already mounts a
-//! FAT32 partition read-only, Linux rejects a direct RW `mount(2)` with `EBUSY`
-//! ("Can't mount, would change RO state"). This module checks `/proc/mounts` first (with an
-//! `EBUSY` race fallback) and performs `mount(ro) -> remount(rw,sync) -> flush -> syncfs ->
-//! remount(ro) -> umount` so bundle mounts stay intact and FAT32 dirty bits are always cleared.
+//! All `mzd-diag` probes and flushes share a single dedicated mountpoint ([`USB_MOUNT_DIR`])
+//! serialized via `/run/mzd-init/usb-fat32.lock`. Every session clears any stale mount first,
+//! attaches read-only (falling back to attaching an already-RW superblock without writes if
+//! another mount holds it RW), and promotes to RW only after the caller verifies `MZD_DRIVE_DIAG`.
+//! An RAII [`MountSession`] drop guard unconditionally flushes (`syncfs`), restores `remount,ro`
+//! (clearing the FAT32 dirty bit and keeping `mzdd`'s RO bundle mount intact), and unmounts.
 
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
@@ -16,6 +17,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 pub const LOCK_FILE: &str = "/run/mzd-init/usb-fat32.lock";
+pub const USB_MOUNT_DIR: &str = "/tmp/mzd-diag-usb";
 pub const DEFAULT_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 pub const SHUTDOWN_LOCK_TIMEOUT: Duration = Duration::from_millis(250);
 
@@ -27,11 +29,6 @@ const RETRY_SLEEP: Duration = Duration::from_millis(50);
 pub enum MountMode {
     ReadOnly,
     ReadWrite,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MountSessionInfo {
-    pub used_ro_remount: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,6 +59,16 @@ impl MountFailure {
         self.errno == Some(libc::EBUSY)
     }
 
+    pub fn is_retryable(&self) -> bool {
+        matches!(
+            self.errno,
+            Some(e) if e == libc::EBUSY
+                || e == libc::EAGAIN
+                || e == libc::EWOULDBLOCK
+                || e == libc::EINTR
+        )
+    }
+
     pub fn edge_key(&self) -> String {
         match self.errno {
             Some(e) => format!("{}:errno={e}", self.step),
@@ -79,32 +86,31 @@ impl fmt::Display for MountFailure {
     }
 }
 
-/// Unescape octal escape sequences (`\040`, `\011`, `\134`, etc.) from `/proc/mounts` fields.
+/// Unescape octal escape sequences (`\040`, `\011`, `\134`, `\303\251`, etc.) from `/proc/mounts`
+/// fields into UTF-8 safely without `u8` shift overflow or Latin-1 mangling.
 pub fn unescape_proc_mount_field(s: &str) -> String {
     let bytes = s.as_bytes();
-    let mut out = String::with_capacity(s.len());
+    let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'\\' && i + 3 < bytes.len() {
             let (d0, d1, d2) = (bytes[i + 1], bytes[i + 2], bytes[i + 3]);
-            if (b'0'..=b'7').contains(&d0)
+            if (b'0'..=b'3').contains(&d0)
                 && (b'0'..=b'7').contains(&d1)
                 && (b'0'..=b'7').contains(&d2)
             {
-                let v = ((d0 - b'0') << 6) | ((d1 - b'0') << 3) | (d2 - b'0');
-                out.push(v as char);
+                out.push(((d0 - b'0') << 6) | ((d1 - b'0') << 3) | (d2 - b'0'));
                 i += 4;
                 continue;
             }
         }
-        out.push(bytes[i] as char);
+        out.push(bytes[i]);
         i += 1;
     }
-    out
+    String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Returns `true` iff `dev` appears mounted read-only (`ro` mount option) in `/proc/mounts`.
-pub fn is_dev_mounted_ro(proc_mounts: &str, dev: &Path) -> bool {
+fn dev_has_mount_option(proc_mounts: &str, dev: &Path, opt: &str) -> bool {
     let dev_str = dev.to_string_lossy();
     for line in proc_mounts.lines() {
         let mut fields = line.split_ascii_whitespace();
@@ -113,11 +119,21 @@ pub fn is_dev_mounted_ro(proc_mounts: &str, dev: &Path) -> bool {
         else {
             continue;
         };
-        if unescape_proc_mount_field(src) == dev_str && opts.split(',').any(|o| o == "ro") {
+        if unescape_proc_mount_field(src) == dev_str && opts.split(',').any(|o| o == opt) {
             return true;
         }
     }
     false
+}
+
+/// Returns `true` iff `dev` appears mounted read-only (`ro` option) in `/proc/mounts`.
+pub fn is_dev_mounted_ro(proc_mounts: &str, dev: &Path) -> bool {
+    dev_has_mount_option(proc_mounts, dev, "ro")
+}
+
+/// Returns `true` iff `dev` appears mounted read-write (`rw` option) in `/proc/mounts`.
+pub fn is_dev_mounted_rw(proc_mounts: &str, dev: &Path) -> bool {
+    dev_has_mount_option(proc_mounts, dev, "rw")
 }
 
 /// Returns `true` iff `mnt` is currently an active mountpoint in `/proc/mounts`.
@@ -242,9 +258,44 @@ pub trait MountOps {
     }
 }
 
-struct MountedState {
+/// RAII mount session that starts strictly read-only (or attached to an existing RW superblock
+/// with zero writes), supports explicit RW promotion via [`MountSession::promote_rw`], and
+/// unconditionally cleans up (`syncfs -> remount,ro -> umount`) on `Drop` — including panics.
+pub struct MountSession<'a, 'w> {
+    ops: &'a mut dyn MountOps,
+    mnt: &'a Path,
+    warn: &'w mut dyn FnMut(&str),
     mounted_rw: bool,
-    used_ro_remount: bool,
+    superblock_already_rw: bool,
+    shared_ro_mount: bool,
+}
+
+impl MountSession<'_, '_> {
+    /// Returns `true` iff `dev` was already mounted RO elsewhere (e.g. `mzdd` bundle mount) when
+    /// this session attached.
+    pub fn shared_ro_mount(&self) -> bool {
+        self.shared_ro_mount
+    }
+
+    /// Promote the mounted filesystem from RO to RW after verifying `MZD_DRIVE_DIAG`.
+    /// If the superblock was already RW elsewhere, marks the session RW so `Drop` flushes and
+    /// restores RO without an extra `remount_rw` syscall.
+    pub fn promote_rw(&mut self) -> Result<(), MountFailure> {
+        if self.mounted_rw {
+            return Ok(());
+        }
+        if !self.superblock_already_rw {
+            self.ops.remount_rw(self.mnt)?;
+        }
+        self.mounted_rw = true;
+        Ok(())
+    }
+}
+
+impl Drop for MountSession<'_, '_> {
+    fn drop(&mut self) {
+        cleanup_mount(self.ops, self.mnt, self.mounted_rw, self.warn);
+    }
 }
 
 fn clear_stale_mount(ops: &mut dyn MountOps, mnt: &Path) -> Result<String, MountFailure> {
@@ -263,58 +314,49 @@ fn clear_stale_mount(ops: &mut dyn MountOps, mnt: &Path) -> Result<String, Mount
     Ok(ops.read_proc_mounts().unwrap_or_default())
 }
 
-fn mount_vfat_target(
+struct InitialMount {
+    superblock_already_rw: bool,
+    shared_ro_mount: bool,
+}
+
+fn attach_initial_mount(
     ops: &mut dyn MountOps,
     dev: &Path,
     mnt: &Path,
-    mode: MountMode,
     proc_mounts: &str,
-    warn: &mut dyn FnMut(&str),
-) -> Result<MountedState, MountFailure> {
-    if mode == MountMode::ReadOnly {
-        ops.mount_vfat(dev, mnt, MountMode::ReadOnly)?;
-        return Ok(MountedState {
-            mounted_rw: false,
-            used_ro_remount: false,
+) -> Result<InitialMount, MountFailure> {
+    let already_ro = is_dev_mounted_ro(proc_mounts, dev);
+    let already_rw = is_dev_mounted_rw(proc_mounts, dev);
+
+    if already_rw && !already_ro {
+        ops.mount_vfat(dev, mnt, MountMode::ReadWrite)?;
+        return Ok(InitialMount {
+            superblock_already_rw: true,
+            shared_ro_mount: false,
         });
     }
 
-    if is_dev_mounted_ro(proc_mounts, dev) {
-        ops.mount_vfat(dev, mnt, MountMode::ReadOnly)?;
-        if let Err(err) = ops.remount_rw(mnt) {
-            cleanup_mount(ops, mnt, false, warn);
-            return Err(err);
-        }
-        return Ok(MountedState {
-            mounted_rw: true,
-            used_ro_remount: true,
-        });
-    }
-
-    match ops.mount_vfat(dev, mnt, MountMode::ReadWrite) {
-        Ok(()) => Ok(MountedState {
-            mounted_rw: true,
-            used_ro_remount: false,
+    match ops.mount_vfat(dev, mnt, MountMode::ReadOnly) {
+        Ok(()) => Ok(InitialMount {
+            superblock_already_rw: false,
+            shared_ro_mount: already_ro,
         }),
-        Err(rw_err) if rw_err.is_ebusy() => {
-            // Race fallback: another consumer (e.g. `mzdd`) mounted `dev` RO between our
-            // `/proc/mounts` check and `mount(2)`.
-            ops.mount_vfat(dev, mnt, MountMode::ReadOnly)
-                .map_err(|ro_err| MountFailure {
-                    step: "mount_ro_after_ebusy",
-                    errno: ro_err.errno,
-                    detail: format!("{} (after rw EBUSY)", ro_err.detail),
+        Err(ro_err) if ro_err.is_ebusy() => {
+            // Superblock is currently RW (e.g. external mount or leaked RW superblock on a shared
+            // bundle mount). Attach without MS_RDONLY while keeping `mounted_rw = false` so probes
+            // perform zero writes and never disturb external mounts on cleanup.
+            ops.mount_vfat(dev, mnt, MountMode::ReadWrite)
+                .map_err(|rw_err| MountFailure {
+                    step: "mount_rw_after_ro_ebusy",
+                    errno: rw_err.errno,
+                    detail: format!("{} (after ro EBUSY)", rw_err.detail),
                 })?;
-            if let Err(re_err) = ops.remount_rw(mnt) {
-                cleanup_mount(ops, mnt, false, warn);
-                return Err(re_err);
-            }
-            Ok(MountedState {
-                mounted_rw: true,
-                used_ro_remount: true,
+            Ok(InitialMount {
+                superblock_already_rw: true,
+                shared_ro_mount: already_ro,
             })
         }
-        Err(rw_err) => Err(rw_err),
+        Err(ro_err) => Err(ro_err),
     }
 }
 
@@ -331,10 +373,12 @@ fn cleanup_mount(ops: &mut dyn MountOps, mnt: &Path, mounted_rw: bool, warn: &mu
                     break;
                 }
                 Err(err) => {
+                    let retryable = err.is_retryable();
                     last_err = Some(err);
-                    if attempt + 1 < REMOUNT_RETRIES {
-                        ops.retry_pause();
+                    if !retryable || attempt + 1 >= REMOUNT_RETRIES {
+                        break;
                     }
+                    ops.retry_pause();
                 }
             }
         }
@@ -349,10 +393,12 @@ fn cleanup_mount(ops: &mut dyn MountOps, mnt: &Path, mounted_rw: bool, warn: &mu
         match ops.umount(mnt, false) {
             Ok(()) => return,
             Err(err) => {
+                let retryable = err.is_retryable();
                 last_umount = Some(err);
-                if attempt + 1 < UMOUNT_RETRIES {
-                    ops.retry_pause();
+                if !retryable || attempt + 1 >= UMOUNT_RETRIES {
+                    break;
                 }
+                ops.retry_pause();
             }
         }
     }
@@ -370,37 +416,39 @@ fn cleanup_mount(ops: &mut dyn MountOps, mnt: &Path, mounted_rw: bool, warn: &mu
     }
 }
 
-/// Execute `f` while `dev` is mounted at `mnt` under `ops`, unconditionally cleaning up
-/// (`syncfs -> remount,ro -> umount`) on every return path.
+/// Mount `dev` at `mnt` read-only first (or attach to an existing RW superblock without writing),
+/// passing an RAII [`MountSession`] to `f`. Cleanup runs unconditionally on drop, even on panic.
 pub fn with_mount_ops<T, E>(
     ops: &mut dyn MountOps,
     dev: &Path,
     mnt: &Path,
-    mode: MountMode,
     warn: &mut dyn FnMut(&str),
-    f: impl FnOnce(MountSessionInfo) -> Result<T, E>,
+    f: impl FnOnce(&mut MountSession<'_, '_>) -> Result<T, E>,
 ) -> Result<T, E>
 where
     E: From<MountFailure>,
 {
     let proc_mounts = clear_stale_mount(ops, mnt)?;
-    let mounted = mount_vfat_target(ops, dev, mnt, mode, &proc_mounts, warn)?;
-    let res = f(MountSessionInfo {
-        used_ro_remount: mounted.used_ro_remount,
-    });
-    cleanup_mount(ops, mnt, mounted.mounted_rw, warn);
-    res
+    let init = attach_initial_mount(ops, dev, mnt, &proc_mounts)?;
+    let mut session = MountSession {
+        ops,
+        mnt,
+        warn,
+        mounted_rw: false,
+        superblock_already_rw: init.superblock_already_rw,
+        shared_ro_mount: init.shared_ro_mount,
+    };
+    f(&mut session)
 }
 
-/// Acquire `/run/mzd-init/usb-fat32.lock`, validate `mnt`, and run `f` with `dev` mounted via
-/// native OS mount primitives.
+/// Acquire `/run/mzd-init/usb-fat32.lock`, validate `mnt`, and execute `f` inside an RAII
+/// [`MountSession`] backed by native OS mount primitives.
 pub fn with_usb_mount<T, E>(
     dev: &Path,
     mnt: &Path,
-    mode: MountMode,
     lock_timeout: Duration,
     warn: &mut dyn FnMut(&str),
-    f: impl FnOnce(MountSessionInfo) -> Result<T, E>,
+    f: impl FnOnce(&mut MountSession<'_, '_>) -> Result<T, E>,
 ) -> Result<T, E>
 where
     E: From<MountFailure>,
@@ -411,7 +459,7 @@ where
     let mut ops = LinuxMountOps;
     #[cfg(not(target_os = "linux"))]
     let mut ops = HostMountOps;
-    with_mount_ops(&mut ops, dev, mnt, mode, warn, f)
+    with_mount_ops(&mut ops, dev, mnt, warn, f)
 }
 
 /// Flush filesystem buffers for `dir` (`syncfs(2)` on Linux, falling back to `sync(2)`).
@@ -466,7 +514,9 @@ impl MountOps for LinuxMountOps {
             libc::MS_NOATIME | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
         let (step, flags) = match mode {
             MountMode::ReadOnly => ("mount_ro", BASE_FLAGS | libc::MS_RDONLY),
-            MountMode::ReadWrite => ("mount_rw", BASE_FLAGS | libc::MS_SYNCHRONOUS),
+            // Omit MS_SYNCHRONOUS on multi-file vfat bursts; explicit syncfs + remount_ro flushes
+            // cleanly within ACC-OFF / reboot budgets without per-entry flash write amplification.
+            MountMode::ReadWrite => ("mount_rw", BASE_FLAGS),
         };
         let cd = path_cstr(step, dev)?;
         let cm = path_cstr(step, mnt)?;
@@ -494,8 +544,7 @@ impl MountOps for LinuxMountOps {
             | libc::MS_NOATIME
             | libc::MS_NOSUID
             | libc::MS_NODEV
-            | libc::MS_NOEXEC
-            | libc::MS_SYNCHRONOUS;
+            | libc::MS_NOEXEC;
         // SAFETY: Valid NUL-terminated mountpoint path passed to Linux mount(2) MS_REMOUNT.
         let rc = unsafe {
             libc::mount(
