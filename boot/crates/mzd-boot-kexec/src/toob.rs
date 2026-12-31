@@ -15,7 +15,6 @@ use mzd_boot_layout::{
     is_allowlisted_bootloader_sha256, BootloaderPartition, DiskGeometry, FactoryMbrLayout,
     MbrPartition, MBR_ENTRY_SIZE, MBR_SIGNATURE, MBR_SIG_OFFSET, MBR_TABLE_OFFSET, SECTOR_SIZE,
 };
-use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::Read;
 use std::path::Path;
@@ -58,16 +57,9 @@ pub(crate) const O_CLOEXEC_FLAG: i32 = 0x0100_0000;
 pub(crate) const O_NONBLOCK_FLAG: i32 = 0o4000;
 
 /// Errors from read-only TOOB extraction, MBR parsing, or bootloader preflight.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
 pub struct ToobError(pub String);
-
-impl fmt::Display for ToobError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for ToobError {}
 
 /// Extracted Stock 3.0.35 payloads from a factory `ffx00` `"TOOB"` backup image.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -25,6 +25,7 @@ gui = ["dep:iced"]
 
 [dependencies]
 ab_glyph = { version = "0.2", default-features = false, features = ["std"] }
+crc32fast.workspace = true
 libc.workspace = true
 mzd-protocol = { path = "../mzd-protocol", version = "0.4.9" }
 mzdd-core = { path = "../../../mzdd/crates/mzdd-core", version = "0.4.9" }

@@ -8,7 +8,6 @@
 use crate::integrity::{atomic_write_file, crc32, open_dir_nofollow};
 use crate::vault::validate_vault_rel_path;
 use std::collections::BTreeSet;
-use std::fmt;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -29,30 +28,19 @@ pub const GLM1_MAX_FILES: usize = 1024;
 pub const GLM1_MAX_DEPTH: usize = 8;
 
 /// Errors produced while encoding or restoring a `GLM1` shader cache archive.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ShaderArchiveError {
+    #[error("GLM1 archive payload {actual} bytes exceeds max {max}")]
     PayloadTooLarge { actual: usize, max: usize },
+    #[error("corrupt GLM1 header: {0}")]
     CorruptHeader(String),
+    #[error("corrupt GLM1 payload: {0}")]
     CorruptPayload(String),
+    #[error("symlink rejected at {}", .0.display())]
     SymlinkRejected(PathBuf),
-    Io { path: PathBuf, source: String },
+    #[error("I/O error at {}: {detail}", path.display())]
+    Io { path: PathBuf, detail: String },
 }
-
-impl fmt::Display for ShaderArchiveError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::PayloadTooLarge { actual, max } => {
-                write!(f, "GLM1 archive payload {actual} bytes exceeds max {max}")
-            }
-            Self::CorruptHeader(s) => write!(f, "corrupt GLM1 header: {s}"),
-            Self::CorruptPayload(s) => write!(f, "corrupt GLM1 payload: {s}"),
-            Self::SymlinkRejected(p) => write!(f, "symlink rejected at {}", p.display()),
-            Self::Io { path, source } => write!(f, "I/O error at {}: {source}", path.display()),
-        }
-    }
-}
-
-impl std::error::Error for ShaderArchiveError {}
 
 /// Decoded `GLM1` 32-byte Mesa shader cache header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -406,7 +394,7 @@ fn ensure_shader_dir_nofollow(
             if !meta.file_type().is_dir() {
                 return Err(ShaderArchiveError::Io {
                     path: path.to_path_buf(),
-                    source: not_dir_msg.to_string(),
+                    detail: not_dir_msg.to_string(),
                 });
             }
         }
@@ -418,13 +406,13 @@ fn ensure_shader_dir_nofollow(
             };
             create_res.map_err(|e| ShaderArchiveError::Io {
                 path: path.to_path_buf(),
-                source: e.to_string(),
+                detail: e.to_string(),
             })?;
         }
         Err(e) => {
             return Err(ShaderArchiveError::Io {
                 path: path.to_path_buf(),
-                source: e.to_string(),
+                detail: e.to_string(),
             });
         }
     }
@@ -443,7 +431,7 @@ pub fn restore_shader_cache_archive(
     ensure_shader_dir_nofollow(shader_dir, true, "shader_dir is not a directory")?;
     let _ = open_dir_nofollow(shader_dir, None).map_err(|e| ShaderArchiveError::Io {
         path: shader_dir.to_path_buf(),
-        source: e.to_string(),
+        detail: e.to_string(),
     })?;
 
     for entry in decoded {
@@ -463,7 +451,7 @@ pub fn restore_shader_cache_archive(
         atomic_write_file(&target, fname, entry.data, entry.mode).map_err(|e| {
             ShaderArchiveError::Io {
                 path: full,
-                source: e.to_string(),
+                detail: e.to_string(),
             }
         })?;
     }

@@ -23,7 +23,6 @@ pub use prepare::{
     prepare_stock_pid1_stage_payload,
 };
 
-use std::fmt;
 use std::sync::atomic::{Ordering, fence};
 
 /// Physical base of the MMU-off trampoline + handoff header page (`galcore` carveout).
@@ -235,48 +234,26 @@ pub struct StagedSummary {
 }
 
 /// Staging errors (always fail-closed; `hdr[0..8]` is invalidated before returning).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum StageError {
+    #[error("staged zImage+dtb payload size {payload_bytes} bytes outside [{min}, {max}]")]
     InvalidSize {
         payload_bytes: u64,
         min: usize,
         max: usize,
     },
+    #[error("invalid ARM zImage header: {0}")]
     InvalidZimageHeader(String),
+    #[error("staging integrity check failed: {0}")]
     IntegrityMismatch(String),
+    #[error("staging region too small: need {needed_words} u32 words, have {available_words}")]
     RegionTooSmall {
         needed_words: usize,
         available_words: usize,
     },
+    #[error("staging I/O error: {0}")]
     Io(String),
 }
-
-impl fmt::Display for StageError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidSize {
-                payload_bytes,
-                min,
-                max,
-            } => write!(
-                f,
-                "staged zImage+dtb payload size {payload_bytes} bytes outside [{min}, {max}]"
-            ),
-            Self::InvalidZimageHeader(s) => write!(f, "invalid ARM zImage header: {s}"),
-            Self::IntegrityMismatch(s) => write!(f, "staging integrity check failed: {s}"),
-            Self::RegionTooSmall {
-                needed_words,
-                available_words,
-            } => write!(
-                f,
-                "staging region too small: need {needed_words} u32 words, have {available_words}"
-            ),
-            Self::Io(s) => write!(f, "staging I/O error: {s}"),
-        }
-    }
-}
-
-impl std::error::Error for StageError {}
 
 /// Testable volatile word-addressable view of the 8 KiB handoff header window
 /// `[PHYS_TRAMP, PHYS_TRAMP + HDR_MAP_BYTES)`.

@@ -248,7 +248,7 @@ fn write_ram_file_atomic(out_path: &Path, bytes: &[u8], mode: u32) -> Result<(),
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent).map_err(|e| LiveUsbError::Io {
         path: parent.to_path_buf(),
-        source: e.to_string(),
+        detail: e.to_string(),
     })?;
     atomic_write_file(parent, fname, bytes, mode)?;
     Ok(())

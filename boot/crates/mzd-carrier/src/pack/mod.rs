@@ -20,7 +20,6 @@ use crate::manifest::{
 use crate::sha256::{Digest, Sha256};
 use crate::state::{self, BootState, StateError};
 use crate::verify::{self, VerificationReport, VerifyError};
-use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -65,30 +64,21 @@ pub struct PackResult {
     pub state: BootState,
 }
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum PackError {
+    #[error("artifact discovery failed: {0}")]
     Discovery(String),
+    #[error("invalid pack input: {0}")]
     InvalidInput(String),
-    Manifest(ManifestError),
-    Verify(VerifyError),
-    State(StateError),
-    Io { path: PathBuf, source: String },
+    #[error("manifest error: {0}")]
+    Manifest(#[source] ManifestError),
+    #[error("post-pack verification failed: {0}")]
+    Verify(#[source] VerifyError),
+    #[error("state initialization failed: {0}")]
+    State(#[source] StateError),
+    #[error("I/O error at {}: {detail}", path.display())]
+    Io { path: PathBuf, detail: String },
 }
-
-impl fmt::Display for PackError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Discovery(s) => write!(f, "artifact discovery failed: {s}"),
-            Self::InvalidInput(s) => write!(f, "invalid pack input: {s}"),
-            Self::Manifest(e) => write!(f, "manifest error: {e}"),
-            Self::Verify(e) => write!(f, "post-pack verification failed: {e}"),
-            Self::State(e) => write!(f, "state initialization failed: {e}"),
-            Self::Io { path, source } => write!(f, "I/O error at {}: {source}", path.display()),
-        }
-    }
-}
-
-impl std::error::Error for PackError {}
 
 /// Pack a FAT32 `CMUBOOT`-ready directory, write `cmu-boot.toml`, reset `cmu-boot.state`,
 /// and run a complete post-pack verification from disk.
@@ -98,7 +88,7 @@ pub fn pack_boot_dir(opts: &PackOptions) -> Result<PackResult, PackError> {
 
     fs::create_dir_all(&opts.out_dir).map_err(|e| PackError::Io {
         path: opts.out_dir.clone(),
-        source: e.to_string(),
+        detail: e.to_string(),
     })?;
 
     let (kexec_rel, kexec_sha) =
@@ -151,7 +141,7 @@ pub fn pack_boot_dir(opts: &PackOptions) -> Result<PackResult, PackError> {
         DEFAULT_MANIFEST_FILENAME,
         toml_text.as_bytes(),
     )
-    .map_err(|(path, source)| PackError::Io { path, source })?;
+    .map_err(|(path, detail)| PackError::Io { path, detail })?;
 
     let manifest_path = opts.out_dir.join(DEFAULT_MANIFEST_FILENAME);
 
@@ -196,7 +186,7 @@ fn stage_payload(
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent).map_err(|e| PackError::Io {
             path: parent.to_path_buf(),
-            source: e.to_string(),
+            detail: e.to_string(),
         })?;
     }
 
@@ -208,7 +198,7 @@ fn stage_payload(
     let digest = if same_file {
         let (digest, _) = Sha256::hash_reader(&mut reader).map_err(|e| PackError::Io {
             path: src.to_path_buf(),
-            source: e.to_string(),
+            detail: e.to_string(),
         })?;
         digest
     } else {
@@ -224,11 +214,11 @@ fn open_regular_source(kind: PayloadKind, src: &Path) -> Result<fs::File, PackEr
         .open(src)
         .map_err(|e| PackError::Io {
             path: src.to_path_buf(),
-            source: format!("missing or symlinked source for `{kind}`: {e}"),
+            detail: format!("missing or symlinked source for `{kind}`: {e}"),
         })?;
     let meta = reader.metadata().map_err(|e| PackError::Io {
         path: src.to_path_buf(),
-        source: e.to_string(),
+        detail: e.to_string(),
     })?;
     if !meta.file_type().is_file() {
         return Err(PackError::InvalidInput(format!(
@@ -252,11 +242,11 @@ fn stage_payload_in_place(
 ) -> Result<(SafeRelPath, Digest), PackError> {
     let canon_out = fs::canonicalize(out_dir).map_err(|e| PackError::Io {
         path: out_dir.to_path_buf(),
-        source: e.to_string(),
+        detail: e.to_string(),
     })?;
     let canon_src = fs::canonicalize(src).map_err(|e| PackError::Io {
         path: src.to_path_buf(),
-        source: e.to_string(),
+        detail: e.to_string(),
     })?;
     let rel = canon_src.strip_prefix(&canon_out).map_err(|_| {
         PackError::InvalidInput(format!(
@@ -271,7 +261,7 @@ fn stage_payload_in_place(
     let safe_rel = SafeRelPath::parse(rel_str).map_err(PackError::Manifest)?;
     let (digest, _) = Sha256::hash_reader(reader).map_err(|e| PackError::Io {
         path: src.to_path_buf(),
-        source: e.to_string(),
+        detail: e.to_string(),
     })?;
     Ok((safe_rel, digest))
 }
@@ -291,7 +281,7 @@ fn copy_and_hash_atomic(
         .open(&tmp_dst)
         .map_err(|e| PackError::Io {
             path: tmp_dst.clone(),
-            source: e.to_string(),
+            detail: e.to_string(),
         })?;
 
     let mut hasher = Sha256::new();
@@ -299,7 +289,7 @@ fn copy_and_hash_atomic(
     loop {
         let n = reader.read(&mut buf).map_err(|e| PackError::Io {
             path: src.to_path_buf(),
-            source: e.to_string(),
+            detail: e.to_string(),
         })?;
         if n == 0 {
             break;
@@ -307,29 +297,29 @@ fn copy_and_hash_atomic(
         hasher.update(&buf[..n]);
         writer.write_all(&buf[..n]).map_err(|e| PackError::Io {
             path: tmp_dst.clone(),
-            source: e.to_string(),
+            detail: e.to_string(),
         })?;
     }
     writer.flush().map_err(|e| PackError::Io {
         path: tmp_dst.clone(),
-        source: e.to_string(),
+        detail: e.to_string(),
     })?;
     state::fsync_file(&writer).map_err(|e| PackError::Io {
         path: tmp_dst.clone(),
-        source: e.to_string(),
+        detail: e.to_string(),
     })?;
     drop(writer);
     fs::rename(&tmp_dst, dst).map_err(|e| {
         let _ = fs::remove_file(&tmp_dst);
         PackError::Io {
             path: dst.to_path_buf(),
-            source: e.to_string(),
+            detail: e.to_string(),
         }
     })?;
     if let Some(parent) = dst.parent() {
         state::fsync_dir(parent).map_err(|e| PackError::Io {
             path: parent.to_path_buf(),
-            source: e.to_string(),
+            detail: e.to_string(),
         })?;
     }
     Ok(hasher.finalize())

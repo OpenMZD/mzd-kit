@@ -222,7 +222,7 @@ fn discover_initramfs(
 fn collect_regular_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), PackError> {
     let entries = fs::read_dir(dir).map_err(|e| PackError::Io {
         path: dir.to_path_buf(),
-        source: e.to_string(),
+        detail: e.to_string(),
     })?;
     for entry in entries.flatten() {
         let path = entry.path();

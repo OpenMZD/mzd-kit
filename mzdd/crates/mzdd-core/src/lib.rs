@@ -26,31 +26,15 @@ pub mod time;
 pub mod tuner;
 pub mod warning_gate;
 
-use std::fmt;
 use std::io;
 
-/// Lightweight error type for Layer-1 operations (zero external crates).
-#[derive(Debug)]
+/// Lightweight error type for Layer-1 operations.
+#[derive(Debug, thiserror::Error)]
 pub enum HalError {
-    Io(io::Error),
+    #[error("hardware I/O error: {0}")]
+    Io(#[from] io::Error),
+    #[error("hardware protocol error: {0}")]
     Protocol(&'static str),
+    #[error("hardware unavailable: {0}")]
     Unavailable(&'static str),
-}
-
-impl fmt::Display for HalError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Io(e) => write!(f, "hardware I/O error: {e}"),
-            Self::Protocol(msg) => write!(f, "hardware protocol error: {msg}"),
-            Self::Unavailable(msg) => write!(f, "hardware unavailable: {msg}"),
-        }
-    }
-}
-
-impl std::error::Error for HalError {}
-
-impl From<io::Error> for HalError {
-    fn from(e: io::Error) -> Self {
-        Self::Io(e)
-    }
 }

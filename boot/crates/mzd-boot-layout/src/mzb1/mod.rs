@@ -32,7 +32,6 @@ pub use codec::{
 };
 
 use crate::os_meta::DefaultOs;
-use std::fmt;
 
 /// 4-byte ASCII magic (`"MZB1"`, `0x31425A4D` little-endian).
 pub const MZB1_MAGIC: [u8; 4] = *b"MZB1";
@@ -156,61 +155,35 @@ impl Mzb1NextAction {
 }
 
 /// Errors returned while validating, encoding, decoding, or arbitrating `MZB1 v2` blocks.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Mzb1Error {
+    #[error("MZB1 sector must be {MZB1_SIZE} bytes, got {0}")]
     InvalidLength(usize),
+    #[error("MZB1 bad magic: {0:02x?}")]
     BadMagic([u8; 4]),
+    #[error("MZB1 unsupported schema_ver={0}")]
     UnsupportedSchema(u16),
+    #[error("MZB1 CRC-32 mismatch: expected 0x{expected:08x}, got 0x{actual:08x}")]
     BadCrc { expected: u32, actual: u32 },
+    #[error("MZB1 invalid trial_pending={0} (expected 0 or 1)")]
     InvalidTrialPending(u8),
+    #[error("MZB1 reserved0 must be 0, got 0x{0:02x}")]
     NonZeroReserved0(u8),
+    #[error("MZB1 invalid default_os={0}")]
     InvalidDefaultOs(u8),
+    #[error("MZB1 invalid next_action={0}")]
     InvalidNextAction(u8),
+    #[error(
+        "MZB1 invalid max_attempts={0} (expected {MZB1_MIN_ATTEMPTS}..={MZB1_MAX_ATTEMPTS_CAP})"
+    )]
     InvalidMaxAttempts(u8),
+    #[error("MZB1 invalid {field}={value} (expected {MZB1_MIN_DATA_PART}..={MZB1_MAX_DATA_PART})")]
     InvalidPartitionNum { field: &'static str, value: u8 },
+    #[error("MZB1 monotonic seq overflow")]
     SeqOverflow,
+    #[error("MZB1 neither sector 1 nor sector 5 contains a valid v2 copy")]
     NoValidCopy,
 }
-
-impl fmt::Display for Mzb1Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidLength(n) => write!(f, "MZB1 sector must be {MZB1_SIZE} bytes, got {n}"),
-            Self::BadMagic(m) => write!(f, "MZB1 bad magic: {m:02x?}"),
-            Self::UnsupportedSchema(v) => write!(f, "MZB1 unsupported schema_ver={v}"),
-            Self::BadCrc { expected, actual } => {
-                write!(
-                    f,
-                    "MZB1 CRC-32 mismatch: expected 0x{expected:08x}, got 0x{actual:08x}"
-                )
-            }
-            Self::InvalidTrialPending(v) => {
-                write!(f, "MZB1 invalid trial_pending={v} (expected 0 or 1)")
-            }
-            Self::NonZeroReserved0(v) => {
-                write!(f, "MZB1 reserved0 must be 0, got 0x{v:02x}")
-            }
-            Self::InvalidDefaultOs(v) => write!(f, "MZB1 invalid default_os={v}"),
-            Self::InvalidNextAction(v) => write!(f, "MZB1 invalid next_action={v}"),
-            Self::InvalidMaxAttempts(v) => {
-                write!(
-                    f,
-                    "MZB1 invalid max_attempts={v} (expected {MZB1_MIN_ATTEMPTS}..={MZB1_MAX_ATTEMPTS_CAP})"
-                )
-            }
-            Self::InvalidPartitionNum { field, value } => write!(
-                f,
-                "MZB1 invalid {field}={value} (expected {MZB1_MIN_DATA_PART}..={MZB1_MAX_DATA_PART})"
-            ),
-            Self::SeqOverflow => write!(f, "MZB1 monotonic seq overflow"),
-            Self::NoValidCopy => {
-                write!(f, "MZB1 neither sector 1 nor sector 5 contains a valid v2 copy")
-            }
-        }
-    }
-}
-
-impl std::error::Error for Mzb1Error {}
 
 /// Exact C-ABI `#[repr(C)]` layout mirroring `struct mzb1_block` in
 /// `boot/stage1/board/mazda/cmu_gen1/mzb1.h` (512 bytes, zero implicit padding).

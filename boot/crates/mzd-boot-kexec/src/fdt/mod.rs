@@ -13,8 +13,6 @@ mod tests;
 
 pub use patch::patch_fdt_chosen;
 
-use std::fmt;
-
 /// Big-endian Devicetree Blob magic (`0xd00dfeed`).
 pub const FDT_MAGIC: [u8; 4] = [0xd0, 0x0d, 0xfe, 0xed];
 /// Minimum FDT v17 header size in bytes.
@@ -29,16 +27,9 @@ pub(super) const FDT_NOP: u32 = 4;
 pub(super) const FDT_END: u32 = 9;
 
 /// FDT parsing or patching error (fail-closed).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
 pub struct FdtError(pub String);
-
-impl fmt::Display for FdtError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for FdtError {}
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct FdtHeader {

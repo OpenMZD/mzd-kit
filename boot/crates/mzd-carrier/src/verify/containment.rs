@@ -147,7 +147,7 @@ fn classify_openat_error(kind: PayloadKind, path: &Path, err: &io::Error) -> Ver
         _ => VerifyError::Io {
             kind,
             path: path.to_path_buf(),
-            source: err.to_string(),
+            detail: err.to_string(),
         },
     }
 }
@@ -191,7 +191,7 @@ pub(super) fn map_staged_preflight_error(
         other => VerifyError::Io {
             kind: PayloadKind::Kernel,
             path: manifest.kernel.join_under(boot_dir),
-            source: format!(
+            detail: format!(
                 "{other} (staged payload must be {MIN_STAGED_PAYLOAD_BYTES}..={MAX_STAGED_PAYLOAD_BYTES} bytes)"
             ),
         },

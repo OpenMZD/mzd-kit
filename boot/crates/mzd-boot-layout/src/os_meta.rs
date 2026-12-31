@@ -19,7 +19,6 @@
 #![forbid(unsafe_code)]
 
 use serde::{Deserialize, Serialize};
-use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::ops::Range;
@@ -91,32 +90,21 @@ pub fn is_valid_os_id(raw: &str) -> bool {
 }
 
 /// Errors returned while parsing, validating, loading, or saving `meta.toml` or `journal.toml`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum OsMetaError {
+    #[error("I/O error: {0}")]
     Io(String),
+    #[error("symlink rejected: {0}")]
     SymlinkRejected(String),
+    #[error("file too large ({actual} bytes > {max} bytes)")]
     TooLarge { actual: u64, max: u64 },
+    #[error("TOML parse error at line {line}: {detail}")]
     Parse { line: usize, detail: String },
+    #[error("unsupported schema version {0}")]
     InvalidSchema(u32),
+    #[error("invalid `{field}`: {detail}")]
     InvalidField { field: &'static str, detail: String },
 }
-
-impl fmt::Display for OsMetaError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Io(e) => write!(f, "I/O error: {e}"),
-            Self::SymlinkRejected(p) => write!(f, "symlink rejected: {p}"),
-            Self::TooLarge { actual, max } => {
-                write!(f, "file too large ({actual} bytes > {max} bytes)")
-            }
-            Self::Parse { line, detail } => write!(f, "TOML parse error at line {line}: {detail}"),
-            Self::InvalidSchema(v) => write!(f, "unsupported schema version {v}"),
-            Self::InvalidField { field, detail } => write!(f, "invalid `{field}`: {detail}"),
-        }
-    }
-}
-
-impl std::error::Error for OsMetaError {}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -27,7 +27,7 @@ pub fn capture_runtime_dir(
         Err(e) => {
             return Err(VaultError::Io {
                 path: runtime_dir.to_path_buf(),
-                source: e.to_string(),
+                detail: e.to_string(),
             });
         }
     };
@@ -37,7 +37,7 @@ pub fn capture_runtime_dir(
     if !root_meta.file_type().is_dir() {
         return Err(VaultError::Io {
             path: runtime_dir.to_path_buf(),
-            source: "runtime vault path is not a directory".to_string(),
+            detail: "runtime vault path is not a directory".to_string(),
         });
     }
     // Verify via O_DIRECTORY | O_NOFOLLOW to eliminate TOCTOU on root.
@@ -80,11 +80,11 @@ fn walk_dir_capture(
     let mut entries: Vec<PathBuf> = Vec::new();
     for item in fs::read_dir(cur).map_err(|e| VaultError::Io {
         path: cur.to_path_buf(),
-        source: e.to_string(),
+        detail: e.to_string(),
     })? {
         let de = item.map_err(|e| VaultError::Io {
             path: cur.to_path_buf(),
-            source: e.to_string(),
+            detail: e.to_string(),
         })?;
         entries.push(de.path());
     }
@@ -93,7 +93,7 @@ fn walk_dir_capture(
     for path in entries {
         let meta = fs::symlink_metadata(&path).map_err(|e| VaultError::Io {
             path: path.clone(),
-            source: e.to_string(),
+            detail: e.to_string(),
         })?;
         if meta.file_type().is_symlink() {
             return Err(VaultError::SymlinkRejected(path));
@@ -130,7 +130,7 @@ fn walk_dir_capture(
 
         let rel = path.strip_prefix(root).map_err(|e| VaultError::Io {
             path: path.clone(),
-            source: e.to_string(),
+            detail: e.to_string(),
         })?;
         let rel_str = rel
             .to_str()
@@ -154,13 +154,13 @@ fn walk_dir_capture(
                 } else {
                     VaultError::Io {
                         path: path.clone(),
-                        source: e.to_string(),
+                        detail: e.to_string(),
                     }
                 }
             })?;
         let fd_meta = f.metadata().map_err(|e| VaultError::Io {
             path: path.clone(),
-            source: e.to_string(),
+            detail: e.to_string(),
         })?;
         if !fd_meta.file_type().is_file() {
             continue;
@@ -177,7 +177,7 @@ fn walk_dir_capture(
             .read_to_end(raw.as_mut_vec())
             .map_err(|e| VaultError::Io {
                 path: path.clone(),
-                source: e.to_string(),
+                detail: e.to_string(),
             })?;
         if raw.len() as u64 > remaining {
             return Err(VaultError::SizeLimitExceeded {

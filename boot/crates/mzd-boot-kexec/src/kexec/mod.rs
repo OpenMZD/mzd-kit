@@ -47,7 +47,6 @@ pub use shim::{build_arm_kexec_shim, build_ibc_atags_page, ARM_SHIM_BYTES};
 
 use crate::manifest::LiveUsbManifest;
 use crate::sha256::Digest;
-use std::fmt;
 use std::path::PathBuf;
 
 /// ARMv7 page alignment required by Linux `kernel/kexec_core.c`.
@@ -134,30 +133,21 @@ pub const ATAG_CMDLINE: u32 = 0x5441_0009;
 pub const ATAG_INITRD2: u32 = 0x5442_0005;
 
 /// Errors produced while planning or executing kexec / Live-USB override.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum KexecError {
+    #[error("invalid kexec input: {0}")]
     InvalidInput(String),
+    #[error("kexec integrity check failed: {0}")]
     IntegrityMismatch(String),
+    #[error("kexec I/O error: {0}")]
     Io(String),
+    #[error("kexec syscall failed: {0}")]
     Syscall(String),
+    #[error("unsupported host: {0}")]
     UnsupportedHost(String),
+    #[error("kexec verification cancelled")]
     Cancelled,
 }
-
-impl fmt::Display for KexecError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidInput(s) => write!(f, "invalid kexec input: {s}"),
-            Self::IntegrityMismatch(s) => write!(f, "kexec integrity check failed: {s}"),
-            Self::Io(s) => write!(f, "kexec I/O error: {s}"),
-            Self::Syscall(s) => write!(f, "kexec syscall failed: {s}"),
-            Self::UnsupportedHost(s) => write!(f, "unsupported host: {s}"),
-            Self::Cancelled => write!(f, "kexec verification cancelled"),
-        }
-    }
-}
-
-impl std::error::Error for KexecError {}
 
 /// One validated, page-aligned `SYS_kexec_load` segment.
 #[derive(Debug, Clone, PartialEq, Eq)]

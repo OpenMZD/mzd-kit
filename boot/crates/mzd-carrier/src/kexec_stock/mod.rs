@@ -34,7 +34,6 @@ pub use transport::{
 
 use crate::sha256::{Digest, Sha256};
 use crate::verify::{ARM_ZIMAGE_MAGIC_LE, ARM_ZIMAGE_MAGIC_OFFSET};
-use std::fmt;
 
 /// ARMv7 page alignment required by Linux `kernel/kexec_core.c:sanity_check_segment_list`.
 pub const KEXEC_PAGE_SIZE: usize = 4096;
@@ -96,28 +95,19 @@ pub const ATAG_CMDLINE: u32 = 0x5441_0009;
 pub const ATAG_INITRD2: u32 = 0x5442_0005;
 
 /// Errors produced while preparing or executing `kexec-stock`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum KexecStockError {
+    #[error("invalid kexec-stock input: {0}")]
     InvalidInput(String),
+    #[error("kexec-stock integrity check failed: {0}")]
     IntegrityMismatch(String),
+    #[error("kexec-stock I/O error: {0}")]
     Io(String),
+    #[error("kexec-stock syscall failed: {0}")]
     Syscall(String),
+    #[error("kexec-stock unsupported host: {0}")]
     UnsupportedHost(String),
 }
-
-impl fmt::Display for KexecStockError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidInput(s) => write!(f, "invalid kexec-stock input: {s}"),
-            Self::IntegrityMismatch(s) => write!(f, "kexec-stock integrity check failed: {s}"),
-            Self::Io(s) => write!(f, "kexec-stock I/O error: {s}"),
-            Self::Syscall(s) => write!(f, "kexec-stock syscall failed: {s}"),
-            Self::UnsupportedHost(s) => write!(f, "kexec-stock unsupported host: {s}"),
-        }
-    }
-}
-
-impl std::error::Error for KexecStockError {}
 
 /// Verified Stock 3.0.35 payloads ready to stage into `SYS_kexec_load`.
 #[derive(Debug, Clone)]

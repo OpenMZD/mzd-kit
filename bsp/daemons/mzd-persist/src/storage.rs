@@ -27,7 +27,6 @@ pub use platform::HostStoragePlatform;
 pub use platform::LinuxStoragePlatform;
 pub use platform::{MockStoragePlatform, StorageOp, native_storage_platform};
 
-use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -288,28 +287,19 @@ pub fn mount_options_for_fstype(fstype: &str) -> Option<&'static str> {
 }
 
 /// Storage / mount / quiesce errors.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum StorageError {
+    #[error("forbidden internal/unsafe device: {0}")]
     ForbiddenDevice(String),
+    #[error("mount failed: {0}")]
     MountFailed(String),
+    #[error("filesystem sync failed: {0}")]
     SyncFailed(String),
+    #[error("remount failed: {0}")]
     RemountFailed(String),
+    #[error("storage I/O error: {0}")]
     Io(String),
 }
-
-impl fmt::Display for StorageError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::ForbiddenDevice(s) => write!(f, "forbidden internal/unsafe device: {s}"),
-            Self::MountFailed(s) => write!(f, "mount failed: {s}"),
-            Self::SyncFailed(s) => write!(f, "filesystem sync failed: {s}"),
-            Self::RemountFailed(s) => write!(f, "remount failed: {s}"),
-            Self::Io(s) => write!(f, "storage I/O error: {s}"),
-        }
-    }
-}
-
-impl std::error::Error for StorageError {}
 
 /// Testable OS abstraction for mount discovery, `/sys/block` inspection, `syncfs`, and remounting.
 pub trait StoragePlatform: Send {

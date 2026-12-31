@@ -161,7 +161,7 @@ fn ensure_runtime_dir_0700(runtime_dir: &Path) -> Result<(), VaultError> {
     if runtime_dir.as_os_str().is_empty() {
         return Err(VaultError::Io {
             path: runtime_dir.to_path_buf(),
-            source: "empty runtime_dir".to_string(),
+            detail: "empty runtime_dir".to_string(),
         });
     }
     for comp in runtime_dir.components() {
@@ -186,7 +186,7 @@ fn ensure_runtime_dir_0700(runtime_dir: &Path) -> Result<(), VaultError> {
                 if !meta.file_type().is_dir() {
                     return Err(VaultError::Io {
                         path: cur,
-                        source: "runtime_dir ancestor is not a directory".to_string(),
+                        detail: "runtime_dir ancestor is not a directory".to_string(),
                     });
                 }
                 break cur;
@@ -195,14 +195,14 @@ fn ensure_runtime_dir_0700(runtime_dir: &Path) -> Result<(), VaultError> {
                 let Some(name) = cur.file_name() else {
                     return Err(VaultError::Io {
                         path: runtime_dir.to_path_buf(),
-                        source: "no existing ancestor for runtime_dir".to_string(),
+                        detail: "no existing ancestor for runtime_dir".to_string(),
                     });
                 };
                 rev_suffix.push(name.to_os_string());
                 let Some(parent) = cur.parent() else {
                     return Err(VaultError::Io {
                         path: runtime_dir.to_path_buf(),
-                        source: "no parent directory for runtime_dir".to_string(),
+                        detail: "no parent directory for runtime_dir".to_string(),
                     });
                 };
                 cur = if parent.as_os_str().is_empty() {
@@ -214,7 +214,7 @@ fn ensure_runtime_dir_0700(runtime_dir: &Path) -> Result<(), VaultError> {
             Err(e) => {
                 return Err(VaultError::Io {
                     path: cur,
-                    source: e.to_string(),
+                    detail: e.to_string(),
                 });
             }
         }
@@ -252,7 +252,7 @@ fn ensure_runtime_dir_0700(runtime_dir: &Path) -> Result<(), VaultError> {
                 if !meta.file_type().is_dir() {
                     return Err(VaultError::Io {
                         path,
-                        source: "path component is not a directory".to_string(),
+                        detail: "path component is not a directory".to_string(),
                     });
                 }
             }
@@ -262,13 +262,13 @@ fn ensure_runtime_dir_0700(runtime_dir: &Path) -> Result<(), VaultError> {
                     .create(&path)
                     .map_err(|e| VaultError::Io {
                         path: path.clone(),
-                        source: e.to_string(),
+                        detail: e.to_string(),
                     })?;
             }
             Err(e) => {
                 return Err(VaultError::Io {
                     path,
-                    source: e.to_string(),
+                    detail: e.to_string(),
                 });
             }
         }
@@ -281,7 +281,7 @@ fn ensure_runtime_dir_0700(runtime_dir: &Path) -> Result<(), VaultError> {
     {
         return Err(VaultError::Io {
             path: runtime_dir.to_path_buf(),
-            source: format!("fchmod(0700) on runtime_dir failed: {e}"),
+            detail: format!("fchmod(0700) on runtime_dir failed: {e}"),
         });
     }
     Ok(())
@@ -300,7 +300,7 @@ fn check_existing_dir_on_dev(
             if !meta.file_type().is_dir() {
                 return Err(VaultError::Io {
                     path: dir.to_path_buf(),
-                    source: not_dir_msg.to_string(),
+                    detail: not_dir_msg.to_string(),
                 });
             }
             let _ = open_dir_nofollow(dir, expected_st_dev)?;
@@ -309,7 +309,7 @@ fn check_existing_dir_on_dev(
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(VaultError::Io {
             path: dir.to_path_buf(),
-            source: e.to_string(),
+            detail: e.to_string(),
         }),
     }
 }
@@ -425,7 +425,7 @@ pub fn restore_snapshot_to_runtime_dir(
                     if !meta.file_type().is_dir() {
                         return Err(VaultError::Io {
                             path: target,
-                            source: "restore target parent is not a directory".to_string(),
+                            detail: "restore target parent is not a directory".to_string(),
                         });
                     }
                 }
@@ -435,13 +435,13 @@ pub fn restore_snapshot_to_runtime_dir(
                         .create(&target)
                         .map_err(|e| VaultError::Io {
                             path: target.clone(),
-                            source: e.to_string(),
+                            detail: e.to_string(),
                         })?;
                 }
                 Err(e) => {
                     return Err(VaultError::Io {
                         path: target,
-                        source: e.to_string(),
+                        detail: e.to_string(),
                     });
                 }
             }
@@ -451,7 +451,7 @@ pub fn restore_snapshot_to_runtime_dir(
             {
                 return Err(VaultError::Io {
                     path: target,
-                    source: format!("fchmod(0700) failed: {e}"),
+                    detail: format!("fchmod(0700) failed: {e}"),
                 });
             }
         }

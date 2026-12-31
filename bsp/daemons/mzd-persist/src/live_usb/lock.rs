@@ -42,7 +42,7 @@ impl UsbFat32Lock {
             } else {
                 fs::create_dir_all(parent).map_err(|e| LiveUsbError::Io {
                     path: parent.to_path_buf(),
-                    source: e.to_string(),
+                    detail: e.to_string(),
                 })?;
             }
         }
@@ -60,13 +60,13 @@ impl UsbFat32Lock {
                 } else {
                     LiveUsbError::Io {
                         path: lock_path.to_path_buf(),
-                        source: e.to_string(),
+                        detail: e.to_string(),
                     }
                 }
             })?;
         let meta = file.metadata().map_err(|e| LiveUsbError::Io {
             path: lock_path.to_path_buf(),
-            source: e.to_string(),
+            detail: e.to_string(),
         })?;
         if !meta.file_type().is_file() {
             return Err(LiveUsbError::Validation(format!(
@@ -100,7 +100,7 @@ impl UsbFat32Lock {
                 _ => {
                     return Err(LiveUsbError::Io {
                         path: lock_path.to_path_buf(),
-                        source: format!("flock(LOCK_EX) failed: {err}"),
+                        detail: format!("flock(LOCK_EX) failed: {err}"),
                     });
                 }
             }
@@ -233,7 +233,7 @@ fn verify_single_regular_marker(
         })?;
     let meta = file.metadata().map_err(|e| LiveUsbError::Io {
         path: p.clone(),
-        source: e.to_string(),
+        detail: e.to_string(),
     })?;
     if !meta.file_type().is_file() {
         return Err(LiveUsbError::MissingBootMarkers(format!(
@@ -302,13 +302,13 @@ pub(super) fn ensure_mount_point_dir(mount_point: &Path) -> Result<(), LiveUsbEr
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             fs::create_dir_all(mount_point).map_err(|e| LiveUsbError::Io {
                 path: mount_point.to_path_buf(),
-                source: e.to_string(),
+                detail: e.to_string(),
             })?;
         }
         Err(e) => {
             return Err(LiveUsbError::Io {
                 path: mount_point.to_path_buf(),
-                source: e.to_string(),
+                detail: e.to_string(),
             });
         }
     }
@@ -339,13 +339,13 @@ pub(super) fn ensure_data_subdir(
                 .create(&data_dir)
                 .map_err(|e| LiveUsbError::Io {
                     path: data_dir.clone(),
-                    source: e.to_string(),
+                    detail: e.to_string(),
                 })?;
         }
         Err(e) => {
             return Err(LiveUsbError::Io {
                 path: data_dir,
-                source: e.to_string(),
+                detail: e.to_string(),
             });
         }
     }
@@ -355,7 +355,7 @@ pub(super) fn ensure_data_subdir(
     {
         return Err(LiveUsbError::Io {
             path: data_dir,
-            source: format!("fchmod(0700) failed: {e}"),
+            detail: format!("fchmod(0700) failed: {e}"),
         });
     }
     Ok(data_dir)

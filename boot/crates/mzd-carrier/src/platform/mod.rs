@@ -50,7 +50,6 @@ use crate::stager::{
     IbcEmuMode, PHYS_TRAMP, PreparedCachedPayload, StagedPayloadPlan, StagedSummary,
 };
 use crate::vault::PHYS_VAULT;
-use std::fmt;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -89,30 +88,21 @@ pub struct KexecRequest<'a> {
 }
 
 /// Errors produced by hardware interlock checks, storage quiesce, staging, or `SYS_init_module`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PlatformError {
+    #[error("reverse GPIO probe failed: {0}")]
     ReverseProbe(String),
+    #[error("escape hatch probe failed: {0}")]
     EscapeProbe(String),
+    #[error("storage quiesce failed: {0}")]
     StorageQuiesce(String),
+    #[error("DDR3 kernel+dtb staging failed: {0}")]
     KernelStaging(String),
+    #[error("kexec init_module failed: {0}")]
     KexecFailed(String),
+    #[error("unsupported host platform: {0}")]
     UnsupportedHost(String),
 }
-
-impl fmt::Display for PlatformError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::ReverseProbe(s) => write!(f, "reverse GPIO probe failed: {s}"),
-            Self::EscapeProbe(s) => write!(f, "escape hatch probe failed: {s}"),
-            Self::StorageQuiesce(s) => write!(f, "storage quiesce failed: {s}"),
-            Self::KernelStaging(s) => write!(f, "DDR3 kernel+dtb staging failed: {s}"),
-            Self::KexecFailed(s) => write!(f, "kexec init_module failed: {s}"),
-            Self::UnsupportedHost(s) => write!(f, "unsupported host platform: {s}"),
-        }
-    }
-}
-
-impl std::error::Error for PlatformError {}
 
 /// Testable boundary between chainloader logic and OS/hardware primitives.
 pub trait ChainloadPlatform {

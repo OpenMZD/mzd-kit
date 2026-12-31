@@ -34,7 +34,7 @@ fn ensure_vaults_dir_0700(
             if !meta.file_type().is_dir() {
                 return Err(VaultError::Io {
                     path: vaults_dir,
-                    source: "vaults path is not a directory".to_string(),
+                    detail: "vaults path is not a directory".to_string(),
                 });
             }
         }
@@ -44,13 +44,13 @@ fn ensure_vaults_dir_0700(
                 .create(&vaults_dir)
                 .map_err(|e| VaultError::Io {
                     path: vaults_dir.clone(),
-                    source: e.to_string(),
+                    detail: e.to_string(),
                 })?;
         }
         Err(e) => {
             return Err(VaultError::Io {
                 path: vaults_dir,
-                source: e.to_string(),
+                detail: e.to_string(),
             });
         }
     }
@@ -61,7 +61,7 @@ fn ensure_vaults_dir_0700(
     {
         return Err(VaultError::Io {
             path: vaults_dir,
-            source: format!("fchmod(0700) on vaults dir failed: {e}"),
+            detail: format!("fchmod(0700) on vaults dir failed: {e}"),
         });
     }
     Ok((vaults_dir, vaults_dev))

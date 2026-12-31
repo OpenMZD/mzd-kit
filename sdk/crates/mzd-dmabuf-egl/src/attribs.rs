@@ -3,7 +3,6 @@
 //! tuned for i.MX6Q Vivante GC2000 (Etnaviv) + CODA960 (`NV12`/`YU12`) + IPU2 IC (`RG16`).
 
 use mzd_protocol::{DmabufRegV1, DmabufRegV2, FOURCC_NV12, FOURCC_RG16, FOURCC_YU12};
-use std::fmt;
 
 /// DRM FourCC `'NV12'` (`DRM_FORMAT_NV12`: 2-plane Y + interleaved UV 4:2:0).
 pub const DRM_FORMAT_NV12: u32 = FOURCC_NV12;
@@ -237,48 +236,23 @@ pub struct DmabufFrameDesc {
 }
 
 /// Validation failure when constructing `EGL_EXT_image_dma_buf_import` attributes.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AttribError {
+    #[error("invalid DMABUF fd: {0}")]
     InvalidFd(i32),
+    #[error("invalid DMABUF dimensions: {width}x{height}")]
     InvalidDimensions { width: u32, height: u32 },
+    #[error("4:2:0 DMABUF dimensions must be even, got {width}x{height}")]
     OddSubsampledDimensions { width: u32, height: u32 },
+    #[error("DMABUF stride ({stride}) smaller than minimum ({min_required})")]
     StrideTooSmall { stride: u32, min_required: u32 },
+    #[error("RGB565 stride overflow for width {0}")]
     StrideOverflow(u32),
+    #[error("4:2:0 DMABUF uv_stride must be non-zero")]
     ZeroUvStride,
+    #[error("unsupported DMABUF fourcc 0x{0:08x} (expected NV12, YU12, or RG16)")]
     UnsupportedFourcc(u32),
 }
-
-impl fmt::Display for AttribError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match *self {
-            Self::InvalidFd(fd) => write!(f, "invalid DMABUF fd: {fd}"),
-            Self::InvalidDimensions { width, height } => {
-                write!(f, "invalid DMABUF dimensions: {width}x{height}")
-            }
-            Self::OddSubsampledDimensions { width, height } => {
-                write!(
-                    f,
-                    "4:2:0 DMABUF dimensions must be even, got {width}x{height}"
-                )
-            }
-            Self::StrideTooSmall {
-                stride,
-                min_required,
-            } => write!(
-                f,
-                "DMABUF stride ({stride}) smaller than minimum ({min_required})"
-            ),
-            Self::StrideOverflow(width) => write!(f, "RGB565 stride overflow for width {width}"),
-            Self::ZeroUvStride => write!(f, "4:2:0 DMABUF uv_stride must be non-zero"),
-            Self::UnsupportedFourcc(fourcc) => write!(
-                f,
-                "unsupported DMABUF fourcc 0x{fourcc:08x} (expected NV12, YU12, or RG16)"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for AttribError {}
 
 /// Build a zero-allocation `EGL_EXT_image_dma_buf_import` attribute array without DRM modifiers.
 pub fn build_dmabuf_egl_attribs(

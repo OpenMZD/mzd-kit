@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Pure-safe, zero-dependency RFC 1952 (gzip) + RFC 1951 (DEFLATE) bounded decompressor.
+//! Pure-safe RFC 1952 (gzip) + RFC 1951 (DEFLATE) bounded decompressor.
 //!
 //! Used by Stage 2 PID-1 verified USB self-upgrade (`stage2-overlay.cpio.gz` -> `/mzd-boot`)
-//! inside Stock `3.0.35` initramfs where no `/bin/gunzip` or external crate dependencies exist.
+//! inside Stock `3.0.35` initramfs where no `/bin/gunzip` is guaranteed.
 //!
 //! Safety invariants:
-//! - `#![forbid(unsafe_code)]`, zero external crate dependencies.
+//! - `#![forbid(unsafe_code)]`.
 //! - Hard `max_output_bytes` ceiling prevents OOM / zip-bomb exhaustion on 512 MiB CMU RAM.
 //! - Thin stack frames (all Huffman tables heap-allocated) safe for Stock `3.0.35` 128 KiB stacks.
 //! - Verifies RFC 1952 header flags, optional `FHCRC`, IEEE CRC-32, and `ISIZE` fail-closed.
@@ -32,15 +32,7 @@ pub(super) const F_COMMENT: u8 = 0x10;
 pub(super) const F_RESERVED: u8 = 0xe0;
 
 pub(super) fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut crc = 0xffff_ffffu32;
-    for &b in data {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xedb8_8320u32 & mask);
-        }
-    }
-    !crc
+    crc32fast::hash(data)
 }
 
 pub(super) fn checked_slice<'a>(

@@ -4,7 +4,6 @@
 #![forbid(unsafe_code)]
 
 use crate::fdt::{FDT_MAGIC, FDT_MAX_BYTES};
-use std::fmt;
 
 /// ARM32 Linux `zImage` magic offset (`0x24`) and little-endian value (`0x016f2818`).
 pub const ARM_ZIMAGE_MAGIC_OFFSET: usize = 0x24;
@@ -17,16 +16,9 @@ pub const MIN_ZIMAGE_BYTES: usize = 48;
 pub const MAX_ZIMAGE_BYTES: usize = 96 * 1024 * 1024;
 
 /// Errors from ARM32 `zImage` validation or DTB splicing.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
 pub struct ZimageError(pub String);
-
-impl fmt::Display for ZimageError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for ZimageError {}
 
 /// Validated `zImage || patched_dtb` buffer ready to stage into `SYS_kexec_load`.
 #[derive(Debug, Clone, PartialEq, Eq)]

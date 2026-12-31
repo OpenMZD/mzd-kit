@@ -52,7 +52,6 @@ use crate::storage::{
 };
 use crate::vault::{VaultBinding, VaultError, VaultKind, VaultRestoreOutcome, VaultSyncOutcome};
 use lock::{LiveUsbMountGuard, ensure_mount_point_dir};
-use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -123,57 +122,26 @@ pub enum LiveUsbPolicy {
 }
 
 /// Errors produced by [`LiveUsbStore`] and [`UsbFat32Lock`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum LiveUsbError {
+    #[error("forbidden/non-removable live-USB device: {0}")]
     ForbiddenDevice(String),
+    #[error("live-USB boot markers missing/invalid: {0}")]
     MissingBootMarkers(String),
+    #[error("timed out after {timeout_ms} ms waiting for shared FAT32 lock {}", path.display())]
     LockTimeout { path: PathBuf, timeout_ms: u64 },
+    #[error("symlink rejected at {}", .0.display())]
     SymlinkRejected(PathBuf),
-    Storage(StorageError),
-    Integrity(IntegrityError),
-    Vault(VaultError),
+    #[error("{0}")]
+    Storage(#[from] StorageError),
+    #[error("{0}")]
+    Integrity(#[from] IntegrityError),
+    #[error("{0}")]
+    Vault(#[from] VaultError),
+    #[error("validation error: {0}")]
     Validation(String),
-    Io { path: PathBuf, source: String },
-}
-
-impl fmt::Display for LiveUsbError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::ForbiddenDevice(s) => write!(f, "forbidden/non-removable live-USB device: {s}"),
-            Self::MissingBootMarkers(s) => write!(f, "live-USB boot markers missing/invalid: {s}"),
-            Self::LockTimeout { path, timeout_ms } => write!(
-                f,
-                "timed out after {timeout_ms} ms waiting for shared FAT32 lock {}",
-                path.display()
-            ),
-            Self::SymlinkRejected(p) => write!(f, "symlink rejected at {}", p.display()),
-            Self::Storage(e) => write!(f, "{e}"),
-            Self::Integrity(e) => write!(f, "{e}"),
-            Self::Vault(e) => write!(f, "{e}"),
-            Self::Validation(s) => write!(f, "validation error: {s}"),
-            Self::Io { path, source } => write!(f, "I/O error at {}: {source}", path.display()),
-        }
-    }
-}
-
-impl std::error::Error for LiveUsbError {}
-
-impl From<StorageError> for LiveUsbError {
-    fn from(e: StorageError) -> Self {
-        Self::Storage(e)
-    }
-}
-
-impl From<IntegrityError> for LiveUsbError {
-    fn from(e: IntegrityError) -> Self {
-        Self::Integrity(e)
-    }
-}
-
-impl From<VaultError> for LiveUsbError {
-    fn from(e: VaultError) -> Self {
-        Self::Vault(e)
-    }
+    #[error("I/O error at {}: {detail}", path.display())]
+    Io { path: PathBuf, detail: String },
 }
 
 /// Outcome of refreshing `<usb>/mzd-vault.bin`.

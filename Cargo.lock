@@ -1809,6 +1809,7 @@ dependencies = [
  "crc32fast",
  "serde",
  "sha2",
+ "thiserror 2.0.21",
  "toml",
 ]
 
@@ -1816,6 +1817,7 @@ dependencies = [
 name = "mzd-boot-menu"
 version = "0.4.9"
 dependencies = [
+ "crc32fast",
  "mzd-boot-kexec",
 ]
 
@@ -1833,6 +1835,7 @@ dependencies = [
  "mzd-option-a2-ffx00",
  "serde",
  "serde_json",
+ "thiserror 2.0.21",
  "tiny_http",
  "zip",
 ]
@@ -1848,6 +1851,7 @@ dependencies = [
  "mzd-option-a2-ffx00",
  "serde",
  "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -1889,6 +1893,7 @@ version = "0.4.9"
 dependencies = [
  "libc",
  "mzd-protocol",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -1897,6 +1902,7 @@ version = "0.4.9"
 dependencies = [
  "libc",
  "mzd-protocol",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -1931,9 +1937,11 @@ dependencies = [
 name = "mzd-option-a2-ffx00"
 version = "0.4.9"
 dependencies = [
+ "crc32fast",
  "mzd-boot-layout",
  "mzd-boot-menu",
  "ruzstd",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -1952,6 +1960,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tar",
+ "thiserror 2.0.21",
  "toml",
  "walkdir",
  "zip",
@@ -1962,9 +1971,11 @@ dependencies = [
 name = "mzd-persist"
 version = "0.4.9"
 dependencies = [
+ "crc32fast",
  "libc",
  "serde",
  "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -1972,6 +1983,7 @@ name = "mzd-protocol"
 version = "0.4.9"
 dependencies = [
  "libc",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -1979,6 +1991,7 @@ name = "mzd-vm"
 version = "0.4.9"
 dependencies = [
  "ab_glyph",
+ "crc32fast",
  "iced",
  "libc",
  "mzd-check",
@@ -1993,6 +2006,7 @@ version = "0.4.9"
 dependencies = [
  "libc",
  "mzd-protocol",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -2011,6 +2025,7 @@ version = "0.4.9"
 dependencies = [
  "libc",
  "mzd-protocol",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

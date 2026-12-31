@@ -64,110 +64,48 @@ pub enum DoubleBufferLoad<T> {
 }
 
 /// Errors returned by framed atomic persistence operations.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum IntegrityError {
-    Io {
-        path: PathBuf,
-        source: String,
-    },
-    SymlinkRejected {
-        path: PathBuf,
-    },
+    #[error("I/O error at {}: {detail}", path.display())]
+    Io { path: PathBuf, detail: String },
+    #[error("symlink rejected at {}", path.display())]
+    SymlinkRejected { path: PathBuf },
+    #[error(
+        "mount boundary violation at {}: expected st_dev {expected_dev}, got {actual_dev}",
+        path.display()
+    )]
     MountBoundaryViolation {
         path: PathBuf,
         expected_dev: u64,
         actual_dev: u64,
     },
+    #[error("file {} size {size} exceeds safety cap {limit}", path.display())]
     TooLarge {
         path: PathBuf,
         size: u64,
         limit: u64,
     },
-    InvalidFrame {
-        path: PathBuf,
-        reason: String,
-    },
+    #[error("invalid GLP1 frame in {}: {reason}", path.display())]
+    InvalidFrame { path: PathBuf, reason: String },
+    #[error("CRC32 mismatch in {}: expected {expected:08x}, got {actual:08x}", path.display())]
     CrcMismatch {
         path: PathBuf,
         expected: u32,
         actual: u32,
     },
+    #[error("unsupported schema {got} in {} (expected {expected})", path.display())]
     UnsupportedSchema {
         path: PathBuf,
         got: u32,
         expected: u32,
     },
-    ValidationFailed {
-        path: PathBuf,
-        reason: String,
-    },
+    #[error("semantic validation failed for {}: {reason}", path.display())]
+    ValidationFailed { path: PathBuf, reason: String },
+    #[error("serialization failed: {0}")]
     Serialize(String),
-    Deserialize {
-        path: PathBuf,
-        reason: String,
-    },
+    #[error("JSON decode failed for {}: {reason}", path.display())]
+    Deserialize { path: PathBuf, reason: String },
 }
-
-impl fmt::Display for IntegrityError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Io { path, source } => write!(f, "I/O error at {}: {source}", path.display()),
-            Self::SymlinkRejected { path } => {
-                write!(f, "symlink rejected at {}", path.display())
-            }
-            Self::MountBoundaryViolation {
-                path,
-                expected_dev,
-                actual_dev,
-            } => write!(
-                f,
-                "mount boundary violation at {}: expected st_dev {expected_dev}, got {actual_dev}",
-                path.display()
-            ),
-            Self::TooLarge { path, size, limit } => {
-                write!(
-                    f,
-                    "file {} size {size} exceeds safety cap {limit}",
-                    path.display()
-                )
-            }
-            Self::InvalidFrame { path, reason } => {
-                write!(f, "invalid GLP1 frame in {}: {reason}", path.display())
-            }
-            Self::CrcMismatch {
-                path,
-                expected,
-                actual,
-            } => write!(
-                f,
-                "CRC32 mismatch in {}: expected {expected:08x}, got {actual:08x}",
-                path.display()
-            ),
-            Self::UnsupportedSchema {
-                path,
-                got,
-                expected,
-            } => write!(
-                f,
-                "unsupported schema {got} in {} (expected {expected})",
-                path.display()
-            ),
-            Self::ValidationFailed { path, reason } => {
-                write!(
-                    f,
-                    "semantic validation failed for {}: {reason}",
-                    path.display()
-                )
-            }
-            Self::Serialize(s) => write!(f, "serialization failed: {s}"),
-            Self::Deserialize { path, reason } => {
-                write!(f, "JSON decode failed for {}: {reason}", path.display())
-            }
-        }
-    }
-}
-
-impl std::error::Error for IntegrityError {}
 
 // ── Secret Buffer Zeroization ────────────────────────────────────────────────
 

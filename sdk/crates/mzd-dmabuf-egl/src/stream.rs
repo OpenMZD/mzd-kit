@@ -13,7 +13,6 @@ use crate::ipc::{
 };
 use crate::ring::{DmabufSlotRing, PresentMeta};
 use mzd_protocol::CameraSignalState;
-use std::fmt;
 use std::io;
 use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
@@ -58,34 +57,13 @@ impl BoundTextureFrame {
 }
 
 /// Errors returned by [`DmabufTextureStream`].
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum StreamError {
-    Io(io::Error),
-    Egl(EglImportError),
+    #[error("DMABUF IPC error: {0}")]
+    Io(#[from] io::Error),
+    #[error("DMABUF EGL import error: {0}")]
+    Egl(#[from] EglImportError),
 }
-
-impl From<io::Error> for StreamError {
-    fn from(e: io::Error) -> Self {
-        Self::Io(e)
-    }
-}
-
-impl From<EglImportError> for StreamError {
-    fn from(e: EglImportError) -> Self {
-        Self::Egl(e)
-    }
-}
-
-impl fmt::Display for StreamError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Io(e) => write!(f, "DMABUF IPC error: {e}"),
-            Self::Egl(e) => write!(f, "DMABUF EGL import error: {e}"),
-        }
-    }
-}
-
-impl std::error::Error for StreamError {}
 
 /// Zero-opinion DMABUF stream binding an L1 `camera.sock` or `video.sock` producer directly onto
 /// a caller-owned GLES 2.0 texture ID (`GL_TEXTURE_EXTERNAL_OES` for `NV12`/`YU12`,

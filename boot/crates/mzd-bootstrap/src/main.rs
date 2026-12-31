@@ -35,19 +35,12 @@ enum Command {
 }
 
 /// Custom exit-code wrapper so FMVSS 111 Reverse (13) and carrier codes propagate cleanly.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
 pub(crate) struct ExitError {
     pub code: u8,
     pub message: String,
 }
-
-impl std::fmt::Display for ExitError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for ExitError {}
 
 pub(crate) fn exit_err(code: u8, msg: impl Into<String>) -> anyhow::Error {
     anyhow::Error::new(ExitError {

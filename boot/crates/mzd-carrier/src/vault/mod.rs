@@ -227,54 +227,29 @@ impl VaultBundle {
 }
 
 /// Structured error for `GLV1` encode/decode/pack/unpack operations.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum VaultHandoffError {
+    #[error("vault handoff slot is empty (all zeros)")]
     EmptySlot,
+    #[error("invalid vault handoff magic 0x{0:08x} (expected GLV1 0x{VAULT_MAGIC:08x})")]
     InvalidMagic(u32),
+    #[error("unsupported vault handoff version {0} (expected {VAULT_VERSION})")]
     UnsupportedVersion(u16),
+    #[error("truncated vault handoff buffer: {0}")]
     Truncated(String),
+    #[error("vault handoff CRC32 mismatch: expected 0x{expected:08x}, got 0x{actual:08x}")]
     CrcMismatch { expected: u32, actual: u32 },
+    #[error("vault handoff exceeds 8 KiB budget ({needed} > {max} bytes)")]
     Overflow { needed: usize, max: usize },
+    #[error("invalid vault entry: {0}")]
     InvalidEntry(String),
+    #[error("refusing to write empty vault: {0}")]
     RefusedEmpty(String),
+    #[error("refusing to clobber populated vault: {0}")]
     RefusedClobber(String),
+    #[error("vault I/O error: {0}")]
     Io(String),
 }
-
-impl fmt::Display for VaultHandoffError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptySlot => write!(f, "vault handoff slot is empty (all zeros)"),
-            Self::InvalidMagic(m) => write!(
-                f,
-                "invalid vault handoff magic 0x{m:08x} (expected GLV1 0x{VAULT_MAGIC:08x})"
-            ),
-            Self::UnsupportedVersion(v) => {
-                write!(
-                    f,
-                    "unsupported vault handoff version {v} (expected {VAULT_VERSION})"
-                )
-            }
-            Self::Truncated(s) => write!(f, "truncated vault handoff buffer: {s}"),
-            Self::CrcMismatch { expected, actual } => write!(
-                f,
-                "vault handoff CRC32 mismatch: expected 0x{expected:08x}, got 0x{actual:08x}"
-            ),
-            Self::Overflow { needed, max } => {
-                write!(
-                    f,
-                    "vault handoff exceeds 8 KiB budget ({needed} > {max} bytes)"
-                )
-            }
-            Self::InvalidEntry(s) => write!(f, "invalid vault entry: {s}"),
-            Self::RefusedEmpty(s) => write!(f, "refusing to write empty vault: {s}"),
-            Self::RefusedClobber(s) => write!(f, "refusing to clobber populated vault: {s}"),
-            Self::Io(s) => write!(f, "vault I/O error: {s}"),
-        }
-    }
-}
-
-impl std::error::Error for VaultHandoffError {}
 
 /// Validate a WPA2-PSK passphrase (`8..=63` printable non-whitespace ASCII).
 pub fn validate_wifi_psk(psk: &str) -> Result<(), VaultHandoffError> {

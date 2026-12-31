@@ -20,6 +20,7 @@ mzd-carrier = { path = "../mzd-carrier" }
 mzd-option-a2-ffx00 = { path = "../mzd-option-a2-ffx00" }
 serde.workspace = true
 serde_json.workspace = true
+thiserror.workspace = true
 tiny_http = { version = "0.12", default-features = false }
 zip = { version = "2", default-features = false, features = ["deflate-flate2", "flate2"] }
 

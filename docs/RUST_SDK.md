@@ -937,10 +937,10 @@ pub enum HalOpcode {
 
 ```rust
 /// Fail-closed protocol errors returned by the binary codec and socket transport.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum ProtocolError {
-    Io(io::Error),
-    Tlv(TlvError),
+    Io(#[from] io::Error),
+    Tlv(#[from] TlvError),
     BadMagic { expected: u16, actual: u16 },
     PayloadTooLarge { max: usize, actual: usize },
     Truncated,
@@ -2937,7 +2937,7 @@ pub const TLV_HDR_LEN: usize = 4;
 #### `TlvError` (enum)
 
 ```rust
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum TlvError {
     Truncated,
     Overflow,
@@ -3705,14 +3705,14 @@ pub fn compute_swap_telemetry(frame_delta_us: u64, gpu_wait_us: u64) -> SwapTele
 
 ```rust
 /// Errors returned by [`crate::Display`] and [`crate::GlDisplay`] operations.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum DisplayError {
     /// No usable display backend was detected (`$MZD_SIM_DISPLAY_SHM` unset and no KMS DRM card).
     NoBackend(String),
     /// Invalid caller input (wrong framebuffer dimensions, invalid configuration, etc.).
     InvalidInput(String),
     /// Operating system I/O error (`open`, `ioctl`, `mmap`, `poll`).
-    Io(io::Error),
+    Io(#[from] io::Error),
     /// Display master was relinquished via `drop_master()` and has not yet been reclaimed.
     MasterDropped,
     /// A previous non-blocking VSync page flip is still pending; drain it via `poll_flip()`.
@@ -3724,7 +3724,7 @@ pub enum DisplayError {
     /// GBM, EGL, CGL, or OpenGL context / framebuffer setup or presentation failure.
     Gl(String),
     /// Layer-1 `/run/mzd/hal.sock` protocol or socket error during cooperative DRM handover.
-    Protocol(mzd_protocol::ProtocolError),
+    Protocol(#[from] mzd_protocol::ProtocolError),
 }
 ```
 <!-- generated:rust-sdk-mzd-display:end -->
@@ -3770,10 +3770,10 @@ impl BoundTextureFrame {
 
 ```rust
 /// Errors returned by [`DmabufTextureStream`].
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum StreamError {
-    Io(io::Error),
-    Egl(EglImportError),
+    Io(#[from] io::Error),
+    Egl(#[from] EglImportError),
 }
 ```
 
@@ -3867,13 +3867,13 @@ pub struct EglGlesProcs {
 
 ```rust
 /// Errors produced during EGL DMABUF importer setup or frame binding.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum EglImportError {
     NoDisplay,
     MissingExtension(&'static str),
     SymbolLoad(String),
     InvalidTextureId,
-    InvalidAttribs(AttribError),
+    InvalidAttribs(#[from] AttribError),
     CreateImageFailed { dmabuf_fd: i32, width: u32, height: u32, fourcc: u32, egl_error: i32 },
 }
 ```
@@ -4213,7 +4213,7 @@ pub struct DmabufFrameDesc {
 
 ```rust
 /// Validation failure when constructing `EGL_EXT_image_dma_buf_import` attributes.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AttribError {
     InvalidFd(i32),
     InvalidDimensions { width: u32, height: u32 },

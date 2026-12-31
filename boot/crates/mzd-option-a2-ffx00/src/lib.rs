@@ -43,8 +43,6 @@ mod toob;
 #[cfg(test)]
 mod test_stage1;
 
-use std::fmt;
-
 pub use ffx_io::{extract_stock_toob_image, probe_ffx00_size_bytes, validate_target_path};
 pub use ffx_ops::{
     ExtractedStockComponents, InspectReport, RevertOptions, RevertReport,
@@ -164,30 +162,21 @@ pub const FDT_MAGIC_BE: [u8; 4] = [0xd0, 0x0d, 0xfe, 0xed];
 pub const IBC_SIM_SPP_VALUES: [u32; 5] = [1, 2, 4, 8, 16];
 
 /// Structured errors (always fail-closed).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum OptionA2Error {
+    #[error("FORBIDDEN TARGET (Zero-Brick Lock): {0}")]
     ForbiddenTarget(String),
+    #[error("SAFETY INTERLOCK REFUSED: {0}")]
     SafetyInterlock(String),
+    #[error("invalid input: {0}")]
     InvalidInput(String),
+    #[error("IBC 0x00912af8 read-bug hazard: {0}")]
     IbcReadBugRisk(String),
+    #[error("integrity verification failed: {0}")]
     IntegrityMismatch(String),
+    #[error("I/O error: {0}")]
     Io(String),
 }
-
-impl fmt::Display for OptionA2Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::ForbiddenTarget(s) => write!(f, "FORBIDDEN TARGET (Zero-Brick Lock): {s}"),
-            Self::SafetyInterlock(s) => write!(f, "SAFETY INTERLOCK REFUSED: {s}"),
-            Self::InvalidInput(s) => write!(f, "invalid input: {s}"),
-            Self::IbcReadBugRisk(s) => write!(f, "IBC 0x00912af8 read-bug hazard: {s}"),
-            Self::IntegrityMismatch(s) => write!(f, "integrity verification failed: {s}"),
-            Self::Io(s) => write!(f, "I/O error: {s}"),
-        }
-    }
-}
-
-impl std::error::Error for OptionA2Error {}
 
 /// Explicit operator safety confirmation required for any mutating operation.
 #[derive(Debug, Clone, Copy, Default)]

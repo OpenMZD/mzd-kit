@@ -211,39 +211,26 @@ pub struct MgmtFrame {
 }
 
 /// Errors produced by Bluetooth MGMT operations.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum BtMgmtError {
+    #[error("invalid Bluetooth address: {0}")]
     InvalidAddress(String),
+    #[error("unsupported host platform: {0}")]
     UnsupportedHost(String),
+    #[error("MGMT socket I/O error: {0}")]
     Io(String),
+    #[error("MGMT timeout: {0}")]
     Timeout(String),
+    #[error("malformed MGMT response: {0}")]
     Protocol(String),
+    #[error(
+        "MGMT command 0x{opcode:04x} failed with status 0x{status:02x} ({})",
+        mgmt_status_name(*status)
+    )]
     MgmtStatus { opcode: u16, status: u8 },
+    #[error("controller reported BD_ADDR {actual} after setting {expected}")]
     AddressMismatch { expected: BdAddr, actual: BdAddr },
 }
-
-impl fmt::Display for BtMgmtError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidAddress(s) => write!(f, "invalid Bluetooth address: {s}"),
-            Self::UnsupportedHost(s) => write!(f, "unsupported host platform: {s}"),
-            Self::Io(s) => write!(f, "MGMT socket I/O error: {s}"),
-            Self::Timeout(s) => write!(f, "MGMT timeout: {s}"),
-            Self::Protocol(s) => write!(f, "malformed MGMT response: {s}"),
-            Self::MgmtStatus { opcode, status } => write!(
-                f,
-                "MGMT command 0x{opcode:04x} failed with status 0x{status:02x} ({})",
-                mgmt_status_name(*status)
-            ),
-            Self::AddressMismatch { expected, actual } => write!(
-                f,
-                "controller reported BD_ADDR {actual} after setting {expected}"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for BtMgmtError {}
 
 /// Human-readable name for common Linux Bluetooth MGMT status codes.
 pub const fn mgmt_status_name(status: u8) -> &'static str {

@@ -46,7 +46,6 @@ use crate::manifest::PackManifestError;
 use mzd_boot_kexec::manifest::LiveUsbManifest;
 use mzd_boot_kexec::sha256::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::fmt;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -133,39 +132,18 @@ pub struct PackReport {
 }
 
 /// Unified fail-closed error type for `mzd-pack`.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum PackError {
+    #[error("I/O error: {0}")]
     Io(String),
-    Manifest(PackManifestError),
-    Tar(TarError),
+    #[error("manifest error: {0}")]
+    Manifest(#[from] PackManifestError),
+    #[error("base bundle tar error: {0}")]
+    Tar(#[from] TarError),
+    #[error("integrity error: {0}")]
     Integrity(String),
+    #[error("safety violation: {0}")]
     Safety(String),
-}
-
-impl fmt::Display for PackError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Io(s) => write!(f, "I/O error: {s}"),
-            Self::Manifest(e) => write!(f, "manifest error: {e}"),
-            Self::Tar(e) => write!(f, "base bundle tar error: {e}"),
-            Self::Integrity(s) => write!(f, "integrity error: {s}"),
-            Self::Safety(s) => write!(f, "safety violation: {s}"),
-        }
-    }
-}
-
-impl std::error::Error for PackError {}
-
-impl From<PackManifestError> for PackError {
-    fn from(e: PackManifestError) -> Self {
-        Self::Manifest(e)
-    }
-}
-
-impl From<TarError> for PackError {
-    fn from(e: TarError) -> Self {
-        Self::Tar(e)
-    }
 }
 
 /// Verify that `bytes` is a 32-bit little-endian ARM ELF (`ELFCLASS32`, `ELFDATA2LSB`, `EM_ARM = 40`).

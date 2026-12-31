@@ -15,6 +15,7 @@ categories = ["embedded", "hardware-support", "os::linux-apis"]
 crc32fast.workspace = true
 serde.workspace = true
 sha2.workspace = true
+thiserror.workspace = true
 toml.workspace = true
 
 [lints]

@@ -33,16 +33,9 @@ pub const MAX_INSTALL_TIPS: usize = 8;
 pub const MAX_INSTALL_TIP_BYTES: usize = 72;
 
 /// Manifest parsing or validation error.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
 pub struct PackManifestError(pub String);
-
-impl fmt::Display for PackManifestError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for PackManifestError {}
 
 /// Declarative sidecar layer requested in `mzd-guest.toml` (`[[layers]]`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,7 +99,8 @@ pub struct ResolvedGuestBinary {
 }
 
 /// Actionable error returned when the compiled Guest binary cannot be located.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
 pub struct BinaryResolutionError(Box<BinaryResolutionDetail>);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,9 +122,9 @@ impl BinaryResolutionError {
     }
 }
 
-impl fmt::Display for BinaryResolutionError {
+impl fmt::Display for BinaryResolutionDetail {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let d = &self.0;
+        let d = self;
         writeln!(
             f,
             "guest binary for `{}` (entrypoint `{}`) not found via {}.",
@@ -165,8 +159,6 @@ impl fmt::Display for BinaryResolutionError {
         }
     }
 }
-
-impl std::error::Error for BinaryResolutionError {}
 
 fn normalize_guest_root(guest_root: &Path) -> &Path {
     if guest_root.as_os_str().is_empty() {

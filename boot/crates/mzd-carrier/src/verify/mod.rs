@@ -24,7 +24,6 @@ use crate::stager::{
     plan_staged_payload_from_slices,
 };
 use containment::{hash_reader_with_header, map_staged_preflight_error, validate_staged_preflight};
-use std::fmt;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -133,126 +132,54 @@ pub struct VerificationReport {
 }
 
 /// Failure during payload resolution or SHA-256 verification (always fail-closed).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum VerifyError {
-    Missing {
-        kind: PayloadKind,
-        path: PathBuf,
-    },
-    SymlinkRejected {
-        kind: PayloadKind,
-        path: PathBuf,
-    },
-    NotRegularFile {
-        kind: PayloadKind,
-        path: PathBuf,
-    },
-    EscapesBootDir {
-        kind: PayloadKind,
-        path: PathBuf,
-    },
-    EmptyPayload {
-        kind: PayloadKind,
-        rel_path: String,
-    },
+    #[error("missing payload `{kind}` at {}", path.display())]
+    Missing { kind: PayloadKind, path: PathBuf },
+    #[error("symlink rejected while resolving payload `{kind}` at {}", path.display())]
+    SymlinkRejected { kind: PayloadKind, path: PathBuf },
+    #[error("payload `{kind}` at {} is not a regular file", path.display())]
+    NotRegularFile { kind: PayloadKind, path: PathBuf },
+    #[error("payload `{kind}` at {} escapes boot directory root", path.display())]
+    EscapesBootDir { kind: PayloadKind, path: PathBuf },
+    #[error("payload `{kind}` ({rel_path}) is empty (0 bytes)")]
+    EmptyPayload { kind: PayloadKind, rel_path: String },
+    #[error("payload `{kind}` size {size} bytes exceeds safety limit of {limit} bytes")]
     TooLarge {
         kind: PayloadKind,
         size: u64,
         limit: u64,
     },
+    #[error("invalid binary header magic for `{kind}` ({rel_path}): expected {expected}")]
     InvalidMagic {
         kind: PayloadKind,
         rel_path: String,
         expected: &'static str,
     },
+    #[error("SHA-256 mismatch for `{kind}` ({rel_path}): expected {expected}, got {actual}")]
     HashMismatch {
         kind: PayloadKind,
         rel_path: String,
         expected: Digest,
         actual: Digest,
     },
+    #[error("I/O error verifying `{kind}` at {}: {detail}", path.display())]
     Io {
         kind: PayloadKind,
         path: PathBuf,
-        source: String,
+        detail: String,
     },
 }
-
-impl fmt::Display for VerifyError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Missing { kind, path } => {
-                write!(f, "missing payload `{kind}` at {}", path.display())
-            }
-            Self::SymlinkRejected { kind, path } => {
-                write!(
-                    f,
-                    "symlink rejected while resolving payload `{kind}` at {}",
-                    path.display()
-                )
-            }
-            Self::NotRegularFile { kind, path } => {
-                write!(
-                    f,
-                    "payload `{kind}` at {} is not a regular file",
-                    path.display()
-                )
-            }
-            Self::EscapesBootDir { kind, path } => {
-                write!(
-                    f,
-                    "payload `{kind}` at {} escapes boot directory root",
-                    path.display()
-                )
-            }
-            Self::EmptyPayload { kind, rel_path } => {
-                write!(f, "payload `{kind}` ({rel_path}) is empty (0 bytes)")
-            }
-            Self::TooLarge { kind, size, limit } => {
-                write!(
-                    f,
-                    "payload `{kind}` size {size} bytes exceeds safety limit of {limit} bytes"
-                )
-            }
-            Self::InvalidMagic {
-                kind,
-                rel_path,
-                expected,
-            } => write!(
-                f,
-                "invalid binary header magic for `{kind}` ({rel_path}): expected {expected}"
-            ),
-            Self::HashMismatch {
-                kind,
-                rel_path,
-                expected,
-                actual,
-            } => write!(
-                f,
-                "SHA-256 mismatch for `{kind}` ({rel_path}): expected {expected}, got {actual}"
-            ),
-            Self::Io { kind, path, source } => {
-                write!(
-                    f,
-                    "I/O error verifying `{kind}` at {}: {source}",
-                    path.display()
-                )
-            }
-        }
-    }
-}
-
-impl std::error::Error for VerifyError {}
 
 pub(super) fn open_contained_file_err(
     kind: PayloadKind,
     path: &Path,
-    source: impl Into<String>,
+    detail: impl Into<String>,
 ) -> VerifyError {
     VerifyError::Io {
         kind,
         path: path.to_path_buf(),
-        source: source.into(),
+        detail: detail.into(),
     }
 }
 

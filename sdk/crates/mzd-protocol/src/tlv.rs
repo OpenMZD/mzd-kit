@@ -6,29 +6,18 @@
 
 #![forbid(unsafe_code)]
 
-use std::fmt;
-
 /// Fixed 4-byte TLV header size (`tag: u16 LE` + `len: u16 LE`).
 pub const TLV_HDR_LEN: usize = 4;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum TlvError {
+    #[error("truncated binary TLV attribute")]
     Truncated,
+    #[error("binary TLV payload exceeds u16 length bound")]
     Overflow,
+    #[error("invalid UTF-8 in binary TLV string attribute")]
     InvalidUtf8,
 }
-
-impl fmt::Display for TlvError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Truncated => f.write_str("truncated binary TLV attribute"),
-            Self::Overflow => f.write_str("binary TLV payload exceeds u16 length bound"),
-            Self::InvalidUtf8 => f.write_str("invalid UTF-8 in binary TLV string attribute"),
-        }
-    }
-}
-
-impl std::error::Error for TlvError {}
 
 /// Round `len` up to the next 4-byte boundary (`NLA_ALIGNTO = 4`).
 #[inline]

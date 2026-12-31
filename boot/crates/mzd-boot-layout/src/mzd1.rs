@@ -8,7 +8,6 @@
 #![forbid(unsafe_code)]
 
 use crate::mzb1::crc32_ieee;
-use std::fmt;
 
 /// 4-byte ASCII magic (`"MZD1"`) located at offset `0x40` inside the 512-byte Stage 1 preamble.
 pub const MZD1_MAGIC: [u8; 4] = *b"MZD1";
@@ -40,62 +39,31 @@ pub const MZD1_BACKEND_UBOOT: u16 = 0x0001;
 pub const MZD1_CAPS_DEFAULT: u32 = 0x0000_003F;
 
 /// Errors returned while verifying a packed `mzd-stage1.bin` image.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Mzd1Error {
+    #[error("MZD1 image too small ({0} bytes, min {MZD1_MIN_BYTES})")]
     TooSmall(usize),
+    #[error("MZD1 image too large ({actual} bytes, max {max})")]
     TooLarge { actual: usize, max: usize },
+    #[error("MZD1 image length {0} is not 4-byte aligned")]
     UnalignedLength(usize),
+    #[error("MZD1 bad ARM32 zImage magic 0x{0:08x} at 0x24")]
     BadZimageMagic(u32),
+    #[error("MZD1 zImage _start={start}, _end={end} does not match total length {total}")]
     BadZimageBounds { start: u32, end: u32, total: usize },
+    #[error("MZD1 bad magic at 0x40: {0:02x?}")]
     BadMagic([u8; 4]),
+    #[error("MZD1 bad hdr_len={0} (expected {MZD1_HDR_LEN})")]
     BadHeaderLen(u16),
+    #[error("MZD1 invalid abi_ver={0} (must be >= 1)")]
     BadAbiVersion(u16),
+    #[error("MZD1 payload_len={declared} does not match image length {actual}")]
     PayloadLenMismatch { declared: u32, actual: usize },
+    #[error("MZD1 hdr_crc32 mismatch: expected 0x{expected:08x}, got 0x{actual:08x}")]
     HeaderCrcMismatch { expected: u32, actual: u32 },
+    #[error("MZD1 payload_crc32 mismatch: expected 0x{expected:08x}, got 0x{actual:08x}")]
     PayloadCrcMismatch { expected: u32, actual: u32 },
 }
-
-impl fmt::Display for Mzd1Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::TooSmall(n) => {
-                write!(f, "MZD1 image too small ({n} bytes, min {MZD1_MIN_BYTES})")
-            }
-            Self::TooLarge { actual, max } => {
-                write!(f, "MZD1 image too large ({actual} bytes, max {max})")
-            }
-            Self::UnalignedLength(n) => {
-                write!(f, "MZD1 image length {n} is not 4-byte aligned")
-            }
-            Self::BadZimageMagic(m) => {
-                write!(f, "MZD1 bad ARM32 zImage magic 0x{m:08x} at 0x24")
-            }
-            Self::BadZimageBounds { start, end, total } => write!(
-                f,
-                "MZD1 zImage _start={start}, _end={end} does not match total length {total}"
-            ),
-            Self::BadMagic(m) => write!(f, "MZD1 bad magic at 0x40: {m:02x?}"),
-            Self::BadHeaderLen(n) => {
-                write!(f, "MZD1 bad hdr_len={n} (expected {MZD1_HDR_LEN})")
-            }
-            Self::BadAbiVersion(v) => write!(f, "MZD1 invalid abi_ver={v} (must be >= 1)"),
-            Self::PayloadLenMismatch { declared, actual } => write!(
-                f,
-                "MZD1 payload_len={declared} does not match image length {actual}"
-            ),
-            Self::HeaderCrcMismatch { expected, actual } => write!(
-                f,
-                "MZD1 hdr_crc32 mismatch: expected 0x{expected:08x}, got 0x{actual:08x}"
-            ),
-            Self::PayloadCrcMismatch { expected, actual } => write!(
-                f,
-                "MZD1 payload_crc32 mismatch: expected 0x{expected:08x}, got 0x{actual:08x}"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for Mzd1Error {}
 
 /// Validated 64-byte `MZD1` Stage 1 bootloader image header (`offset 0x40..0x80`).
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -514,8 +514,8 @@ fn map_state_error(err: StateError) -> FallthroughReason {
         StateError::Corrupt { path, reason } => {
             FallthroughReason::CorruptState(format!("{}: {reason}", path.display()))
         }
-        StateError::Io { path, source } => {
-            FallthroughReason::CorruptState(format!("{}: {source}", path.display()))
+        StateError::Io { path, detail } => {
+            FallthroughReason::CorruptState(format!("{}: {detail}", path.display()))
         }
     }
 }

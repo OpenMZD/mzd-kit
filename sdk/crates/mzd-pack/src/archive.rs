@@ -8,7 +8,6 @@ use crate::PackError;
 use flate2::read::MultiGzDecoder;
 use flate2::{Compression, GzBuilder};
 use std::collections::BTreeMap;
-use std::fmt;
 use std::fs::{self, File};
 use std::io::{Cursor, Read, Write};
 use std::path::Path;
@@ -26,16 +25,9 @@ pub const LZ4_LEGACY_CHUNK_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum plausible compressed legacy LZ4 block size (9 MiB).
 const MAX_LZ4_LEGACY_COMP_BLOCK: usize = 9 * 1024 * 1024;
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
 pub struct TarError(pub String);
-
-impl fmt::Display for TarError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for TarError {}
 
 /// Regular file extracted from a USTAR/PAX tarball with its POSIX permission bits.
 #[derive(Debug, Clone, PartialEq, Eq)]

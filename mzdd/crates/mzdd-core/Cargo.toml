@@ -14,6 +14,7 @@ categories = ["embedded", "hardware-support", "os::linux-apis"]
 
 [dependencies]
 mzd-protocol = { path = "../../../sdk/crates/mzd-protocol", version = "0.4.9" }
+thiserror.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

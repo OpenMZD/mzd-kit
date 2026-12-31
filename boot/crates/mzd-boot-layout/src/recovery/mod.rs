@@ -19,19 +19,11 @@ mod journal_io;
 pub use journal_io::{load_recovery_journal, save_recovery_journal_atomic};
 
 use crate::os_meta::{validate_sha256_hex, OsMetaError};
-use std::fmt;
 
 /// Errors returned while parsing, validating, loading, saving, or planning `MZD_RECOVERY/`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
 pub struct RecoveryError(pub String);
-
-impl fmt::Display for RecoveryError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for RecoveryError {}
 
 impl From<OsMetaError> for RecoveryError {
     fn from(e: OsMetaError) -> Self {

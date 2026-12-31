@@ -5,7 +5,6 @@ use crate::integrity::{DoubleBufferLoad, DoubleBufferSpec, IntegrityError};
 use crate::schema::{CARPLAY_PAIRINGS_SCHEMA_V1, SETTINGS_SCHEMA_V1};
 use crate::storage::{AccessMode, DiscoveryConfig, StorageError, StoragePolicy};
 use crate::vault::{VaultBinding, VaultError, VaultKind};
-use std::fmt;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -221,43 +220,16 @@ impl QuiesceReport {
 }
 
 /// Top-level persistence errors.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PersistError {
+    #[error("validation error: {0}")]
     Validation(String),
-    Integrity(IntegrityError),
-    Storage(StorageError),
-    Vault(VaultError),
-}
-
-impl fmt::Display for PersistError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Validation(s) => write!(f, "validation error: {s}"),
-            Self::Integrity(e) => write!(f, "{e}"),
-            Self::Storage(e) => write!(f, "{e}"),
-            Self::Vault(e) => write!(f, "{e}"),
-        }
-    }
-}
-
-impl std::error::Error for PersistError {}
-
-impl From<IntegrityError> for PersistError {
-    fn from(e: IntegrityError) -> Self {
-        Self::Integrity(e)
-    }
-}
-
-impl From<StorageError> for PersistError {
-    fn from(e: StorageError) -> Self {
-        Self::Storage(e)
-    }
-}
-
-impl From<VaultError> for PersistError {
-    fn from(e: VaultError) -> Self {
-        Self::Vault(e)
-    }
+    #[error("{0}")]
+    Integrity(#[from] IntegrityError),
+    #[error("{0}")]
+    Storage(#[from] StorageError),
+    #[error("{0}")]
+    Vault(#[from] VaultError),
 }
 
 /// Configuration for opening a [`super::PersistManager`].

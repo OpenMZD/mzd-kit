@@ -18,26 +18,13 @@ const STREAM_BUF_LEN: usize = 64 * 1024;
 pub struct Digest(pub [u8; 32]);
 
 /// Error returned when strictly parsing a hex-encoded SHA-256 digest.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum DigestParseError {
+    #[error("expected 64 hex characters for SHA-256, got {got}")]
     InvalidLength { got: usize },
+    #[error("invalid hex character {ch:?} at byte offset {pos}")]
     InvalidHexChar { pos: usize, ch: char },
 }
-
-impl fmt::Display for DigestParseError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidLength { got } => {
-                write!(f, "expected 64 hex characters for SHA-256, got {got}")
-            }
-            Self::InvalidHexChar { pos, ch } => {
-                write!(f, "invalid hex character {ch:?} at byte offset {pos}")
-            }
-        }
-    }
-}
-
-impl std::error::Error for DigestParseError {}
 
 impl Digest {
     /// Parse a 64-character lowercase or uppercase hexadecimal SHA-256 string (trimming surrounding

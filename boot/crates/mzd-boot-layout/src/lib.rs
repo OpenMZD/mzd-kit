@@ -34,7 +34,6 @@ pub use relfs::{
 };
 
 use mbr::ceil_div_u128;
-use std::fmt;
 
 /// Standard MBR logical sector size in bytes.
 pub const SECTOR_SIZE: u64 = 512;
@@ -342,67 +341,42 @@ pub struct SlotBudget {
 }
 
 /// Fail-closed layout planning or invariant verification error.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum LayoutError {
+    #[error("unsupported logical sector size {0} (expected 512)")]
     UnsupportedSectorSize(u64),
+    #[error("invalid factory MBR layout: {0}")]
     InvalidFactoryLayout(&'static str),
+    #[error("refusing install: p3 or p4 is already populated on mmcblk0")]
     NonFactoryPartitionsPresent,
+    #[error("overlapping partitions: {0}")]
     OverlappingPartitions(&'static str),
+    #[error("invalid shrink policy: {0}")]
     InvalidPolicy(&'static str),
+    #[error("invalid mmcblk0p1 used_bytes: {0}")]
     InvalidUsedBytes(&'static str),
+    #[error("checked arithmetic overflow in {0}")]
     ArithmeticOverflow(&'static str),
+    #[error(
+        "insufficient eMMC slack: required p1={required_p1_mib} MiB of {available_p1_mib} MiB leaves p3={reclaimed_p3_mib} MiB (< minimum {min_p3_mib} MiB)"
+    )]
     InsufficientSpace {
         required_p1_mib: u64,
         available_p1_mib: u64,
         reclaimed_p3_mib: u64,
         min_p3_mib: u64,
     },
+    #[error(
+        "insufficient p3 A/B slot budget: p3={p3_mib} MiB yields usable={usable_mib} MiB (< minimum {min_required_mib} MiB for 2 symmetric slots + persist)"
+    )]
     InsufficientSlotBudget {
         p3_mib: u64,
         usable_mib: u64,
         min_required_mib: u64,
     },
+    #[error("safety invariant violated: {0}")]
     InvariantViolation(&'static str),
 }
-
-impl fmt::Display for LayoutError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::UnsupportedSectorSize(sz) => {
-                write!(f, "unsupported logical sector size {sz} (expected 512)")
-            }
-            Self::InvalidFactoryLayout(msg) => write!(f, "invalid factory MBR layout: {msg}"),
-            Self::NonFactoryPartitionsPresent => write!(
-                f,
-                "refusing install: p3 or p4 is already populated on mmcblk0"
-            ),
-            Self::OverlappingPartitions(msg) => write!(f, "overlapping partitions: {msg}"),
-            Self::InvalidPolicy(msg) => write!(f, "invalid shrink policy: {msg}"),
-            Self::InvalidUsedBytes(msg) => write!(f, "invalid mmcblk0p1 used_bytes: {msg}"),
-            Self::ArithmeticOverflow(ctx) => write!(f, "checked arithmetic overflow in {ctx}"),
-            Self::InsufficientSpace {
-                required_p1_mib,
-                available_p1_mib,
-                reclaimed_p3_mib,
-                min_p3_mib,
-            } => write!(
-                f,
-                "insufficient eMMC slack: required p1={required_p1_mib} MiB of {available_p1_mib} MiB leaves p3={reclaimed_p3_mib} MiB (< minimum {min_p3_mib} MiB)"
-            ),
-            Self::InsufficientSlotBudget {
-                p3_mib,
-                usable_mib,
-                min_required_mib,
-            } => write!(
-                f,
-                "insufficient p3 A/B slot budget: p3={p3_mib} MiB yields usable={usable_mib} MiB (< minimum {min_required_mib} MiB for 2 symmetric slots + persist)"
-            ),
-            Self::InvariantViolation(msg) => write!(f, "safety invariant violated: {msg}"),
-        }
-    }
-}
-
-impl std::error::Error for LayoutError {}
 
 /// Compute minimum safe `mmcblk0p1` size in bytes from live `used_p1_bytes` (hard floor).
 pub fn required_relfs_p1_bytes(

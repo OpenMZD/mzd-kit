@@ -19,7 +19,6 @@ use crate::attribs::{
 };
 use mzd_protocol::MAX_DMABUF_FDS;
 use std::ffi::{c_char, c_void, CStr};
-use std::fmt;
 use std::ptr;
 
 pub type EglDisplay = *mut c_void;
@@ -62,13 +61,21 @@ pub struct EglGlesProcs {
 }
 
 /// Errors produced during EGL DMABUF importer setup or frame binding.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum EglImportError {
+    #[error("no active EGLDisplay")]
     NoDisplay,
+    #[error("required EGL extension missing: {0}")]
     MissingExtension(&'static str),
+    #[error("EGL/GLES symbol resolution failed: {0}")]
     SymbolLoad(String),
+    #[error("invalid GL texture_id 0")]
     InvalidTextureId,
-    InvalidAttribs(AttribError),
+    #[error("{0}")]
+    InvalidAttribs(#[from] AttribError),
+    #[error(
+        "eglCreateImageKHR(DMA_BUF fd={dmabuf_fd} {width}x{height} fourcc=0x{fourcc:08x}) failed (eglError=0x{egl_error:x})"
+    )]
     CreateImageFailed {
         dmabuf_fd: i32,
         width: u32,
@@ -77,36 +84,6 @@ pub enum EglImportError {
         egl_error: i32,
     },
 }
-
-impl From<AttribError> for EglImportError {
-    fn from(e: AttribError) -> Self {
-        Self::InvalidAttribs(e)
-    }
-}
-
-impl fmt::Display for EglImportError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NoDisplay => write!(f, "no active EGLDisplay"),
-            Self::MissingExtension(ext) => write!(f, "required EGL extension missing: {ext}"),
-            Self::SymbolLoad(msg) => write!(f, "EGL/GLES symbol resolution failed: {msg}"),
-            Self::InvalidTextureId => write!(f, "invalid GL texture_id 0"),
-            Self::InvalidAttribs(e) => write!(f, "{e}"),
-            Self::CreateImageFailed {
-                dmabuf_fd,
-                width,
-                height,
-                fourcc,
-                egl_error,
-            } => write!(
-                f,
-                "eglCreateImageKHR(DMA_BUF fd={dmabuf_fd} {width}x{height} fourcc=0x{fourcc:08x}) failed (eglError=0x{egl_error:x})"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for EglImportError {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DmabufCacheKey {

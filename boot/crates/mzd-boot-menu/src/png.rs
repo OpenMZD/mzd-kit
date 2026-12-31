@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Pure-safe, zero-dependency PNG encoder (RGB24, RFC 1950/1951 stored DEFLATE) for
+//! Pure-safe PNG encoder (RGB24, RFC 1950/1951 stored DEFLATE) for
 //! deterministic `--dump-png` offline visual parity testing of 800×480 `mzd-boot` screens.
 
 #![forbid(unsafe_code)]
@@ -9,15 +9,7 @@ use std::io::{self, Write};
 use std::path::Path;
 
 fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut crc = 0xffff_ffffu32;
-    for &b in data {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xedb8_8320u32 & mask);
-        }
-    }
-    !crc
+    crc32fast::hash(data)
 }
 
 fn adler32(data: &[u8]) -> u32 {

@@ -90,43 +90,22 @@ pub struct AttemptPlan {
 }
 
 /// Anti-bootloop state machine errors.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum StateError {
+    #[error(
+        "anti-bootloop attempts exhausted (0/{max_attempts} remaining after {boot_count} boot(s)); falling through to stock"
+    )]
     Exhausted { max_attempts: u32, boot_count: u64 },
+    #[error("invalid anti-bootloop safety policy ({reason}); failing closed to stock")]
     InvalidPolicy { reason: String },
+    #[error(
+        "corrupt anti-bootloop state file {} ({reason}); failing closed to stock",
+        path.display()
+    )]
     Corrupt { path: PathBuf, reason: String },
-    Io { path: PathBuf, source: String },
+    #[error("I/O error accessing state file {}: {detail}", path.display())]
+    Io { path: PathBuf, detail: String },
 }
-
-impl fmt::Display for StateError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Exhausted {
-                max_attempts,
-                boot_count,
-            } => write!(
-                f,
-                "anti-bootloop attempts exhausted (0/{max_attempts} remaining after {boot_count} boot(s)); falling through to stock"
-            ),
-            Self::InvalidPolicy { reason } => write!(
-                f,
-                "invalid anti-bootloop safety policy ({reason}); failing closed to stock"
-            ),
-            Self::Corrupt { path, reason } => write!(
-                f,
-                "corrupt anti-bootloop state file {} ({reason}); failing closed to stock",
-                path.display()
-            ),
-            Self::Io { path, source } => write!(
-                f,
-                "I/O error accessing state file {}: {source}",
-                path.display()
-            ),
-        }
-    }
-}
-
-impl std::error::Error for StateError {}
 
 impl BootState {
     pub fn serialize(&self) -> String {
@@ -272,13 +251,13 @@ pub fn load_state(boot_dir: &Path) -> Result<Option<BootState>, StateError> {
         Err(e) => {
             return Err(StateError::Io {
                 path,
-                source: e.to_string(),
+                detail: e.to_string(),
             });
         }
     };
     let meta = f.metadata().map_err(|e| StateError::Io {
         path: path.clone(),
-        source: e.to_string(),
+        detail: e.to_string(),
     })?;
     if !meta.file_type().is_file() {
         return Err(StateError::Corrupt {
@@ -298,7 +277,7 @@ pub fn load_state(boot_dir: &Path) -> Result<Option<BootState>, StateError> {
         .read_to_end(&mut buf)
         .map_err(|e| StateError::Io {
             path: path.clone(),
-            source: e.to_string(),
+            detail: e.to_string(),
         })?;
     if buf.len() as u64 > MAX_STATE_BYTES {
         return Err(StateError::Corrupt {
@@ -422,7 +401,7 @@ pub fn save_state_atomic(boot_dir: &Path, state: &BootState) -> Result<(), State
         DEFAULT_STATE_FILENAME,
         content.as_bytes(),
     )
-    .map_err(|(path, source)| StateError::Io { path, source })
+    .map_err(|(path, detail)| StateError::Io { path, detail })
 }
 
 /// Mark the current boot healthy (`status=settled`, restoring `max_unsettled_boots`).

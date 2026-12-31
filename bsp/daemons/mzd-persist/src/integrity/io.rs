@@ -43,18 +43,18 @@ pub(crate) fn open_dir_nofollow(
             } else {
                 IntegrityError::Io {
                     path: dir.to_path_buf(),
-                    source: e.to_string(),
+                    detail: e.to_string(),
                 }
             }
         })?;
     let meta = file.metadata().map_err(|e| IntegrityError::Io {
         path: dir.to_path_buf(),
-        source: e.to_string(),
+        detail: e.to_string(),
     })?;
     if !meta.file_type().is_dir() {
         return Err(IntegrityError::Io {
             path: dir.to_path_buf(),
-            source: "path is not a directory".to_string(),
+            detail: "path is not a directory".to_string(),
         });
     }
     let actual_dev = meta.dev();
@@ -98,14 +98,14 @@ pub fn read_regular_bounded(
         Err(e) => {
             return Err(IntegrityError::Io {
                 path: path.to_path_buf(),
-                source: e.to_string(),
+                detail: e.to_string(),
             });
         }
     };
 
     let meta = file.metadata().map_err(|e| IntegrityError::Io {
         path: path.to_path_buf(),
-        source: e.to_string(),
+        detail: e.to_string(),
     })?;
     if !meta.file_type().is_file() {
         return Err(IntegrityError::InvalidFrame {
@@ -127,7 +127,7 @@ pub fn read_regular_bounded(
         .read_to_end(&mut buf)
         .map_err(|e| IntegrityError::Io {
             path: path.to_path_buf(),
-            source: e.to_string(),
+            detail: e.to_string(),
         })?;
     if buf.len() as u64 > max_bytes {
         zeroize_bytes(&mut buf);
@@ -196,7 +196,7 @@ pub fn atomic_write_file_on_dev(
     {
         return Err(IntegrityError::Io {
             path: dir.join(filename),
-            source: format!("invalid filename {filename:?}"),
+            detail: format!("invalid filename {filename:?}"),
         });
     }
 
@@ -225,7 +225,7 @@ pub fn atomic_write_file_on_dev(
             } else {
                 IntegrityError::Io {
                     path: tmp_path.clone(),
-                    source: e.to_string(),
+                    detail: e.to_string(),
                 }
             }
         })?;
@@ -233,7 +233,7 @@ pub fn atomic_write_file_on_dev(
 
     let tmp_meta = f.metadata().map_err(|e| IntegrityError::Io {
         path: tmp_path.clone(),
-        source: e.to_string(),
+        detail: e.to_string(),
     })?;
     if tmp_meta.dev() != dir_dev {
         return Err(IntegrityError::MountBoundaryViolation {
@@ -250,21 +250,21 @@ pub fn atomic_write_file_on_dev(
     {
         return Err(IntegrityError::Io {
             path: tmp_path,
-            source: format!("fchmod({mode:#o}) failed: {e}"),
+            detail: format!("fchmod({mode:#o}) failed: {e}"),
         });
     }
 
     f.write_all(bytes).map_err(|e| IntegrityError::Io {
         path: tmp_path.clone(),
-        source: e.to_string(),
+        detail: e.to_string(),
     })?;
     f.flush().map_err(|e| IntegrityError::Io {
         path: tmp_path.clone(),
-        source: e.to_string(),
+        detail: e.to_string(),
     })?;
     fsync_file(&f).map_err(|e| IntegrityError::Io {
         path: tmp_path.clone(),
-        source: format!("fsync failed: {e}"),
+        detail: format!("fsync failed: {e}"),
     })?;
     drop(f);
 
@@ -273,13 +273,13 @@ pub fn atomic_write_file_on_dev(
 
     fs::rename(&tmp_path, &final_path).map_err(|e| IntegrityError::Io {
         path: final_path.clone(),
-        source: format!("rename failed: {e}"),
+        detail: format!("rename failed: {e}"),
     })?;
     tmp_guard.disarm();
 
     fsync_fd(&dir_fd).map_err(|e| IntegrityError::Io {
         path: dir.to_path_buf(),
-        source: format!("fsync parent dir failed: {e}"),
+        detail: format!("fsync parent dir failed: {e}"),
     })?;
 
     Ok(())

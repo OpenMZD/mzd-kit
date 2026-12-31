@@ -2,7 +2,6 @@
 //! HAL v1 wire header, flags, TLV tag constants, opcodes, and protocol errors.
 
 use crate::tlv::TlvError;
-use std::fmt;
 use std::io;
 use std::mem::{offset_of, size_of};
 
@@ -340,48 +339,20 @@ impl TryFrom<u16> for HalOpcode {
 }
 
 /// Fail-closed protocol errors returned by the binary codec and socket transport.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum ProtocolError {
-    Io(io::Error),
-    Tlv(TlvError),
+    #[error("I/O error: {0}")]
+    Io(#[from] io::Error),
+    #[error("TLV error: {0}")]
+    Tlv(#[from] TlvError),
+    #[error("invalid HAL magic/version 0x{actual:04X} (expected 0x{expected:04X})")]
     BadMagic { expected: u16, actual: u16 },
+    #[error("HAL payload too large ({actual} > {max} bytes)")]
     PayloadTooLarge { max: usize, actual: usize },
+    #[error("truncated HAL binary frame")]
     Truncated,
+    #[error("unknown HAL opcode 0x{0:04X}")]
     UnknownOpcode(u16),
+    #[error("invalid HAL field value: {0}")]
     InvalidField(&'static str),
-}
-
-impl fmt::Display for ProtocolError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Io(e) => write!(f, "I/O error: {e}"),
-            Self::Tlv(e) => write!(f, "TLV error: {e}"),
-            Self::BadMagic { expected, actual } => {
-                write!(
-                    f,
-                    "invalid HAL magic/version 0x{actual:04X} (expected 0x{expected:04X})"
-                )
-            }
-            Self::PayloadTooLarge { max, actual } => {
-                write!(f, "HAL payload too large ({actual} > {max} bytes)")
-            }
-            Self::Truncated => f.write_str("truncated HAL binary frame"),
-            Self::UnknownOpcode(op) => write!(f, "unknown HAL opcode 0x{op:04X}"),
-            Self::InvalidField(field) => write!(f, "invalid HAL field value: {field}"),
-        }
-    }
-}
-
-impl std::error::Error for ProtocolError {}
-
-impl From<io::Error> for ProtocolError {
-    fn from(e: io::Error) -> Self {
-        Self::Io(e)
-    }
-}
-
-impl From<TlvError> for ProtocolError {
-    fn from(e: TlvError) -> Self {
-        Self::Tlv(e)
-    }
 }

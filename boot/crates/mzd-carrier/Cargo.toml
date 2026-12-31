@@ -22,6 +22,7 @@ libc.workspace = true
 mzd-boot-kexec = { path = "../mzd-boot-kexec" }
 serde.workspace = true
 serde_json.workspace = true
+thiserror.workspace = true
 
 [dev-dependencies]
 mzd-option-a2-ffx00 = { path = "../mzd-option-a2-ffx00" }

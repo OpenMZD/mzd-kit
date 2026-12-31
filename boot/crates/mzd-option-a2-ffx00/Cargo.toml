@@ -21,9 +21,11 @@ path = "src/main.rs"
 
 [dependencies]
 # Pure-Rust dependency closure: builds & tests offline on macOS, Linux, ARMv7 glibc, and static ARMv7 musl.
+crc32fast.workspace = true
 mzd-boot-layout = { path = "../mzd-boot-layout", version = "0.4.9" }
 mzd-boot-menu = { path = "../mzd-boot-menu", version = "0.4.9" }
 ruzstd = "0.9"
+thiserror.workspace = true
 
 [lints]
 workspace = true

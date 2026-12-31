@@ -305,48 +305,27 @@ pub enum VaultRestoreOutcome {
     NoPersistedVault { vault: VaultKind },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum VaultError {
+    #[error("invalid vault name {0:?}")]
     InvalidName(String),
+    #[error("unsafe vault path {rel_path:?}: {reason}")]
     InvalidEntryPath { rel_path: String, reason: String },
+    #[error("symlink rejected in vault: {}", .0.display())]
     SymlinkRejected(PathBuf),
+    #[error("vault exceeds maximum raw byte cap of {limit} bytes")]
     SizeLimitExceeded { limit: u64 },
+    #[error("vault exceeds maximum file count of {limit}")]
     EntryLimitExceeded { limit: usize },
+    #[error("vault exceeds maximum directory depth of {limit}")]
     DepthLimitExceeded { limit: usize },
+    #[error("corrupt vault entry {rel_path:?}: {reason}")]
     CorruptEntry { rel_path: String, reason: String },
-    Integrity(IntegrityError),
-    Io { path: PathBuf, source: String },
+    #[error("vault integrity error: {0}")]
+    Integrity(#[source] IntegrityError),
+    #[error("vault I/O error at {}: {detail}", path.display())]
+    Io { path: PathBuf, detail: String },
 }
-
-impl fmt::Display for VaultError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidName(n) => write!(f, "invalid vault name {n:?}"),
-            Self::InvalidEntryPath { rel_path, reason } => {
-                write!(f, "unsafe vault path {rel_path:?}: {reason}")
-            }
-            Self::SymlinkRejected(p) => write!(f, "symlink rejected in vault: {}", p.display()),
-            Self::SizeLimitExceeded { limit } => {
-                write!(f, "vault exceeds maximum raw byte cap of {limit} bytes")
-            }
-            Self::EntryLimitExceeded { limit } => {
-                write!(f, "vault exceeds maximum file count of {limit}")
-            }
-            Self::DepthLimitExceeded { limit } => {
-                write!(f, "vault exceeds maximum directory depth of {limit}")
-            }
-            Self::CorruptEntry { rel_path, reason } => {
-                write!(f, "corrupt vault entry {rel_path:?}: {reason}")
-            }
-            Self::Integrity(e) => write!(f, "vault integrity error: {e}"),
-            Self::Io { path, source } => {
-                write!(f, "vault I/O error at {}: {source}", path.display())
-            }
-        }
-    }
-}
-
-impl std::error::Error for VaultError {}
 
 impl From<IntegrityError> for VaultError {
     fn from(e: IntegrityError) -> Self {

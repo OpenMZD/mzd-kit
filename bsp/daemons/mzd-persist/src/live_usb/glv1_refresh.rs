@@ -343,7 +343,7 @@ pub(super) fn restore_vault_files_from_glv1(
         };
         fs::create_dir_all(parent).map_err(|e| LiveUsbError::Io {
             path: parent.to_path_buf(),
-            source: e.to_string(),
+            detail: e.to_string(),
         })?;
         let mode = clamp_vault_file_mode(u32::from(entry.mode));
         atomic_write_file(parent, fname, &entry.data, mode)?;

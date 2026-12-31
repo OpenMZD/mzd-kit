@@ -9,20 +9,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 // ── CRC32 & GLP1 Framing ─────────────────────────────────────────────────────
 
-fn crc32_step(mut crc: u32, bytes: &[u8]) -> u32 {
-    for &b in bytes {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xedb8_8320u32 & mask);
-        }
-    }
-    crc
-}
-
 /// Compute standard IEEE 802.3 CRC-32 (`0xEDB88320`).
 pub fn crc32(bytes: &[u8]) -> u32 {
-    !crc32_step(0xffff_ffffu32, bytes)
+    crc32fast::hash(bytes)
 }
 
 /// Compute the canonical `GLP1` CRC32 covering header metadata (`schema`, `gen`, `ts`, `len`)
@@ -33,8 +22,10 @@ pub fn compute_frame_crc32(schema: u32, generation: u64, updated_epoch_s: u64, b
         "{FRAME_MAGIC} schema={schema} gen={generation} ts={updated_epoch_s} len={}\n",
         body.len()
     );
-    let state = crc32_step(0xffff_ffffu32, prefix.as_bytes());
-    !crc32_step(state, body)
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(prefix.as_bytes());
+    hasher.update(body);
+    hasher.finalize()
 }
 
 /// Current Unix epoch timestamp in seconds (0 if clock precedes 1970).
