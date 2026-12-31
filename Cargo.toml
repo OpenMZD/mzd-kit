@@ -4,6 +4,7 @@ members = [
     "boot/crates/mzd-boot-kexec",
     "boot/crates/mzd-boot-menu",
     "boot/crates/mzd-boot-cli",
+    "boot/crates/mzd-bootstrap",
     "boot/crates/mzd-carrier",
     "boot/crates/mzd-option-a2-ffx00",
     "bsp/daemons/mzd-persist",

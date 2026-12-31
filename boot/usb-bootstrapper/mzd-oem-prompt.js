@@ -6,8 +6,7 @@
  * - If Stock CarPlay or Android Auto is in foreground, brings Opera forward cleanly via
  *   `Global.IntentHome` / `Global.GoBack` before showing the native OEM `Dialog3Ctrl`.
  * - Locked 3-button copy: `<Name> on USB` -> `Cancel` (default focus 0) · `Try` · `Install`.
- * - 2-step `Cancel`-default confirm on `Install` (`Install <Name>?`) -> calm full-screen
- *   blocking `Installing <Name>...` / `Do not turn off the car.` progress screen.
+ * - Launches the Two-Stage installer or Live-USB Try mode without modifying Stock rootfs.
  * - Co-resident with Open Connect (uses private `window.__mzdBootPrompt`, never modifies
  *   `window.OpenConnect` or Settings).
  */
@@ -29,7 +28,6 @@
   var allowInstall = cfg.allowInstall !== false;
   var promptMode = cfg.mode === "resume" ? "resume" : "usb";
   var resumeOp = cfg.resumeOp === "uninstall" ? "uninstall" : "install";
-  var installMode = typeof cfg.installMode === "string" ? cfg.installMode : "default";
   var baseUrl = "http://127.0.0.1:" + String(Math.floor(port));
   var own = Object.prototype.hasOwnProperty;
 
@@ -46,7 +44,7 @@
 
   var dead = false;
   var busy = false;
-  var stage = promptMode === "resume" ? "resume" : "choose"; // choose | confirm | resume | progress | notice
+  var stage = promptMode === "resume" ? "resume" : "choose"; // choose | resume | progress | notice
   var activeDialog = null;
   var activeRestores = [];
   var wakeTimer = null;
@@ -442,7 +440,7 @@
         return;
       }
       if (res && res.ok === true) {
-        // Shell backend accepted the action and is now executing Try or Install.
+        // Local bootstrapper accepted the action and is now executing Try or Install.
         return;
       }
       busy = false;
@@ -484,12 +482,7 @@
         } else if (action === "try") {
           dispatchChoice("try", "Starting " + osName + "...", "Do not remove the USB drive.");
         } else if (action === "install" && allowInstall) {
-          if (installMode === "live-usb") {
-            stage = "confirm";
-            scheduleWake(20);
-          } else {
-            dispatchChoice("install", "Starting installer...", "Do not remove the USB drive.");
-          }
+          dispatchChoice("install", "Starting installer...", "Do not remove the USB drive.");
         } else {
           scheduleWake(250);
         }
@@ -522,33 +515,6 @@
             cleanup("cancel");
           } else if (action === "resume") {
             dispatchChoice("resume", rProgTitle, rProgSub);
-          } else {
-            scheduleWake(250);
-          }
-        }
-      );
-    } else if (stage === "confirm") {
-      var cBtns = {
-        button1: { label: "Cancel", appData: "back" },
-        button2: { label: "Install", appData: "confirm_install" }
-      };
-      var cBody = "Replaces Mazda Connect at startup.\nOriginal system stays backed up.";
-      var pSub = "Do not turn off the car or remove USB/SD.";
-      openDialog(
-        fw,
-        "Install " + osName + "?",
-        cBody,
-        cBtns,
-        false,
-        function (action) {
-          if (dead) {
-            return;
-          }
-          if (action === "back" || action === "cancel") {
-            stage = "choose";
-            scheduleWake(20);
-          } else if (action === "confirm_install") {
-            dispatchChoice("install", "Installing " + osName + "...", pSub);
           } else {
             scheduleWake(250);
           }
@@ -654,7 +620,7 @@
     scheduleWake(50);
   }
 
-  // Poll shell session liveness even during progress so USB unplug or preflight abort
+  // Poll local bootstrapper liveness even during progress so USB unplug or preflight abort
   // cleanly releases the modal instead of leaving a stuck progress overlay, while latching
   // `rebooting` so Stock init shutdown never flashes a false error dialog.
   pingTimer = setInterval(function () {

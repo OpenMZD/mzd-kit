@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "mzd-bootstrap"
+version.workspace = true
+edition = "2024"
+license.workspace = true
+repository.workspace = true
+rust-version = "1.88"
+publish = false
+description = "Static ARMv7 musl Stock Mazda Connect Gen-1 zero-mutation USB bootstrapper, native OEM Opera prompt server, and FAT32 USB stager"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+libc.workspace = true
+mzd-boot-kexec = { path = "../mzd-boot-kexec" }
+mzd-boot-layout = { path = "../mzd-boot-layout" }
+mzd-carrier = { path = "../mzd-carrier" }
+mzd-option-a2-ffx00 = { path = "../mzd-option-a2-ffx00" }
+serde.workspace = true
+serde_json.workspace = true
+tiny_http = { version = "0.12", default-features = false }
+zip = { version = "2", default-features = false, features = ["deflate-flate2", "flate2"] }
+
+[lints]
+workspace = true

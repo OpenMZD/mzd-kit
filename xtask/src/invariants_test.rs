@@ -121,7 +121,7 @@ fn repo_has_zero_host_shell_or_python_scripts() {
         "bsp/mazda-gen1/init/",
         "bsp/mazda-gen1/layers/cprxd/",
         "scripts/tests/offline_init/",
-        "boot/usb-bootstrapper/",
+        "boot/usb-bootstrapper/tweaks.sh",
     ];
     let mut violations = Vec::new();
     for ent in WalkDir::new(&root)
