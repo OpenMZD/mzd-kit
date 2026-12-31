@@ -3,7 +3,8 @@
 //! DHCP lease merge, BusyBox symlink exec guard, fail-closed `pid_alive`, and `mzd-wifi-ap`.
 
 use mzd_net::ap::{
-    WifiApPaths, is_safe_exec_bin, pause_ap, pid_alive, resume_ap, status_ap, validate_iface_name,
+    WifiApPaths, is_safe_exec_bin, pause_ap, pid_alive, prepare_hostapd_log, resume_ap, status_ap,
+    validate_iface_name,
 };
 use mzd_net::boot::{render_hostapd_conf, select_quiet_wifi_channel};
 use mzd_net::dhcp::{generate_udhcpd_conf, merge_dhcp_leases};
@@ -190,6 +191,91 @@ fn wifi_ap_pause_resume_fail_closed_and_symlink_lock() {
     let t0 = Instant::now();
     assert!(pause_ap(&paths, "wlan0", "wlan0").is_err());
     assert!(t0.elapsed().as_millis() < 500);
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn resume_ap_passes_hostapd_log_file_flag_and_blocks_symlinks() {
+    let d = tmp_dir("hostapd-args");
+    let args_out = d.join("recorded-args.txt");
+    let ok_bin = d.join("ok_bin");
+    let hostapd_stub = d.join("hostapd_stub");
+    fs::write(&ok_bin, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::write(
+        &hostapd_stub,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > {:?}\nexit 0\n",
+            args_out.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&ok_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&hostapd_stub, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(d.join("hostapd.conf"), "interface=wlan0\n").unwrap();
+    fs::write(d.join("udhcpd.conf"), "interface wlan0\n").unwrap();
+
+    let mut paths = WifiApPaths {
+        run_init_dir: d.join("run"),
+        proc_dir: d.join("proc"),
+        sys_net_dir: d.join("net"),
+        debugfs_ieee80211: d.join("debugfs"),
+        hostapd_ctrl_dir: d.join("ctrl"),
+        hostapd_bin: hostapd_stub,
+        hostapd_conf: d.join("hostapd.conf"),
+        hostapd_log: d.join("hostapd.log"),
+        udhcpd_bin: ok_bin.clone(),
+        udhcpd_conf: d.join("udhcpd.conf"),
+        udhcpd_conf_fallback: d.join("missing.conf"),
+        udhcpd_log: d.join("udhcpd.log"),
+        ip_bin: ok_bin.clone(),
+        iw_bin: ok_bin,
+        carrier_timeout_ms: 80,
+    };
+    fs::create_dir_all(paths.sys_net_dir.join("wlan0")).unwrap();
+    fs::write(paths.sys_net_dir.join("wlan0/carrier"), "1\n").unwrap();
+
+    resume_ap(&paths, "wlan0", "wlan0").unwrap();
+    let argv: Vec<String> = fs::read_to_string(&args_out)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        argv,
+        vec![
+            "-B".to_owned(),
+            "-t".to_owned(),
+            "-P".to_owned(),
+            paths
+                .run_init_dir
+                .join("hostapd.pid")
+                .to_string_lossy()
+                .into_owned(),
+            "-f".to_owned(),
+            paths.hostapd_log.to_string_lossy().into_owned(),
+            paths.hostapd_conf.to_string_lossy().into_owned(),
+        ]
+    );
+    let log_meta = fs::symlink_metadata(&paths.hostapd_log).unwrap();
+    assert!(log_meta.file_type().is_file());
+    assert_eq!(log_meta.permissions().mode() & 0o022, 0);
+
+    // Symlinked hostapd_log must be refused (never passed to hostapd -f).
+    let secret = d.join("secret.txt");
+    fs::write(&secret, "KEEP").unwrap();
+    let sym_log = d.join("sym-hostapd.log");
+    symlink(&secret, &sym_log).unwrap();
+    let (_, _, ok_sym) = prepare_hostapd_log(&sym_log);
+    assert!(!ok_sym);
+    paths.hostapd_log = sym_log;
+    resume_ap(&paths, "wlan0", "wlan0").unwrap();
+    let argv_sym: Vec<String> = fs::read_to_string(&args_out)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert!(!argv_sym.iter().any(|a| a == "-f"));
+    assert_eq!(fs::read_to_string(&secret).unwrap(), "KEEP");
     let _ = fs::remove_dir_all(&d);
 }
 

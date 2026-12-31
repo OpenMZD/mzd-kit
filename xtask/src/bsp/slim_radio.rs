@@ -580,7 +580,7 @@ fn build_slim_radio_inner(
     fs::create_dir_all(profile_path.parent().unwrap())
         .map_err(|e| format!("mkdir greenlight: {e}"))?;
     let profile = format!(
-        "schema=6\ndbus={DBUS_VER}\nbluez={BLUEZ_VER}\nhostapd={WPA_VER}\nhostapd_tls=internal\nwpa_supplicant={WPA_VER}\nwpa_supplicant_tls=openssl-{OPENSSL_VER}-static\nwpa_supplicant_features=wpa2-psk,wpa3-sae,ieee80211w,eap-tls,eap-tlsv1.3,pkcs12,eap-peap,eap-mschapv2,domain-suffix-match\nopenssh={OPENSSH_VER}\nopenssh_openssl={OPENSSL_VER}\nopenssh_zlib=no\nopenssh_sandbox=no\n"
+        "schema=7\ndbus={DBUS_VER}\nbluez={BLUEZ_VER}\nhostapd={WPA_VER}\nhostapd_tls=internal\nhostapd_debug_file=yes\nwpa_supplicant={WPA_VER}\nwpa_supplicant_tls=openssl-{OPENSSL_VER}-static\nwpa_supplicant_features=wpa2-psk,wpa3-sae,ieee80211w,eap-tls,eap-tlsv1.3,pkcs12,eap-peap,eap-mschapv2,domain-suffix-match\nopenssh={OPENSSH_VER}\nopenssh_openssl={OPENSSL_VER}\nopenssh_zlib=no\nopenssh_sandbox=no\n"
     );
     fs::write(&profile_path, profile).map_err(|e| format!("write slim-radio-profile.txt: {e}"))?;
     chown_from_env(&[&out_dir.join("usr"), &out_dir.join("lib")]);

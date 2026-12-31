@@ -12,6 +12,10 @@ use mzd_protocol::{HalEvent, IgnitionState, ShutdownReason, GUEST_QUIESCE_BUDGET
 pub struct PowerSupervisor {
     pub(super) cfg: PowerConfig,
     pub(super) acc_on: bool,
+    /// Latched `true` once ACC has been observed ON during this boot (either `init_acc_on` or
+    /// a subsequent genuine ACC-ON edge). Stays `false` throughout an idle Door-Open Stealth
+    /// Pre-Wake so shutdown can preserve a prior real drive's `p3-persist/diag-tail/last-shutdown`.
+    acc_ever_on: bool,
     /// Authoritative hardware `GPIO106` (`DI_ACC_SENSE`) state once observed (`Some(false)` when
     /// booted with `init_acc_on == false` such as Door-Open Stealth Pre-Wake, or updated by
     /// `on_gpio106_acc`). When `Some(false)`, lagging 1 Hz CAN ignition telemetry (`0x0118[9]` /
@@ -42,6 +46,7 @@ impl PowerSupervisor {
         Self {
             cfg,
             acc_on: cfg.init_acc_on,
+            acc_ever_on: cfg.init_acc_on,
             gpio106_acc: (!cfg.init_acc_on).then_some(false),
             ignition: if cfg.init_acc_on {
                 IgnitionState::Acc
@@ -80,6 +85,11 @@ impl PowerSupervisor {
     #[inline]
     pub const fn acc_on(&self) -> bool {
         self.acc_on
+    }
+
+    #[inline]
+    pub const fn acc_ever_on(&self) -> bool {
+        self.acc_ever_on
     }
 
     #[inline]
@@ -405,6 +415,7 @@ impl PowerSupervisor {
         self.acc_on = on;
         let mut actions = Vec::new();
         if on {
+            self.acc_ever_on = true;
             self.battery.reset_low_voltage_streak();
             self.deferred_shutdown_reason = None;
             self.safe_shutdown = SafeShutdownLatch::None;

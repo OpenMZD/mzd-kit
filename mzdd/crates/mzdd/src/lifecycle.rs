@@ -140,8 +140,10 @@ impl ReactorCtx {
         }
         let reason = self.server.engine.power.quiesce_reason();
         let guest_acked = self.server.engine.power.guest_powerdown_acked();
+        let acc_ever_on = self.server.engine.power.acc_ever_on();
         self.power_teardown.stage_p4_shutdown_tail_for_powerdown(
             self.mode.live_usb,
+            acc_ever_on,
             &mut self.server.engine.flight,
             now_ms,
             reason,

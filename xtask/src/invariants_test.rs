@@ -567,6 +567,14 @@ fn static_bsp_config_files_exist_and_are_non_empty() {
             p.display()
         );
     }
+    let hostapd_cfg =
+        fs::read_to_string(cfg_dir.join("hostapd.config")).expect("missing hostapd.config");
+    assert!(
+        hostapd_cfg
+            .lines()
+            .any(|l| l.trim() == "CONFIG_DEBUG_FILE=y"),
+        "hostapd.config must enable CONFIG_DEBUG_FILE=y so `hostapd -B -f /tmp/hostapd.log` logs after daemonizing"
+    );
     let cprxd_toml = fs::read_to_string(
         repo_root().join("bsp/mazda-gen1/layers/cprxd/etc/mzd/services.d/cprxd.toml"),
     )

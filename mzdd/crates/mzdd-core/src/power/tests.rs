@@ -964,3 +964,52 @@ fn quiesce_fade_gating_honors_250ms_ceiling_and_never_delays_low_voltage_or_ther
         );
     }
 }
+
+#[test]
+fn acc_ever_on_stays_false_across_idle_prewake_and_latches_on_real_acc() {
+    // 1. Idle Door-Open Stealth Pre-Wake: lagging CAN ignition, Reverse pause, and timeout
+    //    all keep `acc_ever_on() == false` so prior real-drive prev-shutdown is preserved.
+    let mut idle_pw = PowerSupervisor::new(PowerConfig {
+        prewake_enabled: true,
+        prewake_timeout_ms: PREWAKE_DEFAULT_HOLD_MS,
+        init_acc_on: false,
+    });
+    assert!(!idle_pw.acc_ever_on());
+    assert!(idle_pw.on_ignition(IgnitionState::Run, 1_000).is_empty());
+    assert!(!idle_pw.acc_ever_on());
+    let _ = idle_pw.on_reverse_changed(true, 2_000);
+    let _ = idle_pw.on_reverse_changed(false, 3_000);
+    let _ = idle_pw.tick(PREWAKE_DEFAULT_HOLD_MS, false);
+    let _ = idle_pw.on_guest_powerdown_ready();
+    assert_eq!(idle_pw.power_phase(), PowerPhase::PoweringDown);
+    assert!(!idle_pw.acc_ever_on());
+
+    // 2. Pre-Wake promoted by genuine GPIO106 ACC-ON latches `acc_ever_on() == true` forever,
+    //    even after later ACC-OFF -> PoweringDown.
+    let mut driven_pw = PowerSupervisor::new(PowerConfig {
+        prewake_enabled: true,
+        prewake_timeout_ms: PREWAKE_DEFAULT_HOLD_MS,
+        init_acc_on: false,
+    });
+    assert!(!driven_pw.acc_ever_on());
+    let _ = driven_pw.on_gpio106_acc(true, 5_000, false);
+    assert!(driven_pw.acc_ever_on());
+    let _ = driven_pw.on_gpio106_acc(false, 10_000, false);
+    let _ = driven_pw.tick(10_000 + ACC_OFF_DEBOUNCE_MS, false);
+    let _ = driven_pw.on_guest_powerdown_ready();
+    assert_eq!(driven_pw.power_phase(), PowerPhase::PoweringDown);
+    assert!(driven_pw.acc_ever_on());
+
+    // 3. Normal ACC-ON boot stays `acc_ever_on() == true` even if door unlock re-enters PreWake
+    //    during ACC-OFF debounce.
+    let mut normal = PowerSupervisor::new(PowerConfig {
+        prewake_enabled: true,
+        prewake_timeout_ms: PREWAKE_DEFAULT_HOLD_MS,
+        init_acc_on: true,
+    });
+    assert!(normal.acc_ever_on());
+    let _ = normal.on_gpio106_acc(false, 1_000, false);
+    let _ = normal.on_door_unlock(1_500);
+    assert!(normal.is_prewake_active());
+    assert!(normal.acc_ever_on());
+}

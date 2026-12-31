@@ -31,6 +31,7 @@ pub(crate) trait PowerTeardownOps {
     fn stage_p4_shutdown_tail(
         &mut self,
         _live_usb: bool,
+        _acc_ever_on: bool,
         _flight: &mzdd_core::flight::FlightRecorder,
         _now_ms: u64,
         _reason: Option<mzd_protocol::ShutdownReason>,
@@ -86,12 +87,13 @@ impl PowerTeardownOps for RealPowerTeardownOps {
     fn stage_p4_shutdown_tail(
         &mut self,
         live_usb: bool,
+        acc_ever_on: bool,
         flight: &mzdd_core::flight::FlightRecorder,
         now_ms: u64,
         reason: Option<mzd_protocol::ShutdownReason>,
         guest_acked: bool,
     ) -> bool {
-        stage_p4_shutdown_tail(live_usb, flight, now_ms, reason, guest_acked)
+        stage_p4_shutdown_tail(live_usb, acc_ever_on, flight, now_ms, reason, guest_acked)
     }
 
     fn quiesce_p3_persist_ro(&mut self) -> bool {
@@ -300,11 +302,14 @@ impl<O: PowerTeardownOps> PowerTeardownController<O> {
 
     /// Stage bounded (`<= 256 KiB`) post-ACC-OFF diagnostic tail onto internal `mmcblk0p4`
     /// strictly AFTER critical user/guest persistence (`flush_persistence()`) and strictly BEFORE
-    /// `quiesce_p3_for_powerdown()` remounts `/mnt/p3-persist` RO (skipped with 0 writes when
-    /// `live_usb == true`).
+    /// `quiesce_p3_for_powerdown()` remounts `/mnt/p3-persist` RO.
+    ///
+    /// Skips with 0 writes when `live_usb == true` OR when `!acc_ever_on` (idle Door-Open Stealth
+    /// Pre-Wake where ACC never turned ON), preserving a prior real drive's `last-shutdown` tail.
     pub(crate) fn stage_p4_shutdown_tail_for_powerdown(
         &mut self,
         live_usb: bool,
+        acc_ever_on: bool,
         flight: &mut mzdd_core::flight::FlightRecorder,
         now_ms: u64,
         reason: Option<mzd_protocol::ShutdownReason>,
@@ -313,10 +318,28 @@ impl<O: PowerTeardownOps> PowerTeardownController<O> {
         if live_usb || self.shutdown_tail_staged {
             return;
         }
+        if !acc_ever_on {
+            eprintln!(
+                "mzdd: skipping p4 shutdown diagnostic tail (ACC never turned ON; preserving prior prev-shutdown)"
+            );
+            flight.record(
+                now_ms,
+                "power",
+                &format!(
+                    "acc_off_p4_diag_tail skipped=prewake_acc_never_on reason={reason:?} ack={guest_acked}"
+                ),
+            );
+            return;
+        }
         self.shutdown_tail_staged = true;
-        let staged = self
-            .ops
-            .stage_p4_shutdown_tail(live_usb, flight, now_ms, reason, guest_acked);
+        let staged = self.ops.stage_p4_shutdown_tail(
+            live_usb,
+            acc_ever_on,
+            flight,
+            now_ms,
+            reason,
+            guest_acked,
+        );
         flight.record(
             now_ms,
             "power",
@@ -373,13 +396,15 @@ mod tests {
         fn stage_p4_shutdown_tail(
             &mut self,
             live_usb: bool,
+            acc_ever_on: bool,
             _: &mzdd_core::flight::FlightRecorder,
             _: u64,
             reason: Option<ShutdownReason>,
             guest_acked: bool,
         ) -> bool {
-            self.events
-                .push(format!("stage_p4_tail:{live_usb}:{reason:?}:{guest_acked}"));
+            self.events.push(format!(
+                "stage_p4_tail:{live_usb}:{acc_ever_on}:{reason:?}:{guest_acked}"
+            ));
             true
         }
         fn quiesce_p3_persist_ro(&mut self) -> bool {
@@ -401,6 +426,7 @@ mod tests {
         assert!(ctrl.enter_quiesce(&mut flight, 100));
         ctrl.stage_p4_shutdown_tail_for_powerdown(
             true,
+            true,
             &mut flight,
             200,
             Some(ShutdownReason::AccOff),
@@ -412,6 +438,7 @@ mod tests {
         assert!(ctrl.finish_powerdown_diag(&mut flight, 300));
         ctrl.stage_p4_shutdown_tail_for_powerdown(
             false,
+            true,
             &mut flight,
             300,
             Some(ShutdownReason::LowVoltage),
@@ -419,6 +446,7 @@ mod tests {
         );
         ctrl.stage_p4_shutdown_tail_for_powerdown(
             false,
+            true,
             &mut flight,
             310,
             Some(ShutdownReason::AccOff),
@@ -427,7 +455,7 @@ mod tests {
         ctrl.quiesce_p3_for_powerdown(false);
         assert_eq!(
             ctrl.ops.events,
-            vec!["stage_p4_tail:false:Some(LowVoltage):false", "p3_ro"]
+            vec!["stage_p4_tail:false:true:Some(LowVoltage):false", "p3_ro"]
         );
 
         // Retraction while `acc_on == false` (e.g. Reverse wake during storage barrier) MUST reset
@@ -437,6 +465,7 @@ mod tests {
         ctrl.recover_on_acc_on(false, true, &mut flight, 500);
         ctrl.stage_p4_shutdown_tail_for_powerdown(
             false,
+            true,
             &mut flight,
             900,
             Some(ShutdownReason::AccOff),
@@ -445,7 +474,59 @@ mod tests {
         ctrl.quiesce_p3_for_powerdown(false);
         assert_eq!(
             ctrl.ops.events,
-            vec!["p3_rw", "stage_p4_tail:false:Some(AccOff):true", "p3_ro"]
+            vec![
+                "p3_rw",
+                "stage_p4_tail:false:true:Some(AccOff):true",
+                "p3_ro"
+            ]
+        );
+    }
+
+    #[test]
+    fn shutdown_tail_skips_idle_prewake_without_acc_and_allows_subsequent_real_drive_stage() {
+        let mut ctrl = PowerTeardownController::with_ops(TailOrderMockOps::default());
+        let mut flight = mzdd_core::flight::FlightRecorder::default();
+
+        // Idle Door-Open Stealth Pre-Wake (`acc_ever_on == false`): MUST NOT overwrite prior
+        // real drive's p4 `last-shutdown` tail, while still quiescing `p3_ro` cleanly.
+        assert!(ctrl.enter_quiesce(&mut flight, 45_000));
+        ctrl.stage_p4_shutdown_tail_for_powerdown(
+            false,
+            false,
+            &mut flight,
+            45_100,
+            Some(ShutdownReason::AccOff),
+            true,
+        );
+        ctrl.quiesce_p3_for_powerdown(false);
+        assert_eq!(ctrl.ops.events, vec!["p3_ro"]);
+        assert!(
+            flight
+                .dump_text()
+                .contains("acc_off_p4_diag_tail skipped=prewake_acc_never_on"),
+            "flight recorder must record idle pre-wake skip"
+        );
+
+        // If ACC subsequently turns ON (retracting powerdown), `shutdown_tail_staged` was NOT
+        // latched by the skipped pre-wake, so the real drive's eventual ACC-OFF stages cleanly.
+        ctrl.ops.events.clear();
+        ctrl.recover_on_acc_on(true, false, &mut flight, 45_200);
+        ctrl.stage_p4_shutdown_tail_for_powerdown(
+            false,
+            true,
+            &mut flight,
+            90_000,
+            Some(ShutdownReason::AccOff),
+            true,
+        );
+        ctrl.quiesce_p3_for_powerdown(false);
+        assert_eq!(
+            ctrl.ops.events,
+            vec![
+                "p3_rw",
+                "stage_p4_tail:false:true:Some(AccOff):true",
+                "p3_ro"
+            ]
         );
     }
 }

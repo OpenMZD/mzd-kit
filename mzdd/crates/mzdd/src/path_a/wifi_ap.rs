@@ -7,6 +7,7 @@ use super::diag::{
 };
 use super::spawn_and_wait_logged;
 use std::io::ErrorKind;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -379,21 +380,36 @@ fn wait_prev_hostapd_exit(
     true
 }
 
-fn open_hostapd_log_stdio() -> Stdio {
-    let log_path = Path::new(HOSTAPD_LOG_PATH);
-    let symlink_safe = std::fs::symlink_metadata(log_path)
-        .map(|m| !m.file_type().is_symlink() && m.file_type().is_file())
-        .unwrap_or(true);
-    if symlink_safe {
-        if let Ok(f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(log_path)
-        {
-            return Stdio::from(f);
-        }
+fn prepare_hostapd_log_at(log_path: &Path) -> (Stdio, Stdio, bool) {
+    let parent_ok = log_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .is_some_and(|parent| {
+            std::fs::symlink_metadata(parent)
+                .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
+        });
+    if !parent_ok {
+        return (Stdio::null(), Stdio::null(), false);
     }
-    Stdio::null()
+    if std::fs::symlink_metadata(log_path)
+        .is_ok_and(|m| m.file_type().is_symlink() || !m.file_type().is_file())
+    {
+        return (Stdio::null(), Stdio::null(), false);
+    }
+    let Ok(f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o644)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(log_path)
+    else {
+        return (Stdio::null(), Stdio::null(), false);
+    };
+    if !f.metadata().is_ok_and(|m| m.file_type().is_file()) {
+        return (Stdio::null(), Stdio::null(), false);
+    }
+    let stderr = f.try_clone().map_or_else(|_| Stdio::null(), Stdio::from);
+    (Stdio::from(f), stderr, true)
 }
 
 fn recover_wifi_ap_blocking(
@@ -447,13 +463,20 @@ fn recover_wifi_ap_blocking(
         eprintln!("mzdd: WARNING: AP recovery failed to raise wlan0 IFF_UP: {e}");
     }
 
-    // 3. Relaunch `hostapd -B` cleanly (reaped via `.status()`, stdout/stderr appended to
-    //    non-symlink `/tmp/hostapd.log` or `/dev/null` so background daemon never holds a pipe).
-    let hostapd_ok = match Command::new(HOSTAPD_BIN_PATH)
-        .args(["-B", "-P", HOSTAPD_PID_PATH, HOSTAPD_CONF_PATH])
+    // 3. Relaunch `hostapd -B -t -P ... -f /tmp/hostapd.log` cleanly (reaped via `.status()`,
+    //    log path verified non-symlink via `O_NOFOLLOW` before passing `-f`).
+    let (hap_stdout, hap_stderr, use_log_file) =
+        prepare_hostapd_log_at(Path::new(HOSTAPD_LOG_PATH));
+    let mut hap_cmd = Command::new(HOSTAPD_BIN_PATH);
+    hap_cmd.args(["-B", "-t", "-P", HOSTAPD_PID_PATH]);
+    if use_log_file {
+        hap_cmd.args(["-f", HOSTAPD_LOG_PATH]);
+    }
+    let hostapd_ok = match hap_cmd
+        .arg(HOSTAPD_CONF_PATH)
         .stdin(Stdio::null())
-        .stdout(open_hostapd_log_stdio())
-        .stderr(open_hostapd_log_stdio())
+        .stdout(hap_stdout)
+        .stderr(hap_stderr)
         .status()
     {
         Ok(st) if st.success() => true,
@@ -616,6 +639,25 @@ mod tests {
         assert!(reclaimed.is_some(), "stale dead-PID lock must be reclaimed");
         drop(reclaimed);
         assert!(!lock_dir.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prepare_hostapd_log_at_creates_regular_file_and_refuses_symlinks() {
+        let dir = unique_tmp_dir("hostapd-log");
+        let log = dir.join("hostapd.log");
+        let (_, _, ok) = prepare_hostapd_log_at(&log);
+        assert!(ok);
+        assert!(is_regular_non_symlink_file(&log));
+
+        let secret = dir.join("secret.txt");
+        std::fs::write(&secret, b"KEEP").unwrap();
+        let sym = dir.join("sym.log");
+        symlink(&secret, &sym).unwrap();
+        let (_, _, ok_sym) = prepare_hostapd_log_at(&sym);
+        assert!(!ok_sym);
+        assert_eq!(std::fs::read_to_string(&secret).unwrap(), "KEEP");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

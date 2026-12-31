@@ -498,15 +498,18 @@ pub(crate) fn stage_shutdown_diag_tail_into(
 
 /// Production ACC-OFF shutdown tail stager targeting `/mnt/p3-persist/diag-tail/last-shutdown/`.
 /// Skips immediately with ZERO writes in RAM-only Live-USB Try mode (`live_usb == true` or
-/// `live-usb-zero-write` marker) or when `/mnt/p3-persist` is not mounted RW ext4.
+/// `live-usb-zero-write` marker), during idle Door-Open Stealth Pre-Wake (`!acc_ever_on`, so a
+/// prior real drive's `last-shutdown` tail is preserved), or when `/mnt/p3-persist` is not mounted
+/// RW ext4.
 pub(crate) fn stage_p4_shutdown_tail(
     live_usb: bool,
+    acc_ever_on: bool,
     flight: &mzdd_core::flight::FlightRecorder,
     now_ms: u64,
     reason: Option<mzd_protocol::ShutdownReason>,
     guest_acked: bool,
 ) -> bool {
-    if live_usb {
+    if live_usb || !acc_ever_on {
         return false;
     }
     #[cfg(target_os = "linux")]
@@ -685,8 +688,17 @@ mod tests {
         let flight = mzdd_core::flight::FlightRecorder::default();
         assert!(!stage_p4_shutdown_tail(
             true,
+            true,
             &flight,
             50,
+            Some(mzd_protocol::ShutdownReason::AccOff),
+            true
+        ));
+        assert!(!stage_p4_shutdown_tail(
+            false,
+            false,
+            &flight,
+            55,
             Some(mzd_protocol::ShutdownReason::AccOff),
             true
         ));
@@ -737,6 +749,148 @@ mod tests {
         )
         .is_err());
         assert!(std::fs::read_dir(&decoy).unwrap().next().is_none());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    struct FsStageOps {
+        persist: std::path::PathBuf,
+        logs: std::path::PathBuf,
+    }
+
+    impl crate::teardown::PowerTeardownOps for FsStageOps {
+        fn stop_hostapd(&mut self) -> Option<libc::pid_t> {
+            None
+        }
+        fn bring_wlan0_down(&mut self) -> Result<bool, String> {
+            Ok(false)
+        }
+        fn recover_wifi_ap_async(
+            &mut self,
+            _: Option<libc::pid_t>,
+            _: std::sync::Arc<std::sync::atomic::AtomicU64>,
+            _: u64,
+        ) -> bool {
+            false
+        }
+        fn has_drive_diag_pid(&mut self) -> bool {
+            false
+        }
+        fn dump_flight_recorder(&mut self, _: &mzdd_core::flight::FlightRecorder) -> bool {
+            true
+        }
+        fn signal_drive_diag_quiesce(&mut self) -> Option<libc::pid_t> {
+            None
+        }
+        fn drive_diag_flushed(&mut self, _: libc::pid_t) -> bool {
+            true
+        }
+        fn stage_p4_shutdown_tail(
+            &mut self,
+            live_usb: bool,
+            acc_ever_on: bool,
+            flight: &mzdd_core::flight::FlightRecorder,
+            now_ms: u64,
+            reason: Option<mzd_protocol::ShutdownReason>,
+            guest_acked: bool,
+        ) -> bool {
+            if live_usb || !acc_ever_on {
+                return false;
+            }
+            stage_shutdown_diag_tail_into(
+                &self.persist,
+                &self.logs,
+                flight,
+                now_ms,
+                reason,
+                guest_acked,
+                Some(b"NEW_BOOT_DMESG\n"),
+            )
+            .is_ok()
+        }
+        fn quiesce_p3_persist_ro(&mut self) -> bool {
+            true
+        }
+        fn resume_p3_persist_rw(&mut self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn idle_prewake_powerdown_preserves_prior_real_drive_last_shutdown_on_disk() {
+        let base = mk_temp_dir("preserve-prev");
+        let persist = base.join("p3-persist");
+        let logs = base.join("tmp-logs");
+        std::fs::create_dir_all(&persist).unwrap();
+        std::fs::create_dir_all(&logs).unwrap();
+
+        // 1. Seed a real drive's ACC-OFF PowerHold shutdown tail (with dmesg + Home Wi-Fi sync).
+        std::fs::write(
+            logs.join("mzdd.log"),
+            b"POWERHOLD_HOME_WIFI_SYNC_COMPLETE\n",
+        )
+        .unwrap();
+        let mut drive_flight = mzdd_core::flight::FlightRecorder::default();
+        drive_flight.record(600_000, "power", "real_drive_acc_off");
+        stage_shutdown_diag_tail_into(
+            &persist,
+            &logs,
+            &drive_flight,
+            600_100,
+            Some(mzd_protocol::ShutdownReason::AccOff),
+            true,
+            Some(b"REAL_DRIVE_DMESG_WLCORE_LOCKUP\n"),
+        )
+        .expect("stage real drive tail");
+
+        // 2. Subsequent idle Door-Open Stealth Pre-Wake (`acc_ever_on == false`) shuts down
+        //    through `PowerTeardownController`: MUST NOT overwrite the real drive's tail on disk.
+        std::fs::write(logs.join("mzdd.log"), b"IDLE_PREWAKE_ONLY\n").unwrap();
+        let mut prewake_flight = mzdd_core::flight::FlightRecorder::default();
+        prewake_flight.record(45_000, "power", "prewake_timeout");
+        let mut ctrl = crate::teardown::PowerTeardownController::with_ops(FsStageOps {
+            persist: persist.clone(),
+            logs: logs.clone(),
+        });
+        ctrl.stage_p4_shutdown_tail_for_powerdown(
+            false,
+            false,
+            &mut prewake_flight,
+            45_050,
+            Some(mzd_protocol::ShutdownReason::AccOff),
+            true,
+        );
+
+        let out = persist.join(P4_LAST_SHUTDOWN_DIR_REL);
+        assert_eq!(
+            std::fs::read_to_string(out.join("dmesg.txt")).unwrap(),
+            "REAL_DRIVE_DMESG_WLCORE_LOCKUP\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(out.join("mzdd.log")).unwrap(),
+            "POWERHOLD_HOME_WIFI_SYNC_COMPLETE\n"
+        );
+        assert!(std::fs::read_to_string(out.join("meta.txt"))
+            .unwrap()
+            .contains("mono_ms=600100\n"));
+
+        // 3. Once a subsequent real drive turns ACC ON (`acc_ever_on == true`), staging replaces it.
+        std::fs::write(logs.join("mzdd.log"), b"SECOND_REAL_DRIVE_LOG\n").unwrap();
+        ctrl.stage_p4_shutdown_tail_for_powerdown(
+            false,
+            true,
+            &mut prewake_flight,
+            120_000,
+            Some(mzd_protocol::ShutdownReason::AccOff),
+            true,
+        );
+        assert_eq!(
+            std::fs::read_to_string(out.join("dmesg.txt")).unwrap(),
+            "NEW_BOOT_DMESG\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(out.join("mzdd.log")).unwrap(),
+            "SECOND_REAL_DRIVE_LOG\n"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -5,12 +5,14 @@
 
 use mzd_diag::collector::{EdgeLogCache, FlushState, UsbProbeCache, allocate_boot_dir};
 use mzd_diag::probes::{
-    WifiSample, discover_sidecar_log_files, is_fat_boot_sector, is_sd_disk_name,
+    WifiSample, WifiStallDetector, append_capped_stage_text, capture_proc_snapshot,
+    discover_sidecar_log_files, format_wifi_anomaly_snapshot, is_fat_boot_sector, is_sd_disk_name,
     is_sd_partition_of, parse_iw_station_dump, parse_wlcore_driver_state, probe_fat_boot_sector,
-    sanitize_hw_prefs,
+    read_wlcore_dir_fields, sanitize_hw_prefs, tail_bytes_line_aligned,
 };
 use std::collections::HashSet;
 use std::fs;
+use std::os::unix::fs::symlink;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -42,62 +44,449 @@ bad_val=1;rm -rf /
     assert!(!clean.contains("homekit"));
 }
 
+/// Verbatim Linux 7.3.7 `drivers/net/wireless/ti/wlcore/debugfs.c` `driver_state_read()` output.
+const VERBATIM_WLCORE_DRIVER_STATE_NORMAL: &str = "\
+channel = 11 (AP)
+tx_blocks_available = 36
+tx_allocated_blocks = 12
+tx_allocated_pkts[0] = 0
+tx_allocated_pkts[1] = 0
+tx_allocated_pkts[2] = 1
+tx_allocated_pkts[3] = 0
+tx_frames_cnt = 1
+tx_frames_map[0] = 0x1
+tx_queue_count[0] = 0
+tx_queue_count[1] = 3
+tx_queue_count[2] = 7
+tx_queue_count[3] = 2
+tx_packets_count = 45678
+tx_results_count = 45677
+flags = 0x1
+tx_blocks_freed = 123456
+rx_counter = 23456
+state = 2
+band = 0
+power_level = 25
+sg_enabled = 0
+enable_11a = 0
+noise = -92
+ap_fw_ps_map = 0x0
+ap_ps_map = 0x0
+quirks = 0x4
+irq = 0x114
+hw_pg_ver = 0x1
+irq_flags = 0x2002
+chip.id = 0x5030111
+chip.fw_ver_str = Rev 7.5.7.0.50
+chip.phy_fw_ver_str = 1.0
+recovery_count = 0
+";
+
+/// Verbatim `iw dev wlan0 station dump` output on Linux 7.3.7 `wl12xx` SoftAP.
+const VERBATIM_IW_STATION_DUMP: &str = "\
+Station 02:00:5e:00:53:71 (on wlan0)
+\tinactive time:\t40 ms
+\trx bytes:\t1248592
+\trx packets:\t9812
+\ttx bytes:\t84920144
+\ttx packets:\t61234
+\ttx retries:\t142
+\ttx failed:\t3
+\trx drop misc:\t7
+\tsignal:  \t-46 dBm
+\tsignal avg:\t-47 dBm
+\ttx bitrate:\t65.0 MBit/s MCS 7
+\trx bitrate:\t72.2 MBit/s MCS 7 short GI
+\tauthorized:\tyes
+\tauthenticated:\tyes
+\tassociated:\tyes
+\tpreamble:\tlong
+\tWMM/WME:\tyes
+\tMFP:\t\tno
+\tTDLS peer:\tno
+\tDTIM period:\t1
+\tbeacon interval:40
+\tshort slot time:yes
+\tconnected time:\t312 seconds
+";
+
 #[test]
-fn iw_wlcore_parsers_and_usb_probe_cache() {
+fn iw_station_dump_parser_uses_verbatim_format() {
     let mut s = WifiSample {
         ts_s: 42,
         event: "tick",
         ..WifiSample::default()
     };
-    parse_iw_station_dump(
-        "Station aa:bb:cc:dd:ee:ff (on wlan0)\n\ttx retries:\t12\n\ttx failed:\t1\n\tsignal:\t-52 dBm\n\ttx bitrate:\t65.0 MBit/s\n\trx bitrate:\t72.2 MBit/s MCS 7 short GI\n",
-        &mut s,
-    );
-    parse_wlcore_driver_state("recovery_count = 2\ntx_queue_stopped = 1\n", &mut s);
-    assert_eq!(s.stations, 1);
-    assert_eq!(s.tx_retries, 12);
-    assert_eq!(s.tx_failed, 1);
-    assert_eq!(s.signal_dbm, Some(-52));
-    assert_eq!(s.tx_bitrate.as_deref(), Some("65.0 MBit/s"));
-    assert_eq!(s.rx_bitrate.as_deref(), Some("72.2 MBit/s MCS 7 short GI"));
-    assert_eq!(s.wlcore_recovery, 2);
-    assert!(s.tx_queue_stopped);
-    let json = serde_json::to_string(&s).unwrap();
-    assert!(json.contains("\"stations\":1"));
-    assert!(json.contains("\"rx_bitrate\":\"72.2 MBit/s MCS 7 short GI\""));
+    parse_iw_station_dump(VERBATIM_IW_STATION_DUMP, &mut s);
 
-    // Real wlcore AP dump often omits `tx bitrate:` while reporting `rx bitrate:`.
+    assert_eq!(s.stations, 1);
+    assert_eq!(s.tx_packets, 61_234);
+    assert_eq!(s.rx_packets, 9_812);
+    assert_eq!(s.rx_drop, 7);
+    assert_eq!(s.inactive_ms, Some(40));
+    assert_eq!(s.tx_retries, 142);
+    assert_eq!(s.tx_failed, 3);
+    assert_eq!(s.signal_dbm, Some(-46));
+    assert_eq!(s.tx_bitrate.as_deref(), Some("65.0 MBit/s MCS 7"));
+    assert_eq!(s.rx_bitrate.as_deref(), Some("72.2 MBit/s MCS 7 short GI"));
+
+    // Real wlcore AP dump often omits `tx bitrate:` while reporting `rx bitrate:` and `signal avg:`.
     let mut rx_only = WifiSample {
         ts_s: 43,
         event: "tick",
         ..WifiSample::default()
     };
     parse_iw_station_dump(
-        "Station 11:22:33:44:55:66 (on wlan0)\n\tsignal:\t-47 dBm\n\trx bitrate:\t54.0 MBit/s\n",
+        "Station 02:00:5e:00:53:72 (on wlan0)\n\tsignal avg:\t-47 dBm\n\trx bitrate:\t54.0 MBit/s\n",
         &mut rx_only,
     );
+    assert_eq!(rx_only.signal_dbm, Some(-47));
     assert_eq!(rx_only.tx_bitrate, None);
     assert_eq!(rx_only.rx_bitrate.as_deref(), Some("54.0 MBit/s"));
     let rx_json = serde_json::to_string(&rx_only).unwrap();
     assert!(rx_json.contains("\"tx_bitrate\":null"));
     assert!(rx_json.contains("\"rx_bitrate\":\"54.0 MBit/s\""));
+}
 
+#[test]
+fn wlcore_driver_state_parser_uses_verbatim_format() {
+    let mut s = WifiSample {
+        ts_s: 42,
+        event: "tick",
+        ..WifiSample::default()
+    };
+    parse_wlcore_driver_state(VERBATIM_WLCORE_DRIVER_STATE_NORMAL, &mut s);
+
+    assert_eq!(s.flags.as_deref(), Some("0x1"));
+    assert!(!s.tx_queue_stopped);
+    assert!(!s.fw_tx_busy);
+    assert_eq!(s.tx_frames_cnt, Some(1));
+    assert_eq!(s.tx_blocks_available, Some(36));
+    assert_eq!(s.tx_allocated_blocks, Some(12));
+    assert_eq!(s.tx_queue_count, [Some(0), Some(3), Some(7), Some(2)]);
+    assert_eq!(s.tx_packets_count, Some(45_678));
+    assert_eq!(s.tx_results_count, Some(45_677));
+    assert_eq!(s.ap_ps_map.as_deref(), Some("0x0"));
+    assert_eq!(s.ap_fw_ps_map.as_deref(), Some("0x0"));
+    assert_eq!(s.wlcore_recovery, 0);
+
+    let json = serde_json::to_string(&s).unwrap();
+    assert!(json.contains("\"flags\":\"0x1\""));
+    assert!(json.contains("\"tx_queue_stopped\":false"));
+    assert!(json.contains("\"fw_tx_busy\":false"));
+    assert!(json.contains("\"tx_queue_count\":[0,3,7,2]"));
+}
+
+#[test]
+fn wlcore_flag_decoding_rejects_invented_keys_and_reads_dir_fields() {
+    // Real wlcore stalled driver_state: flags = 0x23 sets WL1271_FLAG_GPIO_POWER (0x01),
+    // WL1271_FLAG_TX_QUEUE_STOPPED (bit 1 = 0x02), and WL1271_FLAG_FW_TX_BUSY (bit 5 = 0x20).
+    let stalled_state = VERBATIM_WLCORE_DRIVER_STATE_NORMAL
+        .replace("flags = 0x1", "flags = 0x23")
+        .replace("ap_ps_map = 0x0", "ap_ps_map = 0x4")
+        .replace("ap_fw_ps_map = 0x0", "ap_fw_ps_map = 0xc")
+        .replace("recovery_count = 0", "recovery_count = 2");
+    let mut stalled = WifiSample::default();
+    parse_wlcore_driver_state(&stalled_state, &mut stalled);
+    assert_eq!(stalled.flags.as_deref(), Some("0x23"));
+    assert!(stalled.tx_queue_stopped && stalled.fw_tx_busy);
+    assert_eq!(stalled.ap_ps_map.as_deref(), Some("0x4"));
+    assert_eq!(stalled.ap_fw_ps_map.as_deref(), Some("0xc"));
+    assert_eq!(stalled.wlcore_recovery, 2);
+
+    let mut busy_only = WifiSample::default();
+    parse_wlcore_driver_state(
+        &VERBATIM_WLCORE_DRIVER_STATE_NORMAL.replace("flags = 0x1", "flags = 0x21"),
+        &mut busy_only,
+    );
+    assert!(!busy_only.tx_queue_stopped && busy_only.fw_tx_busy);
+
+    let mut stopped_only = WifiSample::default();
+    parse_wlcore_driver_state(
+        &VERBATIM_WLCORE_DRIVER_STATE_NORMAL.replace("flags = 0x1", "flags = 0x3"),
+        &mut stopped_only,
+    );
+    assert!(stopped_only.tx_queue_stopped && !stopped_only.fw_tx_busy);
+
+    // Nonexistent `tx_queue_stopped = 1` line and torn hex values must be ignored cleanly.
+    let mut bogus = WifiSample::default();
+    parse_wlcore_driver_state(
+        "tx_queue_stopped = 1\nflags = 00x\nap_fw_ps_map = 0x\ntx_queue_count[0] = None\n",
+        &mut bogus,
+    );
+    assert!(!bogus.tx_queue_stopped && !bogus.fw_tx_busy);
+    assert_eq!(bogus.flags, None);
+    assert_eq!(bogus.ap_fw_ps_map, None);
+    assert_eq!(bogus.tx_queue_count, [None, None, None, None]);
+
+    // Reading a full phy*/wlcore directory populates retry_count, excessive_retries, sleep_auth.
+    let d = tmp_dir("wlcore-dir");
+    fs::write(d.join("driver_state"), VERBATIM_WLCORE_DRIVER_STATE_NORMAL).unwrap();
+    fs::write(d.join("retry_count"), "842\n").unwrap();
+    fs::write(d.join("excessive_retries"), "5\n").unwrap();
+    fs::write(d.join("sleep_auth"), "0\n").unwrap();
+    let mut from_dir = WifiSample::default();
+    read_wlcore_dir_fields(&d, &mut from_dir);
+    assert_eq!(from_dir.wlcore_retry_count, Some(842));
+    assert_eq!(from_dir.wlcore_excessive_retries, Some(5));
+    assert_eq!(from_dir.wlcore_sleep_auth.as_deref(), Some("0"));
+    assert_eq!(from_dir.tx_blocks_available, Some(36));
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn usb_probe_cache_retry_and_invalidation() {
     let mut cache = UsbProbeCache::default();
     let sda1 = PathBuf::from("/dev/sda1");
     assert!(cache.should_probe(&sda1, 1024));
-    // Uncached transient probe failure leaves device retryable until explicitly marked non-diag.
     assert!(cache.should_probe(&sda1, 1024));
     cache.mark_non_diag(sda1.clone(), 1024);
     assert!(!cache.should_probe(&sda1, 1024));
-    // Sector count change (swapped media) invalidates cache.
     assert!(cache.should_probe(&sda1, 2048));
-    // Forget invalidates cache explicitly.
     cache.forget(&sda1);
     assert!(cache.should_probe(&sda1, 1024));
-    // Hotplug detach clears cache so re-insertion re-probes.
     cache.mark_non_diag(sda1.clone(), 1024);
     cache.retain_present(&[]);
     assert!(cache.should_probe(&sda1, 1024));
+}
+
+#[test]
+fn wifi_stall_detector_triggers_rate_limits_and_resets_properly() {
+    let mut det = WifiStallDetector::new(60);
+
+    // 0 stations never triggers even with tx_queue_stopped + fw_tx_busy.
+    let no_sta = WifiSample {
+        ts_s: 10,
+        stations: 0,
+        tx_queue_stopped: true,
+        fw_tx_busy: true,
+        ..WifiSample::default()
+    };
+    assert_eq!(det.observe(&no_sta), None);
+
+    // 1. tx_queue_stopped with stations > 0 triggers immediately, then rate-limits for 60 s.
+    let stopped = WifiSample {
+        ts_s: 20,
+        stations: 1,
+        tx_packets: 100,
+        rx_packets: 50,
+        tx_queue_stopped: true,
+        ..WifiSample::default()
+    };
+    assert_eq!(det.observe(&stopped), Some("tx_queue_stopped"));
+    assert_eq!(
+        det.observe(&WifiSample {
+            ts_s: 79,
+            ..stopped
+        }),
+        None,
+        "must suppress within cooldown"
+    );
+    assert_eq!(
+        det.observe(&WifiSample {
+            ts_s: 80,
+            stations: 1,
+            tx_packets: 101,
+            rx_packets: 51,
+            tx_queue_stopped: true,
+            ..WifiSample::default()
+        }),
+        Some("tx_queue_stopped")
+    );
+
+    // 2. fw_tx_busy requires >= 3 consecutive ticks; reset on clean tick.
+    let mut det2 = WifiStallDetector::new(60);
+    let busy = |ts_s| WifiSample {
+        ts_s,
+        stations: 1,
+        tx_packets: ts_s,
+        rx_packets: ts_s,
+        fw_tx_busy: true,
+        ..WifiSample::default()
+    };
+    assert_eq!(det2.observe(&busy(100)), None);
+    assert_eq!(det2.observe(&busy(101)), None);
+    // Clean tick breaks the streak.
+    assert_eq!(
+        det2.observe(&WifiSample {
+            ts_s: 102,
+            stations: 1,
+            tx_packets: 102,
+            rx_packets: 102,
+            fw_tx_busy: false,
+            ..WifiSample::default()
+        }),
+        None
+    );
+    assert_eq!(det2.observe(&busy(103)), None);
+    assert_eq!(det2.observe(&busy(104)), None);
+    assert_eq!(det2.observe(&busy(105)), Some("fw_tx_busy_streak"));
+
+    // 3. tx_packets frozen while rx_packets advances for >= 5 consecutive ticks.
+    let mut det3 = WifiStallDetector::new(60);
+    let mk = |ts_s, tx, rx| WifiSample {
+        ts_s,
+        stations: 1,
+        tx_packets: tx,
+        rx_packets: rx,
+        ..WifiSample::default()
+    };
+    // Baseline tick at t=200.
+    assert_eq!(det3.observe(&mk(200, 500, 100)), None);
+    for i in 1..=4 {
+        assert_eq!(
+            det3.observe(&mk(200 + i, 500, 100 + i * 10)),
+            None,
+            "tick {i} must not trigger before 5 consecutive stalled ticks"
+        );
+    }
+    // Reverse pause resets streaks so pre/post-Reverse never bridge.
+    det3.reset_streaks();
+    assert_eq!(det3.observe(&mk(210, 500, 200)), None);
+    for i in 1..=4 {
+        assert_eq!(det3.observe(&mk(210 + i, 500, 200 + i * 10)), None);
+    }
+    assert_eq!(
+        det3.observe(&mk(215, 500, 250)),
+        Some("tx_frozen_rx_advancing")
+    );
+}
+
+#[test]
+fn wifi_anomaly_snapshot_captures_full_wlcore_iw_and_dmesg() {
+    let d = tmp_dir("anomaly");
+    let phy = d.join("phy0/wlcore");
+    let fw_dir = phy.join("wl12xx/fw_stats");
+    fs::create_dir_all(&fw_dir).unwrap();
+    fs::write(
+        phy.join("driver_state"),
+        VERBATIM_WLCORE_DRIVER_STATE_NORMAL,
+    )
+    .unwrap();
+    fs::write(
+        phy.join("vifs_state"),
+        "role_id = 0\nbss_type = 2\nflags = 0x15\nap.sta_hlid_map[0] = 0x4\n",
+    )
+    .unwrap();
+    fs::write(phy.join("tx_queue_len"), "12\n").unwrap();
+    fs::write(phy.join("sleep_auth"), "0\n").unwrap();
+    fs::write(phy.join("retry_count"), "150\n").unwrap();
+    fs::write(phy.join("excessive_retries"), "2\n").unwrap();
+    fs::write(fw_dir.join("event_tx_stuck"), "3\n").unwrap();
+    fs::write(fw_dir.join("tx_internal_desc_overflow"), "1\n").unwrap();
+    fs::write(fw_dir.join("fw_stats_raw"), b"\x00\xff\xfe").unwrap();
+
+    let dmesg_sample = b"<6>[  310.123456] wlcore: tx watchdog timeout\n<4>[  310.200000] wlcore: Hardware recovery in progress.\n";
+    let snap = format_wifi_anomaly_snapshot(
+        310,
+        "tx_queue_stopped",
+        Some(&phy),
+        Some(VERBATIM_IW_STATION_DUMP),
+        Some(dmesg_sample),
+    );
+    for expected in [
+        "=== wifi_anomaly ts_s=310 reason=tx_queue_stopped ===",
+        "=== driver_state ===",
+        "tx_blocks_available = 36",
+        "=== vifs_state ===",
+        "ap.sta_hlid_map[0] = 0x4",
+        "=== tx_queue_len ===",
+        "=== wl12xx/fw_stats ===",
+        "event_tx_stuck = 3",
+        "=== iw dev wlan0 station dump ===",
+        "rx drop misc:\t7",
+        "=== dmesg tail ===",
+        "wlcore: Hardware recovery in progress.",
+    ] {
+        assert!(snap.contains(expected), "missing {expected:?} in snapshot");
+    }
+    assert!(!snap.contains("fw_stats_raw"));
+
+    let anom_path = d.join("drive-diag-wifi-anomaly.txt");
+    append_capped_stage_text(&anom_path, &snap, 64 * 1024).unwrap();
+    assert!(
+        fs::read_to_string(&anom_path)
+            .unwrap()
+            .contains("tx_queue_stopped")
+    );
+    let sym_anom = d.join("sym-anom.txt");
+    symlink(&anom_path, &sym_anom).unwrap();
+    assert!(append_capped_stage_text(&sym_anom, "blocked\n", 1024).is_err());
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn kernel_proc_dmesg_and_anomaly_files_flush_to_boot_and_latest() {
+    assert_eq!(
+        tail_bytes_line_aligned(b"line1\nline2\nline3\n", 12),
+        b"line2\nline3\n"
+    );
+    assert_eq!(
+        tail_bytes_line_aligned(b"line1\nline2\nline3\n", 14),
+        b"line2\nline3\n"
+    );
+
+    let d = tmp_dir("kernel-flush");
+    let stage = d.join("stage");
+    let usb = d.join("usb");
+    let prev = d.join("prev");
+    let svcs = d.join("svcs");
+    fs::create_dir_all(&stage).unwrap();
+    fs::create_dir_all(&prev).unwrap();
+    fs::create_dir_all(&svcs).unwrap();
+
+    let fake_cmdline = d.join("proc-cmdline");
+    let fake_irqs = d.join("proc-interrupts");
+    fs::write(&fake_cmdline, "console=ttymxc0,115200 root=/dev/ram0\n").unwrap();
+    fs::write(&fake_irqs, " 55:      12345  GIC-0  55 Level     mmc1\n").unwrap();
+    assert!(capture_proc_snapshot(
+        &fake_cmdline,
+        &stage.join("cmdline.txt"),
+        64 * 1024
+    ));
+    assert!(capture_proc_snapshot(
+        &fake_irqs,
+        &stage.join("interrupts.txt"),
+        256 * 1024
+    ));
+    fs::write(
+        stage.join("dmesg.txt"),
+        b"<4>[  310.200000] wlcore: Hardware recovery in progress.\n",
+    )
+    .unwrap();
+    fs::write(
+        stage.join("drive-diag-wifi-anomaly.txt"),
+        "=== wifi_anomaly ts_s=310 reason=tx_queue_stopped ===\n",
+    )
+    .unwrap();
+
+    let mut st = FlushState::default();
+    let boot1 = st.flush_to_root(&usb, &stage, &prev, &svcs, false).unwrap();
+    let latest = usb.join("mzd-drive-logs/latest");
+    for name in [
+        "dmesg.txt",
+        "cmdline.txt",
+        "interrupts.txt",
+        "drive-diag-wifi-anomaly.txt",
+    ] {
+        assert!(boot1.join(name).is_file(), "missing {name} in boot-001");
+        assert!(latest.join(name).is_file(), "missing {name} in latest");
+    }
+    assert_eq!(
+        fs::read_to_string(boot1.join("cmdline.txt")).unwrap(),
+        "console=ttymxc0,115200 root=/dev/ram0\n"
+    );
+    assert!(
+        fs::read_to_string(boot1.join("interrupts.txt"))
+            .unwrap()
+            .contains("mmc1")
+    );
+    assert!(
+        fs::read_to_string(boot1.join("dmesg.txt"))
+            .unwrap()
+            .contains("Hardware recovery")
+    );
+    let _ = fs::remove_dir_all(&d);
 }
 
 #[test]

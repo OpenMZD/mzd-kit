@@ -5,21 +5,35 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 pub const DEFAULT_STAGE_DIR: &str = "/tmp";
 pub const MAX_READ_BYTES: usize = 4 * 1024 * 1024;
+pub const DMESG_CAPTURE_MAX_BYTES: usize = 512 * 1024;
+pub const ANOMALY_DMESG_TAIL_BYTES: usize = 64 * 1024;
+pub const WIFI_ANOMALY_MAX_BYTES: usize = 512 * 1024;
+pub const WIFI_ANOMALY_COOLDOWN_S: u64 = 60;
+pub const FW_TX_BUSY_STALL_TICKS: u32 = 3;
+pub const TX_FROZEN_RX_ADVANCING_TICKS: u32 = 5;
+
+/// Linux `wlcore` (`drivers/net/wireless/ti/wlcore/wlcore_i.h` `enum wl12xx_flags`) bit positions.
+pub const WL1271_FLAG_TX_QUEUE_STOPPED: u64 = 1 << 1;
+pub const WL1271_FLAG_FW_TX_BUSY: u64 = 1 << 5;
 
 pub const RAM_STAGE_FILES: &[&str] = &[
     "telemetry.jsonl",
     "wifi-1hz.jsonl",
+    "dmesg.txt",
+    "cmdline.txt",
+    "interrupts.txt",
     "drive-diag-adv7180.log",
     "drive-diag-heavy-cam.txt",
     "drive-diag-heavy-hw.txt",
     "drive-diag-wlcore-post90.txt",
+    "drive-diag-wifi-anomaly.txt",
     "drive-diag-mzdctl.txt",
     "drive-diag-hw-prefs.cfg",
 ];
@@ -64,15 +78,111 @@ struct ServiceLogSection {
 pub struct WifiSample {
     pub ts_s: u64,
     pub stations: u32,
+    pub tx_packets: u64,
+    pub rx_packets: u64,
+    pub rx_drop: u64,
+    pub inactive_ms: Option<u64>,
     pub tx_retries: u64,
     pub tx_failed: u64,
     pub signal_dbm: Option<i32>,
     pub tx_bitrate: Option<String>,
     pub rx_bitrate: Option<String>,
-    pub wlcore_recovery: u64,
-    pub wlcore_sleep_auth: Option<String>,
+    pub flags: Option<String>,
     pub tx_queue_stopped: bool,
+    pub fw_tx_busy: bool,
+    pub tx_frames_cnt: Option<i64>,
+    pub tx_blocks_available: Option<u64>,
+    pub tx_allocated_blocks: Option<u64>,
+    pub tx_queue_count: [Option<u64>; 4],
+    pub tx_packets_count: Option<u64>,
+    pub tx_results_count: Option<u64>,
+    pub ap_ps_map: Option<String>,
+    pub ap_fw_ps_map: Option<String>,
+    pub wlcore_recovery: u64,
+    pub wlcore_retry_count: Option<u64>,
+    pub wlcore_excessive_retries: Option<u64>,
+    pub wlcore_sleep_auth: Option<String>,
     pub event: &'static str,
+}
+
+/// Rate-limited Wi-Fi TX stall detector for automatic anomaly snapshots.
+#[derive(Debug, Clone)]
+pub struct WifiStallDetector {
+    cooldown_s: u64,
+    fw_tx_busy_streak: u32,
+    tx_frozen_rx_adv_streak: u32,
+    prev_tx_packets: Option<u64>,
+    prev_rx_packets: Option<u64>,
+    last_capture_ts_s: Option<u64>,
+}
+
+impl Default for WifiStallDetector {
+    fn default() -> Self {
+        Self::new(WIFI_ANOMALY_COOLDOWN_S)
+    }
+}
+
+impl WifiStallDetector {
+    pub fn new(cooldown_s: u64) -> Self {
+        Self {
+            cooldown_s,
+            fw_tx_busy_streak: 0,
+            tx_frozen_rx_adv_streak: 0,
+            prev_tx_packets: None,
+            prev_rx_packets: None,
+            last_capture_ts_s: None,
+        }
+    }
+
+    /// Clear consecutive stall streaks and baseline counters (e.g. on Reverse pause or 0 stations)
+    /// while preserving the rate-limit cooldown across brief flaps.
+    pub fn reset_streaks(&mut self) {
+        self.fw_tx_busy_streak = 0;
+        self.tx_frozen_rx_adv_streak = 0;
+        self.prev_tx_packets = None;
+        self.prev_rx_packets = None;
+    }
+
+    /// Observe one 1 Hz sample. Returns `Some(reason)` when a TX stall condition is active with
+    /// `stations > 0` and the cooldown window has elapsed.
+    pub fn observe(&mut self, sample: &WifiSample) -> Option<&'static str> {
+        if sample.stations == 0 {
+            self.reset_streaks();
+            return None;
+        }
+        if sample.fw_tx_busy {
+            self.fw_tx_busy_streak = self.fw_tx_busy_streak.saturating_add(1);
+        } else {
+            self.fw_tx_busy_streak = 0;
+        }
+        if let (Some(prev_tx), Some(prev_rx)) = (self.prev_tx_packets, self.prev_rx_packets)
+            && sample.tx_packets == prev_tx
+            && sample.rx_packets > prev_rx
+        {
+            self.tx_frozen_rx_adv_streak = self.tx_frozen_rx_adv_streak.saturating_add(1);
+        } else {
+            self.tx_frozen_rx_adv_streak = 0;
+        }
+        self.prev_tx_packets = Some(sample.tx_packets);
+        self.prev_rx_packets = Some(sample.rx_packets);
+
+        let reason = if sample.tx_queue_stopped {
+            "tx_queue_stopped"
+        } else if self.fw_tx_busy_streak >= FW_TX_BUSY_STALL_TICKS {
+            "fw_tx_busy_streak"
+        } else if self.tx_frozen_rx_adv_streak >= TX_FROZEN_RX_ADVANCING_TICKS {
+            "tx_frozen_rx_advancing"
+        } else {
+            return None;
+        };
+        if let Some(last) = self.last_capture_ts_s
+            && sample.ts_s.saturating_sub(last) < self.cooldown_s
+        {
+            return None;
+        }
+        self.last_capture_ts_s = Some(sample.ts_s);
+        Some(reason)
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -171,6 +281,27 @@ pub fn parse_iw_station_dump(raw: &str, sample: &mut WifiSample) {
         if t.starts_with("Station ") {
             sample.stations += 1;
         } else if let Some(v) = t
+            .strip_prefix("inactive time:")
+            .and_then(|s| s.split_ascii_whitespace().next())
+            .and_then(|n| n.parse::<u64>().ok())
+        {
+            sample.inactive_ms = Some(sample.inactive_ms.map_or(v, |cur| cur.max(v)));
+        } else if let Some(v) = t
+            .strip_prefix("tx packets:")
+            .and_then(|s| s.trim().parse::<u64>().ok())
+        {
+            sample.tx_packets = sample.tx_packets.saturating_add(v);
+        } else if let Some(v) = t
+            .strip_prefix("rx packets:")
+            .and_then(|s| s.trim().parse::<u64>().ok())
+        {
+            sample.rx_packets = sample.rx_packets.saturating_add(v);
+        } else if let Some(v) = t
+            .strip_prefix("rx drop misc:")
+            .and_then(|s| s.trim().parse::<u64>().ok())
+        {
+            sample.rx_drop = sample.rx_drop.saturating_add(v);
+        } else if let Some(v) = t
             .strip_prefix("tx retries:")
             .and_then(|s| s.trim().parse::<u64>().ok())
         {
@@ -184,6 +315,13 @@ pub fn parse_iw_station_dump(raw: &str, sample: &mut WifiSample) {
             .strip_prefix("signal:")
             .and_then(|s| s.split_ascii_whitespace().next())
             .and_then(|n| n.parse::<i32>().ok())
+        {
+            sample.signal_dbm = Some(v);
+        } else if sample.signal_dbm.is_none()
+            && let Some(v) = t
+                .strip_prefix("signal avg:")
+                .and_then(|s| s.split_ascii_whitespace().next())
+                .and_then(|n| n.parse::<i32>().ok())
         {
             sample.signal_dbm = Some(v);
         } else if let Some(v) = t.strip_prefix("tx bitrate:") {
@@ -200,41 +338,145 @@ pub fn parse_iw_station_dump(raw: &str, sample: &mut WifiSample) {
     }
 }
 
+fn parse_wlcore_hex(raw: &str) -> Option<(String, u64)> {
+    let trimmed = raw.trim();
+    let hex = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))?;
+    if hex.is_empty() {
+        return None;
+    }
+    let val = u64::from_str_radix(hex, 16).ok()?;
+    Some((format!("0x{val:x}"), val))
+}
+
 pub fn parse_wlcore_driver_state(raw: &str, sample: &mut WifiSample) {
     for line in raw.lines() {
-        let t = line.trim();
-        if let Some(v) = t
-            .strip_prefix("recovery_count = ")
-            .and_then(|s| s.trim().parse::<u64>().ok())
-        {
-            sample.wlcore_recovery = v;
-        } else if let Some(v) = t.strip_prefix("tx_queue_stopped = ") {
-            sample.tx_queue_stopped = v.trim() != "0";
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let (k, v) = (k.trim(), v.trim());
+        match k {
+            "flags" => {
+                if let Some((hex, bits)) = parse_wlcore_hex(v) {
+                    sample.flags = Some(hex);
+                    sample.tx_queue_stopped = (bits & WL1271_FLAG_TX_QUEUE_STOPPED) != 0;
+                    sample.fw_tx_busy = (bits & WL1271_FLAG_FW_TX_BUSY) != 0;
+                }
+            }
+            "tx_frames_cnt" => {
+                if let Ok(n) = v.parse::<i64>() {
+                    sample.tx_frames_cnt = Some(n);
+                }
+            }
+            "tx_blocks_available" => {
+                if let Ok(n) = v.parse::<u64>() {
+                    sample.tx_blocks_available = Some(n);
+                }
+            }
+            "tx_allocated_blocks" => {
+                if let Ok(n) = v.parse::<u64>() {
+                    sample.tx_allocated_blocks = Some(n);
+                }
+            }
+            "tx_queue_count[0]" => {
+                if let Ok(n) = v.parse::<u64>() {
+                    sample.tx_queue_count[0] = Some(n);
+                }
+            }
+            "tx_queue_count[1]" => {
+                if let Ok(n) = v.parse::<u64>() {
+                    sample.tx_queue_count[1] = Some(n);
+                }
+            }
+            "tx_queue_count[2]" => {
+                if let Ok(n) = v.parse::<u64>() {
+                    sample.tx_queue_count[2] = Some(n);
+                }
+            }
+            "tx_queue_count[3]" => {
+                if let Ok(n) = v.parse::<u64>() {
+                    sample.tx_queue_count[3] = Some(n);
+                }
+            }
+            "tx_packets_count" => {
+                if let Ok(n) = v.parse::<u64>() {
+                    sample.tx_packets_count = Some(n);
+                }
+            }
+            "tx_results_count" => {
+                if let Ok(n) = v.parse::<u64>() {
+                    sample.tx_results_count = Some(n);
+                }
+            }
+            "ap_ps_map" => {
+                if let Some((hex, _)) = parse_wlcore_hex(v) {
+                    sample.ap_ps_map = Some(hex);
+                }
+            }
+            "ap_fw_ps_map" => {
+                if let Some((hex, _)) = parse_wlcore_hex(v) {
+                    sample.ap_fw_ps_map = Some(hex);
+                }
+            }
+            "recovery_count" => {
+                if let Ok(n) = v.parse::<u64>() {
+                    sample.wlcore_recovery = n;
+                }
+            }
+            _ => {}
         }
     }
 }
 
-pub fn sample_wifi_1hz(ts_s: u64, event: &'static str) -> WifiSample {
+/// Populate `wlcore` debugfs telemetry (`driver_state`, `retry_count`, `excessive_retries`,
+/// `sleep_auth`) from a `phy*/wlcore` directory using bounded `O_NOFOLLOW` reads.
+pub fn read_wlcore_dir_fields(wlcore_dir: &Path, sample: &mut WifiSample) {
+    if let Ok((bytes, _)) =
+        read_file_bounded_nofollow(&wlcore_dir.join("driver_state"), 0, 64 * 1024)
+    {
+        parse_wlcore_driver_state(&String::from_utf8_lossy(&bytes), sample);
+    }
+    if let Ok((bytes, _)) = read_file_bounded_nofollow(&wlcore_dir.join("retry_count"), 0, 1024)
+        && let Ok(n) = String::from_utf8_lossy(&bytes).trim().parse::<u64>()
+    {
+        sample.wlcore_retry_count = Some(n);
+    }
+    if let Ok((bytes, _)) =
+        read_file_bounded_nofollow(&wlcore_dir.join("excessive_retries"), 0, 1024)
+        && let Ok(n) = String::from_utf8_lossy(&bytes).trim().parse::<u64>()
+    {
+        sample.wlcore_excessive_retries = Some(n);
+    }
+    if let Ok((bytes, _)) = read_file_bounded_nofollow(&wlcore_dir.join("sleep_auth"), 0, 1024) {
+        let trimmed = String::from_utf8_lossy(&bytes).trim().to_owned();
+        if !trimmed.is_empty() {
+            sample.wlcore_sleep_auth = Some(trimmed);
+        }
+    }
+}
+
+pub fn sample_wifi_1hz_with_raw(ts_s: u64, event: &'static str) -> (WifiSample, Option<String>) {
     let mut s = WifiSample {
         ts_s,
         event,
         ..WifiSample::default()
     };
-    if let Some(out) = capture(
+    let raw_iw = capture(
         Path::new("/usr/bin/iw"),
         &["dev", "wlan0", "station", "dump"],
-    ) {
-        parse_iw_station_dump(&out, &mut s);
+    );
+    if let Some(ref out) = raw_iw {
+        parse_iw_station_dump(out, &mut s);
     }
     if let Some(phy) = find_wlcore_dir() {
-        if let Ok(st) = fs::read_to_string(phy.join("driver_state")) {
-            parse_wlcore_driver_state(&st, &mut s);
-        }
-        s.wlcore_sleep_auth = fs::read_to_string(phy.join("sleep_auth"))
-            .ok()
-            .map(|v| v.trim().to_owned());
+        read_wlcore_dir_fields(&phy, &mut s);
     }
-    s
+    (s, raw_iw)
+}
+
+pub fn sample_wifi_1hz(ts_s: u64, event: &'static str) -> WifiSample {
+    sample_wifi_1hz_with_raw(ts_s, event).0
 }
 
 pub fn sample_telemetry(ts_s: u64) -> TelemetrySample {
@@ -314,20 +556,252 @@ pub fn capture_heavy_snapshot(out_dir: &Path, reason: &str) {
     }
 }
 
+/// Return at most `cap` trailing bytes, advancing to the next newline boundary near the head
+/// of the window when truncated so logs remain cleanly line-aligned.
+pub fn tail_bytes_line_aligned(bytes: &[u8], cap: usize) -> &[u8] {
+    if bytes.len() <= cap {
+        return bytes;
+    }
+    let start = bytes.len() - cap;
+    let slice = &bytes[start..];
+    if start > 0 && bytes[start - 1] == b'\n' {
+        return slice;
+    }
+    if let Some(nl) = slice.iter().take(256).position(|&b| b == b'\n')
+        && nl + 1 < slice.len()
+    {
+        return &slice[nl + 1..];
+    }
+    slice
+}
+
+/// Write a staging file without following symlinks or overwriting directories.
+pub fn write_stage_file_nofollow(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    if fs::symlink_metadata(path)
+        .is_ok_and(|m| m.file_type().is_symlink() || m.file_type().is_dir())
+    {
+        return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+    }
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    f.write_all(data)
+}
+
+/// Append text to a staging file, capping the resulting file at `max_bytes` (keeping the newest
+/// line-aligned tail) without following symlinks.
+pub fn append_capped_stage_text(path: &Path, chunk: &str, max_bytes: usize) -> std::io::Result<()> {
+    if chunk.is_empty() || max_bytes == 0 {
+        return Ok(());
+    }
+    let mut combined = match read_file_bounded_nofollow(path, 0, max_bytes) {
+        Ok((existing, _)) => existing,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e),
+    };
+    combined.extend_from_slice(chunk.as_bytes());
+    let keep = tail_bytes_line_aligned(&combined, max_bytes);
+    write_stage_file_nofollow(path, keep)
+}
+
+/// Copy a bounded virtual or regular file (such as `/proc/cmdline` or `/proc/interrupts`) into
+/// `dst` using `O_NOFOLLOW` on both read and write.
+pub fn capture_proc_snapshot(src: &Path, dst: &Path, max_bytes: usize) -> bool {
+    let Ok((bytes, _)) = read_file_bounded_nofollow(src, 0, max_bytes) else {
+        return false;
+    };
+    if bytes.is_empty() {
+        return false;
+    }
+    write_stage_file_nofollow(dst, &bytes).is_ok()
+}
+
+/// Zero-fork Linux kernel printk ring-buffer tail reader (`SYSLOG_ACTION_READ_ALL`), bounded to
+/// `max_bytes`.
+pub fn read_kernel_dmesg_tail(max_bytes: usize) -> Option<Vec<u8>> {
+    #[cfg(target_os = "linux")]
+    {
+        if max_bytes == 0 {
+            return None;
+        }
+        const SYSLOG_ACTION_READ_ALL: libc::c_int = 3;
+        const SYSLOG_ACTION_SIZE_BUFFER: libc::c_int = 10;
+        let zero: libc::c_int = 0;
+        // SAFETY: Query kernel printk ring buffer size without buffer pointers.
+        let ring_size = unsafe {
+            libc::syscall(
+                libc::SYS_syslog,
+                SYSLOG_ACTION_SIZE_BUFFER,
+                std::ptr::null_mut::<libc::c_char>(),
+                zero,
+            )
+        };
+        let max_cap = max_bytes.min(libc::c_int::MAX as usize);
+        let min_cap = max_cap.min(64 * 1024);
+        let cap = if ring_size > 0 {
+            (ring_size as usize)
+                .saturating_mul(2)
+                .clamp(min_cap, max_cap)
+        } else {
+            max_cap
+        };
+        let mut buf = vec![0u8; cap];
+        // SAFETY: Valid writable buffer of length `cap` passed to Linux syslog(2).
+        let n = unsafe {
+            libc::syscall(
+                libc::SYS_syslog,
+                SYSLOG_ACTION_READ_ALL,
+                buf.as_mut_ptr(),
+                buf.len() as libc::c_int,
+            )
+        };
+        if n <= 0 {
+            return None;
+        }
+        buf.truncate((n as usize).min(cap));
+        let trimmed = tail_bytes_line_aligned(&buf, max_bytes);
+        (!trimmed.is_empty()).then(|| trimmed.to_vec())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = max_bytes;
+        None
+    }
+}
+
+/// Capture the bounded kernel dmesg ring-buffer tail directly into `dst`.
+pub fn capture_dmesg_to_file(dst: &Path, max_bytes: usize) -> bool {
+    let Some(bytes) = read_kernel_dmesg_tail(max_bytes) else {
+        return false;
+    };
+    write_stage_file_nofollow(dst, &bytes).is_ok()
+}
+
+/// Format full `wlcore` debugfs diagnostics (`driver_state`, `vifs_state`, `tx_queue_len`,
+/// `sleep_auth`, `retry_count`, `excessive_retries`, and `fw_stats` across both flat and Linux
+/// 7.3.7 `wl12xx/fw_stats/*` directory layouts, skipping symlinks and binary `fw_stats_raw`).
+pub fn format_wlcore_full_dump(wlcore_dir: &Path) -> String {
+    let mut body = String::new();
+    for f in [
+        "driver_state",
+        "vifs_state",
+        "tx_queue_len",
+        "sleep_auth",
+        "retry_count",
+        "excessive_retries",
+    ] {
+        if let Ok((bytes, _)) = read_file_bounded_nofollow(&wlcore_dir.join(f), 0, 128 * 1024) {
+            body.push_str(&format!(
+                "=== {f} ===\n{}\n",
+                String::from_utf8_lossy(&bytes)
+            ));
+        }
+    }
+    if let Ok((bytes, _)) = read_file_bounded_nofollow(&wlcore_dir.join("fw_stats"), 0, 128 * 1024)
+    {
+        body.push_str(&format!(
+            "=== fw_stats ===\n{}\n",
+            String::from_utf8_lossy(&bytes)
+        ));
+    }
+    for sub in ["fw_stats", "wl12xx/fw_stats", "wl18xx/fw_stats"] {
+        let dir = wlcore_dir.join(sub);
+        let Ok(meta) = fs::symlink_metadata(&dir) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            continue;
+        }
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        entries.sort();
+        let mut section = String::new();
+        for entry in entries {
+            let Some(name) = entry.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name == "fw_stats_raw" {
+                continue;
+            }
+            if let Ok((bytes, _)) = read_file_bounded_nofollow(&entry, 0, 4 * 1024) {
+                let val = String::from_utf8_lossy(&bytes).trim().to_owned();
+                if !val.is_empty() {
+                    section.push_str(&format!("{name} = {val}\n"));
+                }
+            }
+        }
+        if !section.is_empty() {
+            body.push_str(&format!("=== {sub} ===\n{section}\n"));
+        }
+    }
+    body
+}
+
+/// Format a timestamped Wi-Fi TX stall anomaly snapshot section combining full `wlcore` state,
+/// `iw dev wlan0 station dump`, and a bounded kernel dmesg tail.
+pub fn format_wifi_anomaly_snapshot(
+    ts_s: u64,
+    reason: &str,
+    wlcore_dir: Option<&Path>,
+    iw_station_dump: Option<&str>,
+    dmesg_tail: Option<&[u8]>,
+) -> String {
+    let mut out = format!("=== wifi_anomaly ts_s={ts_s} reason={reason} ===\n");
+    if let Some(phy) = wlcore_dir {
+        let wl = format_wlcore_full_dump(phy);
+        if !wl.is_empty() {
+            out.push_str(&wl);
+        }
+    }
+    if let Some(iw) = iw_station_dump
+        && !iw.trim().is_empty()
+    {
+        out.push_str(&format!("=== iw dev wlan0 station dump ===\n{iw}\n"));
+    }
+    if let Some(dmesg) = dmesg_tail
+        && !dmesg.is_empty()
+    {
+        let trimmed = tail_bytes_line_aligned(dmesg, ANOMALY_DMESG_TAIL_BYTES);
+        out.push_str(&format!(
+            "=== dmesg tail ===\n{}\n",
+            String::from_utf8_lossy(trimmed)
+        ));
+    }
+    out
+}
+
+pub fn capture_wifi_anomaly_snapshot(
+    out_path: &Path,
+    ts_s: u64,
+    reason: &str,
+    cached_iw: Option<&str>,
+) -> bool {
+    let phy = find_wlcore_dir();
+    let fresh_iw;
+    let iw = match cached_iw {
+        Some(s) if !s.trim().is_empty() => Some(s),
+        _ => {
+            fresh_iw = capture(
+                Path::new("/usr/bin/iw"),
+                &["dev", "wlan0", "station", "dump"],
+            );
+            fresh_iw.as_deref()
+        }
+    };
+    let dmesg = read_kernel_dmesg_tail(ANOMALY_DMESG_TAIL_BYTES);
+    let body = format_wifi_anomaly_snapshot(ts_s, reason, phy.as_deref(), iw, dmesg.as_deref());
+    append_capped_stage_text(out_path, &body, WIFI_ANOMALY_MAX_BYTES).is_ok()
+}
+
 pub fn capture_wlcore_post90(out_path: &Path) {
     let mut body = String::new();
     if let Some(phy) = find_wlcore_dir() {
-        for f in [
-            "driver_state",
-            "tx_queue_len",
-            "tx_queue_status",
-            "fw_stats",
-            "sleep_auth",
-        ] {
-            if let Ok(c) = fs::read_to_string(phy.join(f)) {
-                body.push_str(&format!("=== {f} ===\n{c}\n"));
-            }
-        }
+        body.push_str(&format_wlcore_full_dump(&phy));
     }
     if let Some(st) = capture(
         Path::new("/usr/bin/iw"),
@@ -342,7 +816,7 @@ pub fn capture_wlcore_post90(out_path: &Path) {
         body.push_str(&format!("=== survey_dump ===\n{sv}\n"));
     }
     if !body.is_empty() {
-        let _ = fs::write(out_path, body);
+        let _ = write_stage_file_nofollow(out_path, body.as_bytes());
     }
 }
 

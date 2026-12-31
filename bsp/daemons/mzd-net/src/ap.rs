@@ -286,6 +286,42 @@ pub fn pause_ap(p: &WifiApPaths, iface: &str, sta_iface: &str) -> Result<String,
     Ok(msg)
 }
 
+/// Safely prepare `log_path` for `hostapd -f <log_path>` without following symlinks on either
+/// the parent directory or the log file itself. Returns `(stdout, stderr, safe_for_f_flag)`:
+/// when `safe_for_f_flag` is `true`, `log_path` is a verified regular non-symlink file with
+/// `0o644` permissions; when `false`, `hostapd` must NOT be passed `-f <log_path>`.
+pub fn prepare_hostapd_log(log_path: &Path) -> (Stdio, Stdio, bool) {
+    let parent_ok = log_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .is_some_and(|parent| {
+            fs::symlink_metadata(parent)
+                .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
+        });
+    if !parent_ok {
+        return (Stdio::null(), Stdio::null(), false);
+    }
+    if fs::symlink_metadata(log_path)
+        .is_ok_and(|m| m.file_type().is_symlink() || !m.file_type().is_file())
+    {
+        return (Stdio::null(), Stdio::null(), false);
+    }
+    let Ok(f) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o644)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(log_path)
+    else {
+        return (Stdio::null(), Stdio::null(), false);
+    };
+    if !f.metadata().is_ok_and(|m| m.file_type().is_file()) {
+        return (Stdio::null(), Stdio::null(), false);
+    }
+    let stderr = f.try_clone().map_or_else(|_| Stdio::null(), Stdio::from);
+    (Stdio::from(f), stderr, true)
+}
+
 pub fn resume_ap(p: &WifiApPaths, iface: &str, sta_iface: &str) -> Result<String, String> {
     if !validate_iface_name(iface) || !validate_iface_name(sta_iface) {
         return Err("invalid iface".into());
@@ -318,16 +354,17 @@ pub fn resume_ap(p: &WifiApPaths, iface: &str, sta_iface: &str) -> Result<String
     if !run_quiet(&p.ip_bin, &["addr", "replace", AP_CIDR, "dev", iface]) {
         let _ = run_quiet(&p.ip_bin, &["addr", "add", AP_CIDR, "dev", iface]);
     }
-    let ok = Command::new(&p.hostapd_bin)
-        .args([
-            "-B",
-            "-P",
-            &hap_pid.to_string_lossy(),
-            &p.hostapd_conf.to_string_lossy(),
-        ])
+    let (hap_stdout, hap_stderr, use_log_file) = prepare_hostapd_log(&p.hostapd_log);
+    let mut hap_cmd = Command::new(&p.hostapd_bin);
+    hap_cmd.args(["-B", "-t", "-P"]).arg(&hap_pid);
+    if use_log_file {
+        hap_cmd.arg("-f").arg(&p.hostapd_log);
+    }
+    let ok = hap_cmd
+        .arg(&p.hostapd_conf)
         .stdin(Stdio::null())
-        .stdout(open_append_log(&p.hostapd_log))
-        .stderr(open_append_log(&p.hostapd_log))
+        .stdout(hap_stdout)
+        .stderr(hap_stderr)
         .status()
         .is_ok_and(|s| s.success());
     if !ok {

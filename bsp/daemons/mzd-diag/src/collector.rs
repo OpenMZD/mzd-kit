@@ -3,10 +3,11 @@
 //! bounded `O_NOFOLLOW` delta append, cached USB hotplug scanning, and `< 5 ms` signal wakeup.
 
 use crate::probes::{
-    DEFAULT_STAGE_DIR, MAX_READ_BYTES, RAM_STAGE_FILES, SdDevScan, capture_heavy_snapshot,
-    capture_wlcore_post90, discover_sidecar_log_files, file_exists_regular, is_alsa_running,
-    is_reverse_active, read_file_bounded_nofollow, read_uptime_secs, sample_telemetry,
-    sample_wifi_1hz, scan_removable_sd_devs,
+    DEFAULT_STAGE_DIR, DMESG_CAPTURE_MAX_BYTES, MAX_READ_BYTES, RAM_STAGE_FILES, SdDevScan,
+    WifiStallDetector, capture_dmesg_to_file, capture_heavy_snapshot, capture_proc_snapshot,
+    capture_wifi_anomaly_snapshot, capture_wlcore_post90, discover_sidecar_log_files,
+    file_exists_regular, is_alsa_running, is_reverse_active, read_file_bounded_nofollow,
+    read_uptime_secs, sample_telemetry, sample_wifi_1hz_with_raw, scan_removable_sd_devs,
 };
 pub use crate::probes::{EdgeLogCache, UsbProbeCache};
 use sha2::{Digest, Sha256};
@@ -370,9 +371,27 @@ fn dev_diag_ram_active() -> bool {
         || file_exists_regular(Path::new("/run/mzd-init/dev-diag-ram"))
 }
 
+fn capture_startup_proc_files(stage: &Path) {
+    let cmdline_dst = stage.join("cmdline.txt");
+    if !file_exists_regular(&cmdline_dst) {
+        capture_proc_snapshot(Path::new("/proc/cmdline"), &cmdline_dst, 64 * 1024);
+    }
+    capture_proc_snapshot(
+        Path::new("/proc/interrupts"),
+        &stage.join("interrupts.txt"),
+        256 * 1024,
+    );
+}
+
+fn refresh_kernel_snapshots_for_flush(stage: &Path) {
+    capture_startup_proc_files(stage);
+    capture_dmesg_to_file(&stage.join("dmesg.txt"), DMESG_CAPTURE_MAX_BYTES);
+}
+
 struct SampleCadence {
     last_wifi: Instant,
     last_telem: Instant,
+    stall_detector: WifiStallDetector,
     flags: u8,
 }
 
@@ -382,18 +401,21 @@ impl SampleCadence {
     const ALSA: u8 = 1 << 2;
     const REV_EXIT: u8 = 1 << 3;
     const PREV_REV: u8 = 1 << 4;
+    const STARTUP_KERNEL: u8 = 1 << 5;
 
     fn new() -> Self {
         let now = Instant::now();
         Self {
             last_wifi: now.checked_sub(Duration::from_secs(2)).unwrap_or(now),
             last_telem: now.checked_sub(Duration::from_secs(12)).unwrap_or(now),
+            stall_detector: WifiStallDetector::default(),
             flags: 0,
         }
     }
 
     fn tick(&mut self, stage: &Path, up: u64, once: bool, wake_rd: RawFd) {
         if is_reverse_active(Path::new("/sys/class/gpio/gpio43/value")) {
+            self.stall_detector.reset_streaks();
             self.flags |= Self::PREV_REV;
             return;
         }
@@ -405,6 +427,10 @@ impl SampleCadence {
             }
         }
         self.flags &= !Self::PREV_REV;
+        if (self.flags & Self::STARTUP_KERNEL) == 0 {
+            refresh_kernel_snapshots_for_flush(stage);
+            self.flags |= Self::STARTUP_KERNEL;
+        }
         if (self.flags & Self::HEAVY) == 0 && (up >= 15 || once) {
             capture_heavy_snapshot(stage, "startup");
             self.flags |= Self::HEAVY;
@@ -420,7 +446,19 @@ impl SampleCadence {
             self.flags |= Self::ALSA;
         }
         if self.last_wifi.elapsed() >= Duration::from_secs(1) {
-            if let Ok(line) = serde_json::to_string(&sample_wifi_1hz(up, "tick")) {
+            let (mut sample, raw_iw) = sample_wifi_1hz_with_raw(up, "tick");
+            if let Some(reason) = self.stall_detector.observe(&sample) {
+                sample.event = reason;
+                if capture_wifi_anomaly_snapshot(
+                    &stage.join("drive-diag-wifi-anomaly.txt"),
+                    up,
+                    reason,
+                    raw_iw.as_deref(),
+                ) {
+                    log_diag(&format!("wifi anomaly snapshot captured ({reason})"));
+                }
+            }
+            if let Ok(line) = serde_json::to_string(&sample) {
                 append_jsonl_capped(&stage.join("wifi-1hz.jsonl"), &line, WIFI_JSONL_CAP);
             }
             self.last_wifi = Instant::now();
@@ -429,6 +467,7 @@ impl SampleCadence {
             if let Ok(line) = serde_json::to_string(&sample_telemetry(up)) {
                 append_jsonl_capped(&stage.join("telemetry.jsonl"), &line, TELEM_JSONL_CAP);
             }
+            refresh_kernel_snapshots_for_flush(stage);
             self.last_telem = Instant::now();
         }
     }
@@ -537,6 +576,9 @@ pub fn run_collector(
 
         let urgent = sig_flush || stopping;
         if once || urgent || last_flush.elapsed() >= Duration::from_secs(30) {
+            // Fast in-kernel RAM reads (klogctl + /proc/{cmdline,interrupts}, zero forks) so
+            // periodic and urgent ACC-OFF USB flushes always carry fresh kernel diagnostics.
+            refresh_kernel_snapshots_for_flush(&stage);
             let lock_timeout = if urgent {
                 URGENT_LOCK_TIMEOUT
             } else {
