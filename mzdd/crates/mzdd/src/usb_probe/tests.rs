@@ -166,17 +166,38 @@ fn parse_verify_bundle_json_rejects_traversal_bad_status_and_music_sticks() {
 }
 
 #[test]
-fn proc_mounts_parser_only_maps_sd_devices_and_unescapes_spaces() {
+fn proc_mounts_parser_only_maps_sd_devices_unescapes_spaces_and_ignores_transient_mounts() {
     let mounts = "\
 /dev/mmcblk0p2 / ext4 ro 0 0\n\
+/dev/sda1 /tmp/mzd-diag-usb vfat rw 0 0\n\
 /dev/sda1 /media/My\\040USB vfat ro 0 0\n\
+/dev/sdb1 /tmp/mzd-diag-probe vfat ro 0 0\n\
+/dev/sdc1 /mnt/liveusb vfat ro 0 0\n\
+/dev/sdd1 /mnt/liveusb/sub vfat ro 0 0\n\
+/dev/sde1 /mnt/liveusb2 vfat ro 0 0\n\
+/dev/sdf1 /tmp/mzd-diag-usb\\0401 vfat ro 0 0\n\
 tmpfs /run tmpfs rw 0 0\n";
     let map = parse_proc_mounts(mounts);
-    assert_eq!(map.len(), 1);
+    assert_eq!(map.len(), 2);
     assert_eq!(
         map.get("/dev/sda1").map(|p| p.as_path()),
         Some(Path::new("/media/My USB"))
     );
+    assert_eq!(
+        map.get("/dev/sde1").map(|p| p.as_path()),
+        Some(Path::new("/mnt/liveusb2"))
+    );
+    assert!(!map.contains_key("/dev/sdb1"));
+    assert!(!map.contains_key("/dev/sdc1"));
+    assert!(!map.contains_key("/dev/sdd1"));
+    assert!(!map.contains_key("/dev/sdf1"));
+
+    assert!(is_ignored_transient_mount("/tmp/mzd-diag-usb"));
+    assert!(is_ignored_transient_mount("/tmp/mzd-diag-probe"));
+    assert!(is_ignored_transient_mount("/mnt/liveusb"));
+    assert!(is_ignored_transient_mount("/mnt/liveusb/data"));
+    assert!(!is_ignored_transient_mount("/mnt/liveusb2"));
+    assert!(!is_ignored_transient_mount("/run/mzd/usb-bundle/sda1"));
 }
 
 #[test]

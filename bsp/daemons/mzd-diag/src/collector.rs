@@ -2,19 +2,25 @@
 //! Incremental `mzd-drive-logs/boot-NNN` allocator, SHA-256 unchanged-snapshot skip,
 //! bounded `O_NOFOLLOW` delta append, cached USB hotplug scanning, and `< 5 ms` signal wakeup.
 
-pub use crate::probes::UsbProbeCache;
 use crate::probes::{
-    DEFAULT_STAGE_DIR, MAX_READ_BYTES, RAM_STAGE_FILES, capture_heavy_snapshot,
+    DEFAULT_STAGE_DIR, MAX_READ_BYTES, RAM_STAGE_FILES, SdDevScan, capture_heavy_snapshot,
     capture_wlcore_post90, discover_sidecar_log_files, file_exists_regular, is_alsa_running,
-    is_reverse_active, list_removable_fat_sd_devs, read_file_bounded_nofollow, read_uptime_secs,
-    sample_telemetry, sample_wifi_1hz,
+    is_reverse_active, read_file_bounded_nofollow, read_uptime_secs, sample_telemetry,
+    sample_wifi_1hz, scan_removable_sd_devs,
 };
+pub use crate::probes::{EdgeLogCache, UsbProbeCache};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+#[cfg(target_os = "linux")]
 use std::ffi::CString;
+use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::os::unix::io::{AsRawFd, RawFd};
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::OpenOptionsExt;
+#[cfg(target_os = "linux")]
+use std::os::unix::io::AsRawFd;
+use std::os::unix::io::RawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant};
@@ -22,6 +28,10 @@ use std::time::{Duration, Instant};
 pub const PID_FILE: &str = "/run/mzd-init/drive-diag.pid";
 pub const FLUSHED_FILE: &str = "/run/mzd-init/drive-diag-flushed";
 pub const LOCK_FILE: &str = "/run/mzd-init/usb-fat32.lock";
+pub const DIAG_MOUNT_POINT: &str = "/tmp/mzd-diag-usb";
+pub const URGENT_LOCK_TIMEOUT: Duration = Duration::from_millis(250);
+const NORMAL_LOCK_TIMEOUT: Duration = Duration::from_millis(1_500);
+const PROBE_LOCK_TIMEOUT: Duration = Duration::from_millis(250);
 pub const MAX_BOOT_DIRS: usize = 50;
 const WIFI_JSONL_CAP: u64 = 4 * 1024 * 1024;
 const TELEM_JSONL_CAP: u64 = 16 * 1024 * 1024;
@@ -215,8 +225,7 @@ impl FlushState {
                 self.prev_shutdown_exported = true;
             }
         }
-        // SAFETY: Flush buffered FAT32 writes before returning/unmounting.
-        unsafe { libc::sync() };
+        syncfs_dir(root_dir).map_err(|e| format!("syncfs {}: {e}", root_dir.display()))?;
         Ok(boot_dir)
     }
 
@@ -295,8 +304,9 @@ fn export_prev_shutdown(
     if copied.is_empty() {
         return false;
     }
-    // SAFETY: Ensure destination copies reach media before removing persisted tail files.
-    unsafe { libc::sync() };
+    if syncfs_dir(dst_dir).is_err() {
+        return false;
+    }
     let all_verified = copied.iter().all(|(_, dp, sz)| {
         file_exists_regular(dp) && fs::metadata(dp).is_ok_and(|dm| dm.len() == *sz as u64)
     });
@@ -402,6 +412,37 @@ impl SampleCadence {
     }
 }
 
+fn ack_flushed(up: u64) {
+    let _ = fs::write(FLUSHED_FILE, format!("{up}\n"));
+}
+
+fn log_usb_flush_result(
+    dev: &Path,
+    urgent: bool,
+    flush_res: &Result<Option<String>, UsbMountErr>,
+    log_cache: &mut EdgeLogCache,
+) {
+    let key = dev.to_string_lossy();
+    match flush_res {
+        Ok(Some(boot_name)) => {
+            if log_cache.should_emit(&key, &format!("flush_ok:{boot_name}")) {
+                log_diag(&format!(
+                    "flush {} ok -> mzd-drive-logs/{boot_name}",
+                    dev.display()
+                ));
+            }
+        }
+        Ok(None) => {}
+        Err(UsbMountErr::SignalPreempted) => {}
+        Err(err) => {
+            let kind = if urgent { "urgent" } else { "periodic" };
+            if log_cache.should_emit(&key, &format!("flush_err:{kind}:{err}")) {
+                log_diag(&format!("flush {} ({kind}) failed: {err}", dev.display()));
+            }
+        }
+    }
+}
+
 pub fn run_collector(
     initial_target: Option<PathBuf>,
     auto_scan: bool,
@@ -410,10 +451,12 @@ pub fn run_collector(
 ) -> Result<(), String> {
     let stage = PathBuf::from(DEFAULT_STAGE_DIR);
     let mut cache = UsbProbeCache::default();
+    let mut log_cache = EdgeLogCache::default();
     let mut target = initial_target.map(DiagTarget::ExplicitDir);
     if auto_scan {
         let _ = fs::create_dir_all("/run/mzd-init");
         let _ = fs::write(PID_FILE, format!("{}\n", std::process::id()));
+        log_diag(&format!("auto-scan started (pid={})", std::process::id()));
     }
 
     let mut state = FlushState::default();
@@ -424,14 +467,25 @@ pub fn run_collector(
     loop {
         if target.is_none() && auto_scan {
             if STOP_REQ.load(Ordering::Relaxed) {
+                ack_flushed(read_uptime_secs());
                 break;
             }
-            target = detect_diag_target(&mut cache);
-            if target.is_none() {
-                if FLUSH_REQ.swap(false, Ordering::Relaxed) {
-                    let _ = fs::write(FLUSHED_FILE, format!("{}\n", read_uptime_secs()));
-                }
+            if FLUSH_REQ.swap(false, Ordering::Relaxed) {
+                // Dormant: acknowledge SIGUSR1 immediately with zero USB scan/lock/mount delay.
+                ack_flushed(read_uptime_secs());
                 if once {
+                    break;
+                }
+                sleep_interruptible(wake_rd, 5_000);
+                continue;
+            }
+            target = detect_diag_target(&mut cache, &mut log_cache);
+            if target.is_none() {
+                let stop_now = STOP_REQ.load(Ordering::Relaxed);
+                if stop_now || FLUSH_REQ.swap(false, Ordering::Relaxed) {
+                    ack_flushed(read_uptime_secs());
+                }
+                if stop_now || once {
                     break;
                 }
                 sleep_interruptible(wake_rd, 5_000);
@@ -441,22 +495,36 @@ pub fn run_collector(
         let Some(ref cur) = target else { break };
 
         let up = read_uptime_secs();
-        let sig_flush = FLUSH_REQ.swap(false, Ordering::Relaxed);
-        let stopping = STOP_REQ.load(Ordering::Relaxed);
+        let mut sig_flush = FLUSH_REQ.swap(false, Ordering::Relaxed);
+        let mut stopping = STOP_REQ.load(Ordering::Relaxed);
         if once || (!sig_flush && !stopping) {
             cadence.tick(&stage, up, once, wake_rd);
+            sig_flush |= FLUSH_REQ.swap(false, Ordering::Relaxed);
+            stopping |= STOP_REQ.load(Ordering::Relaxed);
         }
 
-        if once || sig_flush || stopping || last_flush.elapsed() >= Duration::from_secs(30) {
-            let flush_res = flush_target(cur, &mut state, &stage);
-            if sig_flush || stopping {
-                let _ = fs::write(FLUSHED_FILE, format!("{up}\n"));
+        let urgent = sig_flush || stopping;
+        if once || urgent || last_flush.elapsed() >= Duration::from_secs(30) {
+            let lock_timeout = if urgent {
+                URGENT_LOCK_TIMEOUT
+            } else {
+                NORMAL_LOCK_TIMEOUT
+            };
+            let flush_res = flush_target(cur, &mut state, &stage, lock_timeout, urgent);
+            if let DiagTarget::UsbDev(ref dev) = *cur {
+                log_usb_flush_result(dev, urgent, &flush_res, &mut log_cache);
             }
-            last_flush = Instant::now();
+            if urgent {
+                ack_flushed(up);
+            }
+            if !matches!(flush_res, Err(UsbMountErr::SignalPreempted)) {
+                last_flush = Instant::now();
+            }
             if once || stopping {
                 break;
             }
-            if flush_res.is_err()
+            if let Err(err) = flush_res
+                && !matches!(err, UsbMountErr::LockBusy(_) | UsbMountErr::SignalPreempted)
                 && auto_scan
                 && let DiagTarget::UsbDev(ref dev) = *cur
             {
@@ -473,9 +541,11 @@ pub fn run_collector(
             && last_rescan.elapsed() >= Duration::from_secs(5)
         {
             last_rescan = Instant::now();
-            if let Some(usb) = detect_usb_diag_target(&mut cache) {
+            if let Some(usb) = detect_usb_diag_target(&mut cache, &mut log_cache) {
+                log_cache.clear("target");
                 target = Some(usb);
             } else if !dev_diag_ram_active() {
+                log_cache.clear("target");
                 target = None;
                 continue;
             }
@@ -488,110 +558,535 @@ pub fn run_collector(
     Ok(())
 }
 
-fn detect_usb_diag_target(cache: &mut UsbProbeCache) -> Option<DiagTarget> {
-    let devs = list_removable_fat_sd_devs(Path::new("/dev"), Path::new("/sys/block"));
-    cache.retain_present(&devs);
-    let mnt = Path::new("/tmp/mzd-diag-probe");
-    for (dev, sectors) in devs {
-        if !cache.should_probe(&dev, sectors) {
-            continue;
-        }
-        let found = with_usb_mount(&dev, mnt, false, || {
-            Ok(file_exists_regular(&mnt.join("MZD_DRIVE_DIAG")))
+fn log_diag(msg: &str) {
+    eprintln!("mzd-diag: [up={}s] {msg}", read_uptime_secs());
+}
+
+fn detect_usb_diag_target(
+    cache: &mut UsbProbeCache,
+    log_cache: &mut EdgeLogCache,
+) -> Option<DiagTarget> {
+    let scanned = scan_removable_sd_devs(Path::new("/dev"), Path::new("/sys/block"));
+    let present_keys: HashSet<String> = scanned
+        .iter()
+        .map(|s| s.dev().to_string_lossy().into_owned())
+        .collect();
+    log_cache.retain_prefixed("/dev/", &present_keys);
+
+    let fat_devs: Vec<(PathBuf, u64)> = scanned
+        .iter()
+        .filter_map(|s| match s {
+            SdDevScan::FatCandidate { dev, sectors } => Some((dev.clone(), *sectors)),
+            _ => None,
         })
-        .unwrap_or(false);
-        if found {
-            return Some(DiagTarget::UsbDev(dev));
+        .collect();
+    cache.retain_present(&fat_devs);
+
+    let mnt = Path::new(DIAG_MOUNT_POINT);
+    for entry in scanned {
+        match entry {
+            SdDevScan::WriteProtected { dev, sectors } => {
+                let key = dev.to_string_lossy();
+                let st = format!("skip:ro=1:{sectors}");
+                if log_cache.should_emit(&key, &st) {
+                    log_diag(&format!("skip {}: ro=1 (write-protected)", dev.display()));
+                }
+            }
+            SdDevScan::NotFat { dev, sectors } => {
+                let key = dev.to_string_lossy();
+                let st = format!("skip:non_fat:{sectors}");
+                if log_cache.should_emit(&key, &st) {
+                    log_diag(&format!("skip {}: non-FAT partition", dev.display()));
+                }
+            }
+            SdDevScan::ReadError {
+                dev,
+                sectors,
+                errno,
+                detail,
+            } => {
+                let key = dev.to_string_lossy();
+                let st = format!("read_err:{sectors}:{errno:?}:{detail}");
+                if log_cache.should_emit(&key, &st) {
+                    log_diag(&format!(
+                        "probe {} failed: boot-sector read (errno={errno:?}: {detail})",
+                        dev.display()
+                    ));
+                }
+            }
+            SdDevScan::FatCandidate { dev, sectors } => {
+                if !cache.should_probe(&dev, sectors) {
+                    continue;
+                }
+                let key = dev.to_string_lossy().into_owned();
+                match probe_usb_diag_marker(&dev, mnt, PROBE_LOCK_TIMEOUT) {
+                    Ok(true) => {
+                        let st = format!("discovered:{sectors}");
+                        if log_cache.should_emit(&key, &st) {
+                            log_diag(&format!("discovered {}: MZD_DRIVE_DIAG", dev.display()));
+                        }
+                        return Some(DiagTarget::UsbDev(dev));
+                    }
+                    Ok(false) => {
+                        // RO mount succeeded and confirmed MZD_DRIVE_DIAG is absent.
+                        cache.mark_non_diag(dev.clone(), sectors);
+                        let st = format!("skip:no_marker:{sectors}");
+                        if log_cache.should_emit(&key, &st) {
+                            log_diag(&format!("skip {}: no MZD_DRIVE_DIAG", dev.display()));
+                        }
+                    }
+                    Err(UsbMountErr::SignalPreempted) => return None,
+                    Err(err) => {
+                        // Transient mount/lock error: NEVER permanently negative-cache.
+                        let st = format!("probe_err:{err}");
+                        if log_cache.should_emit(&key, &st) {
+                            log_diag(&format!("probe {} failed: {err}", dev.display()));
+                        }
+                    }
+                }
+            }
         }
-        cache.mark_non_diag(dev, sectors);
     }
     None
 }
 
-fn detect_diag_target(cache: &mut UsbProbeCache) -> Option<DiagTarget> {
-    detect_usb_diag_target(cache).or_else(|| dev_diag_ram_active().then_some(DiagTarget::RamOnly))
+fn detect_diag_target(
+    cache: &mut UsbProbeCache,
+    log_cache: &mut EdgeLogCache,
+) -> Option<DiagTarget> {
+    if let Some(usb) = detect_usb_diag_target(cache, log_cache) {
+        log_cache.clear("target");
+        return Some(usb);
+    }
+    if dev_diag_ram_active() {
+        if log_cache.should_emit("target", "ram_only") {
+            log_diag("active target: ram-only (dev-diag-ram)");
+        }
+        return Some(DiagTarget::RamOnly);
+    }
+    log_cache.clear("target");
+    None
 }
 
-fn flush_target(target: &DiagTarget, state: &mut FlushState, stage: &Path) -> Result<(), String> {
+fn flush_target(
+    target: &DiagTarget,
+    state: &mut FlushState,
+    stage: &Path,
+    lock_timeout: Duration,
+    urgent: bool,
+) -> Result<Option<String>, UsbMountErr> {
     let prev_src = Path::new("/mnt/p3-persist/diag-tail/last-shutdown");
     let svcs = Path::new("/etc/mzd/services.d");
     let live_usb = file_exists_regular(Path::new("/run/mzd-init/live-usb-zero-write"));
     match target {
         DiagTarget::ExplicitDir(dir) => state
             .flush_to_root(dir, stage, prev_src, svcs, live_usb)
-            .map(|_| ()),
-        DiagTarget::RamOnly => Ok(()),
+            .map(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_owned))
+            .map_err(UsbMountErr::Other),
+        DiagTarget::RamOnly => Ok(None),
         DiagTarget::UsbDev(dev) => {
-            let mnt = Path::new("/tmp/mzd-diag-usb");
-            with_usb_mount(dev, mnt, true, || {
+            let mnt = Path::new(DIAG_MOUNT_POINT);
+            flush_usb_diag_dev(dev, mnt, lock_timeout, urgent, || {
                 state
                     .flush_to_root(mnt, stage, prev_src, svcs, live_usb)
-                    .map(|_| ())
+                    .map(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_owned))
+                    .map_err(UsbMountErr::Other)
             })
         }
     }
 }
 
-fn with_usb_mount<T>(
-    dev: &Path,
-    mnt: &Path,
-    rw: bool,
-    f: impl FnOnce() -> Result<T, String>,
-) -> Result<T, String> {
-    let _ = fs::create_dir_all(Path::new(LOCK_FILE).parent().unwrap_or(Path::new("/run")));
-    let lk = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(LOCK_FILE)
-        .map_err(|e| e.to_string())?;
-    // SAFETY: Exclusive flock on open lock descriptor.
-    if unsafe { libc::flock(lk.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        return Err("flock failed".into());
-    }
-    let _ = fs::create_dir_all(mnt);
-    #[cfg(target_os = "linux")]
-    let mounted = {
-        let flags: libc::c_ulong = libc::MS_NOATIME
-            | libc::MS_NOSUID
-            | libc::MS_NODEV
-            | libc::MS_NOEXEC
-            | if rw { 0 } else { libc::MS_RDONLY };
-        let cd = CString::new(dev.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
-        let cm = CString::new(mnt.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
-        let cf = CString::new("vfat").map_err(|e| e.to_string())?;
-        // SAFETY: Valid NUL-terminated strings passed to mount(2).
-        unsafe {
-            libc::mount(
-                cd.as_ptr(),
-                cm.as_ptr(),
-                cf.as_ptr(),
-                flags,
-                std::ptr::null(),
-            ) == 0
+#[derive(Debug)]
+enum UsbMountErr {
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    LockBusy(Duration),
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    SignalPreempted,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    MarkerMissing,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    Os {
+        op: &'static str,
+        err: std::io::Error,
+    },
+    Other(String),
+}
+
+impl fmt::Display for UsbMountErr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::LockBusy(d) => write!(f, "usb-fat32.lock busy (timeout {}ms)", d.as_millis()),
+            Self::SignalPreempted => write!(f, "preempted by signal"),
+            Self::MarkerMissing => write!(f, "MZD_DRIVE_DIAG missing"),
+            Self::Os { op, err } => match err.raw_os_error() {
+                Some(code) => write!(f, "{op} failed (errno={code}: {err})"),
+                None => write!(f, "{op} failed ({err})"),
+            },
+            Self::Other(s) => f.write_str(s),
         }
-    };
-    #[cfg(not(target_os = "linux"))]
-    let mounted = {
-        let _ = (dev, rw, CString::new(""));
-        false
-    };
-    let res = if mounted {
-        f()
-    } else {
-        Err("mount failed".into())
-    };
-    #[cfg(target_os = "linux")]
-    if mounted && let Ok(cm) = CString::new(mnt.to_string_lossy().as_bytes()) {
-        // SAFETY: Try synchronous umount2(0) first so FAT32 completes flush cleanly; fall back to MNT_DETACH.
-        unsafe {
-            if libc::umount2(cm.as_ptr(), 0) != 0 {
-                libc::umount2(cm.as_ptr(), libc::MNT_DETACH);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn syncfs_dir(dir: &Path) -> std::io::Result<()> {
+    let f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(dir)?;
+    // SAFETY: Valid open directory descriptor passed to Linux syncfs(2).
+    if unsafe { libc::syncfs(f.as_raw_fd()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn syncfs_dir(_dir: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+const VFAT_BASE_FLAGS: libc::c_ulong =
+    libc::MS_NOATIME | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
+
+#[cfg(target_os = "linux")]
+struct UsbFat32Lock {
+    file: fs::File,
+}
+
+#[cfg(target_os = "linux")]
+impl UsbFat32Lock {
+    fn acquire(
+        lock_path: &Path,
+        timeout: Duration,
+        abort_on_signal: bool,
+    ) -> Result<Self, UsbMountErr> {
+        if let Some(parent) = lock_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            match fs::symlink_metadata(parent) {
+                Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_dir() => {
+                    return Err(UsbMountErr::Other(format!(
+                        "refusing non-directory or symlink lock parent {}",
+                        parent.display()
+                    )));
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    fs::create_dir_all(parent).map_err(|err| UsbMountErr::Os {
+                        op: "mkdir lock",
+                        err,
+                    })?;
+                }
+            }
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(lock_path)
+            .map_err(|err| UsbMountErr::Os {
+                op: "open lock",
+                err,
+            })?;
+        let meta = file.metadata().map_err(|err| UsbMountErr::Os {
+            op: "stat lock",
+            err,
+        })?;
+        if !meta.file_type().is_file() {
+            return Err(UsbMountErr::Other(format!(
+                "lock path {} is not a regular file",
+                lock_path.display()
+            )));
+        }
+
+        let fd = file.as_raw_fd();
+        let deadline = Instant::now() + timeout;
+        loop {
+            // SAFETY: Valid open file descriptor owned by `file`.
+            if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                return Ok(Self { file });
+            }
+            let err = std::io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(code) if code == libc::EINTR => continue,
+                Some(code) if code == libc::EWOULDBLOCK || code == libc::EAGAIN => {
+                    if abort_on_signal
+                        && (FLUSH_REQ.load(Ordering::Relaxed) || STOP_REQ.load(Ordering::Relaxed))
+                    {
+                        return Err(UsbMountErr::SignalPreempted);
+                    }
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Err(UsbMountErr::LockBusy(timeout));
+                    }
+                    let rem = deadline.saturating_duration_since(now);
+                    std::thread::sleep(rem.min(Duration::from_millis(10)));
+                }
+                _ => return Err(UsbMountErr::Os { op: "flock", err }),
             }
         }
     }
-    // SAFETY: Unlock descriptor before drop.
-    unsafe { libc::flock(lk.as_raw_fd(), libc::LOCK_UN) };
-    res
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for UsbFat32Lock {
+    fn drop(&mut self) {
+        // SAFETY: Release advisory flock on owned open descriptor before close.
+        unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn ensure_clean_mountpoint(mnt: &Path) -> Result<CString, UsbMountErr> {
+    match fs::symlink_metadata(mnt) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(UsbMountErr::Other(format!(
+                    "refusing non-directory or symlink mountpoint {}",
+                    mnt.display()
+                )));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(mnt).map_err(|err| UsbMountErr::Os {
+                op: "mkdir mnt",
+                err,
+            })?;
+        }
+        Err(err) => {
+            return Err(UsbMountErr::Os {
+                op: "lstat mnt",
+                err,
+            });
+        }
+    }
+    let c_mnt = CString::new(mnt.to_string_lossy().as_bytes())
+        .map_err(|e| UsbMountErr::Other(e.to_string()))?;
+    // Clear any stale mount left at the single diag mountpoint by a prior crash.
+    for _ in 0..4 {
+        // SAFETY: Valid NUL-terminated mountpoint path.
+        if unsafe { libc::umount2(c_mnt.as_ptr(), 0) } == 0 {
+            continue;
+        }
+        let err = std::io::Error::last_os_error();
+        if matches!(err.raw_os_error(), Some(libc::EINVAL | libc::ENOENT)) {
+            break;
+        }
+        // SAFETY: Detach busy stale mount so fresh mount does not stack on it.
+        unsafe { libc::umount2(c_mnt.as_ptr(), libc::MNT_DETACH) };
+        break;
+    }
+    Ok(c_mnt)
+}
+
+#[cfg(target_os = "linux")]
+struct UsbMountGuard {
+    mnt: PathBuf,
+    c_mnt: CString,
+    remounted_rw: bool,
+    writable: bool,
+    synced: bool,
+    // Declared last so Drop::drop() completes syncfs -> remount,ro -> umount2 before unlocking.
+    _lock: UsbFat32Lock,
+}
+
+#[cfg(target_os = "linux")]
+impl UsbMountGuard {
+    fn mount_ro(dev: &Path, mnt: &Path, lock: UsbFat32Lock) -> Result<Self, UsbMountErr> {
+        let c_mnt = ensure_clean_mountpoint(mnt)?;
+        let c_dev = CString::new(dev.to_string_lossy().as_bytes())
+            .map_err(|e| UsbMountErr::Other(e.to_string()))?;
+        let c_fs = CString::new("vfat").expect("static vfat");
+
+        // Mount RO first: works for both unmounted cards and OS bundle cards already mounted RO
+        // by `mzdd` at `/run/mzd/usb-bundle/sdXN`.
+        // SAFETY: Valid NUL-terminated CStrings passed to mount(2).
+        if unsafe {
+            libc::mount(
+                c_dev.as_ptr(),
+                c_mnt.as_ptr(),
+                c_fs.as_ptr(),
+                VFAT_BASE_FLAGS | libc::MS_RDONLY,
+                std::ptr::null(),
+            )
+        } == 0
+        {
+            return Ok(Self {
+                mnt: mnt.to_path_buf(),
+                c_mnt,
+                remounted_rw: false,
+                writable: false,
+                synced: true,
+                _lock: lock,
+            });
+        }
+        let ro_err = std::io::Error::last_os_error();
+        if ro_err.raw_os_error() != Some(libc::EBUSY) {
+            return Err(UsbMountErr::Os {
+                op: "mount ro",
+                err: ro_err,
+            });
+        }
+
+        // EBUSY fallback: Linux rejects mounting RO when the block device's superblock is already
+        // mounted RW elsewhere ("Can't mount, would change RO state"). Attach RW without
+        // MS_SYNCHRONOUS, and do not force remount,ro on drop since it was already RW.
+        // SAFETY: Valid NUL-terminated CStrings passed to mount(2).
+        if unsafe {
+            libc::mount(
+                c_dev.as_ptr(),
+                c_mnt.as_ptr(),
+                c_fs.as_ptr(),
+                VFAT_BASE_FLAGS,
+                std::ptr::null(),
+            )
+        } == 0
+        {
+            return Ok(Self {
+                mnt: mnt.to_path_buf(),
+                c_mnt,
+                remounted_rw: false,
+                writable: true,
+                synced: true,
+                _lock: lock,
+            });
+        }
+        Err(UsbMountErr::Os {
+            op: "mount ro/rw-fallback",
+            err: std::io::Error::last_os_error(),
+        })
+    }
+
+    fn remount_rw(&mut self) -> Result<(), UsbMountErr> {
+        if self.writable {
+            self.synced = false;
+            return Ok(());
+        }
+        // Explicitly omit MS_SYNCHRONOUS so FAT32 writes stay fast inside ACC-OFF budgets.
+        // SAFETY: Valid NUL-terminated mountpoint path with MS_REMOUNT.
+        if unsafe {
+            libc::mount(
+                std::ptr::null(),
+                self.c_mnt.as_ptr(),
+                std::ptr::null(),
+                libc::MS_REMOUNT | VFAT_BASE_FLAGS,
+                std::ptr::null(),
+            )
+        } != 0
+        {
+            return Err(UsbMountErr::Os {
+                op: "remount rw",
+                err: std::io::Error::last_os_error(),
+            });
+        }
+        self.remounted_rw = true;
+        self.writable = true;
+        self.synced = false;
+        Ok(())
+    }
+
+    fn syncfs(&mut self) -> Result<(), UsbMountErr> {
+        if !self.writable {
+            return Ok(());
+        }
+        syncfs_dir(&self.mnt).map_err(|err| UsbMountErr::Os { op: "syncfs", err })?;
+        self.synced = true;
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for UsbMountGuard {
+    fn drop(&mut self) {
+        if self.writable
+            && !self.synced
+            && let Err(e) = syncfs_dir(&self.mnt)
+        {
+            eprintln!(
+                "mzd-diag: warning: syncfs {} on unmount failed: {e}",
+                self.mnt.display()
+            );
+        }
+        if self.remounted_rw {
+            // SAFETY: Valid NUL-terminated mountpoint path; restore superblock RO state.
+            if unsafe {
+                libc::mount(
+                    std::ptr::null(),
+                    self.c_mnt.as_ptr(),
+                    std::ptr::null(),
+                    libc::MS_REMOUNT | libc::MS_RDONLY | VFAT_BASE_FLAGS,
+                    std::ptr::null(),
+                )
+            } != 0
+            {
+                let err = std::io::Error::last_os_error();
+                eprintln!(
+                    "mzd-diag: warning: remount ro {} failed (errno={:?}: {err})",
+                    self.mnt.display(),
+                    err.raw_os_error()
+                );
+            }
+        }
+        // SAFETY: Prefer synchronous umount2(0) so FAT32 completes cleanly; fall back to MNT_DETACH.
+        unsafe {
+            if libc::umount2(self.c_mnt.as_ptr(), 0) != 0 {
+                let err = std::io::Error::last_os_error();
+                if libc::umount2(self.c_mnt.as_ptr(), libc::MNT_DETACH) != 0 {
+                    let err2 = std::io::Error::last_os_error();
+                    eprintln!(
+                        "mzd-diag: warning: umount {} failed (sync={err}, detach={err2})",
+                        self.mnt.display()
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn probe_usb_diag_marker(
+    dev: &Path,
+    mnt: &Path,
+    lock_timeout: Duration,
+) -> Result<bool, UsbMountErr> {
+    #[cfg(target_os = "linux")]
+    {
+        let lock = UsbFat32Lock::acquire(Path::new(LOCK_FILE), lock_timeout, true)?;
+        let _guard = UsbMountGuard::mount_ro(dev, mnt, lock)?;
+        Ok(file_exists_regular(&mnt.join("MZD_DRIVE_DIAG")))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (dev, mnt, lock_timeout);
+        Err(UsbMountErr::Other("USB mount requires Linux".into()))
+    }
+}
+
+fn flush_usb_diag_dev<T>(
+    dev: &Path,
+    mnt: &Path,
+    lock_timeout: Duration,
+    urgent: bool,
+    f: impl FnOnce() -> Result<T, UsbMountErr>,
+) -> Result<T, UsbMountErr> {
+    #[cfg(target_os = "linux")]
+    {
+        let lock = UsbFat32Lock::acquire(Path::new(LOCK_FILE), lock_timeout, !urgent)?;
+        let mut guard = UsbMountGuard::mount_ro(dev, mnt, lock)?;
+        if !file_exists_regular(&mnt.join("MZD_DRIVE_DIAG")) {
+            return Err(UsbMountErr::MarkerMissing);
+        }
+        guard.remount_rw()?;
+        let out = f()?;
+        guard.syncfs()?;
+        Ok(out)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (dev, mnt, lock_timeout, urgent, f);
+        Err(UsbMountErr::Other("USB mount requires Linux".into()))
+    }
 }

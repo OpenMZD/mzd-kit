@@ -22,6 +22,8 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
+#[cfg(target_os = "linux")]
+use std::os::unix::io::AsRawFd;
 use std::path::{Component, Path, PathBuf};
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -30,6 +32,8 @@ pub const DEFAULT_SYS_BLOCK_DIR: &str = "/sys/block";
 pub const DEFAULT_MZD_BOOT_BIN: &str = "/bin/mzd-boot";
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub const DEFAULT_USB_MOUNT_ROOT: &str = "/run/mzd/usb-bundle";
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub const DEFAULT_USB_FAT32_LOCK_FILE: &str = "/run/mzd-init/usb-fat32.lock";
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub const DEFAULT_P3_BOOTED_FILE: &str = "/run/mzd-boot/p3-booted";
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -198,7 +202,14 @@ pub(super) fn read_regular_bounded(path: &Path, max_bytes: usize) -> Result<Vec<
     Ok(buf)
 }
 
-/// Parse `/proc/mounts` lines into `dev_path -> mount_point` (unescaping `\040` spaces).
+/// Returns `true` for short-lived internal mountpoints managed by `mzd-diag` or `mzd-persist`
+/// that `mzdd` must never adopt as a persistent bundle mount.
+pub fn is_ignored_transient_mount(mnt: &str) -> bool {
+    mnt == "/mnt/liveusb" || mnt.starts_with("/mnt/liveusb/") || mnt.starts_with("/tmp/mzd-diag-")
+}
+
+/// Parse `/proc/mounts` lines into `dev_path -> mount_point` (unescaping `\040` spaces),
+/// ignoring transient `/tmp/mzd-diag-*` and `/mnt/liveusb` mountpoints.
 pub fn parse_proc_mounts(contents: &str) -> HashMap<String, PathBuf> {
     let mut map = HashMap::new();
     for line in contents.lines() {
@@ -210,8 +221,12 @@ pub fn parse_proc_mounts(contents: &str) -> HashMap<String, PathBuf> {
             continue;
         };
         if dev.starts_with("/dev/sd") {
+            let unescaped = unescape_mount_path(mnt);
+            if is_ignored_transient_mount(&unescaped) {
+                continue;
+            }
             map.entry(dev.to_owned())
-                .or_insert_with(|| PathBuf::from(unescape_mount_path(mnt)));
+                .or_insert_with(|| PathBuf::from(unescaped));
         }
     }
     map
@@ -256,11 +271,13 @@ pub(crate) fn resolve_usb_bundle_can_install(stock_backup: &Path, path_a_install
 pub struct UsbBundleProbe {
     sys_block_dir: PathBuf,
     mount_root: PathBuf,
+    lock_file: PathBuf,
     mzd_boot_bin: PathBuf,
     stock_backup: PathBuf,
     path_a_installed: bool,
     booted_os: BootedOsIdentity,
     negative_cache: HashSet<String>,
+    lock_error_logged: bool,
     active: Option<ActiveUsbMount>,
 }
 
@@ -291,11 +308,13 @@ impl UsbBundleProbe {
         Self {
             sys_block_dir: PathBuf::from(DEFAULT_SYS_BLOCK_DIR),
             mount_root: PathBuf::from(DEFAULT_USB_MOUNT_ROOT),
+            lock_file: PathBuf::from(DEFAULT_USB_FAT32_LOCK_FILE),
             mzd_boot_bin: PathBuf::from(DEFAULT_MZD_BOOT_BIN),
             stock_backup,
             path_a_installed,
             booted_os,
             negative_cache: HashSet::new(),
+            lock_error_logged: false,
             active: None,
         }
     }
@@ -327,9 +346,6 @@ impl UsbBundleProbe {
             return Some(None);
         }
 
-        let existing_mounts = fs::read_to_string("/proc/mounts")
-            .map(|s| parse_proc_mounts(&s))
-            .unwrap_or_default();
         let can_install = resolve_usb_bundle_can_install(&self.stock_backup, self.path_a_installed);
 
         for cand in candidates {
@@ -337,17 +353,47 @@ impl UsbBundleProbe {
                 continue;
             }
             let dev_path = format!("/dev/{}", cand.dev_name);
+
+            #[cfg(target_os = "linux")]
+            let lock_guard = match try_acquire_usb_fat32_lock(&self.lock_file) {
+                TryLockResult::Acquired(guard) => {
+                    self.lock_error_logged = false;
+                    guard
+                }
+                TryLockResult::Busy => return None,
+                TryLockResult::Error(e) => {
+                    if !self.lock_error_logged {
+                        eprintln!("mzdd: usb_probe deferring ({e})");
+                        self.lock_error_logged = true;
+                    }
+                    return None;
+                }
+            };
+
+            let existing_mounts = fs::read_to_string("/proc/mounts")
+                .map(|s| parse_proc_mounts(&s))
+                .unwrap_or_default();
+
             let (mount_point, owned_mount) = if let Some(mnt) = existing_mounts.get(&dev_path) {
                 (mnt.clone(), false)
             } else {
                 #[cfg(target_os = "linux")]
                 {
                     let target = self.mount_root.join(&cand.dev_name);
-                    if !linux_mount_ro(&dev_path, &target) {
-                        self.negative_cache.insert(cand.device_key);
-                        continue;
+                    match linux_mount_ro(&dev_path, &target) {
+                        LinuxMountRo::Mounted => (target, true),
+                        LinuxMountRo::Busy => {
+                            // Transient EBUSY (e.g. device settling or superblock momentarily RW):
+                            // retry on a later poll instead of permanently negative-caching.
+                            drop(lock_guard);
+                            continue;
+                        }
+                        LinuxMountRo::Failed => {
+                            drop(lock_guard);
+                            self.negative_cache.insert(cand.device_key);
+                            continue;
+                        }
                     }
-                    (target, true)
                 }
                 #[cfg(not(target_os = "linux"))]
                 {
@@ -356,7 +402,24 @@ impl UsbBundleProbe {
                 }
             };
 
-            let verified = find_bundle_manifest_dir(&mount_point)
+            let manifest_dir = find_bundle_manifest_dir(&mount_point);
+            if manifest_dir.is_none() {
+                if owned_mount {
+                    #[cfg(target_os = "linux")]
+                    linux_umount_clean(&mount_point);
+                }
+                #[cfg(target_os = "linux")]
+                drop(lock_guard);
+                self.negative_cache.insert(cand.device_key);
+                continue;
+            }
+
+            // Release usb-fat32.lock before spawning `mzd-boot verify-bundle` so SHA-256 hashing
+            // never stalls `mzd-diag` or `mzd-persist` ACC-OFF bursts.
+            #[cfg(target_os = "linux")]
+            drop(lock_guard);
+
+            let verified = manifest_dir
                 .and_then(|dir| verify_bundle_dir(&self.mzd_boot_bin, &dir, can_install));
 
             if let Some(bundle) = verified {
@@ -416,19 +479,114 @@ impl Drop for UsbBundleProbe {
 }
 
 #[cfg(target_os = "linux")]
-fn linux_mount_ro(dev_path: &str, target: &Path) -> bool {
+struct UsbFat32TryLock {
+    file: fs::File,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for UsbFat32TryLock {
+    fn drop(&mut self) {
+        // SAFETY: Release advisory flock on owned open descriptor before close.
+        unsafe {
+            libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+enum TryLockResult {
+    Acquired(UsbFat32TryLock),
+    Busy,
+    Error(String),
+}
+
+#[cfg(target_os = "linux")]
+fn try_acquire_usb_fat32_lock(lock_path: &Path) -> TryLockResult {
+    if let Some(parent) = lock_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            match fs::symlink_metadata(parent) {
+                Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_dir() => {
+                    return TryLockResult::Error(format!(
+                        "refusing non-directory or symlink lock parent {}",
+                        parent.display()
+                    ));
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    if let Err(e) = fs::create_dir_all(parent) {
+                        return TryLockResult::Error(format!("create {}: {e}", parent.display()));
+                    }
+                }
+            }
+        }
+    }
+    let file = match OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(lock_path)
+    {
+        Ok(f) => f,
+        Err(e) => return TryLockResult::Error(format!("open {}: {e}", lock_path.display())),
+    };
+    match file.metadata() {
+        Ok(meta) if meta.file_type().is_file() => {}
+        Ok(_) => {
+            return TryLockResult::Error(format!(
+                "lock path {} is not a regular file",
+                lock_path.display()
+            ));
+        }
+        Err(e) => return TryLockResult::Error(format!("stat {}: {e}", lock_path.display())),
+    }
+    let fd = file.as_raw_fd();
+    loop {
+        // SAFETY: Valid open file descriptor owned by `file`.
+        let rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return TryLockResult::Acquired(UsbFat32TryLock { file });
+        }
+        let err = std::io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(code) if code == libc::EINTR => continue,
+            Some(code) if code == libc::EWOULDBLOCK || code == libc::EAGAIN => {
+                return TryLockResult::Busy;
+            }
+            _ => {
+                return TryLockResult::Error(format!(
+                    "flock({}, LOCK_EX|LOCK_NB) failed: {err}",
+                    lock_path.display()
+                ));
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+enum LinuxMountRo {
+    Mounted,
+    Busy,
+    Failed,
+}
+
+#[cfg(target_os = "linux")]
+fn linux_mount_ro(dev_path: &str, target: &Path) -> LinuxMountRo {
     use std::ffi::CString;
 
     if fs::create_dir_all(target).is_err() {
-        return false;
+        return LinuxMountRo::Failed;
     }
     let Ok(c_src) = CString::new(dev_path) else {
-        return false;
+        return LinuxMountRo::Failed;
     };
     let Ok(c_dst) = CString::new(target.to_string_lossy().as_bytes()) else {
-        return false;
+        return LinuxMountRo::Failed;
     };
     let flags = libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
+    let mut saw_busy = false;
     for fstype in ["vfat", "ext4", "ext2"] {
         let Ok(c_fs) = CString::new(fstype) else {
             continue;
@@ -443,11 +601,18 @@ fn linux_mount_ro(dev_path: &str, target: &Path) -> bool {
             )
         };
         if rc == 0 {
-            return true;
+            return LinuxMountRo::Mounted;
+        }
+        if std::io::Error::last_os_error().raw_os_error() == Some(libc::EBUSY) {
+            saw_busy = true;
         }
     }
     let _ = fs::remove_dir(target);
-    false
+    if saw_busy {
+        LinuxMountRo::Busy
+    } else {
+        LinuxMountRo::Failed
+    }
 }
 
 #[cfg(target_os = "linux")]
