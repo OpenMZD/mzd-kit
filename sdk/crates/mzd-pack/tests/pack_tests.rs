@@ -1823,6 +1823,78 @@ protocol_version = 1
 }
 
 #[test]
+fn version_compatibility_050_matrix() {
+    use mzd_pack::compat::{
+        BaseManifestMeta, CargoSdkDeps, CompatCheckInput, SemVer, check_compatibility,
+    };
+
+    // 0.5.0 tool + 0.5.0 base + 0.5.0/0.4.9 crates (and 0.4.9 base + 0.5.0 crate) -> 0 warnings!
+    for (base_ver, crate_ver) in [("0.5.0", "0.5.0"), ("0.5.0", "0.4.9"), ("0.4.9", "0.5.0")] {
+        let ok_050 = check_compatibility(&CompatCheckInput {
+            tool_version: SemVer::new(0, 5, 0),
+            guest: None,
+            lock: None,
+            base_meta: Some(&BaseManifestMeta {
+                kit_version: Some(base_ver.to_string()),
+                ..BaseManifestMeta::default()
+            }),
+            cargo_deps: Some(&CargoSdkDeps {
+                source_path: Some(PathBuf::from("Cargo.lock")),
+                mzd_protocol: vec![crate_ver.to_string()],
+                mzd_dmabuf_egl: vec![crate_ver.to_string()],
+                mzd_display: vec![crate_ver.to_string()],
+            }),
+        });
+        assert!(
+            ok_050.is_empty(),
+            "expected 0 warnings for base {base_ver} + crate {crate_ver} under tool 0.5.0: {ok_050:?}"
+        );
+    }
+
+    // mzd-protocol 0.5.0 against pre-0.4.0 base -> CRATE_BASE_MINOR_DRIFT; 0.6.0 -> NEWER_THAN_TOOL
+    let drift_050 = check_compatibility(&CompatCheckInput {
+        tool_version: SemVer::new(0, 5, 0),
+        guest: None,
+        lock: None,
+        base_meta: Some(&BaseManifestMeta {
+            kit_version: Some("0.2.0".to_string()),
+            ..BaseManifestMeta::default()
+        }),
+        cargo_deps: Some(&CargoSdkDeps {
+            source_path: Some(PathBuf::from("Cargo.lock")),
+            mzd_protocol: vec!["0.5.0".to_string()],
+            mzd_dmabuf_egl: vec!["0.5.0".to_string()],
+            mzd_display: vec!["0.5.0".to_string()],
+        }),
+    });
+    assert!(
+        drift_050.iter().any(|w| w.code == "CRATE_BASE_MINOR_DRIFT"),
+        "expected CRATE_BASE_MINOR_DRIFT for 0.5.0 crate + 0.2.0 base: {drift_050:?}"
+    );
+
+    let future_060 = check_compatibility(&CompatCheckInput {
+        tool_version: SemVer::new(0, 5, 0),
+        guest: None,
+        lock: None,
+        base_meta: Some(&BaseManifestMeta {
+            kit_version: Some("0.6.0".to_string()),
+            ..BaseManifestMeta::default()
+        }),
+        cargo_deps: Some(&CargoSdkDeps {
+            source_path: Some(PathBuf::from("Cargo.lock")),
+            mzd_protocol: vec!["0.6.0".to_string()],
+            mzd_dmabuf_egl: vec![],
+            mzd_display: vec![],
+        }),
+    });
+    assert!(
+        future_060.iter().any(|w| w.code == "BASE_NEWER_THAN_TOOL")
+            && future_060.iter().any(|w| w.code == "CRATE_NEWER_THAN_TOOL"),
+        "expected BASE/CRATE_NEWER_THAN_TOOL for 0.6.0 under tool 0.5.0: {future_060:?}"
+    );
+}
+
+#[test]
 fn crate_base_minor_drift_warns_for_040_protocol_against_pre_040_base_and_missing_layer_hint() {
     use mzd_pack::compat::{
         BaseManifestMeta, CargoSdkDeps, CompatCheckInput, SemVer, check_compatibility,

@@ -23,8 +23,8 @@ path = "src/main.rs"
 clap.workspace = true
 goblin.workspace = true
 libc.workspace = true
-mzd-pack = { path = "../mzd-pack", version = "0.4.9" }
-mzd-protocol = { path = "../mzd-protocol", version = "0.4.9" }
+mzd-pack = { path = "../mzd-pack", version = "0.5.0" }
+mzd-protocol = { path = "../mzd-protocol", version = "0.5.0" }
 
 [lints]
 workspace = true
