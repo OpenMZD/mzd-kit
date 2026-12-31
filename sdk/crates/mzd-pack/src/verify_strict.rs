@@ -323,6 +323,27 @@ fn verify_cprxd_hook_if_present(
             "initramfs:/{CPRXD_MANIFEST_PATH} invalid TOML: {e}"
         ))
     })?;
+    let service = doc
+        .get("service")
+        .and_then(toml::Value::as_table)
+        .ok_or_else(|| {
+            PackError::Safety(format!(
+                "initramfs:/{CPRXD_MANIFEST_PATH} missing [service] table"
+            ))
+        })?;
+    let svc_name = service
+        .get("name")
+        .and_then(toml::Value::as_str)
+        .unwrap_or("");
+    let svc_exec = service
+        .get("exec")
+        .and_then(toml::Value::as_str)
+        .unwrap_or("");
+    if svc_name.trim().is_empty() || svc_exec.trim().is_empty() {
+        return Err(PackError::Safety(format!(
+            "initramfs:/{CPRXD_MANIFEST_PATH} [service] requires non-empty name and exec"
+        )));
+    }
     let env = doc
         .get("env")
         .and_then(toml::Value::as_table)
@@ -459,18 +480,31 @@ mod tests {
         let bad_path_cpio = build_newc_archive(&[CpioEntry {
             name: "etc/mzd/services.d/cprxd.toml",
             mode: 0o100_644,
-            data: b"[env]\nCPRX_HOMEKIT = \"/var/lib/mzd/cprxd/homekit.bin\"\nCPRX_NAME = \"Mazda\"\n",
+            data: b"[service]\nname = \"cprxd\"\nexec = \"/usr/bin/cprxd\"\n[env]\nCPRX_HOMEKIT = \"/var/lib/mzd/cprxd/homekit.bin\"\nCPRX_NAME = \"Mazda\"\n",
         }])
         .unwrap();
         assert!(verify_guest_initramfs_strict(&bad_path_cpio).is_err());
 
+        let missing_service_cpio = build_newc_archive(&[CpioEntry {
+            name: "etc/mzd/services.d/cprxd.toml",
+            mode: 0o100_644,
+            data: b"[env]\nCPRX_HOMEKIT = \"/var/lib/greenlight/carplay/homekit.bin\"\nCPRX_NAME = \"Mazda\"\n",
+        }])
+        .unwrap();
+        let svc_err = verify_guest_initramfs_strict(&missing_service_cpio).unwrap_err();
+        assert!(svc_err.to_string().contains("[service]"), "got: {svc_err}");
+
         let missing_name_cpio = build_newc_archive(&[CpioEntry {
             name: "etc/mzd/services.d/cprxd.toml",
             mode: 0o100_644,
-            data: b"[env]\nCPRX_HOMEKIT = \"/var/lib/greenlight/carplay/homekit.bin\"\n",
+            data: b"[service]\nname = \"cprxd\"\nexec = \"/usr/bin/cprxd\"\n[env]\nCPRX_HOMEKIT = \"/var/lib/greenlight/carplay/homekit.bin\"\n",
         }])
         .unwrap();
-        assert!(verify_guest_initramfs_strict(&missing_name_cpio).is_err());
+        let name_err = verify_guest_initramfs_strict(&missing_name_cpio).unwrap_err();
+        assert!(
+            name_err.to_string().contains("CPRX_NAME"),
+            "got: {name_err}"
+        );
 
         let sym_cpio = build_newc_archive(&[CpioEntry {
             name: "etc/mzd/services.d/cprxd.toml",

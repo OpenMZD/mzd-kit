@@ -238,11 +238,11 @@ fn udhcpc_hook_plans_routes_dns_and_rejects_symlinks() {
     let mut cmds: Vec<Vec<String>> = Vec::new();
     let env = UdhcpcEnv {
         interface: "eth0",
-        ip: Some("10.94.70.12"),
+        ip: Some("192.0.2.12"),
         mask: None,
         subnet: Some("255.255.255.0"),
-        broadcast: Some("10.94.70.255"),
-        router: Some("bad 10.94.70.1 10.94.70.2"),
+        broadcast: Some("192.0.2.255"),
+        router: Some("bad 192.0.2.1 192.0.2.2"),
         dns: Some("1.1.1.1 8.8.8.8 9.9.9.9 4.2.2.2"),
         resolv_conf_path: &rc,
     };
@@ -266,9 +266,9 @@ fn udhcpc_hook_plans_routes_dns_and_rejects_symlinks() {
             "-4",
             "addr",
             "add",
-            "10.94.70.12/24",
+            "192.0.2.12/24",
             "broadcast",
-            "10.94.70.255",
+            "192.0.2.255",
             "dev",
             "eth0",
         ]
@@ -280,12 +280,12 @@ fn udhcpc_hook_plans_routes_dns_and_rejects_symlinks() {
             "add",
             "default",
             "via",
-            "10.94.70.1",
+            "192.0.2.1",
             "dev",
             "eth0",
         ]
     }));
-    assert!(!cmds.iter().any(|c| c.contains(&"10.94.70.2".to_string())));
+    assert!(!cmds.iter().any(|c| c.contains(&"192.0.2.2".to_string())));
     assert_eq!(
         fs::read_to_string(&rc).unwrap(),
         "nameserver 1.1.1.1\nnameserver 8.8.8.8\nnameserver 9.9.9.9\n"
