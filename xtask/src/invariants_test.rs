@@ -112,6 +112,20 @@ fn dts_and_kconfig_enforce_zero_brick_hardware_locks() {
         patch_count >= 25,
         "expected >= 25 kernel patches, found {patch_count}"
     );
+    let patches_dir = root.join("bsp/mazda-gen1/patches");
+    assert!(
+        !patches_dir
+            .join("0026-wifi-wlcore-wl12xx-wl128x-multi-role-support.patch")
+            .exists(),
+        "retired multi-role patch 0026 must remain removed"
+    );
+    let p0026 =
+        fs::read_to_string(patches_dir.join("0026-wifi-wlcore-ap-tx-watchdog-recovery.patch"))
+            .expect("missing 0026 AP TX watchdog recovery patch");
+    assert!(
+        p0026.contains("if (wl->active_sta_count && (wl->ap_fw_ps_map || wl->ap_ps_map))"),
+        "0026 patch must gate AP TX watchdog deferral on active PS stations"
+    );
 }
 
 #[test]
@@ -587,6 +601,31 @@ fn static_bsp_config_files_exist_and_are_non_empty() {
             .is_some(),
         "cprxd.toml missing [service] table"
     );
+}
+
+#[test]
+fn slim_radio_profile_requires_schema7_and_hostapd_debug_file() {
+    let dir = std::env::temp_dir().join(format!("mzd-slim-radio-prof-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let prof = dir.join(crate::bsp::slim_radio::SLIM_RADIO_PROFILE_REL);
+    fs::create_dir_all(prof.parent().unwrap()).unwrap();
+
+    fs::write(&prof, "schema=7\nhostapd=2.11\nhostapd_debug_file=yes\n").unwrap();
+    crate::bsp::slim_radio::verify_slim_radio_profile(&dir).unwrap();
+
+    fs::write(&prof, "schema=6\nhostapd=2.11\n").unwrap();
+    assert!(crate::bsp::slim_radio::verify_slim_radio_profile(&dir).is_err());
+
+    fs::write(&prof, "schema=7\nhostapd=2.11\n").unwrap();
+    assert!(crate::bsp::slim_radio::verify_slim_radio_profile(&dir).is_err());
+
+    let real = dir.join("real-profile.txt");
+    fs::write(&real, "schema=7\nhostapd_debug_file=yes\n").unwrap();
+    fs::remove_file(&prof).unwrap();
+    std::os::unix::fs::symlink(&real, &prof).unwrap();
+    assert!(crate::bsp::slim_radio::verify_slim_radio_profile(&dir).is_err());
+
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]

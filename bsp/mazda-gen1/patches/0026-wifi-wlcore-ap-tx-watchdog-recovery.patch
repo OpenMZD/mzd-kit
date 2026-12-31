@@ -1,0 +1,50 @@
+From: mzd-kit <mzd-kit@local>
+Subject: [PATCH] wifi: wlcore: only defer AP TX watchdog recovery when a station is in Power-Save
+
+In AP mode, wl12xx_tx_watchdog_work() unconditionally rearmed the TX
+watchdog whenever wl->active_sta_count > 0, assuming an associated station
+might be sleeping and that hostapd's inactivity timer would eventually
+remove the station if TX were genuinely stuck.
+
+On a real TI WL1285Q SoftAP, a firmware TX lockup leaves the station awake
+and still transmitting RX frames (resetting hostapd's inactivity timer), so
+active_sta_count never drops to 0 and wlcore never triggers recovery.
+
+Gate the AP-mode deferral on at least one station actually being in
+Power-Save (wl->ap_fw_ps_map || wl->ap_ps_map) so genuine firmware TX
+stalls with awake stations trigger wl12xx_queue_recovery_work() promptly.
+---
+ drivers/net/wireless/ti/wlcore/main.c | 20 +++++++++++---------
+ 1 file changed, 11 insertions(+), 9 deletions(-)
+
+diff --git a/drivers/net/wireless/ti/wlcore/main.c b/drivers/net/wireless/ti/wlcore/main.c
+--- a/drivers/net/wireless/ti/wlcore/main.c
++++ b/drivers/net/wireless/ti/wlcore/main.c
+@@ -286,16 +286,18 @@
+ 	}
+ 
+ 	/*
+-	* AP might cache a frame for a long time for a sleeping station,
+-	* so rearm the timer if there's an AP interface with stations. If
+-	* Tx is genuinely stuck we will most hopefully discover it when all
+-	* stations are removed due to inactivity.
+-	*/
+-	if (wl->active_sta_count) {
+-		wl1271_debug(DEBUG_TX, "No Tx (in FW) for %d ms. AP has "
+-			     " %d stations",
++	 * AP might cache a frame for a long time for a sleeping station,
++	 * so rearm the timer only when at least one AP station is actually
++	 * in Power-Save. If all associated stations are awake, a firmware
++	 * Tx stall must trigger recovery instead of staying wedged while
++	 * station RX traffic keeps hostapd's inactivity timer alive.
++	 */
++	if (wl->active_sta_count && (wl->ap_fw_ps_map || wl->ap_ps_map)) {
++		wl1271_debug(DEBUG_TX, "No Tx (in FW) for %d ms. AP has "
++			     " %d stations (ps=0x%lx fw_ps=0x%lx)",
+ 			      wl->conf.tx.tx_watchdog_timeout,
+-			      wl->active_sta_count);
++			      wl->active_sta_count,
++			      wl->ap_ps_map, wl->ap_fw_ps_map);
+ 		wl12xx_rearm_tx_watchdog_locked(wl);
+ 		goto out;
+ 	}

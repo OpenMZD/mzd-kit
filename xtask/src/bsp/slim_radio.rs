@@ -576,7 +576,7 @@ fn build_slim_radio_inner(
         )?;
     }
 
-    let profile_path = out_dir.join("usr/share/greenlight/slim-radio-profile.txt");
+    let profile_path = out_dir.join(SLIM_RADIO_PROFILE_REL);
     fs::create_dir_all(profile_path.parent().unwrap())
         .map_err(|e| format!("mkdir greenlight: {e}"))?;
     let profile = format!(
@@ -617,7 +617,42 @@ fn require_tokens(
     Ok(())
 }
 
+pub const SLIM_RADIO_PROFILE_REL: &str = "usr/share/greenlight/slim-radio-profile.txt";
+const REQUIRED_SLIM_RADIO_SCHEMA: &str = "schema=7";
+const REQUIRED_HOSTAPD_DEBUG_FILE: &str = "hostapd_debug_file=yes";
+
+/// Verify that a staged `slim-radio` overlay carries the current schema (`schema=7`) with
+/// `hostapd` debug-file logging (`CONFIG_DEBUG_FILE=y`) enabled.
+pub fn verify_slim_radio_profile(slim_radio_dir: &Path) -> Result<(), String> {
+    let profile_path = slim_radio_dir.join(SLIM_RADIO_PROFILE_REL);
+    let meta = fs::symlink_metadata(&profile_path)
+        .map_err(|_| format!("missing required {}", profile_path.display()))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(format!(
+            "{} must be a regular non-symlink file",
+            profile_path.display()
+        ));
+    }
+    let prof = fs::read_to_string(&profile_path)
+        .map_err(|e| format!("read {}: {e}", profile_path.display()))?;
+    if !prof.lines().any(|l| l.trim() == REQUIRED_SLIM_RADIO_SCHEMA) {
+        return Err(format!(
+            "slim-radio-profile.txt missing `{REQUIRED_SLIM_RADIO_SCHEMA}` (stale slim-radio overlay; rebuild via `cargo xtask build-slim-radio`)"
+        ));
+    }
+    if !prof
+        .lines()
+        .any(|l| l.trim() == REQUIRED_HOSTAPD_DEBUG_FILE)
+    {
+        return Err(format!(
+            "slim-radio-profile.txt missing `{REQUIRED_HOSTAPD_DEBUG_FILE}` (hostapd lacks CONFIG_DEBUG_FILE=y)"
+        ));
+    }
+    Ok(())
+}
+
 fn verify_slim_radio_outputs(out: &Path) -> Result<(), String> {
+    verify_slim_radio_profile(out)?;
     const NON_OPENSSH_BINS: &[&str] = &[
         "usr/bin/dbus-daemon",
         "lib/arm-linux-gnueabihf/libdbus-1.so.3",
@@ -684,6 +719,7 @@ fn verify_slim_radio_outputs(out: &Path) -> Result<(), String> {
             b"vendor_elements",
             b"wpa_passphrase",
             b"beacon_int",
+            b"wpa_debug_open_file",
         ],
         &[b"OpenSSL "],
     )?;

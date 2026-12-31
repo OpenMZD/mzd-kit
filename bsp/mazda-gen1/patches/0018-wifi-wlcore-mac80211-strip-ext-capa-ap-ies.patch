@@ -7,7 +7,7 @@ default, causing nl80211/hostapd to inject VHT operating-mode notification
 and eCSA flags plus IE 0x3b (Supported Operating Classes) into AP beacons
 and probe responses.
 
-The TI WL1285Q 802.11n 2.4 GHz AP firmware (wl128x-fw-5-mr.bin) does not
+The TI WL1285Q 802.11n 2.4 GHz AP firmware (wl128x-fw-5-sr.bin) does not
 implement VHT operating-mode notifications or eCSA, whereas hostapd's
 IEEE 802.11u interworking=1 relies on IE 0x7f (Extended Capabilities, bit 31
 WLAN_EXT_CAPA4_INTERWORKING_ENABLED) alongside IE 0x6b so iOS wireless

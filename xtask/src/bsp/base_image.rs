@@ -7,7 +7,8 @@ use crate::bsp::base_verify::{
     populate_and_verify_initramfs_elfs, verify_compiled_dtb_and_pack_zimage,
 };
 use crate::bsp::cpio_pack::write_reproducible_newc_cpio;
-use crate::bsp::sysroot::{verify_busybox_initramfs, WL128X_MR_FW_SHA256, WL128X_NVS_BYTES};
+use crate::bsp::slim_radio::verify_slim_radio_profile;
+use crate::bsp::sysroot::{verify_busybox_initramfs, WL128X_NVS_BYTES, WL128X_SR_FW_SHA256};
 use crate::bsp::{
     chown_from_env, copy_file_mode, ensure_container_xtask, ensure_safe_out_dir, host_uid_gid,
     nproc_str, resolve_jailed_file, run_capture, run_status, sha256_file, symlink_force,
@@ -269,6 +270,7 @@ fn stage_ovl_userspace(root_canon: &Path, ovl: &Path) -> Result<(), String> {
         0o644,
     )?;
 
+    verify_slim_radio_profile(Path::new("/slim-radio"))?;
     for sb in [
         "usr/bin/dbus-daemon",
         "usr/libexec/bluetooth/bluetoothd",
@@ -550,16 +552,16 @@ fn stage_initramfs_dirs_and_bins(
 
 fn stage_runtime_firmware(stage: &Path, allow_no_fw: bool) -> Result<(), String> {
     let ti_fw = stage.join("lib/firmware/ti-connectivity");
-    let mr_dst = ti_fw.join("wl128x-fw-5-mr.bin");
+    let sr_dst = ti_fw.join("wl128x-fw-5-sr.bin");
     copy_file_mode(
-        Path::new("/scratch/wl128x-fw5/wl128x-fw-5-mr.bin"),
-        &mr_dst,
+        Path::new("/scratch/wl128x-fw5/wl128x-fw-5-sr.bin"),
+        &sr_dst,
         0o644,
     )?;
-    let mr_sha = sha256_file(&mr_dst)?;
-    if mr_sha != WL128X_MR_FW_SHA256 {
+    let sr_sha = sha256_file(&sr_dst)?;
+    if sr_sha != WL128X_SR_FW_SHA256 {
         return Err(format!(
-            "wl128x-fw-5-mr.bin SHA-256 mismatch: got {mr_sha}, expected {WL128X_MR_FW_SHA256}"
+            "wl128x-fw-5-sr.bin SHA-256 mismatch: got {sr_sha}, expected {WL128X_SR_FW_SHA256}"
         ));
     }
     copy_file_mode(

@@ -299,23 +299,42 @@ pub fn prepare_hostapd_log(log_path: &Path) -> (Stdio, Stdio, bool) {
                 .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
         });
     if !parent_ok {
+        eprintln!(
+            "mzd-net: WARNING: refusing hostapd log {} (missing or symlink parent); omitting -f",
+            log_path.display()
+        );
         return (Stdio::null(), Stdio::null(), false);
     }
     if fs::symlink_metadata(log_path)
         .is_ok_and(|m| m.file_type().is_symlink() || !m.file_type().is_file())
     {
+        eprintln!(
+            "mzd-net: WARNING: refusing hostapd log {} (symlink or non-regular file); omitting -f",
+            log_path.display()
+        );
         return (Stdio::null(), Stdio::null(), false);
     }
-    let Ok(f) = OpenOptions::new()
+    let f = match OpenOptions::new()
         .create(true)
         .append(true)
         .mode(0o644)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(log_path)
-    else {
-        return (Stdio::null(), Stdio::null(), false);
+    {
+        Ok(f) => f,
+        Err(err) => {
+            eprintln!(
+                "mzd-net: WARNING: failed to open hostapd log {} ({err}); omitting -f",
+                log_path.display()
+            );
+            return (Stdio::null(), Stdio::null(), false);
+        }
     };
     if !f.metadata().is_ok_and(|m| m.file_type().is_file()) {
+        eprintln!(
+            "mzd-net: WARNING: refusing non-regular hostapd log {}; omitting -f",
+            log_path.display()
+        );
         return (Stdio::null(), Stdio::null(), false);
     }
     let stderr = f.try_clone().map_or_else(|_| Stdio::null(), Stdio::from);

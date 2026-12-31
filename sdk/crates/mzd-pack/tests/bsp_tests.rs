@@ -178,7 +178,7 @@ fn build_synthetic_two_stage_base_bundle(root: &Path) -> PathBuf {
     )
     .unwrap();
     fs::write(fw_dir.join("ti-connectivity/TI128x_INIT.bts"), b"BTS").unwrap();
-    fs::write(fw_dir.join("ti-connectivity/wl128x-fw-5-mr.bin"), b"MRFW").unwrap();
+    fs::write(fw_dir.join("ti-connectivity/wl128x-fw-5-sr.bin"), b"SRFW").unwrap();
     fs::write(fw_dir.join("vpu_fw_imx6q.bin"), b"VPUFW").unwrap();
     fs::write(fw_dir.join("regulatory.db"), b"REGDB").unwrap();
     let slot_elf = root.join("slot-init.elf");

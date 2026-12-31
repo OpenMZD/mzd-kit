@@ -77,7 +77,7 @@ irq = 0x114
 hw_pg_ver = 0x1
 irq_flags = 0x2002
 chip.id = 0x5030111
-chip.fw_ver_str = Rev 7.5.7.0.50
+chip.fw_ver_str = Rev 7.3.10.0.142
 chip.phy_fw_ver_str = 1.0
 recovery_count = 0
 ";

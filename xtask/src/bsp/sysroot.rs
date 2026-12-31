@@ -18,8 +18,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub const WL128X_MR_FW_SHA256: &str =
-    "13de44b53a9b1e74e789f48835c11a820780c5e2f5df869689288c0eb8beebe9";
+pub const WL128X_SR_FW_SHA256: &str =
+    "b1981c5f9448a71ff9854b1057efb86eae56749cb69195a3506c6e74f7c00fa6";
 pub const WL128X_NVS_BYTES: usize = 1113;
 
 pub const REQUIRED_BUSYBOX_APPLETS: &[&str] = &[
@@ -300,14 +300,14 @@ fn stage_busybox_and_firmware(out_dir: &Path) -> Result<(), String> {
     extract_debs_in_dir(fw_debs, fw_extract)?;
     let fw_canon = fs::canonicalize(fw_extract).map_err(|e| format!("canon fw_extract: {e}"))?;
 
-    let mr_src = resolve_jailed_file(
+    let sr_src = resolve_jailed_file(
         &fw_canon,
-        Path::new("lib/firmware/ti-connectivity/wl128x-fw-5-mr.bin"),
+        Path::new("lib/firmware/ti-connectivity/wl128x-fw-5-sr.bin"),
     )
-    .ok_or_else(|| "wl128x-fw-5-mr.bin missing from firmware-ti-connectivity".to_string())?;
+    .ok_or_else(|| "wl128x-fw-5-sr.bin missing from firmware-ti-connectivity".to_string())?;
     copy_file_mode(
-        &mr_src,
-        &out_dir.join("wl128x-fw5/wl128x-fw-5-mr.bin"),
+        &sr_src,
+        &out_dir.join("wl128x-fw5/wl128x-fw-5-sr.bin"),
         0o644,
     )?;
 
@@ -504,10 +504,10 @@ fn verify_sysroot_outputs(
 ) -> Result<(usize, usize), String> {
     let rootfs = out_canon.join("arm-tools/rootfs");
     let ca_count = assemble_deterministic_ca_bundle(&rootfs)?;
-    let mr_sha = sha256_file(&out_canon.join("wl128x-fw5/wl128x-fw-5-mr.bin"))?;
-    if mr_sha != WL128X_MR_FW_SHA256 {
+    let sr_sha = sha256_file(&out_canon.join("wl128x-fw5/wl128x-fw-5-sr.bin"))?;
+    if sr_sha != WL128X_SR_FW_SHA256 {
         return Err(format!(
-            "wl128x-fw-5-mr.bin SHA-256 mismatch: expected {WL128X_MR_FW_SHA256}, got {mr_sha}"
+            "wl128x-fw-5-sr.bin SHA-256 mismatch: expected {WL128X_SR_FW_SHA256}, got {sr_sha}"
         ));
     }
     let nvs_len =
@@ -636,7 +636,7 @@ pub fn run(repo: &Path, args: &BuildSysrootArgs) -> Result<(), String> {
     let (ca_count, elf_count) = verify_sysroot_outputs(&out_canon, args.blobs_dir.as_deref())?;
 
     println!(
-        "SYSROOT_BUILD_OK: {} ({ca_count} Mozilla CAs, {elf_count} armhf ELFs DT_NEEDED PASS, wl128x-fw-5-mr SHA-256 PASS)",
+        "SYSROOT_BUILD_OK: {} ({ca_count} Mozilla CAs, {elf_count} armhf ELFs DT_NEEDED PASS, wl128x-fw-5-sr SHA-256 PASS)",
         out_canon.display()
     );
     Ok(())

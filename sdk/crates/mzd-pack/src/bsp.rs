@@ -764,7 +764,7 @@ fn finalize_and_audit_slot_firmware(
         "lib/firmware/regulatory.db",
     ];
     if !init_is_elf {
-        req_fw.push("lib/firmware/ti-connectivity/wl128x-fw-5-mr.bin");
+        req_fw.push("lib/firmware/ti-connectivity/wl128x-fw-5-sr.bin");
     }
     for req in req_fw {
         let Some((tgt, blob)) = resolve_slot_fw(req, files, symlinks) else {

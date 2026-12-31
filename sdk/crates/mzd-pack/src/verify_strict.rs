@@ -419,11 +419,14 @@ pub fn verify_guest_initramfs_strict(ir_bytes: &[u8]) -> Result<(), PackError> {
     let entries = decode_initramfs_stream(ir_bytes, MAX_DECOMPRESSED_BYTES, false)?;
     let (files, symlinks) = index_cpio_entries(entries)?;
 
-    let has_wl = [WL128X_NVS, WL128X_FW_MR, WL128X_FW_SR]
+    let has_wl = [WL128X_NVS, WL128X_FW_SR, WL128X_FW_MR]
         .iter()
         .any(|p| files.contains_key(*p) || symlinks.contains_key(*p));
     if has_wl {
         verify_required_firmware(&files, &symlinks, &[WL128X_NVS], "initramfs")?;
+        if files.contains_key(WL128X_FW_SR) || symlinks.contains_key(WL128X_FW_SR) {
+            verify_required_firmware(&files, &symlinks, &[WL128X_FW_SR], "initramfs")?;
+        }
         if files.contains_key(WL128X_FW_MR) || symlinks.contains_key(WL128X_FW_MR) {
             verify_required_firmware(&files, &symlinks, &[WL128X_FW_MR], "initramfs")?;
         }
@@ -513,5 +516,47 @@ mod tests {
         }])
         .unwrap();
         assert!(verify_guest_initramfs_strict(&sym_cpio).is_err());
+    }
+
+    #[test]
+    fn verifies_wl128x_sr_firmware_and_nvs_in_guest_initramfs() {
+        let valid_nvs = vec![0x11u8; super::WL128X_NVS_BYTES];
+        let ok_cpio = build_newc_archive(&[
+            CpioEntry {
+                name: super::WL128X_NVS,
+                mode: 0o100_644,
+                data: &valid_nvs,
+            },
+            CpioEntry {
+                name: super::WL128X_FW_SR,
+                mode: 0o100_644,
+                data: b"SRFW",
+            },
+        ])
+        .unwrap();
+        verify_guest_initramfs_strict(&ok_cpio).unwrap();
+
+        let empty_sr = build_newc_archive(&[
+            CpioEntry {
+                name: super::WL128X_NVS,
+                mode: 0o100_644,
+                data: &valid_nvs,
+            },
+            CpioEntry {
+                name: super::WL128X_FW_SR,
+                mode: 0o100_644,
+                data: b"",
+            },
+        ])
+        .unwrap();
+        assert!(verify_guest_initramfs_strict(&empty_sr).is_err());
+
+        let sr_without_nvs = build_newc_archive(&[CpioEntry {
+            name: super::WL128X_FW_SR,
+            mode: 0o100_644,
+            data: b"SRFW",
+        }])
+        .unwrap();
+        assert!(verify_guest_initramfs_strict(&sr_without_nvs).is_err());
     }
 }
