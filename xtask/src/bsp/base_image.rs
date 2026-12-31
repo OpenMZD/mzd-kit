@@ -43,8 +43,8 @@ pub struct BaseProfileFlags {
 
 #[derive(Args)]
 pub struct BuildBaseArgs {
-    /// Kit semver string (e.g. 0.4.9) for manifest.json and base bundle prefix
-    #[arg(long, default_value = "0.4.9")]
+    /// Kit semver string (e.g. 0.5.0) for manifest.json and base bundle prefix
+    #[arg(long, default_value = "0.5.0")]
     pub kit_version: String,
     /// Output artifact tag (default: hw11)
     #[arg(long, default_value = "hw11")]
