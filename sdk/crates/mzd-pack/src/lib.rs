@@ -38,6 +38,7 @@ pub use overlay::{
 pub use pack::{PackExtras, pack_guest, pack_guest_with_extras};
 pub use verify::{
     verify_live_usb_dir, verify_live_usb_dir_strict, verify_live_usb_dir_with_options,
+    verify_live_usb_dir_with_required_files,
 };
 
 use crate::archive::TarError;
