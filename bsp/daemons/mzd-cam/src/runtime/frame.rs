@@ -96,6 +96,19 @@ impl CamRunner<'_> {
 
         self.drain_vdic_output()?;
         if self.cap.vdic_queued_src() >= self.cap.max_vdic_queued_src() {
+            self.rt.vdic_backpressure_drops += 1;
+            let now_ms = mono_ms();
+            if self.rt.vdic_backpressure_drops == 1
+                || now_ms.saturating_sub(self.rt.last_backpressure_log_ms) >= 1000
+            {
+                self.rt.last_backpressure_log_ms = now_ms;
+                cam_log!(
+                    "V4L2_CAM_WARN: VDIC backpressure dropped CSI frame (drops={} queued_src={} max={})",
+                    self.rt.vdic_backpressure_drops,
+                    self.cap.vdic_queued_src(),
+                    self.cap.max_vdic_queued_src(),
+                );
+            }
             return self.cap.qbuf_csi(buf.index, self.stop).map_err(|e| {
                 cam_log!(
                     "V4L2_CAM_ERR: CSI backpressure QBUF[{}] failed: {e}",

@@ -8,7 +8,7 @@ use crate::ipc_server::CamIpcServer;
 use crate::resync::CamResyncState;
 use crate::shm::{CamShmMap, ShmScratchRows, measure_fps_x10};
 use crate::stream_gate::{CAM_STREAM_COOLDOWN_MS, CamStreamGate, LiveStateShm};
-use crate::v4l2::{Adv7182I2c, NOMINAL_FPS_X10, V4l2Pipeline, VDIC_OUT_BUFS, cam_log, mono_ms};
+use crate::v4l2::{Adv7182I2c, NOMINAL_FPS_X10, V4l2Pipeline, cam_log, mono_ms};
 use mzd_protocol::dmabuf::{
     CAM_SHM_SIGNAL_UNKNOWN, CAM_SHM_SIGNAL_WARMING, CAM_SHM_SLOT_STRIDE_BYTES,
 };
@@ -35,6 +35,8 @@ pub(super) struct RuntimeCounters {
     pub has_usable_dma: bool,
     pub logged_locked: bool,
     pub detail_enabled: bool,
+    pub vdic_backpressure_drops: u64,
+    pub last_backpressure_log_ms: u64,
 }
 
 impl RuntimeCounters {
@@ -93,12 +95,13 @@ pub fn run(cfg: &CliConfig, stop: &AtomicBool) -> i32 {
         }
     };
     cam_log!(
-        "V4L2_CAM_START: csi={} vdic={} sock={} shm={} raw_bufs={} out_bufs={VDIC_OUT_BUFS} target_fps_x10={NOMINAL_FPS_X10} fmt=rg16_dmabuf_or_rgb565_shm stride={CAM_SHM_SLOT_STRIDE_BYTES}",
+        "V4L2_CAM_START: csi={} vdic={} sock={} shm={} raw_bufs={} out_bufs={} target_fps_x10={NOMINAL_FPS_X10} fmt=rg16_dmabuf_or_rgb565_shm stride={CAM_SHM_SLOT_STRIDE_BYTES}",
         cap.csi_dev,
         cap.vdic_dev,
         cfg.cam_sock_path.display(),
         cfg.cam_shm_path.display(),
         cap.raw_nbufs(),
+        cap.out_nbufs(),
     );
 
     let shm = match CamShmMap::open_or_create(&cfg.cam_shm_path) {

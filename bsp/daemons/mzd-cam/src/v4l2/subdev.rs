@@ -90,23 +90,21 @@ impl Adv7182I2c {
 
 /// Find the first `/dev/videoN` whose sysfs `name` matches an entry in `names` (in priority order).
 pub fn find_v4l_video_by_names(names: &[&str]) -> Option<String> {
-    let mut found: Vec<(String, String)> = fs::read_dir(V4L2_SYSFS_CLASS_DIR)
+    let mut found: Vec<(u32, String, String)> = fs::read_dir(V4L2_SYSFS_CLASS_DIR)
         .ok()?
         .flatten()
         .filter_map(|entry| {
             let fname = entry.file_name().into_string().ok()?;
             let suffix = fname.strip_prefix("video")?;
-            if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
+            let num: u32 = suffix.parse().ok()?;
             let raw = fs::read_to_string(Path::new(V4L2_SYSFS_CLASS_DIR).join(&fname).join("name"))
                 .ok()?;
-            Some((raw.trim().to_string(), format!("/dev/{fname}")))
+            Some((num, raw.trim().to_string(), format!("/dev/{fname}")))
         })
         .collect();
-    found.sort_by(|a, b| a.1.cmp(&b.1));
+    found.sort_by_key(|(num, _, _)| *num);
     for target in names {
-        if let Some((_, path)) = found.iter().find(|(n, _)| n == target) {
+        if let Some((_, _, path)) = found.iter().find(|(_, n, _)| n == target) {
             return Some(path.clone());
         }
     }

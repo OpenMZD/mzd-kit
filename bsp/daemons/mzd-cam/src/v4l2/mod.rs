@@ -132,15 +132,22 @@ impl V4l2Pipeline {
             cam_log!("V4L2_CAM_ERR: CSI VIDIOC_REQBUFS({CSI_RAW_BUFS}) failed: {e}");
             "csi_reqbufs_failed"
         })?;
-        if raw_granted < 3 {
-            cam_log!("V4L2_CAM_ERR: CSI VIDIOC_REQBUFS returned {raw_granted} (need >= 3)");
+        if raw_granted < 4 {
+            cam_log!("V4L2_CAM_ERR: CSI VIDIOC_REQBUFS returned {raw_granted} (need >= 4)");
             return Err("csi_reqbufs_failed");
         }
         let raw_nbufs = (raw_granted as usize).min(CAM_DMABUF_MAX_BUFS);
         let (raw_buf_lens, raw_dmabuf_fds) =
             export_csi_dmabufs(csi_fd.as_raw_fd(), raw_nbufs, raw_min_bytes, stop)?;
+        let min_raw_buf_len = raw_buf_lens.iter().copied().min().unwrap_or(0);
 
-        let out_geom = negotiate_vdic_formats(vdic_fd.as_raw_fd(), &vdic_dev, csi_pix, stop)?;
+        let out_geom = negotiate_vdic_formats(
+            vdic_fd.as_raw_fd(),
+            &vdic_dev,
+            csi_pix,
+            min_raw_buf_len,
+            stop,
+        )?;
         let src_granted = reqbufs_dmabuf(
             vdic_fd.as_raw_fd(),
             V4L2_BUF_TYPE_VIDEO_OUTPUT,
@@ -229,9 +236,10 @@ impl V4l2Pipeline {
         self.vdic_queued_src
     }
 
-    /// Cap raw frames held in VDIC so CSI SMFC always retains at least 2 queued buffers.
+    /// Cap raw frames held in VDIC so CSI SMFC always retains at least 2 queued buffers,
+    /// while permitting at least 2 in VDIC (1 held as previous field + 1 active frame).
     pub fn max_vdic_queued_src(&self) -> usize {
-        self.raw_dmabuf_fds.len().saturating_sub(2).max(1)
+        self.raw_dmabuf_fds.len().saturating_sub(2).max(2)
     }
 
     pub fn qbuf_csi(&self, idx: u32, stop: &AtomicBool) -> io::Result<()> {
@@ -474,6 +482,7 @@ fn negotiate_vdic_formats(
     fd: RawFd,
     dev: &str,
     csi_pix: V4l2PixFormat,
+    min_raw_buf_len: u32,
     stop: &AtomicBool,
 ) -> Result<OutputGeometry, &'static str> {
     let mut src_fmt = V4l2Format {
@@ -501,13 +510,20 @@ fn negotiate_vdic_formats(
         || spix.height != csi_pix.height
         || spix.pixelformat != csi_pix.pixelformat
         || spix.field != csi_pix.field
+        || spix.bytesperline != csi_pix.bytesperline
+        || spix.sizeimage == 0
+        || spix.sizeimage > min_raw_buf_len
     {
         cam_log!(
-            "V4L2_CAM_ERR: VDIC OUTPUT format mismatch ({}x{} fmt=0x{:08x} field={})",
+            "V4L2_CAM_ERR: VDIC OUTPUT format mismatch ({}x{} bpl={} sizeimage={} fmt=0x{:08x} field={} vs csi bpl={} buf_len={})",
             spix.width,
             spix.height,
+            spix.bytesperline,
+            spix.sizeimage,
             spix.pixelformat,
             spix.field,
+            csi_pix.bytesperline,
+            min_raw_buf_len,
         );
         return Err("vdic_out_s_fmt_mismatch");
     }

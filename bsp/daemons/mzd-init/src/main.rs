@@ -33,7 +33,10 @@ fn main() -> ExitCode {
                 Path::new(DEFAULT_CAM_READY_FILE),
             ) {
                 Ok(_) => ExitCode::SUCCESS,
-                Err(_) => ExitCode::FAILURE,
+                Err(msg) => {
+                    init_log(&format!("camera-pipeline failed: {msg}"));
+                    ExitCode::FAILURE
+                }
             }
         }
         Some("boot-alsa") => {

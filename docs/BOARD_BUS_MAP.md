@@ -245,3 +245,16 @@ When an iPhone attaches to a FlexConnect CarPlay hub (`0424:4501`/`4504` + `0424
 | `40, 47, 149, 181` | `GPIO2/5/6` | `DO_TP1053/54/27/57` | `out lo` | Board debug test points. |
 
 *(Virtual VIP-bridged GPIOs (such as `0x00C0` power-good/Reverse/CAN-inhibit inputs and `0x0043`/`0x0048`/`0x004A`/`0x004B`/`0x0050`/`0x0051`/`0x020A` host outputs) travel over `ECSPI2` VIP SPI and are documented in [`docs/VIP_SPI_MAP.md` §2](VIP_SPI_MAP.md#2-core-vip-system-power-watchdog-clock--gnss-control-0x00020x00e2-0x0144-0x01d5).)*
+
+---
+
+## 8. Backup Camera Capture Pipeline (`ADV7182` + `IPU2_CSI1` + mem2mem VDIC)
+
+`mzd-kit` uses **one** Reverse camera capture path (`mzd-init` + `mzd-cam` + Linux 7.3.7 patch `0029`):
+
+- **Hardware & V4L2 pipeline:** `ADV7182` (`I2C2 @ 0x20`, differential CVBS `AIN1/AIN2`, 8-bit BT.656-4 parallel) → `IPU2_CSI1` → RAM (`720×480` `UYVY` `V4L2_FIELD_SEQ_BT`, zero-copy DMA-BUF export) → i.MX6 IPUv3 mem2mem VDIC (`ipu2_vdic_m2m`) in 3-field temporal `MED_MOTION` mode (1:1 progressive frame rate, `~29.97p`) + IC viewfinder CSC/scaling → `800×480` progressive `RGB565` (`RG16`) zero-copy DMA-BUF on `/run/mzd/camera.sock` and crash-failover ping-pong frames on `/run/mzd/camera.shm`.
+- **Why this single path:**
+  - **Matches Stock Gen-1 architecture:** Factory firmware captures `CSI → RAM` and feeds the i.MX6 IPUv3 VDIC in memory-to-memory `MED_MOTION` 3-field temporal mode (`~29.97p`), never direct `CSI → VDIC` and never raw weave.
+  - **Why direct `CSI → VDIC` was removed:** Mainline `imx-media-vdic.c` in direct `CSI → VDIC` mode is locked to `HIGH_MOTION` (single-field 4-tap vertical spatial filter that doubles frame rate to `~59.94p`, not 3-field temporal deinterlacing) and is never used by Stock.
+  - **Why raw weave was removed:** Unprocessed `~29.97i` weave exhibits severe horizontal combing during motion and forces downstream deinterlacing.
+- **Verification status:** The Linux 7.3.7 mem2mem VDIC path awaits live in-car NTSC verification; PAL (`576i`) capture remains untested.
