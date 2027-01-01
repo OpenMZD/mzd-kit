@@ -1,23 +1,20 @@
 From: OpenMZD <dev@openmzd.org>
-Subject: [PATCH] media: imx: match i.MX6Q BT.656-4 active sensor frame height and NTSC VSC for CSI->IDMAC
+Subject: [PATCH] media: imx: match i.MX6Q BT.656-4 active sensor frame height for CSI->IDMAC
 
 On Mazda Gen-1 i.MX6Q hardware (`ADV7182` in ITU-R BT.656-4 `NEWAVMODE=0`
-feeding `IPU2_CSI1 -> SMFC -> IDMAC` `/dev/video7`), mainline's CSI setup
-wrote `CSI_SENS_FRM_SIZE = 720x525` (`ipu-csi.c`) and `CSI_OUT_FRM_CTRL`
-`VSC = 2` (`imx-media-csi.c`), which was tuned for decoders trimming active
-lines via `NEWAVMODE=1`. With standard BT.656-4 active framing, `IPU2_CSI1`
-pushed 483 lines per NTSC frame into the 480-line SMFC/IDMAC buffer (measured
-30.155 fps / 33,162 us vs nominal 29.970 fps / 33,367 us on car hardware),
-causing smooth downward vertical rolling (+3 raw lines/frame) and periodic
+feeding `IPU2_CSI1 -> SMFC -> IDMAC` `/dev/video7`), mainline `ipu-csi.c`
+wrote `CSI_SENS_FRM_SIZE` height as total blanking+active lines (`525` NTSC /
+`625` PAL). With standard BT.656-4 active framing, `IPU2_CSI1` pushed 483
+lines per NTSC frame into the 480-line SMFC/IDMAC buffer (measured 30.155 fps /
+33,162 us vs nominal 29.970 fps / 33,367 us on car hardware), causing smooth
+downward vertical rolling (+3 raw lines/frame) and periodic
 `V4L2_EVENT_IMX_FRAME_INTERVAL_ERROR` resyncs every 3.50 s.
 
-Match the i.MX6Q active-line BT.656-4 CSI framing used by factory firmware
-on the same board:
-1. Set `CSI_SENS_FRM_SIZE` height to active frame lines (`486` for NTSC
-   `720x480`, `576` for PAL `720x576`) instead of total blanking+active
-   lines (`525` / `625`) in `ipu_csi_init_interface()`.
-2. Set the NTSC BT.656 interlaced vertical crop offset (`VSC`) to `4`
-   (`4 + 480 = 484 <= 486`) instead of `2` in `csi_try_crop()`.
+Set `CSI_SENS_FRM_SIZE` height to active frame lines (`486` for NTSC
+`720x480`, `576` for PAL `720x576`) in `ipu_csi_init_interface()`, matching
+factory i.MX6Q BT.656-4 active-line framing while preserving mainline's NTSC
+vertical crop offset (`VSC = 2` in `imx-media-csi.c`, avoiding bottom
+blanking/unwritten lines at `y = 478..479`).
 ---
 --- a/drivers/gpu/ipu-v3/ipu-csi.c
 +++ b/drivers/gpu/ipu-v3/ipu-csi.c
@@ -34,24 +31,3 @@ on the same board:
  		} else {
  			dev_err(csi->ipu->dev,
  				"Unsupported interlaced video mode\n");
---- a/drivers/staging/media/imx/imx-media-csi.c
-+++ b/drivers/staging/media/imx/imx-media-csi.c
-@@ -1257,14 +1257,15 @@
- 	/*
- 	 * FIXME: not sure why yet, but on interlaced bt.656,
- 	 * changing the vertical cropping causes loss of vertical
--	 * sync, so fix it to NTSC/PAL active lines. NTSC contains
--	 * 2 extra lines of active video that need to be cropped.
-+	 * sync, so fix it to NTSC/PAL active lines. Standard BT.656-4
-+	 * NTSC delivers 486 active lines with 4 top VBI/half-lines
-+	 * skipped (4 + 480 <= 486).
- 	 */
- 	if (mbus_cfg->type == V4L2_MBUS_BT656 &&
- 	    (V4L2_FIELD_HAS_BOTH(infmt->field) ||
- 	     infmt->field == V4L2_FIELD_ALTERNATE)) {
- 		crop->height = in_height;
--		crop->top = (in_height == 480) ? 2 : 0;
-+		crop->top = (in_height == 480) ? 4 : 0;
- 	} else {
- 		crop->height = min_t(__u32, in_height, crop->height);
- 		if (crop->top + crop->height > in_height)
