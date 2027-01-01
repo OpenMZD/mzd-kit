@@ -13,7 +13,7 @@
 //!   the board `.dts` files, and commits the synced state.
 //! - Legacy untracked dirty volumes (pre-built or pre-patched without `.mzd-git`): fail closed.
 
-use super::{copy_file_mode, run_capture, run_status, sha256_file};
+use super::{copy_file_mode, run_status, sha256_file};
 use std::fs::{self, File};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -324,20 +324,33 @@ fn is_up_to_date(linux_dir: &Path, git_dir: &Path, desired_stamp: &str) -> Resul
         return Ok(false);
     }
     // Include `--ignored=matching` so stray `.config`, `*.o`, or dotfiles matching Linux's
-    // `.gitignore` inside `/build/linux` are caught instead of silently skipped.
-    let status = run_capture(
-        git_cmd(linux_dir, git_dir).args([
+    // `.gitignore` inside `/build/linux` are caught instead of silently skipped. Git still emits
+    // `!! .mzd-git/` for the excluded internal git dir, so allow only that exact NUL entry.
+    let out = git_cmd(linux_dir, git_dir)
+        .args([
             "status",
             "--porcelain=v1",
+            "-z",
             "--untracked-files=all",
             "--ignored=matching",
-            "--",
-            ".",
-            &format!(":!/{GIT_DIR_NAME}"),
-        ]),
-        "git status kernel tree",
-    )?;
-    Ok(status.is_empty())
+        ])
+        .output()
+        .map_err(|e| format!("spawn git status kernel tree: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "`git status kernel tree` failed with exit status {}",
+            out.status
+                .code()
+                .map_or_else(|| "signal".to_string(), |c| c.to_string())
+        ));
+    }
+    let allowed = format!("!! {GIT_DIR_NAME}/");
+    let clean = out
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|entry| !entry.is_empty())
+        .all(|entry| entry == allowed.as_bytes());
+    Ok(clean)
 }
 
 fn apply_patches_and_extras(
@@ -430,6 +443,7 @@ fn reject_untracked_dirty_tree(
 
 #[cfg(test)]
 mod tests {
+    use super::super::run_capture;
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -541,16 +555,30 @@ mod tests {
         );
         assert!(vol.linux.join("drivers/newdir/vdic.c").is_file());
 
-        // Simulate a warm Kbuild artifact in obj/.
+        // Simulate a warm Kbuild artifact in obj/ and verify the fast no-op path truly triggers.
         fs::write(vol.obj.join("built.o"), "warm").unwrap();
-
-        // Fast no-op keeps obj/ warm.
+        let git_dir = vol.linux.join(GIT_DIR_NAME);
+        let desired =
+            compute_stamp(&collect_sorted_patches(&vol.patches).unwrap(), &extras).unwrap();
+        assert!(is_up_to_date(&vol.linux, &git_dir, &desired).unwrap());
+        let head_before = run_capture(
+            git_cmd(&vol.linux, &git_dir).args(["rev-parse", "HEAD"]),
+            "rev-parse HEAD",
+        )
+        .unwrap();
         sync_kernel_patches(&vol.linux, &vol.obj, &vol.patches, &extras).unwrap();
+        let head_after = run_capture(
+            git_cmd(&vol.linux, &git_dir).args(["rev-parse", "HEAD"]),
+            "rev-parse HEAD",
+        )
+        .unwrap();
+        assert_eq!(head_before, head_after, "fast no-op must not re-commit");
         assert!(vol.obj.join("built.o").is_file());
 
         // Ignored stray files (.config, *.o) and out-of-band edits in linux/ must be caught & cleaned,
         // while upstream ignored files (.upstream-marker) survive git clean -fdx.
         vol.write_linux(".config", "STRAY=y\n");
+        assert!(!is_up_to_date(&vol.linux, &git_dir, &desired).unwrap());
         vol.write_linux("drivers/stray.o", "junk");
         vol.write_linux("drivers/foo.c", "CORRUPTED\n");
         sync_kernel_patches(&vol.linux, &vol.obj, &vol.patches, &extras).unwrap();
