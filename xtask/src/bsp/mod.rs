@@ -143,6 +143,48 @@ pub fn host_uid_gid() -> (String, String) {
     }
 }
 
+/// Compute the content-hashed default Docker tag for `bsp/docker/Dockerfile.kernel-builder`.
+pub fn kernel_builder_default_tag(repo: &Path) -> Result<String, String> {
+    let dockerfile = repo.join("bsp/docker/Dockerfile.kernel-builder");
+    let df_hash = sha256_file(&dockerfile)?;
+    Ok(format!("mzd-kernel-builder:{}", &df_hash[..12]))
+}
+
+fn resolve_kernel_builder_tag(
+    repo: &Path,
+    image_override: Option<&str>,
+    greenlight_env: Option<&str>,
+    mzd_env: Option<&str>,
+) -> Result<String, String> {
+    for cand in [image_override, greenlight_env, mzd_env]
+        .into_iter()
+        .flatten()
+    {
+        if !cand.is_empty() {
+            return Ok(cand.to_string());
+        }
+    }
+    kernel_builder_default_tag(repo)
+}
+
+/// Resolve and ensure the ARMv7 kernel/BSP Docker builder image exists locally.
+///
+/// Precedence: explicit CLI override > `GREENLIGHT_KERNEL_IMAGE` > `MZD_KERNEL_IMAGE` >
+/// content-hashed `mzd-kernel-builder:<sha12>` from `bsp/docker/Dockerfile.kernel-builder`.
+/// Builds the image automatically if the resolved tag is absent locally.
+pub fn ensure_kernel_builder_image(
+    repo: &Path,
+    image_override: Option<&str>,
+) -> Result<String, String> {
+    let env_gl = std::env::var("GREENLIGHT_KERNEL_IMAGE").ok();
+    let env_mzd = std::env::var("MZD_KERNEL_IMAGE").ok();
+    let tag =
+        resolve_kernel_builder_tag(repo, image_override, env_gl.as_deref(), env_mzd.as_deref())?;
+    let dockerfile = repo.join("bsp/docker/Dockerfile.kernel-builder");
+    ensure_docker_image(&tag, &dockerfile, &repo.join("bsp/docker"))?;
+    Ok(tag)
+}
+
 /// Ensure a Docker image exists locally; if absent, build it from `dockerfile` and `context`.
 pub fn ensure_docker_image(tag: &str, dockerfile: &Path, context: &Path) -> Result<(), String> {
     let ok = Command::new("docker")
@@ -273,7 +315,7 @@ pub fn verify_elf_dt_needed_closure(
 }
 
 /// Ensure a Linux Bookworm native-arch `xtask` binary exists for `--in-container` execution
-/// inside `mzd-kernel-builder:release`. Honors `MZD_CONTAINER_XTASK` when prebuilt; otherwise
+/// inside the kernel-builder container. Honors `MZD_CONTAINER_XTASK` when prebuilt; otherwise
 /// compiles `xtask` inside the Bookworm `rust:1.100.1` builder image and caches it atomically.
 pub fn ensure_container_xtask(
     repo: &Path,
@@ -563,5 +605,44 @@ pub fn chown_from_env(paths: &[&Path]) {
             }
         }
         let _ = cmd.status();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kernel_builder_tag_hashes_dockerfile_and_honors_override_precedence() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("xtask lives under repo root");
+        let expected_hash = sha256_file(&repo.join("bsp/docker/Dockerfile.kernel-builder"))
+            .expect("hash Dockerfile.kernel-builder");
+        let expected_tag = format!("mzd-kernel-builder:{}", &expected_hash[..12]);
+
+        let default_tag = kernel_builder_default_tag(repo).expect("default tag");
+        assert_eq!(default_tag, expected_tag);
+        assert_eq!(
+            resolve_kernel_builder_tag(repo, None, None, None).unwrap(),
+            expected_tag
+        );
+        assert_eq!(
+            resolve_kernel_builder_tag(repo, Some(""), Some(""), Some("")).unwrap(),
+            expected_tag
+        );
+        assert_eq!(
+            resolve_kernel_builder_tag(repo, None, None, Some("mzd:env")).unwrap(),
+            "mzd:env"
+        );
+        assert_eq!(
+            resolve_kernel_builder_tag(repo, None, Some("gl:env"), Some("mzd:env")).unwrap(),
+            "gl:env"
+        );
+        assert_eq!(
+            resolve_kernel_builder_tag(repo, Some("cli:tag"), Some("gl:env"), Some("mzd:env"))
+                .unwrap(),
+            "cli:tag"
+        );
     }
 }

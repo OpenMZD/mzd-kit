@@ -4,7 +4,8 @@
 
 use crate::bsp::{
     chown_from_env, copy_file_mode, elf_imports_dynsym, ensure_container_xtask,
-    ensure_safe_out_dir, fetch_verified_tarball, host_uid_gid, nproc_str, run_capture, run_status,
+    ensure_kernel_builder_image, ensure_safe_out_dir, fetch_verified_tarball, host_uid_gid,
+    nproc_str, run_capture, run_status,
 };
 use clap::Args;
 use mzd_check::{check_elf_file_abi_only, GlibcVersion};
@@ -29,9 +30,9 @@ pub struct BuildSlimRadioArgs {
     /// Output overlay directory (default: build/slim-radio-overlay)
     #[arg(long)]
     pub out: Option<PathBuf>,
-    /// Docker builder image
-    #[arg(long, default_value = "mzd-kernel-builder:release")]
-    pub image: String,
+    /// Docker builder image (default: content-hashed mzd-kernel-builder:<sha12>)
+    #[arg(long)]
+    pub image: Option<String>,
     /// Optional Bookworm Rust builder image used to compile container xtask binary
     #[arg(long)]
     pub rust_image: Option<String>,
@@ -784,6 +785,7 @@ pub fn run(repo: &Path, args: &BuildSlimRadioArgs) -> Result<(), String> {
     let out_canon = ensure_safe_out_dir(&out_dir, "--out", true)?;
     let (uid, gid) = host_uid_gid();
     let xtask_bin = ensure_container_xtask(repo, args.rust_image.as_deref(), false)?;
+    let image = ensure_kernel_builder_image(repo, args.image.as_deref())?;
 
     let mut inner: Vec<String> = vec![
         "/usr/local/bin/xtask".into(),
@@ -808,7 +810,7 @@ pub fn run(repo: &Path, args: &BuildSlimRadioArgs) -> Result<(), String> {
             .args(["-e", "MZD_REPO_DIR=/repo"])
             .args(["-e", &format!("HOST_UID={uid}")])
             .args(["-e", &format!("HOST_GID={gid}")])
-            .arg(&args.image)
+            .arg(&image)
             .args(&inner),
         "build-slim-radio docker",
     )?;

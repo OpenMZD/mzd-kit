@@ -2,8 +2,8 @@
 //! `cargo xtask build-stage1`: reproducible U-Boot Stage 1 SPL builder & Zero-Brick verifier.
 
 use crate::bsp::{
-    chown_from_env, ensure_container_xtask, ensure_safe_out_dir, host_uid_gid, nproc_str,
-    run_status, sha256_file,
+    chown_from_env, ensure_container_xtask, ensure_kernel_builder_image, ensure_safe_out_dir,
+    host_uid_gid, nproc_str, run_status, sha256_file,
 };
 use clap::Args;
 use goblin::elf::Elf;
@@ -22,9 +22,9 @@ pub struct BuildStage1Args {
     /// Pre-downloaded u-boot tarball path (downloads & verifies SHA-256 if omitted)
     #[arg(long)]
     pub tarball: Option<PathBuf>,
-    /// Docker builder image
-    #[arg(long, default_value = "mzd-kernel-builder:release")]
-    pub docker_image: String,
+    /// Docker builder image (default: content-hashed mzd-kernel-builder:<sha12>)
+    #[arg(long)]
+    pub docker_image: Option<String>,
     /// Optional Bookworm Rust builder image used to compile container xtask binary
     #[arg(long)]
     pub rust_image: Option<String>,
@@ -450,6 +450,7 @@ pub fn run(repo: &Path, args: &BuildStage1Args) -> Result<(), String> {
     } else {
         let (uid, gid) = host_uid_gid();
         let xtask_bin = ensure_container_xtask(repo, args.rust_image.as_deref(), false)?;
+        let docker_image = ensure_kernel_builder_image(repo, args.docker_image.as_deref())?;
         run_status(
             Command::new("docker")
                 .args(["run", "--rm"])
@@ -467,7 +468,7 @@ pub fn run(repo: &Path, args: &BuildStage1Args) -> Result<(), String> {
                     &format!("{}:/tarball/{}:ro", tarball.display(), env.tarball_name),
                 ])
                 .args(["-v", &format!("{}:/out", out_canon.display())])
-                .arg(&args.docker_image)
+                .arg(&docker_image)
                 .args([
                     "/usr/local/bin/xtask",
                     "build-stage1",
