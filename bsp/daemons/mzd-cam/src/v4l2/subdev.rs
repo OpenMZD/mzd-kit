@@ -1,25 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! V4L2 subdev helpers, read-only ADV7182 I2C lock monitor, VDIC/ADV/FIM controls, and weave fallback.
+//! V4L2 device/subdev discovery, read-only ADV7182 I2C lock monitor, and ADV/FIM controls.
 
-use crate::cli::CliConfig;
-use crate::pipeline::{
-    V4L2_CID_DEINTERLACING_MODE, V4L2_FIELD_NONE, V4L2_FIELD_SEQ_BT, VDIC_MOTION_HIGH,
-};
 use crate::resync::CAM_MAX_FIM_RESYNCS_PER_REVERSE;
 use mzd_media_sys::v4l2::{
     I2C_M_RD, I2C_RDWR, I2C_SLAVE_FORCE, I2cMsg, I2cRdwrIoctlData, V4L2_CID_ADV_FAST_SWITCH,
     V4L2_CID_IMX_FIM_ENABLE, V4L2_CID_IMX_FIM_NUM, V4L2_CID_IMX_FIM_SKIP, V4L2_CID_IMX_FIM_TOL_MAX,
-    V4L2_CID_IMX_FIM_TOL_MIN, V4L2_EVENT_IMX_FIM_ERR, V4L2_SUBDEV_FORMAT_ACTIVE, V4l2Control,
-    V4l2EventSubscription, V4l2SubdevFormat, VIDIOC_S_CTRL, VIDIOC_SUBDEV_G_FMT,
-    VIDIOC_SUBDEV_S_FMT, VIDIOC_SUBSCRIBE_EVENT, xioctl_stop as xioctl_ptr,
+    V4L2_CID_IMX_FIM_TOL_MIN, V4L2_EVENT_IMX_FIM_ERR, V4l2Control, V4l2EventSubscription,
+    VIDIOC_S_CTRL, VIDIOC_SUBSCRIBE_EVENT, xioctl_stop as xioctl_ptr,
 };
 pub use mzd_media_sys::{log_mono as log_line, mono_ms, open_dev_cloexec};
 use std::fs;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
-use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const V4L2_SYSFS_CLASS_DIR: &str = "/sys/class/video4linux";
@@ -95,6 +88,31 @@ impl Adv7182I2c {
     }
 }
 
+/// Find the first `/dev/videoN` whose sysfs `name` matches an entry in `names` (in priority order).
+pub fn find_v4l_video_by_names(names: &[&str]) -> Option<String> {
+    let mut found: Vec<(String, String)> = fs::read_dir(V4L2_SYSFS_CLASS_DIR)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let fname = entry.file_name().into_string().ok()?;
+            let suffix = fname.strip_prefix("video")?;
+            if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let raw = fs::read_to_string(Path::new(V4L2_SYSFS_CLASS_DIR).join(&fname).join("name"))
+                .ok()?;
+            Some((raw.trim().to_string(), format!("/dev/{fname}")))
+        })
+        .collect();
+    found.sort_by(|a, b| a.1.cmp(&b.1));
+    for target in names {
+        if let Some((_, path)) = found.iter().find(|(n, _)| n == target) {
+            return Some(path.clone());
+        }
+    }
+    None
+}
+
 pub fn open_v4l_subdev_by_names(names: &[&str], rw: bool) -> Option<(OwnedFd, String)> {
     for entry in fs::read_dir(V4L2_SYSFS_CLASS_DIR).ok()?.flatten() {
         let fname = entry.file_name();
@@ -123,87 +141,9 @@ pub fn open_v4l_subdev_by_names(names: &[&str], rw: bool) -> Option<(OwnedFd, St
     None
 }
 
-/// Read-only `VIDIOC_SUBDEV_G_FMT` query of `ipu2_ic_prpvf` sink pad 0 (never modifies pad 0).
-pub fn query_prpvf_sink_field(stop: &AtomicBool) -> Option<u32> {
-    let (fd, _) = open_v4l_subdev_by_names(&["ipu2_ic_prpvf"], false)?;
-    let mut sdf = V4l2SubdevFormat {
-        which: V4L2_SUBDEV_FORMAT_ACTIVE,
-        pad: 0,
-        ..Default::default()
-    };
-    unsafe { xioctl_ptr(fd.as_raw_fd(), VIDIOC_SUBDEV_G_FMT, &mut sdf, stop) }.ok()?;
-    Some(sdf.format.field)
-}
-
-pub fn set_prpvf_src_pad(
-    code: u32,
-    width: u32,
-    height: u32,
-    field: u32,
-    stop: &AtomicBool,
-) -> bool {
-    let Some((fd, dev_path)) = open_v4l_subdev_by_names(&["ipu2_ic_prpvf"], true) else {
-        return false;
-    };
-    let mut sdf = V4l2SubdevFormat {
-        which: V4L2_SUBDEV_FORMAT_ACTIVE,
-        pad: 1,
-        ..Default::default()
-    };
-    sdf.format.width = width;
-    sdf.format.height = height;
-    sdf.format.code = code;
-    sdf.format.field = field;
-    match unsafe { xioctl_ptr(fd.as_raw_fd(), VIDIOC_SUBDEV_S_FMT, &mut sdf, stop) } {
-        Ok(()) => {
-            cam_log!(
-                "V4L2_CAM_IC_PAD: {dev_path}:1 code=0x{:04x} {}x{} field={}",
-                sdf.format.code,
-                sdf.format.width,
-                sdf.format.height,
-                sdf.format.field
-            );
-            sdf.format.code == code
-                && sdf.format.width == width
-                && sdf.format.height == height
-                && (field != V4L2_FIELD_NONE || sdf.format.field == V4L2_FIELD_NONE)
-        }
-        Err(e) => {
-            cam_log!(
-                "V4L2_CAM_WARN: VIDIOC_SUBDEV_S_FMT({dev_path}:1 0x{code:04x} {width}x{height}) failed: {e}"
-            );
-            false
-        }
-    }
-}
-
 fn try_set_ctrl(fd: RawFd, id: u32, value: i32, stop: &AtomicBool) -> io::Result<()> {
     let mut ctrl = V4l2Control { id, value };
     unsafe { xioctl_ptr(fd, VIDIOC_S_CTRL, &mut ctrl, stop) }
-}
-
-pub fn configure_vdic_high_motion(stop: &AtomicBool) -> bool {
-    let Some((fd, dev_path)) = open_v4l_subdev_by_names(&["ipu2_vdic"], true) else {
-        cam_log!("V4L2_CAM_WARN: ipu2_vdic subdev not found for VDIC 60p HIGH_MOTION config");
-        return false;
-    };
-    match try_set_ctrl(
-        fd.as_raw_fd(),
-        V4L2_CID_DEINTERLACING_MODE,
-        VDIC_MOTION_HIGH,
-        stop,
-    ) {
-        Ok(()) => {
-            cam_log!(
-                "V4L2_CAM_VDIC: {dev_path} deinterlacing_mode=HIGH_MOTION({VDIC_MOTION_HIGH})"
-            );
-            true
-        }
-        Err(e) => {
-            cam_log!("V4L2_CAM_WARN: VIDIOC_S_CTRL DEINTERLACING_MODE on {dev_path} failed: {e}");
-            false
-        }
-    }
 }
 
 pub fn configure_adv_fast_switch(video_fd: RawFd, stop: &AtomicBool) {
@@ -290,69 +230,8 @@ pub fn configure_fim(video_fd: RawFd, stop: &AtomicBool) -> bool {
     }
     let ev_ok = subscribe_fim_event(video_fd, stop).is_ok();
     cam_log!(
-        "V4L2_CAM_FIM: standby via=csi_ic ev_sub={} (IDMAC FIM controls inactive on CSI->IC path)",
+        "V4L2_CAM_FIM: standby ev_sub={}",
         if ev_ok { "ok" } else { "absent" }
     );
     ev_ok
-}
-
-/// Re-wire media graph to `weave_30i` via `/init camera-pipeline --mode weave` (zero shell),
-/// verify `ipu2_ic_prpvf:0 == V4L2_FIELD_SEQ_BT`, and re-exec `/proc/self/exe` at most once when
-/// `restart_argv` is `Some`.
-pub fn trigger_vdic_weave_fallback(
-    reason: &str,
-    cfg: &CliConfig,
-    restart_argv: Option<&[String]>,
-    stop: &AtomicBool,
-) {
-    cam_log!("V4L2_CAM_VDIC_FALLBACK: reason={reason} -> switching media graph to weave_30i");
-    if cfg.flags.no_auto_fallback() {
-        cam_log!("V4L2_CAM_WARN: automatic fallback explicitly disabled");
-        return;
-    }
-    match Command::new("/init")
-        .args(["camera-pipeline", "--mode", "weave"])
-        .status()
-    {
-        Ok(s) if s.success() => {}
-        Ok(s) => {
-            return cam_log!(
-                "V4L2_CAM_ERR: /init camera-pipeline --mode weave failed (status={s})"
-            );
-        }
-        Err(e) => {
-            return cam_log!("V4L2_CAM_ERR: exec /init camera-pipeline --mode weave failed: {e}");
-        }
-    }
-    if query_prpvf_sink_field(stop) != Some(V4L2_FIELD_SEQ_BT) {
-        cam_log!("V4L2_CAM_ERR: weave fallback not confirmed, leaving restart to supervisor");
-        return;
-    }
-    let Some(orig_argv) = restart_argv else {
-        return;
-    };
-    if stop.load(Ordering::Relaxed) || cfg.flags.fallback_restarted() {
-        cam_log!("V4L2_CAM_FALLBACK: skipped self-reexec (already re-execed once or stopping)");
-        return;
-    }
-    let mut cmd = Command::new("/proc/self/exe");
-    if let Some(arg0) = orig_argv.first() {
-        cmd.arg0(arg0).args(&orig_argv[1..]);
-    }
-    let err = cmd.env("MZD_CAM_FALLBACK_RESTART", "1").exec();
-    cam_log!("V4L2_CAM_ERR: weave restart failed ({err})");
-}
-
-/// Apply `MZD_CAM_NO_VDIC=1` in-place before opening `/dev/video6` (no self-reexec) and re-query
-/// the live `ipu2_ic_prpvf:0` sink field so SHM capture mode reflects the switched weave graph.
-pub fn apply_env_no_vdic_override(
-    sink_field: Option<u32>,
-    cfg: &CliConfig,
-    stop: &AtomicBool,
-) -> Option<u32> {
-    if cfg.flags.no_vdic() && sink_field == Some(V4L2_FIELD_NONE) {
-        trigger_vdic_weave_fallback("env_no_vdic", cfg, None, stop);
-        return query_prpvf_sink_field(stop);
-    }
-    sink_field
 }

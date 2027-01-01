@@ -329,7 +329,6 @@ pub struct BootCmdline {
     pub live_usb: bool,
     pub camera_diagnostics: bool,
     pub tz_cmdline: Option<String>,
-    pub cam_vdic: CmdlineOverride,
     pub mzdd_override: CmdlineOverride,
 }
 
@@ -344,8 +343,6 @@ impl BootCmdline {
             match tok {
                 "mzd_boot.live_usb=1" => c.live_usb = true,
                 "mzd.cam_diag=1" | "MZD_CAMERA_DIAGNOSTICS=1" => c.camera_diagnostics = true,
-                "mzd.cam_vdic=1" | "MZD_CAM_VDIC=1" => c.cam_vdic = CmdlineOverride::ForceOn,
-                "mzd.cam_vdic=0" | "MZD_CAM_VDIC=0" => c.cam_vdic = CmdlineOverride::ForceOff,
                 "mzd.mzdd=0" | "MZD_MZDD=0" => c.mzdd_override = CmdlineOverride::ForceOff,
                 "mzd.mzdd=1" | "MZD_MZDD=1" => c.mzdd_override = CmdlineOverride::ForceOn,
                 _ => {

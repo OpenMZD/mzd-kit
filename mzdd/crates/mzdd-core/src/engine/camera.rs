@@ -2,17 +2,13 @@
 //! Owning rear backup camera signal controller (`CameraSignalState`, persistence latch, and HAL events).
 
 use super::state::MzdCoreEngine;
-use super::types::{err_ack, ok_ack, EngineStepOutput};
+use super::types::EngineStepOutput;
 use crate::bus::HwBusCommand;
 use crate::flight::FlightRecorder;
-use mzd_protocol::{
-    AckStatus, CameraMode, CameraModeAccess, CameraModeStatus, CameraSignalState, HalAck, HalEvent,
-    VideoStandard,
-};
+use mzd_protocol::{CameraSignalState, HalEvent, VideoStandard};
 
 /// Owns rear camera signal lock state and persisted first-detection latch.
 pub(super) struct CameraController {
-    pub(super) mode: CameraModeStatus,
     signal: CameraSignalState,
     /// Persisted & RAM-latched once `CameraSignalState::Locked` is ever observed so
     /// `CameraPowerPolicy` keeps the 6 V rear camera rail warm `< 15 km/h` across
@@ -23,14 +19,8 @@ pub(super) struct CameraController {
 }
 
 impl CameraController {
-    pub(super) const fn new(ever_detected: bool, next: CameraMode) -> Self {
+    pub(super) const fn new(ever_detected: bool) -> Self {
         Self {
-            mode: CameraModeStatus {
-                boot: CameraMode::Standard,
-                next,
-                actual: None,
-                access: CameraModeAccess::Volatile,
-            },
             signal: CameraSignalState::Unknown,
             ever_detected,
             standard: VideoStandard::Ntsc,
@@ -125,73 +115,5 @@ impl MzdCoreEngine {
             );
             out.bus_tx.push(HwBusCommand::CameraPower(en));
         }
-    }
-
-    pub(super) fn handle_set_camera_mode(
-        &self,
-        mode: CameraMode,
-        now_ms: u64,
-        out: &mut EngineStepOutput,
-    ) -> HalAck {
-        if self.dual_rev.is_effective_reverse() {
-            return err_ack(
-                AckStatus::InhibitedByReverse,
-                "camera mode blocked in Reverse",
-            );
-        }
-        if !self.cfg.hw.has_backup_camera
-            || self.cfg.boot.live_usb
-            || self.cfg.hw_prefs_path.is_none()
-            || self.cam.mode.access != CameraModeAccess::Persistent
-        {
-            return err_ack(
-                AckStatus::DisabledByPolicy,
-                "camera preference is read only",
-            );
-        }
-        if !self.power.acc_on()
-            || self.power.is_quiescing()
-            || self.power.is_safe_shutdown_seen()
-            || self.power.is_safe_shutdown_pending()
-            || self.power.has_deferred_shutdown()
-            || !self.telem.is_parked()
-            || !self.telem.has_fresh_speed(now_ms)
-        {
-            return err_ack(
-                AckStatus::BlockedByInterlock,
-                "camera mode requires a stationary vehicle with ACC on",
-            );
-        }
-        out.persistence.camera_mode = Some(mode);
-        ok_ack("camera preference queued", false)
-    }
-
-    /// Bind the preference frozen by init for this boot. A reload of mzdd must
-    /// never mistake a change saved for the next boot for the active selection.
-    pub fn set_camera_boot(&mut self, boot: CameraMode, access: CameraModeAccess) {
-        self.cam.mode.boot = boot;
-        self.cam.mode.access = access;
-    }
-
-    pub fn camera_mode_status(&self) -> CameraModeStatus {
-        self.cam.mode
-    }
-
-    /// The capture producer can only report a negotiated mode. Neither
-    /// persistence access nor the request is controlled by camera SHM.
-    pub fn update_camera_capture(
-        &mut self,
-        actual: Option<CameraMode>,
-        out: &mut EngineStepOutput,
-    ) {
-        if actual != self.cam.mode.actual && actual != Some(CameraMode::Auto) {
-            self.cam.mode.actual = actual;
-            out.hal_events.push(HalEvent::CameraMode(self.cam.mode));
-        }
-    }
-
-    pub(crate) fn commit_camera_mode(&mut self, mode: CameraMode) -> HalEvent {
-        self.cam.mode.next = mode;
-        HalEvent::CameraMode(self.cam.mode)
     }
 }

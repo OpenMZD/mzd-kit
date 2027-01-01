@@ -43,7 +43,6 @@ const HW_PREFS_ALLOWLIST: &[&str] = &[
     "display_brightness_day",
     "display_brightness_night",
     "night_mode_policy",
-    "camera_vdic_enabled",
     "camera_guide_lines",
     "boot_splash_enabled",
     "audio_balance",
@@ -520,9 +519,6 @@ pub fn is_alsa_running(status: &Path) -> bool {
 pub fn capture_heavy_snapshot(out_dir: &Path, reason: &str) {
     let _ = fs::create_dir_all(out_dir);
     let mut pipe = format!("# reason={reason}\n");
-    if let Ok(m) = fs::read_to_string("/run/mzd-init/camera-pipeline-mode") {
-        pipe.push_str(&format!("mode={}\n", m.trim()));
-    }
     if let Some(t) = capture(Path::new("/usr/bin/media-ctl"), &["-p"]) {
         pipe.push_str(&t);
     }

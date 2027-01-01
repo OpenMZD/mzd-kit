@@ -5,7 +5,6 @@ use mzd_protocol::{HalCommand, HalEvent, UsbBundleInfo};
 
 mod audio_tau;
 mod bluetooth;
-mod camera_mode;
 mod drm_usb;
 mod hud_eco_maint;
 mod radio;

@@ -96,7 +96,6 @@ impl HalFrame {
             }),
             HalOpcode::EvtReverse
             | HalOpcode::EvtCamera
-            | HalOpcode::EvtCameraMode
             | HalOpcode::EvtAudio
             | HalOpcode::EvtDisplay
             | HalOpcode::EvtPower

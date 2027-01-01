@@ -2664,17 +2664,17 @@ cargo run --release --bin mzd-pack -- pack \
                 <a class="cap-spec-link" href="#timing" data-api-anchor="#timing" data-from-cap="screen-and-camera" title="Open PROTOCOL_V1 §3 &amp; §4 in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
-            <article class="cap-card" data-status="car" data-search="screen &amp; camera live backup camera feed verified on car verified on car stream live 60 fps video straight from the rear bumper camera into your own ui if you want custom guidelines or overlays, plus live signal-lock status so you never display static. zero-copy adv7182/ipu2 `800x480` `rg16` dmabuf frames on `/run/mzd/camera.sock` (4 weave / 6 vdic 60p), `evtcamera` ntsc/pal lock status, and `/run/mzd/camera.shm` failover ring. car → os">
+            <article class="cap-card" data-status="car" data-search="screen &amp; camera live backup camera feed verified on car verified on car stream live progressive video straight from the rear bumper camera into your own ui if you want custom guidelines or overlays, plus live signal-lock status so you never display static. zero-copy adv7182/ipu2 csi-&gt;mem + mem2mem vdic (medium motion) progressive `800x480` `rg16` dmabuf frames on `/run/mzd/camera.sock`, `evtcamera` ntsc/pal lock status, and `/run/mzd/camera.shm` failover ring. car → os">
               <div class="cap-card-meta">
                 <span class="cap-badge dot-car" title="Verified on car"><span class="cap-dot" aria-hidden="true"></span>Verified on car</span>
                 <span class="cap-dir-chip" title="Event sent from the car to your OS">Car → OS</span>
               </div>
               <h3 class="cap-card-title">Live backup camera feed</h3>
-              <p class="cap-card-desc">Stream live 60 fps video straight from the rear bumper camera into your own UI if you want custom guidelines or overlays, plus live signal-lock status so you never display static.</p>
+              <p class="cap-card-desc">Stream live progressive video straight from the rear bumper camera into your own UI if you want custom guidelines or overlays, plus live signal-lock status so you never display static.</p>
               <div class="cap-card-foot">
                 <details class="cap-tech">
                   <summary>Technical details</summary>
-                  <p class="cap-tech-body">Zero-copy ADV7182/IPU2 <code>800x480</code> <code>RG16</code> DMABUF frames on <code>/run/mzd/camera.sock</code> (4 weave / 6 VDIC 60p), <code>EvtCamera</code> NTSC/PAL lock status, and <code>/run/mzd/camera.shm</code> failover ring.</p>
+                  <p class="cap-tech-body">Zero-copy ADV7182/IPU2 CSI-&gt;MEM + mem2mem VDIC (medium motion) progressive <code>800x480</code> <code>RG16</code> DMABUF frames on <code>/run/mzd/camera.sock</code>, <code>EvtCamera</code> NTSC/PAL lock status, and <code>/run/mzd/camera.shm</code> failover ring.</p>
                 </details>
                 <a class="cap-spec-link" href="#dmabuf" data-api-anchor="#dmabuf" data-from-cap="screen-and-camera" title="Open PROTOCOL_V1 §7.1 &amp; §7.2 in API Reference">Wire spec &rarr;</a>
               </div>
@@ -4315,7 +4315,6 @@ cargo run --release --bin mzd-pack -- pack \
                 <tr><td class="num">0x0024</td><td><code>EvtBtPairingEnded</code> (<code>4 B</code>): opt-in authoritative Bluetooth pairing-window end reason</td></tr>
                 <tr><td class="num">0x0025</td><td><code>EvtVehicleClock</code> (<code>16 B</code>): opt-in BCM GlobalRealTime clock, IG-on timer &amp; power mode</td></tr>
                 <tr><td class="num">0x0026</td><td><code>EvtTunerState</code> (<code>8 B</code>): native FM ownership and confirmed station</td></tr>
-                <tr><td class="num">0x0027</td><td><code>EvtCameraMode</code> (<code>4 B</code>): boot, negotiated and next-boot capture modes, persistence policy</td></tr>
                 <tr><td class="num">0x00FF</td><td><code>Ack</code> (<code>0 B</code>): status, correlation id, PERSISTED &amp; opt DETAIL_TEXT</td></tr>
                 <!-- generated:site-hal-events:end -->
               </tbody>
@@ -4371,7 +4370,6 @@ cargo run --release --bin mzd-pack -- pack \
                 <tr><td class="num">0x0169</td><td><code>CmdEnterBootMenu</code>: interlock-guarded entry into standalone mzd-boot menu</td></tr>
                 <tr><td class="num">0x016A</td><td><code>CmdPing</code>: zero-side-effect read-only utility peer handshake</td></tr>
                 <tr><td class="num">0x0170</td><td><code>CmdCameraTestPattern</code>: bench diagnostic camera test pattern</td></tr>
-                <tr><td class="num">0x0171</td><td><code>CmdSetCameraMode</code>: save next-boot capture preference</td></tr>
                 <tr><td class="num">0x0F00</td><td><code>CmdSimInject</code>: simulator-only inject (real mzdd -&gt; Unsupported)</td></tr>
                 <!-- generated:site-hal-commands:end -->
               </tbody>

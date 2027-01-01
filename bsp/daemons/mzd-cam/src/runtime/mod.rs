@@ -8,24 +8,17 @@ pub use session::run;
 
 use crate::dmabuf_ipc::CamDmabufRingState;
 use crate::ipc_server::{CamIpcServer, IpcStepResult};
-use crate::pipeline::{
-    CamPipelineConfig, CamPipelineMode, VDIC_FRAME_TIMEOUT_MS, vdic_frame_timed_out,
-};
-use crate::pixel::CamYuvLut;
 use crate::resync::CamResyncState;
 use crate::shm::{CamShmMap, ShmScratchRows};
-use crate::stream_gate::{
-    CamStreamGate, CamStreamGateAction, CamStreamGatePhase, LiveStateShm, fuse_reverse_demand,
-};
-use crate::v4l2::{Adv7182I2c, V4l2BufferPool, cam_log, mono_ms};
+use crate::stream_gate::{CamStreamGate, CamStreamGateAction, LiveStateShm, fuse_reverse_demand};
+use crate::v4l2::{Adv7182I2c, POST_RESTART_DROP_FRAMES, V4l2Pipeline, cam_log, mono_ms};
 use mzd_protocol::dmabuf::{CAM_SHM_SIGNAL_UNKNOWN, CAM_SHM_SIGNAL_WARMING, DmabufRegV2};
 use session::RuntimeCounters;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 struct CamRunner<'a> {
-    pipe: CamPipelineConfig,
-    cap: V4l2BufferPool,
+    cap: V4l2Pipeline,
     shm: CamShmMap,
     state_shm: LiveStateShm,
     ipc: Option<CamIpcServer>,
@@ -34,7 +27,6 @@ struct CamRunner<'a> {
     gate: CamStreamGate,
     resync: CamResyncState,
     i2c: Option<Adv7182I2c>,
-    yuv_lut: CamYuvLut,
     scratch: ShmScratchRows,
     rt: RuntimeCounters,
     stop: &'a AtomicBool,
@@ -44,7 +36,12 @@ enum PollOutcome {
     TimedOut,
     FatalQbuf,
     V4l2Error,
-    V4l2Ready { pri: bool, readable: bool },
+    Ready {
+        csi_pri: bool,
+        csi_in: bool,
+        vdic_in: bool,
+        vdic_out: bool,
+    },
 }
 
 impl CamRunner<'_> {
@@ -68,26 +65,10 @@ impl CamRunner<'_> {
                 ipc.ensure_listening(now_ms);
             }
             let demand = self.current_demand(now_ms);
-            if !demand || matches!(self.gate.phase, CamStreamGatePhase::Cooldown) {
-                self.rt.watchdog_since_ms = now_ms;
-            }
             if let Err(reason) = self.handle_stream_gate(demand, now_ms) {
                 return Some(reason);
             }
-            let poll_ms = mono_ms();
-            if vdic_frame_timed_out(
-                self.pipe.mode,
-                self.cap.is_streaming() && demand,
-                self.rt.watchdog_since_ms,
-                poll_ms,
-            ) {
-                return Some(if self.rt.has_usable_dma {
-                    "frame_stall"
-                } else {
-                    "first_frame_timeout"
-                });
-            }
-            let Some(poll_res) = self.poll_once(demand, poll_ms) else {
+            let Some(poll_res) = self.poll_once(mono_ms()) else {
                 return Some("poll_failed");
             };
             if matches!(poll_res, PollOutcome::FatalQbuf) {
@@ -101,15 +82,26 @@ impl CamRunner<'_> {
                 PollOutcome::TimedOut => {}
                 PollOutcome::FatalQbuf => return Some("qbuf_err"),
                 PollOutcome::V4l2Error => return Some("poll_err"),
-                PollOutcome::V4l2Ready { pri, readable } => {
-                    if pri {
+                PollOutcome::Ready {
+                    csi_pri,
+                    csi_in,
+                    vdic_in,
+                    vdic_out,
+                } => {
+                    if csi_pri {
                         match self.handle_fim_event(post_demand) {
                             Ok(true) => continue,
                             Ok(false) => {}
                             Err(reason) => return Some(reason),
                         }
                     }
-                    if readable && let Err(reason) = self.handle_frame() {
+                    if vdic_out && let Err(reason) = self.drain_vdic_output() {
+                        return Some(reason);
+                    }
+                    if vdic_in && let Err(reason) = self.handle_vdic_frame() {
+                        return Some(reason);
+                    }
+                    if csi_in && let Err(reason) = self.handle_csi_frame() {
                         return Some(reason);
                     }
                 }
@@ -129,20 +121,15 @@ impl CamRunner<'_> {
     fn start_streaming(&mut self, demand: bool) -> Result<(), &'static str> {
         self.rt.has_usable_dma = false;
         let pre = self.i2c.as_ref().and_then(|i| i.poll_hw_lock(self.stop));
-        self.cap.qbuf_all(self.stop).map_err(|e| {
-            cam_log!("V4L2_CAM_ERR: reverse-gate VIDIOC_QBUF failed: {e}");
-            "buf_setup_failed"
-        })?;
         let t0 = mono_ms();
-        self.cap.stream_on(self.stop).map_err(|e| {
+        self.cap.start_streaming(self.stop).map_err(|e| {
             cam_log!("V4L2_CAM_ERR: VIDIOC_STREAMON failed: {e}");
             "streamon_failed"
         })?;
         self.gate.commit_streamon();
         let on_ms = mono_ms();
         self.rt.streamon_ms = on_ms;
-        self.rt
-            .reset_after_restart(self.pipe.post_restart_drop_frames);
+        self.rt.reset_after_restart(POST_RESTART_DROP_FRAMES);
         self.ring.on_stream_restart();
         self.resync = CamResyncState::new();
         self.resync.set_prev_demand(demand);
@@ -166,14 +153,13 @@ impl CamRunner<'_> {
             None => -1,
         };
         cam_log!(
-            "V4L2_CAM_STREAMON: bufs={} i2c={} pre_lock={pre_i} ioctl_ms={} fim={} rg16={} expbuf={} deint={} cycle={}",
-            self.cap.nbufs(),
+            "V4L2_CAM_STREAMON: raw_bufs={} out_bufs={} i2c={} pre_lock={pre_i} ioctl_ms={} fim={} expbuf={} cycle={}",
+            self.cap.raw_nbufs(),
+            self.cap.out_nbufs(),
             if self.i2c.is_some() { "ok" } else { "absent" },
             on_ms.saturating_sub(t0),
             u8::from(self.cap.fim_enabled),
-            u8::from(self.cap.geom.rg16_capture),
             u8::from(self.cap.dmabuf_ready()),
-            self.pipe.mode_name,
             self.gate.streamon_count,
         );
         Ok(())
@@ -186,7 +172,7 @@ impl CamRunner<'_> {
                 ipc.reset_for_stream_restart(&mut self.ring, "idle_streamoff_reclaim");
             }
         }
-        self.cap.stream_off(self.stop).map_err(|e| {
+        self.cap.stop_streaming(self.stop).map_err(|e| {
             cam_log!("V4L2_CAM_ERR: idle VIDIOC_STREAMOFF failed: {e}");
             "streamoff_failed"
         })?;
@@ -199,28 +185,29 @@ impl CamRunner<'_> {
         self.shm.set_inactive_and_signal(sig);
         self.rt.last_published_sig = sig;
         cam_log!(
-            "V4L2_CAM_IDLE_STREAMOFF: dma={} published_seq={} ipc={} deint={} cycle={}",
+            "V4L2_CAM_IDLE_STREAMOFF: dma={} published_seq={} ipc={} cycle={}",
             self.rt.dma_frames,
             self.rt.seq,
             u8::from(self.ipc.as_ref().is_some_and(CamIpcServer::is_connected)),
-            self.pipe.mode_name,
             self.gate.streamoff_count,
         );
         Ok(())
     }
 
-    fn poll_once(&mut self, demand: bool, poll_ms: u64) -> Option<PollOutcome> {
-        let v4l2_fd = if self.cap.is_streaming() {
-            self.cap.raw_fd()
-        } else {
-            -1
-        };
-        let v4l2_ev = libc::POLLIN
+    fn poll_once(&mut self, poll_ms: u64) -> Option<PollOutcome> {
+        let streaming = self.cap.is_streaming();
+        let csi_fd = if streaming { self.cap.csi_raw_fd() } else { -1 };
+        let csi_ev = libc::POLLIN
             | if self.cap.fim_enabled {
                 libc::POLLPRI
             } else {
                 0
             };
+        let vdic_fd = if streaming {
+            self.cap.vdic_raw_fd()
+        } else {
+            -1
+        };
         let listen_fd = self
             .ipc
             .as_ref()
@@ -233,8 +220,13 @@ impl CamRunner<'_> {
             .unwrap_or(-1);
         let mut pfds = [
             libc::pollfd {
-                fd: v4l2_fd,
-                events: v4l2_ev,
+                fd: csi_fd,
+                events: csi_ev,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: vdic_fd,
+                events: libc::POLLIN | libc::POLLOUT,
                 revents: 0,
             },
             libc::pollfd {
@@ -248,15 +240,7 @@ impl CamRunner<'_> {
                 revents: 0,
             },
         ];
-        let mut timeout_ms = self.gate.poll_timeout_ms(poll_ms);
-        if self.cap.is_streaming()
-            && demand
-            && matches!(self.pipe.mode, CamPipelineMode::Vdic60p)
-            && poll_ms >= self.rt.watchdog_since_ms
-        {
-            let rem = VDIC_FRAME_TIMEOUT_MS.saturating_sub(poll_ms - self.rt.watchdog_since_ms);
-            timeout_ms = timeout_ms.min(rem as i32);
-        }
+        let timeout_ms = self.gate.poll_timeout_ms(poll_ms);
         let pr = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
         if pr < 0 {
             let err = io::Error::last_os_error();
@@ -268,41 +252,54 @@ impl CamRunner<'_> {
         }
 
         let (stream_active, cap_ref, stop) = (self.cap.is_streaming(), &self.cap, self.stop);
-        if (pfds[2].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0
+        if (pfds[3].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0
             && let Some(ipc) = self.ipc.as_mut()
-            && ipc.drain_releases(&mut self.ring, stream_active, |i| cap_ref.qbuf(i, stop))
-                == IpcStepResult::FatalQbufError
+            && ipc.drain_releases(&mut self.ring, stream_active, |i| {
+                cap_ref.qbuf_vdic_dst(i, stop)
+            }) == IpcStepResult::FatalQbufError
         {
             return Some(PollOutcome::FatalQbuf);
         }
-        if (pfds[1].revents & libc::POLLIN) != 0
+        if (pfds[2].revents & libc::POLLIN) != 0
             && let Some(ipc) = self.ipc.as_mut()
             && ipc.accept_pending(
                 &mut self.ring,
                 stream_active,
                 &self.reg_msg,
-                &cap_ref.dmabuf_fds,
-                |i| cap_ref.qbuf(i, stop),
+                &cap_ref.out_dmabuf_fds,
+                |i| cap_ref.qbuf_vdic_dst(i, stop),
             ) == IpcStepResult::FatalQbufError
         {
             return Some(PollOutcome::FatalQbuf);
         }
-        if pr == 0 || v4l2_fd < 0 {
+        if pr == 0 || !streaming {
             return Some(PollOutcome::TimedOut);
         }
-        let rev = pfds[0].revents;
-        if (rev & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0
-            && (rev & libc::POLLIN) == 0
+        let csi_rev = pfds[0].revents;
+        if (csi_rev & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0
+            && (csi_rev & libc::POLLIN) == 0
         {
             cam_log!(
-                "V4L2_CAM_ERR: v4l2 poll error revents=0x{rev:x} dma={}",
+                "V4L2_CAM_ERR: CSI poll error revents=0x{csi_rev:x} dma={}",
                 self.rt.dma_frames
             );
             return Some(PollOutcome::V4l2Error);
         }
-        Some(PollOutcome::V4l2Ready {
-            pri: (rev & libc::POLLPRI) != 0,
-            readable: (rev & libc::POLLIN) != 0,
+        let vdic_rev = pfds[1].revents;
+        if (vdic_rev & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0
+            && (vdic_rev & (libc::POLLIN | libc::POLLOUT)) == 0
+        {
+            cam_log!(
+                "V4L2_CAM_ERR: VDIC poll error revents=0x{vdic_rev:x} dma={}",
+                self.rt.dma_frames
+            );
+            return Some(PollOutcome::V4l2Error);
+        }
+        Some(PollOutcome::Ready {
+            csi_pri: (csi_rev & libc::POLLPRI) != 0,
+            csi_in: (csi_rev & libc::POLLIN) != 0,
+            vdic_in: (vdic_rev & libc::POLLIN) != 0,
+            vdic_out: (vdic_rev & libc::POLLOUT) != 0,
         })
     }
 
@@ -382,8 +379,7 @@ impl CamRunner<'_> {
             "resync_failed"
         })?;
         self.ring.on_stream_restart();
-        self.rt
-            .reset_after_restart(self.pipe.post_restart_drop_frames);
+        self.rt.reset_after_restart(POST_RESTART_DROP_FRAMES);
         Ok(())
     }
 
@@ -394,13 +390,12 @@ impl CamRunner<'_> {
             ipc.send_stop_and_close();
         }
         if self.cap.is_streaming() {
-            let _ = self.cap.stream_off(self.stop);
+            let _ = self.cap.stop_streaming(self.stop);
         }
         cam_log!(
-            "V4L2_CAM_STOP: published_seq={} dma={} deint={} cycles_on={} cycles_off={}",
+            "V4L2_CAM_STOP: published_seq={} dma={} cycles_on={} cycles_off={}",
             self.rt.seq,
             self.rt.dma_frames,
-            self.pipe.mode_name,
             self.gate.streamon_count,
             self.gate.streamoff_count,
         );

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Entrypoint for `mzd-cam` (ADV7182 -> IPU2 CSI1 -> VDIC/IC -> Zero-Copy DMA-BUF / RGB565 SHM).
+//! Entrypoint for `mzd-cam` (ADV7182 -> IPU2 CSI1 -> m2m VDIC/IC -> Zero-Copy DMA-BUF / RGB565 SHM).
 
 use mzd_cam::cli::{CliOutcome, parse_args, usage_text};
 use std::process::ExitCode;
@@ -35,7 +35,7 @@ fn main() -> ExitCode {
         CliOutcome::Run(cfg) => {
             #[cfg(target_os = "linux")]
             {
-                let code = mzd_cam::runtime::run(&cfg, &raw_argv, &STOP);
+                let code = mzd_cam::runtime::run(&cfg, &STOP);
                 ExitCode::from(code as u8)
             }
             #[cfg(not(target_os = "linux"))]

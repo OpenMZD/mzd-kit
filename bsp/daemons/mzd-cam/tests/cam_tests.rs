@@ -1,22 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Unit and integration tests for `mzd-cam` covering all legacy C test suites plus CLI, RAII,
-//! `state.shm` inode refresh, and live Linux `SOCK_SEQPACKET` / `SCM_RIGHTS` IPC.
+//! Unit and integration tests for `mzd-cam`: DMA-BUF ring ownership, resync, stream gating,
+//! SHM bounds/ping-pong, RG16 detail metrics, CLI, `state.shm` inode refresh, and Linux IPC.
 
 use mzd_cam::cli::{CliOutcome, parse_args};
 use mzd_cam::dmabuf_ipc::{
-    CAM_DMABUF_MAX_BUFS, CAM_DMABUF_MIN_V4L2_QUEUED, CAM_IPC_RECONNECT_INTERVAL_MS,
-    CAM_WARMUP_GRACE_MS, CamBufOwner, CamDmabufRingState, downsample_rgb565_row,
-    encode_present_signal, fill_register_rg16, should_retry_connect,
-    should_suppress_warming_present,
+    CAM_DMABUF_MAX_BUFS, CAM_IPC_RECONNECT_INTERVAL_MS, CAM_WARMUP_GRACE_MS, CamBufOwner,
+    CamDmabufRingState, downsample_rgb565_row, encode_present_signal, fill_register_rg16,
+    should_retry_connect, should_suppress_warming_present,
 };
-use mzd_cam::pipeline::{
-    CamPipelineConfig, CamPipelineMode, V4L2_CID_DEINTERLACING_MODE, V4L2_FIELD_ALTERNATE,
-    V4L2_FIELD_ANY, V4L2_FIELD_INTERLACED, V4L2_FIELD_INTERLACED_BT, V4L2_FIELD_NONE,
-    V4L2_FIELD_SEQ_BT, V4L2_FIELD_SEQ_TB, VDIC_MOTION_HIGH, capture_field_ok,
-    capture_mode_shm_code, detect_from_prpvf_sink, should_vdic_fallback_on_err,
-    vdic_frame_timed_out,
-};
-use mzd_cam::pixel::{CamYuvLut, compute_detail_metrics_rg16, compute_detail_metrics_yuv422};
+use mzd_cam::pixel::compute_detail_metrics_rg16;
 use mzd_cam::resync::{
     CAM_FIM_DRAIN_MAX_EVENTS, CamResyncState, drain_events_nonblocking, should_poll_i2c_now,
 };
@@ -82,7 +74,7 @@ fn test_wire_contract() {
 }
 
 #[test]
-fn test_ring_starvation_guard_and_normal_cycle() {
+fn test_dmabuf_ring_vsync_headroom() {
     let mut st = CamDmabufRingState::new(4);
     assert_eq!(
         (
@@ -103,23 +95,6 @@ fn test_ring_starvation_guard_and_normal_cycle() {
     assert!(st.on_release(0));
     assert_eq!((st.held_count, st.in_v4l2_count()), (1, 3));
     assert!(!st.on_release(0) && !st.on_release(2) && !st.on_release(99));
-}
-
-#[test]
-fn test_six_buffer_vdic_60p_vsync_headroom() {
-    let mut st = CamDmabufRingState::new(6);
-    assert_eq!(
-        (st.nbufs, st.max_daemon_held, st.in_v4l2_count()),
-        (6, 4, 6)
-    );
-    for i in 0..4 {
-        assert!(st.on_dqbuf(i) && st.can_present() && st.mark_presented(i));
-    }
-    assert_eq!((st.held_count, st.in_v4l2_count()), (4, 2));
-    assert!(st.on_dqbuf(4) && !st.can_present());
-    st.on_qbuf(4);
-    assert!(st.on_release(0));
-    assert_eq!((st.held_count, st.in_v4l2_count()), (3, 3));
 }
 
 #[test]
@@ -198,154 +173,15 @@ fn test_rgb565_800_to_720_shm_fallback_downsample() {
     let mut same = [0u16; 720];
     downsample_rgb565_row(&dst, &mut same);
     assert_eq!(same, dst);
-}
 
-#[test]
-fn test_pipeline_mode_detection_and_configs() {
-    const {
-        assert!(V4L2_CID_DEINTERLACING_MODE == 0x009f_0904);
-        assert!(VDIC_MOTION_HIGH == 3);
-    }
-    assert_eq!(
-        detect_from_prpvf_sink(true, V4L2_FIELD_NONE, false),
-        CamPipelineMode::Vdic60p
-    );
-    assert_eq!(
-        detect_from_prpvf_sink(true, V4L2_FIELD_NONE, true),
-        CamPipelineMode::Weave30i
-    );
-    assert_eq!(
-        detect_from_prpvf_sink(false, V4L2_FIELD_NONE, false),
-        CamPipelineMode::Weave30i
-    );
-    for f in [
-        V4L2_FIELD_SEQ_BT,
-        V4L2_FIELD_SEQ_TB,
-        V4L2_FIELD_INTERLACED_BT,
-        V4L2_FIELD_ALTERNATE,
-        V4L2_FIELD_ANY,
-    ] {
-        assert_eq!(
-            detect_from_prpvf_sink(true, f, false),
-            CamPipelineMode::Weave30i
-        );
-    }
-
-    let vdic = CamPipelineConfig::for_mode(CamPipelineMode::Vdic60p);
+    assert_eq!((measure_fps_x10(0, 5_000), measure_fps_x10(150, 0)), (0, 0));
     assert_eq!(
         (
-            vdic.num_mmap_bufs,
-            vdic.nominal_fps_x10,
-            vdic.post_restart_drop_frames,
-            vdic.mode_name
+            measure_fps_x10(150, 5_005),
+            measure_fps_x10(150, 4_949),
+            measure_fps_x10(300, 10_010)
         ),
-        (6, 600, 4, "vdic_60p")
-    );
-    let ring6 = CamDmabufRingState::new(vdic.num_mmap_bufs);
-    assert!(
-        ring6.max_daemon_held >= 3
-            && ring6.nbufs - ring6.max_daemon_held == CAM_DMABUF_MIN_V4L2_QUEUED
-    );
-
-    let weave = CamPipelineConfig::for_mode(CamPipelineMode::Weave30i);
-    assert_eq!(
-        (
-            weave.num_mmap_bufs,
-            weave.nominal_fps_x10,
-            weave.post_restart_drop_frames,
-            weave.mode_name
-        ),
-        (4, 300, 2, "weave_30i")
-    );
-    assert_eq!(
-        (weave.capture_field_primary, weave.capture_field_fallback),
-        (V4L2_FIELD_INTERLACED_BT, V4L2_FIELD_INTERLACED)
-    );
-}
-
-#[test]
-fn test_pipeline_field_validation_and_vdic_watchdog() {
-    assert!(capture_field_ok(CamPipelineMode::Vdic60p, V4L2_FIELD_NONE));
-    assert!(!capture_field_ok(
-        CamPipelineMode::Vdic60p,
-        V4L2_FIELD_INTERLACED_BT
-    ));
-    assert!(!capture_field_ok(
-        CamPipelineMode::Vdic60p,
-        V4L2_FIELD_SEQ_BT
-    ));
-    assert!(capture_field_ok(
-        CamPipelineMode::Weave30i,
-        V4L2_FIELD_INTERLACED_BT
-    ));
-    assert!(capture_field_ok(
-        CamPipelineMode::Weave30i,
-        V4L2_FIELD_SEQ_BT
-    ));
-
-    assert!(!vdic_frame_timed_out(
-        CamPipelineMode::Vdic60p,
-        true,
-        1_000,
-        3_499
-    ));
-    assert!(vdic_frame_timed_out(
-        CamPipelineMode::Vdic60p,
-        true,
-        1_000,
-        3_500
-    ));
-    assert!(!vdic_frame_timed_out(
-        CamPipelineMode::Vdic60p,
-        true,
-        5_000,
-        4_000
-    ));
-    assert!(!vdic_frame_timed_out(
-        CamPipelineMode::Vdic60p,
-        false,
-        1_000,
-        90_000
-    ));
-    assert!(!vdic_frame_timed_out(
-        CamPipelineMode::Weave30i,
-        true,
-        1_000,
-        90_000
-    ));
-    assert!(should_vdic_fallback_on_err(CamPipelineMode::Vdic60p, false));
-    assert!(!should_vdic_fallback_on_err(CamPipelineMode::Vdic60p, true));
-    assert!(!should_vdic_fallback_on_err(
-        CamPipelineMode::Weave30i,
-        false
-    ));
-
-    assert_eq!(
-        capture_mode_shm_code(
-            CamPipelineMode::Vdic60p,
-            true,
-            V4L2_FIELD_NONE,
-            V4L2_FIELD_NONE
-        ),
-        2
-    );
-    assert_eq!(
-        capture_mode_shm_code(
-            CamPipelineMode::Weave30i,
-            true,
-            V4L2_FIELD_SEQ_BT,
-            V4L2_FIELD_INTERLACED_BT
-        ),
-        1
-    );
-    assert_eq!(
-        capture_mode_shm_code(
-            CamPipelineMode::Weave30i,
-            false,
-            V4L2_FIELD_SEQ_BT,
-            V4L2_FIELD_NONE
-        ),
-        0
+        (300, 303, 300)
     );
 }
 
@@ -431,50 +267,6 @@ fn test_resync_nonblocking_drain_and_bg_prelock() {
 }
 
 #[test]
-fn test_yuv_to_rgb565_conversion_and_fps() {
-    let lut = CamYuvLut::new();
-    assert_eq!(
-        (
-            lut.yuv_to_rgb565(16, 128, 128),
-            lut.yuv_to_rgb565(235, 128, 128)
-        ),
-        (0x0000, 0xFFFF)
-    );
-    assert_eq!(
-        (
-            lut.yuv_to_rgb565(0, 128, 128),
-            lut.yuv_to_rgb565(255, 128, 128)
-        ),
-        (0x0000, 0xFFFF)
-    );
-
-    let red = lut.yuv_to_rgb565(81, 90, 240);
-    let green = lut.yuv_to_rgb565(145, 54, 34);
-    let blue = lut.yuv_to_rgb565(41, 240, 110);
-    assert!((red >> 11) >= 30 && ((green >> 5) & 0x3F) >= 60 && (blue & 0x1F) >= 30);
-
-    let mut out = [0u16; 4];
-    lut.convert_yuv422_row_to_rgb565(&[128, 16, 128, 235, 90, 81, 240, 81], &mut out, false);
-    assert_eq!(out, [0x0000, 0xFFFF, red, red]);
-    lut.convert_yuv422_row_to_rgb565(&[235, 128, 16, 128, 41, 240, 41, 110], &mut out, true);
-    assert_eq!(out, [0xFFFF, 0x0000, blue, blue]);
-
-    let mut odd = [0u16; 3];
-    lut.convert_yuv422_row_to_rgb565(&[128, 16, 128, 235, 128, 235], &mut odd, false);
-    assert_eq!(odd, [0x0000, 0xFFFF, 0xFFFF]);
-
-    assert_eq!((measure_fps_x10(0, 5_000), measure_fps_x10(150, 0)), (0, 0));
-    assert_eq!(
-        (
-            measure_fps_x10(150, 5_005),
-            measure_fps_x10(150, 4_949),
-            measure_fps_x10(300, 10_010)
-        ),
-        (300, 303, 300)
-    );
-}
-
-#[test]
 fn test_shm_layout_and_ping_pong_isolation() {
     const {
         assert!(size_of::<CamShmHeader>() == CAM_SHM_HEADER_SIZE);
@@ -515,9 +307,9 @@ fn test_shm_layout_and_ping_pong_isolation() {
 
     cur = next_slot(cur);
     shm[slot_offset(cur)..slot_offset(cur) + 2].copy_from_slice(&0xABCDu16.to_ne_bytes());
-    publish_slot_in_buffer(shm, cur, 720, 480, 599, 2, &mut seq);
+    publish_slot_in_buffer(shm, cur, 720, 480, 300, 2, &mut seq);
     let h2: CamShmHeader = unsafe { std::ptr::read(shm.as_ptr().cast()) };
-    assert_eq!((h2.frame_seq, h2.fps_x10, h2.active_slot), (2, 599, 1));
+    assert_eq!((h2.frame_seq, h2.fps_x10, h2.active_slot), (2, 300, 1));
     assert_eq!(
         u16::from_ne_bytes([shm[slot_offset(0)], shm[slot_offset(0) + 1]]),
         0x1234
@@ -593,33 +385,40 @@ fn test_stream_gate_lifecycle_and_state_shm_seqlock() {
 }
 
 #[test]
-fn test_cli_detail_metrics_and_live_state_shm_inode_refresh() {
+fn test_cli_and_live_state_shm_inode_refresh() {
     let env_none = |_: &str| None;
     let CliOutcome::Run(def) = parse_args(&[], env_none) else {
         panic!("expected default Run");
     };
     assert_eq!(
-        (def.dev.as_str(), def.cam_sock_path.as_os_str()),
-        ("/dev/video6", std::ffi::OsStr::new("/run/mzd/camera.sock"))
+        (
+            def.dev.as_deref(),
+            def.vdic_dev.as_deref(),
+            def.cam_sock_path.as_os_str()
+        ),
+        (None, None, std::ffi::OsStr::new("/run/mzd/camera.sock"))
     );
 
     let args = vec![
         "--camera-sock".into(),
         "/tmp/cam.sock".into(),
+        "--vdic-dev".into(),
+        "/dev/video11".into(),
         "/dev/video7".into(),
     ];
     let CliOutcome::Run(custom) = parse_args(&args, |k| {
-        matches!(k, "MZD_CAM_NO_VDIC" | "MZD_CAM_ALWAYS_ON").then(|| "1".into())
+        matches!(k, "MZD_CAM_ALWAYS_ON" | "MZD_CAMERA_DIAGNOSTICS").then(|| "1".into())
     }) else {
         panic!("expected custom Run");
     };
     assert_eq!(
         (
-            custom.dev.as_str(),
-            custom.flags.no_vdic(),
-            custom.flags.always_on()
+            custom.dev.as_deref(),
+            custom.vdic_dev.as_deref(),
+            custom.flags.always_on(),
+            custom.flags.diagnostics()
         ),
-        ("/dev/video7", true, true)
+        (Some("/dev/video7"), Some("/dev/video11"), true, true)
     );
     assert_eq!(parse_args(&["--help".into()], env_none), CliOutcome::Help);
     assert!(matches!(
@@ -648,7 +447,6 @@ fn test_cli_detail_metrics_and_live_state_shm_inode_refresh() {
 
 #[test]
 fn test_detail_metrics_and_shm_bounds_safety() {
-    // Sparse 25x20 (500-point) RGB565 comb detection + bounds safety
     let bpl = CAM_RG16_WIDTH * 2;
     let mut frame = vec![0u8; bpl * CAM_RG16_HEIGHT];
     for y in (0..CAM_RG16_HEIGHT).step_by(2) {
@@ -663,38 +461,9 @@ fn test_detail_metrics_and_shm_bounds_safety() {
     assert!(compute_detail_metrics_rg16(&frame[..1024], bpl).is_none());
     assert!(compute_detail_metrics_rg16(&frame, CAM_RG16_WIDTH).is_none());
 
-    // Sparse 25x20 YUV422 (720x480 UYVY) comb detection + bounds safety
-    let yuv_bpl = CAM_SHM_FALLBACK_W * 2;
-    let mut yuv = vec![128u8; yuv_bpl * CAM_SHM_FALLBACK_H];
-    for y in 0..CAM_SHM_FALLBACK_H {
-        let luma = if (y & 1) == 0 { 235u8 } else { 16u8 };
-        for x in 0..CAM_SHM_FALLBACK_W {
-            yuv[y * yuv_bpl + x * 2 + 1] = luma;
-        }
-    }
-    let ym =
-        compute_detail_metrics_yuv422(&yuv, CAM_SHM_FALLBACK_W, CAM_SHM_FALLBACK_H, yuv_bpl, false)
-            .expect("valid 720x480 UYVY");
-    assert_eq!(
-        (ym.samples, ym.dx_x100, ym.dy2_x100, ym.alternating),
-        (500, 0, 0, 500)
-    );
-    assert!(
-        compute_detail_metrics_yuv422(
-            &yuv[..128],
-            CAM_SHM_FALLBACK_W,
-            CAM_SHM_FALLBACK_H,
-            yuv_bpl,
-            false
-        )
-        .is_none()
-    );
-
-    // CamShmMap safe bounds checks + slot-scoped write without UB
     let dir = unique_test_dir("cam-shm-bounds");
     let cam_shm_path = dir.join("camera.shm");
     let mut cam_shm = CamShmMap::open_or_create(&cam_shm_path).unwrap();
-    let lut = CamYuvLut::new();
     let mut scratch = ShmScratchRows::new();
     let mut seq = 0u32;
     let bad_fmt = ShmFrameFormat {
@@ -702,36 +471,10 @@ fn test_detail_metrics_and_shm_bounds_safety() {
         src_h: 480,
         bpl: 19998,
         shm_out_w: 720,
-        field: V4L2_FIELD_NONE,
-        rg16_capture: true,
-        is_yuyv: false,
     };
     assert!(!cam_shm.write_and_publish_frame(
         &frame,
         bad_fmt,
-        &lut,
-        &mut scratch,
-        ShmPublishMeta {
-            slot: 0,
-            fps_x10: 600,
-            sig_state: 2
-        },
-        &mut seq,
-    ));
-    // Non-RG16 YUV422 path must fail closed when shm_out_w > src_w (prevents out-of-bounds row read).
-    let bad_yuv_fmt = ShmFrameFormat {
-        src_w: 320,
-        src_h: 240,
-        bpl: 640,
-        shm_out_w: 720,
-        field: V4L2_FIELD_NONE,
-        rg16_capture: false,
-        is_yuyv: false,
-    };
-    assert!(!cam_shm.write_and_publish_frame(
-        &frame,
-        bad_yuv_fmt,
-        &lut,
         &mut scratch,
         ShmPublishMeta {
             slot: 0,
@@ -745,18 +488,14 @@ fn test_detail_metrics_and_shm_bounds_safety() {
         src_h: CAM_RG16_HEIGHT,
         bpl,
         shm_out_w: CAM_SHM_FALLBACK_W,
-        field: V4L2_FIELD_NONE,
-        rg16_capture: true,
-        is_yuyv: false,
     };
     assert!(cam_shm.write_and_publish_frame(
         &frame,
         good_fmt,
-        &lut,
         &mut scratch,
         ShmPublishMeta {
             slot: 0,
-            fps_x10: 600,
+            fps_x10: 300,
             sig_state: 2
         },
         &mut seq,
@@ -847,7 +586,7 @@ mod linux_ipc_tests {
             cmd: DMABUF_CMD_PRESENT,
             buf_idx: 0,
             seq: 1,
-            fps_x10: 600,
+            fps_x10: 300,
             meta_word: encode_present_signal(2),
         };
         assert_eq!(

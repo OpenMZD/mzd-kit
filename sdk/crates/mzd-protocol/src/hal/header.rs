@@ -44,9 +44,6 @@ pub const GUEST_CAP_BT_PAIRING_EVENTS: u32 = 1 << 3;
 /// Opt in per connection to tuner ownership replay and transitions (EvtTunerState).
 pub const GUEST_CAP_TUNER_STATE: u32 = 1 << 4;
 
-/// Subscribe to the boot, negotiated and next-boot camera modes.
-pub const GUEST_CAP_CAMERA_MODE: u32 = 1 << 5;
-
 /// Bitmask flags for [`MzdHalHdr::flags`].
 pub struct HalFlags;
 
@@ -189,7 +186,6 @@ pub enum HalOpcode {
     EvtBtPairingEnded = 0x0024,
     EvtVehicleClock = 0x0025,
     EvtTunerState = 0x0026,
-    EvtCameraMode = 0x0027,
     Ack = 0x00FF,
 
     // Commands (Guest -> `mzdd`)
@@ -238,7 +234,6 @@ pub enum HalOpcode {
     CmdEnterBootMenu = 0x0169,
     CmdPing = 0x016A,
     CmdCameraTestPattern = 0x0170,
-    CmdSetCameraMode = 0x0171,
 
     // Simulator-only injection (real `mzdd` ALWAYS returns `AckStatus::Unsupported`)
     CmdSimInject = 0x0F00,
@@ -285,7 +280,6 @@ impl TryFrom<u16> for HalOpcode {
             0x0024 => Ok(Self::EvtBtPairingEnded),
             0x0025 => Ok(Self::EvtVehicleClock),
             0x0026 => Ok(Self::EvtTunerState),
-            0x0027 => Ok(Self::EvtCameraMode),
             0x00FF => Ok(Self::Ack),
             0x0100 => Ok(Self::CmdSetVolume),
             0x0101 => Ok(Self::CmdAdjustVolume),
@@ -331,7 +325,6 @@ impl TryFrom<u16> for HalOpcode {
             0x0169 => Ok(Self::CmdEnterBootMenu),
             0x016A => Ok(Self::CmdPing),
             0x0170 => Ok(Self::CmdCameraTestPattern),
-            0x0171 => Ok(Self::CmdSetCameraMode),
             0x0F00 => Ok(Self::CmdSimInject),
             other => Err(other),
         }

@@ -47,7 +47,7 @@ Running `--mode rc` executes both **Image 1 (`base-only`, e.g. `hello-cmu-v1`)**
 | `g3_webcam_luma` | Both | Zero-touch cold-boot display snapshot (`frame_dark=false`, `mean_luma >= 15` base / `>= 35` composed) captured before any brightness writes; `composed` also verifies `cprxd` `SCREEN_FIRST_IDR`, `0` errors, and CarPlay `mean_luma >= 50`. |
 | `g4_reverse_cap0_failover` | `base-only` | `GPIO43` Reverse ON -> `reverse=true`, `drm_failover=true`, `camera.shm` `GLPR` seq advancing, webcam `mean_luma >= 15`, flight recorder confirms `EvtYieldDrmMaster -> CmdDrmYielded`, clean release to `reverse=false`. |
 | `g5_reverse_cap1_kill9_reclaim` | `composed` | `GPIO43` Reverse ON (`drm_failover=false`, steady PID) -> `kill -9` Guest mid-Reverse -> `healthy` cleared (`0`), `drm_failover=false` (true zero DRM interference even across Guest crash/disconnect unless Guest sends `CmdGuestReady { caps: 0 }`), `camera.shm` advancing -> supervisor respawn Attempt-1 clean reclaim (`healthy=1`, `drm_failover=false`, `RECLAIM_PID_STABLE_3S=1`, `mzd-cam` RG16 reconnected, webcam `reclaimed_reverse` `mean_luma >= 15`) -> clean release. |
-| `g6_cvbs_locked_60p` | Both | During Reverse, requires `camera_locked=true`, a fresh `V4L2_CAM_FRAME` with `sig=2`, `deint=vdic_60p`, `bytes=768000` and `fps_x10 >= 550` (`>= 55.0 fps`). The active pipeline must remain `vdic_60p`. Reports explicit `skipped_prereq` when optional and fails with `--require-cvbs-locked`. |
+| `g6_cvbs_locked` | Both | During Reverse, requires `camera_locked=true`, a fresh `V4L2_CAM_FRAME` with `sig=2`, `bytes=768000` and locked progressive cadence (`fps_x10 >= 250`). Reports explicit `skipped_prereq` when optional and fails with `--require-cvbs-locked`. |
 | `g7_perf_and_fd_leak` | Both | Pre/post `/proc/<pid>` FD, `VmRSS`, and CPU tick sampling across all daemons over `perf_sec` (`30 s` default): `0` restarts, `fd_delta <= 1`, bounded RSS growth; `composed` verifies `UI_FPS >= 55.0 fps` & `missed_vsync <= 2`. |
 | `g8_pair_phone_coex_hold` | `composed` | `PRE_PAIR_COEX=0` -> `mzdctl bt pair` holds `bt_coex_state=1` for `10/10` samples -> `mzdctl bt cancel` restores `POST_PAIR_COEX=0` -> CarPlay reconnects within `<= 15 s`. |
 | `g9_diag_and_vault_integrity` | Both | `mzdctl diag` exits `0` with `dropped_entries=0`, `FINAL_DMESG_ERRORS=0`, and optional read-only `HOMEKIT_SHA` / `VAULT_SHA` integrity match. |
@@ -59,10 +59,10 @@ Running `--mode rc` executes both **Image 1 (`base-only`, e.g. `hello-cmu-v1`)**
 
 Without a physical NTSC CVBS camera wired to the bench CMU's differential CVBS input (`AIN1/AIN2` on ADV7182), the decoder runs in black free-run mode (`camera_locked=false`).
 
-- Before the CVBS camera is wired: run without `--require-cvbs-locked`. `g6_cvbs_locked_60p` is explicitly reported as `PREREQ` (`status: "skipped_prereq"`) in both `report.json` and the `index.html` banner so the hardware gap stays visible.
-- Once the NTSC CVBS camera is wired to the bench harness: boot with `mzd.cam_vdic=1` and set `"require_cvbs_locked": true` (or `MZD_HIL_CVBS_LOCKED=1` / `--require-cvbs-locked`) so locked 60p VDIC video (`sig=2`, `deint=vdic_60p`, `fps_x10 >= 550`) becomes a hard release gate. Falling back to weave fails this gate.
+- Before the CVBS camera is wired: run without `--require-cvbs-locked`. `g6_cvbs_locked` is explicitly reported as `PREREQ` (`status: "skipped_prereq"`) in both `report.json` and the `index.html` banner so the hardware gap stays visible.
+- Once the NTSC CVBS camera is wired to the bench harness: set `"require_cvbs_locked": true` (or `MZD_HIL_CVBS_LOCKED=1` / `--require-cvbs-locked`) so locked progressive VDIC video (`sig=2`, `fps_x10 >= 250`) becomes a hard release gate.
 
-Phase 5c waits up to seven seconds before releasing Reverse for a fresh frame log entry. The first frame reports a zero rate, then VDIC reports every 300 frames. The gate rejects a warming signal (`sig=1`), idle DMA, stale samples, and replays lacking an active measurement during Reverse.
+Phase 5c waits up to seven seconds before releasing Reverse for a fresh frame log entry. The first frame reports a zero rate, then `mzd-cam` reports every 150 frames. The gate rejects a warming signal (`sig=1`), idle DMA, stale samples, and replays lacking an active measurement during Reverse.
 
 ---
 

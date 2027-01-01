@@ -25,12 +25,6 @@ fn roundtrip_core_events_and_acks_part1() {
             standard: VideoStandard::Ntsc,
             power_good: true,
         }),
-        HalFrame::Event(HalEvent::CameraMode(CameraModeStatus {
-            boot: CameraMode::Auto,
-            actual: Some(CameraMode::Standard),
-            next: CameraMode::Progressive,
-            access: CameraModeAccess::Persistent,
-        })),
         HalFrame::Event(HalEvent::Audio {
             active_stream: AudioStream::Nav,
             latched_stream: AudioStream::Media,
@@ -512,13 +506,6 @@ fn roundtrip_hal_commands_bluetooth_power_and_lifecycle() {
         cmd_frame(133, true, HalCommand::DumpFlightRecorder),
         cmd_frame(134, true, HalCommand::Ping),
         cmd_frame(34, true, HalCommand::CameraTestPattern { enabled: true }),
-        cmd_frame(
-            35,
-            true,
-            HalCommand::SetCameraMode {
-                mode: CameraMode::Auto,
-            },
-        ),
     ];
 
     for frame in frames {
