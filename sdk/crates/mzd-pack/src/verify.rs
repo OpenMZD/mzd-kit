@@ -291,7 +291,7 @@ pub fn verify_live_usb_dir_strict(
     allow_no_rootfs: bool,
     strict_consumer: bool,
 ) -> Result<LiveUsbManifest, PackError> {
-    verify_live_usb_dir_with_required_files(dir, allow_no_rootfs, strict_consumer, &[])
+    verify_live_usb_dir_with_required_files(dir, allow_no_rootfs, strict_consumer, &[] as &[&str])
 }
 
 /// Verify an already-packed FAT32 Live-USB directory with optional strict consumer checks and
@@ -300,7 +300,7 @@ pub fn verify_live_usb_dir_with_required_files(
     dir: &Path,
     allow_no_rootfs: bool,
     strict_consumer: bool,
-    required_initramfs_files: &[String],
+    required_initramfs_files: &[impl AsRef<str>],
 ) -> Result<LiveUsbManifest, PackError> {
     let raw = read_regular_no_symlink(&dir.join("cmu-boot.toml"), 64 * 1024)?;
     let text = std::str::from_utf8(&raw)

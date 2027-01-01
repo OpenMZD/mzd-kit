@@ -2580,3 +2580,100 @@ fn unified_rootfs_tar_less_bundle_passes_v045_usb_reexec_upgrade_contract() {
         other => panic!("expected ReadyToExec, got {other:?}"),
     }
 }
+
+#[test]
+fn verify_cli_and_dir_enforce_require_initramfs_file() {
+    let tmp = TempDir::new("require-initramfs-file");
+    let base_tar = make_mock_base_tar(tmp.path(), 4096);
+    let guest_dir = tmp.path().join("guest");
+    fs::create_dir_all(guest_dir.join("rootfs/etc/mzd/services.d")).unwrap();
+    fs::write(guest_dir.join("demo"), make_arm32_elf(1024)).unwrap();
+    fs::write(
+        guest_dir.join("rootfs/etc/mzd/services.d/demo.toml"),
+        b"[service]\nname = \"demo\"\nexec = \"/usr/bin/demo\"\n",
+    )
+    .unwrap();
+    let guest_toml = guest_dir.join("mzd-guest.toml");
+    fs::write(
+        &guest_toml,
+        "[guest]\nid = \"demo\"\nname = \"Demo\"\nentrypoint = \"/usr/bin/demo\"\nrootfs = \"rootfs\"\n\n[runtime]\nprotocol_version = 1\n",
+    )
+    .unwrap();
+    let lock = tmp.path().join("mzd-kit.lock");
+    write_lock_for_bundle(&base_tar, "0.5.2", "fastboot-emmc-boot1", &lock).unwrap();
+
+    let usb_dir = tmp.path().join("usb");
+    pack_guest(&default_pack_opts(
+        guest_dir,
+        guest_toml,
+        lock,
+        base_tar,
+        usb_dir.clone(),
+    ))
+    .expect("pack live-usb");
+
+    let bin = env!("CARGO_BIN_EXE_mzd-pack");
+    for strict in [false, true] {
+        let mut ok_cmd = std::process::Command::new(bin);
+        ok_cmd.args(["verify", "--dir"]).arg(&usb_dir).args([
+            "--require-initramfs-file",
+            "bin/mzd-guest",
+            "--require-initramfs-file",
+            "/etc/mzd/services.d/demo.toml",
+        ]);
+        if strict {
+            ok_cmd.arg("--strict-consumer");
+        }
+        let ok = ok_cmd.output().expect("run mzd-pack verify");
+        assert!(
+            ok.status.success(),
+            "expected pass (strict={strict}): {}",
+            String::from_utf8_lossy(&ok.stderr)
+        );
+
+        let mut fail_cmd = std::process::Command::new(bin);
+        fail_cmd.args(["verify", "--dir"]).arg(&usb_dir).args([
+            "--require-initramfs-file",
+            "bin/mzd-guest",
+            "--require-initramfs-file",
+            "etc/mzd/services.d/missing.toml",
+        ]);
+        if strict {
+            fail_cmd.arg("--strict-consumer");
+        }
+        let fail = fail_cmd.output().expect("run mzd-pack verify fail");
+        assert!(!fail.status.success(), "expected failure (strict={strict})");
+        let stderr = String::from_utf8_lossy(&fail.stderr);
+        assert!(
+            stderr.contains("missing required regular file `/etc/mzd/services.d/missing.toml`"),
+            "unexpected stderr: {stderr}"
+        );
+    }
+
+    // Bundle without an `initramfs` entry in cmu-boot.toml must fail closed when required files are requested.
+    let no_ir_dir = tmp.path().join("no-initramfs");
+    fs::create_dir_all(&no_ir_dir).unwrap();
+    fs::write(no_ir_dir.join("zImage"), b"kernel").unwrap();
+    fs::write(no_ir_dir.join("board.dtb"), b"dtb").unwrap();
+    let k_sha = Sha256::hash_bytes(b"kernel").to_hex();
+    let d_sha = Sha256::hash_bytes(b"dtb").to_hex();
+    fs::write(
+        no_ir_dir.join("cmu-boot.toml"),
+        format!(
+            "schema = 1\nid = \"demo\"\nname = \"Demo\"\nboard = \"mazda-gen1-imx6q\"\nkernel = \"zImage\"\ndtb = \"board.dtb\"\n\n[sha256]\nkernel = \"{k_sha}\"\ndtb = \"{d_sha}\"\n"
+        ),
+    )
+    .unwrap();
+    let err = mzd_pack::verify_live_usb_dir_with_required_files(
+        &no_ir_dir,
+        true,
+        false,
+        &["usr/bin/demo"],
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("has no initramfs entry"),
+        "expected missing-initramfs error, got: {err}"
+    );
+}

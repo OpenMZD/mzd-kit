@@ -421,18 +421,31 @@ fn verify_mesa_profile_if_drivers_present(
 
 #[cfg(test)]
 fn verify_guest_initramfs_strict(ir_bytes: &[u8]) -> Result<(), PackError> {
-    verify_guest_initramfs_with_required(ir_bytes, true, &[])
+    verify_guest_initramfs_with_required(ir_bytes, true, &[] as &[&str])
+}
+
+fn validate_required_initramfs_path(raw: &str) -> Result<String, PackError> {
+    if raw.is_empty()
+        || raw.ends_with('/')
+        || raw.contains('\\')
+        || raw.contains('\0')
+        || raw.split('/').any(|seg| seg == "..")
+    {
+        return Err(PackError::Safety(format!(
+            "invalid --require-initramfs-file path `{raw}`"
+        )));
+    }
+    norm_rel(raw)
+        .ok_or_else(|| PackError::Safety(format!("invalid --require-initramfs-file path `{raw}`")))
 }
 
 fn verify_required_initramfs_files(
     files: &BTreeMap<String, Vec<u8>>,
     symlinks: &BTreeMap<String, String>,
-    required: &[String],
+    required: &[impl AsRef<str>],
 ) -> Result<(), PackError> {
     for raw in required {
-        let rel = norm_rel(raw).ok_or_else(|| {
-            PackError::Safety(format!("invalid --require-initramfs-file path `{raw}`"))
-        })?;
+        let rel = validate_required_initramfs_path(raw.as_ref())?;
         if symlinks.contains_key(&rel) {
             return Err(PackError::Safety(format!(
                 "initramfs:/{rel} must be a regular file, not a symlink"
@@ -455,7 +468,7 @@ fn verify_required_initramfs_files(
 pub fn verify_guest_initramfs_with_required(
     ir_bytes: &[u8],
     strict_consumer: bool,
-    required_files: &[String],
+    required_files: &[impl AsRef<str>],
 ) -> Result<(), PackError> {
     let entries = decode_initramfs_stream(ir_bytes, MAX_DECOMPRESSED_BYTES, false)?;
     let (files, symlinks) = index_cpio_entries(entries)?;
@@ -736,10 +749,7 @@ mod tests {
 
     #[test]
     fn enforces_required_initramfs_files_independently_of_strict_consumer() {
-        let req = vec![
-            "usr/bin/cprxd".to_string(),
-            "/etc/mzd/services.d/cprxd.toml".to_string(),
-        ];
+        let req = ["usr/bin/cprxd", "/etc/mzd/services.d/cprxd.toml"];
         let ok_cpio = build_newc_archive(&[
             CpioEntry {
                 name: "usr/bin/cprxd",
@@ -761,13 +771,37 @@ mod tests {
             data: b"bin",
         }])
         .unwrap();
-        assert!(super::verify_guest_initramfs_with_required(&missing, false, &req).is_err());
+        let err = super::verify_guest_initramfs_with_required(&missing, false, &req)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("missing required regular file `/etc/mzd/services.d/cprxd.toml`"),
+            "got: {err}"
+        );
 
-        let empty_and_sym = build_newc_archive(&[
+        let empty_file = build_newc_archive(&[
             CpioEntry {
                 name: "usr/bin/cprxd",
                 mode: 0o100_755,
                 data: b"",
+            },
+            CpioEntry {
+                name: "etc/mzd/services.d/cprxd.toml",
+                mode: 0o100_644,
+                data: b"[service]\n",
+            },
+        ])
+        .unwrap();
+        let err = super::verify_guest_initramfs_with_required(&empty_file, false, &req)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("`/usr/bin/cprxd` is empty"), "got: {err}");
+
+        let symlink_file = build_newc_archive(&[
+            CpioEntry {
+                name: "usr/bin/cprxd",
+                mode: 0o100_755,
+                data: b"bin",
             },
             CpioEntry {
                 name: "etc/mzd/services.d/cprxd.toml",
@@ -776,10 +810,24 @@ mod tests {
             },
         ])
         .unwrap();
-        assert!(super::verify_guest_initramfs_with_required(&empty_and_sym, false, &req).is_err());
+        let err = super::verify_guest_initramfs_with_required(&symlink_file, false, &req)
+            .unwrap_err()
+            .to_string();
         assert!(
-            super::verify_guest_initramfs_with_required(&ok_cpio, false, &["..".to_string()])
-                .is_err()
+            err.contains(
+                "initramfs:/etc/mzd/services.d/cprxd.toml must be a regular file, not a symlink"
+            ),
+            "got: {err}"
         );
+
+        for bad in ["", "..", "a/../usr/bin/cprxd", "usr/bin/cprxd/", "a\\b"] {
+            let err = super::verify_guest_initramfs_with_required(&ok_cpio, false, &[bad])
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("invalid --require-initramfs-file path"),
+                "expected invalid-path error for `{bad}`, got: {err}"
+            );
+        }
     }
 }
