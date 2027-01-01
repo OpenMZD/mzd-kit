@@ -432,7 +432,8 @@ fn apply_mctl(mctl: &Path, sensor: &str, steps: &[&str]) -> bool {
 }
 
 /// Configure the single Stock-matching CSI->MEM capture topology (`adv7182 -> ipu2_csi1_mux ->
-/// ipu2_csi1 -> ipu2_csi1 capture` at `720x480 seq-bt`); `mzd-cam` deinterlaces via m2m VDIC.
+/// ipu2_csi1 -> ipu2_csi1 capture` at `720x480 seq-tb`, matching Stock's `CSI_CCIR_CODE_1/2`
+/// `0x010D07DF`/`0x00040596`); `mzd-cam` deinterlaces via m2m VDIC.
 pub fn configure_camera_pipeline(mctl: &Path, ready_file: &Path) -> Result<String, String> {
     const CSI_MEM: &[&str] = &[
         "-r",
@@ -442,7 +443,7 @@ pub fn configure_camera_pipeline(mctl: &Path, ready_file: &Path) -> Result<Strin
         "-V '{s}':0[fmt:UYVY8_2X8/720x240 field:alternate]",
         "-V 'ipu2_csi1_mux':2[fmt:UYVY8_2X8/720x240 field:alternate]",
         "-V 'ipu2_csi1':0[fmt:UYVY8_2X8/720x240@1001/30000 field:alternate]",
-        "-V 'ipu2_csi1':2[fmt:AYUV8_1X32/720x480@1001/30000 field:seq-bt]",
+        "-V 'ipu2_csi1':2[fmt:AYUV8_1X32/720x480@1001/30000 field:seq-tb]",
     ];
     if !mctl.exists() {
         return Err("media-ctl missing".into());

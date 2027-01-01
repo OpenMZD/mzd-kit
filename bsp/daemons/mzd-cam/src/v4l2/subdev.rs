@@ -193,7 +193,7 @@ pub fn configure_fim(video_fd: RawFd, stop: &AtomicBool) -> bool {
     if let Some((cfd, via)) = ctrl_fd {
         for (cid, val, name) in [
             (V4L2_CID_IMX_FIM_TOL_MIN, 55, "IMX_FIM_TOL_MIN"),
-            (V4L2_CID_IMX_FIM_TOL_MAX, 2500, "IMX_FIM_TOL_MAX"),
+            (V4L2_CID_IMX_FIM_TOL_MAX, 500, "IMX_FIM_TOL_MAX"),
             (V4L2_CID_IMX_FIM_SKIP, 8, "IMX_FIM_SKIP"),
         ] {
             if let Err(e) = try_set_ctrl(cfd, cid, val, stop) {
@@ -214,7 +214,7 @@ pub fn configure_fim(video_fd: RawFd, stop: &AtomicBool) -> bool {
             return match subscribe_fim_event(video_fd, stop) {
                 Ok(()) => {
                     cam_log!(
-                        "V4L2_CAM_FIM: enabled via={via} cid=0x{V4L2_CID_IMX_FIM_ENABLE:08x} ev=0x{V4L2_EVENT_IMX_FIM_ERR:08x} num=16 tol=55..2500 skip=8 cap={CAM_MAX_FIM_RESYNCS_PER_REVERSE}"
+                        "V4L2_CAM_FIM: enabled via={via} cid=0x{V4L2_CID_IMX_FIM_ENABLE:08x} ev=0x{V4L2_EVENT_IMX_FIM_ERR:08x} num=16 tol=55..500 skip=8 cap={CAM_MAX_FIM_RESYNCS_PER_REVERSE}"
                     );
                     true
                 }

@@ -250,9 +250,9 @@ When an iPhone attaches to a FlexConnect CarPlay hub (`0424:4501`/`4504` + `0424
 
 ## 8. Backup Camera Capture Pipeline (`ADV7182` + `IPU2_CSI1` + mem2mem VDIC)
 
-`mzd-kit` uses **one** Reverse camera capture path (`mzd-init` + `mzd-cam` + Linux 7.3.7 patch `0029`):
+`mzd-kit` uses **one** Reverse camera capture path (`mzd-init` + `mzd-cam` + Linux 7.3.7 patches `0029` and `0030`):
 
-- **Hardware & V4L2 pipeline:** `ADV7182` (`I2C2 @ 0x20`, differential CVBS `AIN1/AIN2`, 8-bit BT.656-4 parallel) → `IPU2_CSI1` → RAM (`720×480` `UYVY` `V4L2_FIELD_SEQ_BT`, zero-copy DMA-BUF export) → i.MX6 IPUv3 mem2mem VDIC (`ipu2_vdic_m2m`) in 3-field temporal `MED_MOTION` mode (1:1 progressive frame rate, `~29.97p`) + IC viewfinder CSC/scaling → `800×480` progressive `RGB565` (`RG16`) zero-copy DMA-BUF on `/run/mzd/camera.sock` and crash-failover ping-pong frames on `/run/mzd/camera.shm`.
+- **Hardware & V4L2 pipeline:** `ADV7182` (`I2C2 @ 0x20`, differential CVBS `AIN1/AIN2`, 8-bit BT.656-4 parallel) → `IPU2_CSI1` → RAM (`720×480` `UYVY` `V4L2_FIELD_SEQ_TB`, zero-copy DMA-BUF export) → i.MX6 IPUv3 mem2mem VDIC (`ipu2_vdic_m2m`) in 3-field temporal `MED_MOTION` mode (1:1 progressive frame rate, `~29.97p`) + IC viewfinder CSC/scaling → `800×480` progressive `RGB565` (`RG16`) zero-copy DMA-BUF on `/run/mzd/camera.sock` and crash-failover ping-pong frames on `/run/mzd/camera.shm`.
 - **Why this single path:**
   - **Matches Stock Gen-1 architecture:** Factory firmware captures `CSI → RAM` and feeds the i.MX6 IPUv3 VDIC in memory-to-memory `MED_MOTION` 3-field temporal mode (`~29.97p`), never direct `CSI → VDIC` and never raw weave.
   - **Why direct `CSI → VDIC` was removed:** Mainline `imx-media-vdic.c` in direct `CSI → VDIC` mode is locked to `HIGH_MOTION` (single-field 4-tap vertical spatial filter that doubles frame rate to `~59.94p`, not 3-field temporal deinterlacing) and is never used by Stock.
