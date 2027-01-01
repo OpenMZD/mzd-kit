@@ -14,8 +14,9 @@ use crate::bsp::sysroot::{
     USB_WIFI_FW, WL128X_SR_FW_SHA256,
 };
 use crate::bsp::{
-    chown_from_env, copy_file_mode, ensure_container_xtask, ensure_safe_out_dir, host_uid_gid,
-    nproc_str, resolve_jailed_file, run_capture, run_status, sha256_file, symlink_force,
+    chown_from_env, copy_file_mode, ensure_container_xtask, ensure_kernel_builder_image,
+    ensure_safe_out_dir, host_uid_gid, nproc_str, resolve_jailed_file, run_capture, run_status,
+    sha256_file, symlink_force,
 };
 use clap::Args;
 use mzd_check::check_static_arm32_elf_file;
@@ -81,7 +82,7 @@ pub struct BuildBaseArgs {
     /// ARMv7 Rust cross-builder Docker image
     #[arg(long)]
     pub rust_image: Option<String>,
-    /// ARMv7 Linux kernel builder Docker image
+    /// ARMv7 Linux kernel builder Docker image (default: content-hashed mzd-kernel-builder:<sha12>)
     #[arg(long)]
     pub kernel_image: Option<String>,
     #[command(flatten)]
@@ -1133,16 +1134,7 @@ struct DockerKernelInputs<'a> {
 }
 
 fn launch_base_kernel_docker(inp: &DockerKernelInputs<'_>) -> Result<(), String> {
-    let kernel_image = inp
-        .args
-        .kernel_image
-        .clone()
-        .or_else(|| {
-            std::env::var("GREENLIGHT_KERNEL_IMAGE")
-                .ok()
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or_else(|| "mzd-kernel-builder:release".to_string());
+    let kernel_image = ensure_kernel_builder_image(inp.repo, inp.args.kernel_image.as_deref())?;
     let kernel_vol = inp
         .args
         .kernel_vol

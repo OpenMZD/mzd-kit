@@ -4,9 +4,10 @@
 
 use crate::bsp::cpio_pack::write_reproducible_newc_cpio;
 use crate::bsp::{
-    chown_from_env, copy_file_mode, ensure_container_xtask, ensure_safe_out_dir,
-    fetch_verified_tarball, host_uid_gid, resolve_jailed_file, run_capture, run_status,
-    sha256_file, symlink_force, verify_busybox_elf_and_applets, verify_elf_dt_needed_closure,
+    chown_from_env, copy_file_mode, ensure_container_xtask, ensure_kernel_builder_image,
+    ensure_safe_out_dir, fetch_verified_tarball, host_uid_gid, resolve_jailed_file, run_capture,
+    run_status, sha256_file, symlink_force, verify_busybox_elf_and_applets,
+    verify_elf_dt_needed_closure,
 };
 use clap::Args;
 use flate2::read::GzDecoder;
@@ -215,9 +216,9 @@ pub struct BuildSysrootArgs {
     /// Destination sysroot directory (default: work/sysroot)
     #[arg(long)]
     pub out: Option<PathBuf>,
-    /// Debian Bookworm Docker image
-    #[arg(long, default_value = "mzd-kernel-builder:release")]
-    pub image: String,
+    /// Debian Bookworm Docker image (default: content-hashed mzd-kernel-builder:<sha12>)
+    #[arg(long)]
+    pub image: Option<String>,
     /// Optional Bookworm Rust builder image used to compile container xtask binary
     #[arg(long)]
     pub rust_image: Option<String>,
@@ -795,6 +796,7 @@ pub fn run(repo: &Path, args: &BuildSysrootArgs) -> Result<(), String> {
     let out_canon = ensure_safe_out_dir(&out_dir, "--out", true)?;
     let (uid, gid) = host_uid_gid();
     let xtask_bin = ensure_container_xtask(repo, args.rust_image.as_deref(), false)?;
+    let image = ensure_kernel_builder_image(repo, args.image.as_deref())?;
 
     run_status(
         Command::new("docker")
@@ -806,7 +808,7 @@ pub fn run(repo: &Path, args: &BuildSysrootArgs) -> Result<(), String> {
             ])
             .args(["-e", &format!("HOST_UID={uid}")])
             .args(["-e", &format!("HOST_GID={gid}")])
-            .arg(&args.image)
+            .arg(&image)
             .args([
                 "/usr/local/bin/xtask",
                 "build-sysroot",

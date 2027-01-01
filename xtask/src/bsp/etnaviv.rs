@@ -3,8 +3,9 @@
 
 use crate::bsp::cpio_pack::write_reproducible_newc_cpio;
 use crate::bsp::{
-    chown_from_env, copy_file_mode, elf_needed_libs, ensure_container_xtask, ensure_safe_out_dir,
-    fetch_verified_tarball, has_sha1_gnu_build_id, host_uid_gid, nproc_str, run_status,
+    chown_from_env, copy_file_mode, elf_needed_libs, ensure_container_xtask,
+    ensure_kernel_builder_image, ensure_safe_out_dir, fetch_verified_tarball,
+    has_sha1_gnu_build_id, host_uid_gid, nproc_str, run_status,
 };
 use clap::Args;
 use mzd_pack::archive::compress_gzip_deterministic;
@@ -26,9 +27,9 @@ pub struct BuildEtnavivArgs {
     /// Optional output .cpio.gz path
     #[arg(long)]
     pub cpio: Option<PathBuf>,
-    /// Docker builder image
-    #[arg(long, default_value = "mzd-kernel-builder:release")]
-    pub image: String,
+    /// Docker builder image (default: content-hashed mzd-kernel-builder:<sha12>)
+    #[arg(long)]
+    pub image: Option<String>,
     /// Optional Bookworm Rust builder image used to compile container xtask binary
     #[arg(long)]
     pub rust_image: Option<String>,
@@ -375,7 +376,8 @@ pub fn run(repo: &Path, args: &BuildEtnavivArgs) -> Result<(), String> {
         inner.push("--cpio".into());
         inner.push(format!("/cpio_out/{fname}"));
     }
-    cmd.arg(&args.image).args(&inner);
+    let image = ensure_kernel_builder_image(repo, args.image.as_deref())?;
+    cmd.arg(&image).args(&inner);
     run_status(&mut cmd, "build-etnaviv docker")?;
 
     let count = verify_etnaviv_outputs(&out_canon)?;

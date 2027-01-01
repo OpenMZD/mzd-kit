@@ -189,8 +189,9 @@ fn run_git_status(cmd: &mut Command, label: &str) -> Result<(), String> {
     let status = cmd.status().map_err(|e| {
         if e.kind() == ErrorKind::NotFound {
             format!(
-                "failed to spawn `{label}`: git not found — rebuild mzd-kernel-builder:release \
-                 from bsp/docker/Dockerfile.kernel-builder"
+                "failed to spawn `{label}`: git not found — rebuild the kernel-builder image \
+                 from bsp/docker/Dockerfile.kernel-builder (or omit --kernel-image to auto-build \
+                 the content-hashed tag)"
             )
         } else {
             format!("failed to spawn `{label}`: {e}")
@@ -218,8 +219,9 @@ fn resolve_pristine_oid(linux_dir: &Path, git_dir: &Path) -> Result<Option<Strin
         .output()
         .map_err(|e| {
             if e.kind() == ErrorKind::NotFound {
-                "spawn git rev-parse: git not found — rebuild mzd-kernel-builder:release \
-                 from bsp/docker/Dockerfile.kernel-builder"
+                "spawn git rev-parse: git not found — rebuild the kernel-builder image \
+                 from bsp/docker/Dockerfile.kernel-builder (or omit --kernel-image to auto-build \
+                 the content-hashed tag)"
                     .to_string()
             } else {
                 format!("spawn git rev-parse: {e}")
