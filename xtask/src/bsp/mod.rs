@@ -10,6 +10,7 @@ pub mod base_image;
 pub mod base_verify;
 pub mod cpio_pack;
 pub mod etnaviv;
+pub mod kernel_patches;
 pub mod slim_radio;
 pub mod stage1;
 pub mod sysroot;

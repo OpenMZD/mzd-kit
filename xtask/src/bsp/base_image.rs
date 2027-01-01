@@ -7,6 +7,7 @@ use crate::bsp::base_verify::{
     populate_and_verify_initramfs_elfs, verify_compiled_dtb_and_pack_zimage,
 };
 use crate::bsp::cpio_pack::write_reproducible_newc_cpio;
+use crate::bsp::kernel_patches::sync_kernel_patches;
 use crate::bsp::slim_radio::verify_slim_radio_profile;
 use crate::bsp::sysroot::{
     stage_wl128x_nvs_24ghz_only, verify_busybox_initramfs, verify_wl128x_nvs_24ghz_only,
@@ -23,10 +24,10 @@ use mzd_pack::{
     pack_base_bundle, pack_slot_initramfs, pack_stage2_overlay, BaseBundleOptions,
     SlotInitramfsOptions,
 };
-use std::fs::{self, File};
+use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use walkdir::WalkDir;
 
 #[derive(Args)]
@@ -700,48 +701,20 @@ fn stage_mesa_config_firmware_and_init(stage: &Path, allow_no_fw: bool) -> Resul
 }
 
 fn apply_kernel_patches_and_build_slot_init(linux_dir: &Path) -> Result<(), String> {
-    copy_file_mode(
-        Path::new("/gl/bsp/mazda-gen1/imx6q-mazda-cmu.dts"),
-        &linux_dir.join("arch/arm/boot/dts/nxp/imx/imx6q-mazda-cmu.dts"),
-        0o644,
+    sync_kernel_patches(
+        linux_dir,
+        Path::new("/gl/bsp/mazda-gen1/patches"),
+        &[
+            (
+                Path::new("/gl/bsp/mazda-gen1/imx6q-mazda-cmu.dts"),
+                "arch/arm/boot/dts/nxp/imx/imx6q-mazda-cmu.dts",
+            ),
+            (
+                Path::new("/gl/bsp/mazda-gen1/imx6q-mazda-cmu-fastboot.dts"),
+                "arch/arm/boot/dts/nxp/imx/imx6q-mazda-cmu-fastboot.dts",
+            ),
+        ],
     )?;
-    copy_file_mode(
-        Path::new("/gl/bsp/mazda-gen1/imx6q-mazda-cmu-fastboot.dts"),
-        &linux_dir.join("arch/arm/boot/dts/nxp/imx/imx6q-mazda-cmu-fastboot.dts"),
-        0o644,
-    )?;
-
-    let mut patches: Vec<PathBuf> = fs::read_dir("/gl/bsp/mazda-gen1/patches")
-        .map_err(|e| format!("read kernel patches: {e}"))?
-        .filter_map(|e| e.ok().map(|x| x.path()))
-        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("patch"))
-        .collect();
-    patches.sort();
-    for p in patches {
-        let already = File::open(&p)
-            .ok()
-            .and_then(|f| {
-                Command::new("patch")
-                    .current_dir(linux_dir)
-                    .args(["-p1", "-R", "-f", "--fuzz=0", "--dry-run", "--silent"])
-                    .stdin(Stdio::from(f))
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-                    .ok()
-            })
-            .is_some_and(|s| s.success());
-        if !already {
-            let f = File::open(&p).map_err(|e| format!("open {}: {e}", p.display()))?;
-            run_status(
-                Command::new("patch")
-                    .current_dir(linux_dir)
-                    .args(["-p1", "-f", "--fuzz=0"])
-                    .stdin(Stdio::from(f)),
-                &format!("apply kernel patch {}", p.display()),
-            )?;
-        }
-    }
 
     let slot_c = Path::new("/gl/bsp/mazda-gen1/init/slot-init-c/slot-init.c");
     if !slot_c.is_file() {
@@ -841,7 +814,7 @@ fn build_kexec_jump_ko(image_tag: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn verify_zero_brick_kconfig(linux_dir: &Path) -> Result<(), String> {
+fn verify_zero_brick_kconfig(linux_dir: &Path, obj_dir: &Path) -> Result<(), String> {
     const FORBIDDEN_KCONFIG: &[&str] = &[
         "CONFIG_MTD",
         "CONFIG_MTD_BLOCK",
@@ -857,10 +830,13 @@ fn verify_zero_brick_kconfig(linux_dir: &Path) -> Result<(), String> {
         "CONFIG_NVMEM_SNVS_LPGPR",
         "CONFIG_IMX_THERMAL",
     ];
+    let cfg_path = obj_dir.join(".config");
     for &sym in FORBIDDEN_KCONFIG {
         let st = run_capture(
             Command::new("scripts/config")
                 .current_dir(linux_dir)
+                .arg("--file")
+                .arg(&cfg_path)
                 .args(["--state", sym]),
             &format!("scripts/config --state {sym}"),
         )?;
@@ -886,8 +862,11 @@ fn build_kernel_slot_init_and_kexec(
     initramfs_kernel_src: Option<&Path>,
 ) -> Result<(), String> {
     let linux_dir = Path::new("/build/linux");
+    let obj_dir = Path::new("/build/obj");
+    fs::create_dir_all(obj_dir).map_err(|e| format!("mkdir {}: {e}", obj_dir.display()))?;
     apply_kernel_patches_and_build_slot_init(linux_dir)?;
 
+    let cfg_path = obj_dir.join(".config");
     let kbuild_make = |args: &[&str]| {
         let mut cmd = Command::new("make");
         cmd.current_dir(linux_dir)
@@ -898,7 +877,11 @@ fn build_kernel_slot_init_and_kexec(
             .env("KBUILD_BUILD_USER", "mzd-kit")
             .env("KBUILD_BUILD_HOST", "mzd-kit")
             .env("KBUILD_BUILD_VERSION", "1")
-            .args(["ARCH=arm", "CROSS_COMPILE=arm-linux-gnueabihf-"])
+            .args([
+                "ARCH=arm",
+                "CROSS_COMPILE=arm-linux-gnueabihf-",
+                "O=/build/obj",
+            ])
             .args(args);
         cmd
     };
@@ -909,30 +892,34 @@ fn build_kernel_slot_init_and_kexec(
     run_status(
         Command::new("scripts/kconfig/merge_config.sh")
             .current_dir(linux_dir)
-            .args(["-m", ".config", "/gl/bsp/mazda-gen1/kernel.fragment"]),
+            .args(["-O", "/build/obj", "-m"])
+            .arg(&cfg_path)
+            .arg("/gl/bsp/mazda-gen1/kernel.fragment"),
         "merge kernel.fragment",
     )?;
     let (dtb_target, dtb_basename, zimg_prefix) = if fastboot {
         run_status(
             Command::new("scripts/kconfig/merge_config.sh")
                 .current_dir(linux_dir)
-                .args([
-                    "-m",
-                    ".config",
-                    "/gl/bsp/mazda-gen1/kernel-fastboot.fragment",
-                ]),
+                .args(["-O", "/build/obj", "-m"])
+                .arg(&cfg_path)
+                .arg("/gl/bsp/mazda-gen1/kernel-fastboot.fragment"),
             "merge kernel-fastboot.fragment",
         )?;
         run_status(
-            Command::new("scripts/config").current_dir(linux_dir).args([
-                "--enable",
-                "CONFIG_KERNEL_LZ4",
-                "--disable",
-                "CONFIG_KERNEL_GZIP",
-                "--set-str",
-                "CONFIG_INITRAMFS_SOURCE",
-                "",
-            ]),
+            Command::new("scripts/config")
+                .current_dir(linux_dir)
+                .arg("--file")
+                .arg(&cfg_path)
+                .args([
+                    "--enable",
+                    "CONFIG_KERNEL_LZ4",
+                    "--disable",
+                    "CONFIG_KERNEL_GZIP",
+                    "--set-str",
+                    "CONFIG_INITRAMFS_SOURCE",
+                    "",
+                ]),
             "configure fastboot lz4 kernel",
         )?;
         (
@@ -945,11 +932,11 @@ fn build_kernel_slot_init_and_kexec(
             .and_then(|p| p.to_str())
             .ok_or_else(|| "sd-only build missing initramfs cpio source path".to_string())?;
         run_status(
-            Command::new("scripts/config").current_dir(linux_dir).args([
-                "--set-str",
-                "CONFIG_INITRAMFS_SOURCE",
-                ir_src,
-            ]),
+            Command::new("scripts/config")
+                .current_dir(linux_dir)
+                .arg("--file")
+                .arg(&cfg_path)
+                .args(["--set-str", "CONFIG_INITRAMFS_SOURCE", ir_src]),
             "configure embedded initramfs",
         )?;
         (
@@ -959,10 +946,10 @@ fn build_kernel_slot_init_and_kexec(
         )
     };
     run_status(&mut kbuild_make(&["olddefconfig"]), "kernel olddefconfig")?;
-    verify_zero_brick_kconfig(linux_dir)?;
+    verify_zero_brick_kconfig(linux_dir, obj_dir)?;
     let jobs = format!("-j{}", nproc_str(None));
     let mut zimg_args: Vec<String> = vec![
-        "KCFLAGS=-ffile-prefix-map=/build/linux=.".to_string(),
+        "KCFLAGS=-ffile-prefix-map=/build/linux=. -ffile-prefix-map=/build/obj=.".to_string(),
         jobs,
         "zImage".to_string(),
         dtb_target.to_string(),
@@ -973,8 +960,8 @@ fn build_kernel_slot_init_and_kexec(
     let zimg_arg_refs: Vec<&str> = zimg_args.iter().map(String::as_str).collect();
     run_status(&mut kbuild_make(&zimg_arg_refs), "build zImage + dtb")?;
 
-    let compiled_dtb = linux_dir.join("arch/arm/boot/dts").join(dtb_target);
-    let zimage_src = linux_dir.join("arch/arm/boot/zImage");
+    let compiled_dtb = obj_dir.join("arch/arm/boot/dts").join(dtb_target);
+    let zimage_src = obj_dir.join("arch/arm/boot/zImage");
     copy_file_mode(
         &zimage_src,
         &Path::new("/preview").join(&zimg_prefix),
