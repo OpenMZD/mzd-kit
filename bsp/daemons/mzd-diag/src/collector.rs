@@ -31,6 +31,7 @@ pub const FLUSHED_FILE: &str = "/run/mzd-init/drive-diag-flushed";
 pub const LOCK_FILE: &str = "/run/mzd-init/usb-fat32.lock";
 pub const DIAG_MOUNT_POINT: &str = "/tmp/mzd-diag-usb";
 pub const URGENT_LOCK_TIMEOUT: Duration = Duration::from_millis(250);
+pub const PERIODIC_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
 const NORMAL_LOCK_TIMEOUT: Duration = Duration::from_millis(1_500);
 const PROBE_LOCK_TIMEOUT: Duration = Duration::from_millis(250);
 pub const MAX_BOOT_DIRS: usize = 50;
@@ -413,17 +414,19 @@ impl SampleCadence {
         }
     }
 
-    fn tick(&mut self, stage: &Path, up: u64, once: bool, wake_rd: RawFd) {
+    fn tick(&mut self, stage: &Path, up: u64, once: bool, wake_rd: RawFd) -> bool {
         if is_reverse_active(Path::new("/sys/class/gpio/gpio43/value")) {
             self.stall_detector.reset_streaks();
             self.flags |= Self::PREV_REV;
-            return;
+            return false;
         }
+        let mut captured_event = false;
         if (self.flags & Self::PREV_REV) != 0 && (self.flags & Self::REV_EXIT) == 0 {
             sleep_interruptible(wake_rd, 2_000);
             if !FLUSH_REQ.load(Ordering::Relaxed) && !STOP_REQ.load(Ordering::Relaxed) {
                 capture_heavy_snapshot(stage, "reverse_exit");
                 self.flags |= Self::REV_EXIT;
+                captured_event = true;
             }
         }
         self.flags &= !Self::PREV_REV;
@@ -434,16 +437,19 @@ impl SampleCadence {
         if (self.flags & Self::HEAVY) == 0 && (up >= 15 || once) {
             capture_heavy_snapshot(stage, "startup");
             self.flags |= Self::HEAVY;
+            captured_event = true;
         }
         if (self.flags & Self::POST90) == 0 && up >= 90 {
             capture_wlcore_post90(&stage.join("drive-diag-wlcore-post90.txt"));
             self.flags |= Self::POST90;
+            captured_event = true;
         }
         if (self.flags & Self::ALSA) == 0
             && is_alsa_running(Path::new("/proc/asound/card0/pcm0p/sub0/status"))
         {
             capture_heavy_snapshot(stage, "alsa_running");
             self.flags |= Self::ALSA;
+            captured_event = true;
         }
         if self.last_wifi.elapsed() >= Duration::from_secs(1) {
             let (mut sample, raw_iw) = sample_wifi_1hz_with_raw(up, "tick");
@@ -456,6 +462,7 @@ impl SampleCadence {
                     raw_iw.as_deref(),
                 ) {
                     log_diag(&format!("wifi anomaly snapshot captured ({reason})"));
+                    captured_event = true;
                 }
             }
             if let Ok(line) = serde_json::to_string(&sample) {
@@ -470,7 +477,24 @@ impl SampleCadence {
             refresh_kernel_snapshots_for_flush(stage);
             self.last_telem = Instant::now();
         }
+        captured_event
     }
+}
+
+/// Pure flush-cadence decision for `run_collector()`: flush immediately on first target
+/// detection (`last_flush == None`), on urgent/shutdown signals, right after high-value
+/// lifecycle snapshots (e.g. `reverse_exit`), and periodically every `PERIODIC_FLUSH_INTERVAL`.
+pub fn should_flush_now(
+    once: bool,
+    urgent: bool,
+    event_flush: bool,
+    last_flush: Option<Instant>,
+    now: Instant,
+) -> bool {
+    once || urgent
+        || event_flush
+        || last_flush
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= PERIODIC_FLUSH_INTERVAL)
 }
 
 fn ack_flushed(up: u64) {
@@ -531,7 +555,7 @@ pub fn run_collector(
 
     let mut state = FlushState::default();
     let mut cadence = SampleCadence::new();
-    let mut last_flush = Instant::now();
+    let mut last_flush: Option<Instant> = None;
     let mut last_rescan = Instant::now();
     let mut exit_err: Option<String> = None;
 
@@ -568,14 +592,15 @@ pub fn run_collector(
         let up = read_uptime_secs();
         let mut sig_flush = FLUSH_REQ.swap(false, Ordering::Relaxed);
         let mut stopping = STOP_REQ.load(Ordering::Relaxed);
+        let mut event_flush = false;
         if once || (!sig_flush && !stopping) {
-            cadence.tick(&stage, up, once, wake_rd);
+            event_flush = cadence.tick(&stage, up, once, wake_rd);
             sig_flush |= FLUSH_REQ.swap(false, Ordering::Relaxed);
             stopping |= STOP_REQ.load(Ordering::Relaxed);
         }
 
         let urgent = sig_flush || stopping;
-        if once || urgent || last_flush.elapsed() >= Duration::from_secs(30) {
+        if should_flush_now(once, urgent, event_flush, last_flush, Instant::now()) {
             // Fast in-kernel RAM reads (klogctl + /proc/{cmdline,interrupts}, zero forks) so
             // periodic and urgent ACC-OFF USB flushes always carry fresh kernel diagnostics.
             refresh_kernel_snapshots_for_flush(&stage);
@@ -590,7 +615,7 @@ pub fn run_collector(
                 ack_flushed(up);
             }
             if !matches!(flush_res, Err(UsbMountErr::SignalPreempted)) {
-                last_flush = Instant::now();
+                last_flush = Some(Instant::now());
             }
             if once || stopping {
                 if let (DiagTarget::ExplicitDir(dir), Err(err)) = (cur, &flush_res) {
@@ -606,6 +631,7 @@ pub fn run_collector(
                 cache.forget(dev);
                 state = FlushState::default();
                 target = None;
+                last_flush = None;
                 // Stay quiescent after ack_flushed (e.g. ACC-OFF SIGUSR1) rather than immediately
                 // re-probing/mounting USB; still wakes in < 1 ms on SIGTERM/SIGUSR1.
                 sleep_interruptible(wake_rd, 5_000);
@@ -622,9 +648,12 @@ pub fn run_collector(
             if let Some(usb) = detect_usb_diag_target(&mut cache, &mut log_cache) {
                 log_cache.clear("target");
                 target = Some(usb);
+                last_flush = None;
+                continue;
             } else if !dev_diag_ram_active() {
                 log_cache.clear("target");
                 target = None;
+                last_flush = None;
                 continue;
             }
         }
