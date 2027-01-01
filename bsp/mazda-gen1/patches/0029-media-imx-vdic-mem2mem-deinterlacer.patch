@@ -14,10 +14,12 @@ Matches Stock Mazda 74.00.324A (Linux 3.0.35 mxc_v4l2_capture vdi_enc):
   on STREAMOFF.
 - Ported to Linux 7.3.7 V4L2 APIs (file_to_v4l2_fh, v4l2_fh_add/del with
   struct file, 2-arg v4l2_m2m_buf_copy_metadata, no wait_prepare/wait_finish),
-  with fixes for output-sized ipu_ic_task_idma_init, packed 4:2:2/RGB format
-  tables and alignment, colorimetry/quantization propagation, INTERLACED field
-  stride and INTERLACED_BT P/C/N field ordering, bounded delayed_work job
-  timeout/channel abort, EOF irqlock release before v4l2_m2m_job_finish(),
+  with fixes for per-context formats, output-sized ipu_ic_task_idma_init,
+  packed 4:2:2/RGB format tables and alignment, colorimetry/quantization
+  propagation, INTERLACED field stride and INTERLACED_BT P/C/N field ordering,
+  output-first IDMAC buffer arming, bounded delayed_work job timeout with
+  deadline guard and disable-before-buf_done channel abort, EOF irqlock
+  release before v4l2_m2m_job_finish(), mutex-serialized release and
   exclusive single-streamer guard, symmetric request_irq/free_irq and UAF-free
   video_device release teardown, and distinct ipu{1,2}_vdic_m2m node names.
 
@@ -117,10 +119,10 @@ index a08389b99..9ca14a3e4 100644
  		imxmd->m2m_vdev = NULL;
 diff --git a/drivers/staging/media/imx/imx-media-mem2mem-vdic.c b/drivers/staging/media/imx/imx-media-mem2mem-vdic.c
 new file mode 100644
-index 000000000..c8bbef23d
+index 000000000..d7e02f773
 --- /dev/null
 +++ b/drivers/staging/media/imx/imx-media-mem2mem-vdic.c
-@@ -0,0 +1,1151 @@
+@@ -0,0 +1,1156 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +/*
 + * i.MX VDIC mem2mem de-interlace driver
@@ -187,11 +189,10 @@ index 000000000..c8bbef23d
 +	bool				ipu_acquired;
 +	spinlock_t			irqlock;	/* protect eof/timeout state */
 +	struct delayed_work		job_timeout_work;
++	unsigned long			job_deadline;	/* protected by irqlock */
 +
 +	struct ipu_mem2mem_vdic_ctx	*stream_ctx;	/* protected by mutex */
 +	struct ipu_mem2mem_vdic_ctx	*curr_ctx;	/* protected by irqlock */
-+
-+	struct v4l2_pix_format		fmt[2];
 +};
 +
 +struct ipu_mem2mem_vdic_ctx {
@@ -200,6 +201,7 @@ index 000000000..c8bbef23d
 +	unsigned int			sequence;
 +	struct vb2_v4l2_buffer		*prev_buf;
 +	struct vb2_v4l2_buffer		*curr_buf;
++	struct v4l2_pix_format		fmt[2];
 +	bool				streaming;
 +};
 +
@@ -226,10 +228,10 @@ index 000000000..c8bbef23d
 +}
 +
 +static struct v4l2_pix_format *
-+ipu_mem2mem_vdic_get_format(struct ipu_mem2mem_vdic_priv *priv,
++ipu_mem2mem_vdic_get_format(struct ipu_mem2mem_vdic_ctx *ctx,
 +			    enum v4l2_buf_type type)
 +{
-+	return &priv->fmt[V4L2_TYPE_IS_OUTPUT(type) ? V4L2_M2M_SRC : V4L2_M2M_DST];
++	return &ctx->fmt[V4L2_TYPE_IS_OUTPUT(type) ? V4L2_M2M_SRC : V4L2_M2M_DST];
 +}
 +
 +static bool ipu_mem2mem_vdic_format_is_yuv422(const u32 pixelformat)
@@ -328,28 +330,22 @@ index 000000000..c8bbef23d
 +		container_of(to_delayed_work(work),
 +			     struct ipu_mem2mem_vdic_priv, job_timeout_work);
 +	struct ipu_mem2mem_vdic_ctx *ctx;
-+	struct vb2_v4l2_buffer *src_buf, *dst_buf;
++	struct vb2_v4l2_buffer *prev_buf, *src_buf, *dst_buf;
 +	struct v4l2_m2m_ctx *m2m_ctx;
 +	unsigned long flags;
 +
 +	spin_lock_irqsave(&priv->irqlock, flags);
 +	ctx = priv->curr_ctx;
-+	if (!ctx) {
++	if (!ctx || time_before(jiffies, priv->job_deadline)) {
 +		spin_unlock_irqrestore(&priv->irqlock, flags);
 +		return;
 +	}
 +	priv->curr_ctx = NULL;
 +	m2m_ctx = ctx->fh.m2m_ctx;
 +
++	prev_buf = ctx->prev_buf;
 +	src_buf = v4l2_m2m_src_buf_remove(m2m_ctx);
 +	dst_buf = v4l2_m2m_dst_buf_remove(m2m_ctx);
-+
-+	if (ctx->prev_buf && ctx->prev_buf != src_buf)
-+		v4l2_m2m_buf_done(ctx->prev_buf, VB2_BUF_STATE_ERROR);
-+	if (src_buf)
-+		v4l2_m2m_buf_done(src_buf, VB2_BUF_STATE_ERROR);
-+	if (dst_buf)
-+		v4l2_m2m_buf_done(dst_buf, VB2_BUF_STATE_ERROR);
 +	ctx->prev_buf = NULL;
 +	ctx->curr_buf = NULL;
 +
@@ -358,10 +354,18 @@ index 000000000..c8bbef23d
 +	dev_err_ratelimited(priv->dev,
 +			    "VDIC job timed out, aborting active channels\n");
 +
++	/* Stop IDMAC hardware before returning DMA buffers to userspace. */
 +	ipu_idmac_disable_channel(priv->vdi_in_ch_p);
 +	ipu_idmac_disable_channel(priv->vdi_in_ch);
 +	ipu_idmac_disable_channel(priv->vdi_in_ch_n);
 +	ipu_idmac_disable_channel(priv->vdi_out_ch);
++
++	if (prev_buf && prev_buf != src_buf)
++		v4l2_m2m_buf_done(prev_buf, VB2_BUF_STATE_ERROR);
++	if (src_buf)
++		v4l2_m2m_buf_done(src_buf, VB2_BUF_STATE_ERROR);
++	if (dst_buf)
++		v4l2_m2m_buf_done(dst_buf, VB2_BUF_STATE_ERROR);
 +
 +	v4l2_m2m_job_finish(priv->m2m_dev, m2m_ctx);
 +}
@@ -394,7 +398,7 @@ index 000000000..c8bbef23d
 +		return;
 +	}
 +
-+	infmt = ipu_mem2mem_vdic_get_format(priv, V4L2_BUF_TYPE_VIDEO_OUTPUT);
++	infmt = ipu_mem2mem_vdic_get_format(ctx, V4L2_BUF_TYPE_VIDEO_OUTPUT);
 +	if (V4L2_FIELD_IS_SEQUENTIAL(infmt->field))
 +		phys_offset = infmt->sizeimage / 2;
 +	else if (V4L2_FIELD_IS_INTERLACED(infmt->field))
@@ -417,6 +421,7 @@ index 000000000..c8bbef23d
 +	curr_phys = vb2_dma_contig_plane_dma_addr(&ctx->curr_buf->vb2_buf, 0);
 +
 +	priv->curr_ctx = ctx;
++	priv->job_deadline = jiffies + msecs_to_jiffies(VDIC_JOB_TIMEOUT_MS);
 +	mod_delayed_work(system_wq, &priv->job_timeout_work,
 +			 msecs_to_jiffies(VDIC_JOB_TIMEOUT_MS));
 +	spin_unlock_irqrestore(&priv->irqlock, flags);
@@ -437,11 +442,11 @@ index 000000000..c8bbef23d
 +		ipu_cpmem_set_buffer(priv->vdi_in_ch_n, 0, curr_phys + phys_offset);
 +	}
 +
-+	/* No double buffering, always pick buffer 0; arm output last */
++	/* No double buffering, always pick buffer 0; arm output first so IC sink is ready. */
++	ipu_idmac_select_buffer(priv->vdi_out_ch, 0);
 +	ipu_idmac_select_buffer(priv->vdi_in_ch_p, 0);
 +	ipu_idmac_select_buffer(priv->vdi_in_ch, 0);
 +	ipu_idmac_select_buffer(priv->vdi_in_ch_n, 0);
-+	ipu_idmac_select_buffer(priv->vdi_out_ch, 0);
 +
 +	/* Enable the channels */
 +	ipu_idmac_enable_channel(priv->vdi_out_ch);
@@ -487,8 +492,7 @@ index 000000000..c8bbef23d
 +				  struct v4l2_format *f)
 +{
 +	struct ipu_mem2mem_vdic_ctx *ctx = file_to_ctx(file);
-+	struct ipu_mem2mem_vdic_priv *priv = ctx->priv;
-+	struct v4l2_pix_format *fmt = ipu_mem2mem_vdic_get_format(priv, f->type);
++	struct v4l2_pix_format *fmt = ipu_mem2mem_vdic_get_format(ctx, f->type);
 +
 +	f->fmt.pix = *fmt;
 +
@@ -499,7 +503,6 @@ index 000000000..c8bbef23d
 +				    struct v4l2_format *f)
 +{
 +	struct ipu_mem2mem_vdic_ctx *ctx = file_to_ctx(file);
-+	struct ipu_mem2mem_vdic_priv *priv = ctx->priv;
 +	bool is_output = V4L2_TYPE_IS_OUTPUT(f->type);
 +	unsigned int bpp;
 +
@@ -519,7 +522,7 @@ index 000000000..c8bbef23d
 +			f->fmt.pix.colorspace = V4L2_COLORSPACE_SMPTE170M;
 +	} else {
 +		const struct v4l2_pix_format *infmt =
-+			ipu_mem2mem_vdic_get_format(priv, V4L2_BUF_TYPE_VIDEO_OUTPUT);
++			ipu_mem2mem_vdic_get_format(ctx, V4L2_BUF_TYPE_VIDEO_OUTPUT);
 +
 +		f->fmt.pix.field = V4L2_FIELD_NONE;
 +		v4l_bound_align_image(&f->fmt.pix.width, 16, 968, 3,
@@ -550,11 +553,6 @@ index 000000000..c8bbef23d
 +	struct vb2_queue *vq;
 +	int ret;
 +
-+	if (priv->stream_ctx) {
-+		dev_err(priv->dev, "%s device streaming\n", __func__);
-+		return -EBUSY;
-+	}
-+
 +	vq = v4l2_m2m_get_vq(ctx->fh.m2m_ctx, f->type);
 +	if (vb2_is_busy(vq)) {
 +		dev_err(priv->dev, "%s queue busy\n", __func__);
@@ -565,13 +563,13 @@ index 000000000..c8bbef23d
 +	if (ret < 0)
 +		return ret;
 +
-+	fmt = ipu_mem2mem_vdic_get_format(priv, f->type);
++	fmt = ipu_mem2mem_vdic_get_format(ctx, f->type);
 +	*fmt = f->fmt.pix;
 +
 +	/* Keep capture colorimetry synced when OUTPUT format changes. */
 +	if (V4L2_TYPE_IS_OUTPUT(f->type)) {
-+		infmt = ipu_mem2mem_vdic_get_format(priv, V4L2_BUF_TYPE_VIDEO_OUTPUT);
-+		outfmt = ipu_mem2mem_vdic_get_format(priv, V4L2_BUF_TYPE_VIDEO_CAPTURE);
++		infmt = ipu_mem2mem_vdic_get_format(ctx, V4L2_BUF_TYPE_VIDEO_OUTPUT);
++		outfmt = ipu_mem2mem_vdic_get_format(ctx, V4L2_BUF_TYPE_VIDEO_CAPTURE);
 +		outfmt->colorspace = infmt->colorspace;
 +		outfmt->ycbcr_enc = infmt->ycbcr_enc;
 +		outfmt->xfer_func = infmt->xfer_func;
@@ -620,8 +618,7 @@ index 000000000..c8bbef23d
 +					struct device *alloc_devs[])
 +{
 +	struct ipu_mem2mem_vdic_ctx *ctx = vb2_get_drv_priv(vq);
-+	struct ipu_mem2mem_vdic_priv *priv = ctx->priv;
-+	struct v4l2_pix_format *fmt = ipu_mem2mem_vdic_get_format(priv, vq->type);
++	struct v4l2_pix_format *fmt = ipu_mem2mem_vdic_get_format(ctx, vq->type);
 +	unsigned int count = *nbuffers;
 +
 +	if (*nplanes)
@@ -640,24 +637,13 @@ index 000000000..c8bbef23d
 +{
 +	struct ipu_mem2mem_vdic_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
 +	struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vb);
-+	struct ipu_mem2mem_vdic_priv *priv = ctx->priv;
 +	struct vb2_queue *vq = vb->vb2_queue;
 +	struct v4l2_pix_format *fmt;
 +	unsigned long size;
 +
 +	dev_dbg(ctx->priv->dev, "type: %d\n", vb->vb2_queue->type);
 +
-+	fmt = ipu_mem2mem_vdic_get_format(priv, vb->vb2_queue->type);
-+
-+	if (V4L2_TYPE_IS_OUTPUT(vq->type)) {
-+		if (vbuf->field == V4L2_FIELD_ANY)
-+			vbuf->field = fmt->field;
-+		if (vbuf->field != fmt->field) {
-+			dev_dbg(ctx->priv->dev, "%s: field %d != %d\n",
-+				__func__, vbuf->field, fmt->field);
-+			return -EINVAL;
-+		}
-+	}
++	fmt = ipu_mem2mem_vdic_get_format(ctx, vb->vb2_queue->type);
 +	size = fmt->sizeimage;
 +
 +	if (vb2_plane_size(vb, 0) < size) {
@@ -667,7 +653,27 @@ index 000000000..c8bbef23d
 +		return -EINVAL;
 +	}
 +
-+	vb2_set_plane_payload(vb, 0, fmt->sizeimage);
++	if (V4L2_TYPE_IS_OUTPUT(vq->type)) {
++		unsigned long payload = vb2_get_plane_payload(vb, 0);
++
++		if (vbuf->field == V4L2_FIELD_ANY)
++			vbuf->field = fmt->field;
++		if (vbuf->field != fmt->field) {
++			dev_dbg(ctx->priv->dev, "%s: field %d != %d\n",
++				__func__, vbuf->field, fmt->field);
++			return -EINVAL;
++		}
++		if (payload && payload < size) {
++			dev_dbg(ctx->priv->dev,
++				"%s: short output payload (%lu < %lu)\n",
++				__func__, payload, size);
++			return -EINVAL;
++		}
++		if (!payload)
++			vb2_set_plane_payload(vb, 0, size);
++	} else {
++		vb2_set_plane_payload(vb, 0, size);
++	}
 +
 +	return 0;
 +}
@@ -718,8 +724,9 @@ index 000000000..c8bbef23d
 +	return 0;
 +}
 +
-+static int ipu_mem2mem_vdic_setup_hardware(struct ipu_mem2mem_vdic_priv *priv)
++static int ipu_mem2mem_vdic_setup_hardware(struct ipu_mem2mem_vdic_ctx *ctx)
 +{
++	struct ipu_mem2mem_vdic_priv *priv = ctx->priv;
 +	struct v4l2_pix_format *infmt, *outfmt;
 +	enum v4l2_ycbcr_encoding in_enc, out_enc;
 +	enum v4l2_quantization in_quant, out_quant;
@@ -728,8 +735,8 @@ index 000000000..c8bbef23d
 +	bool outyuv;
 +	int ret;
 +
-+	infmt = ipu_mem2mem_vdic_get_format(priv, V4L2_BUF_TYPE_VIDEO_OUTPUT);
-+	outfmt = ipu_mem2mem_vdic_get_format(priv, V4L2_BUF_TYPE_VIDEO_CAPTURE);
++	infmt = ipu_mem2mem_vdic_get_format(ctx, V4L2_BUF_TYPE_VIDEO_OUTPUT);
++	outfmt = ipu_mem2mem_vdic_get_format(ctx, V4L2_BUF_TYPE_VIDEO_CAPTURE);
 +	outyuv = ipu_mem2mem_vdic_format_is_yuv422(outfmt->pixelformat);
 +
 +	/* Ensure VDI takes input from IDMAC memory, not CSI direct */
@@ -849,7 +856,7 @@ index 000000000..c8bbef23d
 +	if (ctx->streaming || !vb2_is_streaming(other_q))
 +		return 0;
 +
-+	ret = ipu_mem2mem_vdic_setup_hardware(priv);
++	ret = ipu_mem2mem_vdic_setup_hardware(ctx);
 +	if (ret) {
 +		ipu_mem2mem_vdic_return_bufs(q, VB2_BUF_STATE_QUEUED);
 +		return ret;
@@ -979,6 +986,8 @@ index 000000000..c8bbef23d
 +	v4l2_fh_init(&ctx->fh, video_devdata(file));
 +	v4l2_fh_add(&ctx->fh, file);
 +	ctx->priv = priv;
++	ctx->fmt[V4L2_M2M_SRC] = ipu_mem2mem_vdic_default_src;
++	ctx->fmt[V4L2_M2M_DST] = ipu_mem2mem_vdic_default_dst;
 +
 +	ctx->fh.m2m_ctx = v4l2_m2m_ctx_init(priv->m2m_dev, ctx,
 +					    &ipu_mem2mem_vdic_queue_init);
@@ -1006,7 +1015,9 @@ index 000000000..c8bbef23d
 +
 +	dev_dbg(priv->dev, "Releasing instance %p\n", ctx);
 +
++	mutex_lock(&priv->mutex);
 +	v4l2_m2m_ctx_release(ctx->fh.m2m_ctx);
++	mutex_unlock(&priv->mutex);
 +	v4l2_fh_del(&ctx->fh, file);
 +	v4l2_fh_exit(&ctx->fh);
 +	kfree(ctx);
@@ -1243,10 +1254,6 @@ index 000000000..c8bbef23d
 +			 ret);
 +		goto err_m2m;
 +	}
-+
-+	/* Reset formats */
-+	priv->fmt[V4L2_M2M_SRC] = ipu_mem2mem_vdic_default_src;
-+	priv->fmt[V4L2_M2M_DST] = ipu_mem2mem_vdic_default_dst;
 +
 +	return &priv->vdev;
 +

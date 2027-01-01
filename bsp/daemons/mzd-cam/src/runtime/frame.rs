@@ -27,6 +27,22 @@ impl CamRunner<'_> {
                         cam_log!("V4L2_CAM_ERR: invalid VDIC OUTPUT index {}", src_buf.index);
                         return Err("bad_vdic_src_index");
                     }
+                    if (src_buf.flags & V4L2_BUF_FLAG_ERROR) != 0 {
+                        self.rt.vdic_err_frames += 1;
+                        let now_ms = mono_ms();
+                        if self.rt.vdic_err_frames == 1
+                            || now_ms.saturating_sub(self.rt.last_vdic_err_log_ms) >= 1000
+                        {
+                            self.rt.last_vdic_err_log_ms = now_ms;
+                            cam_log!(
+                                "V4L2_CAM_WARN: VDIC OUTPUT error buffer (errs={} idx={} flags=0x{:x} bytesused={})",
+                                self.rt.vdic_err_frames,
+                                src_buf.index,
+                                src_buf.flags,
+                                src_buf.bytesused,
+                            );
+                        }
+                    }
                     self.cap.qbuf_csi(src_buf.index, self.stop).map_err(|e| {
                         cam_log!(
                             "V4L2_CAM_ERR: CSI re-QBUF[{}] after VDIC failed: {e}",
@@ -144,14 +160,29 @@ impl CamRunner<'_> {
             return Err("bad_vdic_dst_index");
         }
         let _ = self.ring.on_dqbuf(buf.index);
-        self.rt.dma_frames += 1;
 
         let bad_out = (buf.flags & V4L2_BUF_FLAG_ERROR) != 0
             || (buf.bytesused as usize) < self.cap.out_geom.min_frame_bytes
             || (buf.bytesused as usize) > self.cap.out_bufs[idx].len();
         if bad_out {
+            self.rt.vdic_err_frames += 1;
+            let now_ms = mono_ms();
+            if self.rt.vdic_err_frames == 1
+                || now_ms.saturating_sub(self.rt.last_vdic_err_log_ms) >= 1000
+            {
+                self.rt.last_vdic_err_log_ms = now_ms;
+                cam_log!(
+                    "V4L2_CAM_WARN: VDIC CAPTURE bad buffer (errs={} idx={} flags=0x{:x} bytesused={} expected_min={})",
+                    self.rt.vdic_err_frames,
+                    buf.index,
+                    buf.flags,
+                    buf.bytesused,
+                    self.cap.out_geom.min_frame_bytes,
+                );
+            }
             return self.requeue_vdic_dst(buf.index, "vdic_bad_out_qbuf_err");
         }
+        self.rt.dma_frames += 1;
 
         let demand = self.current_demand(mono_ms());
         self.rt.has_usable_dma = true;

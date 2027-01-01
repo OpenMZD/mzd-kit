@@ -31,7 +31,7 @@ Supply your lab's local gitignored JSON configuration (e.g. `.bench-local/hil.js
 | `cam_cmd` / `MZD_HIL_CAM_CMD` | Bench display webcam | `<cmd> snap --out <jpg>` returning JSON `{snapshot: {mean_luma, max_luma, frame_dark}}` |
 | `deploy_cmd` / `MZD_HIL_DEPLOY_CMD` | Image switcher for `--mode rc` | Command template receiving `{image}` and `{profile}` while bench power is OFF |
 | `cmu_ip` + `host_ip` / `probe_url` | Optional temporary `eth0` HTTP staging | Optional; when omitted, target phase scripts transfer purely over UART2 via verified base64 chunks |
-| `require_cvbs_locked` / `MZD_HIL_CVBS_LOCKED` | Enforce locked 60p ADV7182 CVBS camera | `0`/`false` until physical NTSC CVBS camera is wired to bench ADV7182; `1`/`true` once wired |
+| `require_cvbs_locked` / `MZD_HIL_CVBS_LOCKED` | Enforce locked progressive ADV7182 CVBS camera | `0`/`false` until physical NTSC CVBS camera is wired to bench ADV7182; `1`/`true` once wired |
 
 ---
 

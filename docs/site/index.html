@@ -4071,14 +4071,14 @@ cargo run --release --bin mzd-pack -- pack \
                 <td class="mono">/run/mzd/camera.sock</td>
                 <td><code>mzd-cam</code></td>
                 <td><code>SOCK_SEQPACKET</code> + <code>SCM_RIGHTS</code></td>
-                <td class="num">30i / 60p (0% CPU)</td>
+                <td class="num">~30p (0% CPU)</td>
                 <td>Zero-copy <code>RG16</code> (<code>800×480</code>) backup camera DMABUF frames</td>
               </tr>
               <tr>
                 <td class="mono">/run/mzd/camera.shm</td>
                 <td><code>mzd-cam</code></td>
                 <td><code>mmap RO</code> (<code>GLPR</code> 1,388,544 B RGB565 ring)</td>
-                <td class="num">30i / 60p</td>
+                <td class="num">~30p</td>
                 <td>4 KiB hdr + 2&times;692,224 B ping-pong failover buffer for <code>mzdd</code> DRM takeover</td>
               </tr>
               <tr>

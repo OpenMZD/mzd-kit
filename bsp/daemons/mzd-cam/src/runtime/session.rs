@@ -37,6 +37,8 @@ pub(super) struct RuntimeCounters {
     pub detail_enabled: bool,
     pub vdic_backpressure_drops: u64,
     pub last_backpressure_log_ms: u64,
+    pub vdic_err_frames: u64,
+    pub last_vdic_err_log_ms: u64,
 }
 
 impl RuntimeCounters {
