@@ -36,7 +36,7 @@ on the same board:
  				"Unsupported interlaced video mode\n");
 --- a/drivers/staging/media/imx/imx-media-csi.c
 +++ b/drivers/staging/media/imx/imx-media-csi.c
-@@ -1264,13 +1264,14 @@
+@@ -1257,14 +1257,15 @@
  	/*
  	 * FIXME: not sure why yet, but on interlaced bt.656,
  	 * changing the vertical cropping causes loss of vertical
