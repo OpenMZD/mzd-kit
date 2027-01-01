@@ -122,7 +122,7 @@ new file mode 100644
 index 000000000..d7e02f773
 --- /dev/null
 +++ b/drivers/staging/media/imx/imx-media-mem2mem-vdic.c
-@@ -0,0 +1,1156 @@
+@@ -0,0 +1,1178 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +/*
 + * i.MX VDIC mem2mem de-interlace driver
@@ -379,6 +379,23 @@ index 000000000..d7e02f773
 +	return IRQ_HANDLED;
 +}
 +
++static u32 ipu_mem2mem_vdic_active_height(const struct v4l2_pix_format *fmt)
++{
++	if (fmt->height == 486)
++		return 480;
++	return fmt->height & ~3U;
++}
++
++static u32 ipu_mem2mem_vdic_top_offset(const struct v4l2_pix_format *fmt)
++{
++	u32 active_h = ipu_mem2mem_vdic_active_height(fmt);
++
++	if (V4L2_FIELD_IS_INTERLACED(fmt->field) &&
++	    fmt->height >= active_h + 4)
++		return 2 * fmt->bytesperline;
++	return 0;
++}
++
 +static void ipu_mem2mem_vdic_device_run(void *_ctx)
 +{
 +	struct ipu_mem2mem_vdic_ctx *ctx = _ctx;
@@ -386,7 +403,7 @@ index 000000000..d7e02f773
 +	struct vb2_v4l2_buffer *curr_buf, *dst_buf;
 +	dma_addr_t prev_phys, curr_phys, out_phys;
 +	struct v4l2_pix_format *infmt;
-+	u32 phys_offset = 0;
++	u32 phys_offset = 0, top_offset = 0;
 +	unsigned long flags;
 +
 +	dst_buf = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
@@ -417,8 +434,11 @@ index 000000000..d7e02f773
 +	ctx->prev_buf = ctx->curr_buf ? ctx->curr_buf : curr_buf;
 +	ctx->curr_buf = curr_buf;
 +
-+	prev_phys = vb2_dma_contig_plane_dma_addr(&ctx->prev_buf->vb2_buf, 0);
-+	curr_phys = vb2_dma_contig_plane_dma_addr(&ctx->curr_buf->vb2_buf, 0);
++	top_offset = ipu_mem2mem_vdic_top_offset(infmt);
++	prev_phys = vb2_dma_contig_plane_dma_addr(&ctx->prev_buf->vb2_buf, 0) +
++		    top_offset;
++	curr_phys = vb2_dma_contig_plane_dma_addr(&ctx->curr_buf->vb2_buf, 0) +
++		    top_offset;
 +
 +	priv->curr_ctx = ctx;
 +	priv->job_deadline = jiffies + msecs_to_jiffies(VDIC_JOB_TIMEOUT_MS);
@@ -514,9 +534,9 @@ index 000000000..d7e02f773
 +		    f->fmt.pix.field == V4L2_FIELD_INTERLACED)
 +			f->fmt.pix.field = V4L2_FIELD_SEQ_BT;
 +
-+		/* Interlaced height must be a multiple of 4 (even per-field height). */
++		/* Allow even heights (e.g. 486 BT.656-4 NTSC cropped to 480 in VDIC). */
 +		v4l_bound_align_image(&f->fmt.pix.width, 16, 968, 3,
-+				      &f->fmt.pix.height, 16, 1024, 2, 0);
++				      &f->fmt.pix.height, 16, 1024, 1, 0);
 +
 +		if (f->fmt.pix.colorspace == V4L2_COLORSPACE_DEFAULT)
 +			f->fmt.pix.colorspace = V4L2_COLORSPACE_SMPTE170M;
@@ -702,9 +722,11 @@ index 000000000..d7e02f773
 +	ipu_cpmem_zero(channel);
 +
 +	if (in) {
-+		/* One field to VDIC channels */
-+		image.pix.height /= 2;
-+		image.rect.height /= 2;
++		/* One field to VDIC channels (cropped to multiple-of-4 active height) */
++		u32 active_h = ipu_mem2mem_vdic_active_height(fmt);
++
++		image.pix.height = active_h / 2;
++		image.rect.height = active_h / 2;
 +		if (V4L2_FIELD_IS_INTERLACED(image.pix.field))
 +			image.pix.bytesperline *= 2;
 +	}
@@ -744,7 +766,7 @@ index 000000000..d7e02f773
 +		       IPUV3_CHANNEL_CSI_VDI_PREV);
 +
 +	ipu_vdi_setup(priv->vdi, MEDIA_BUS_FMT_UYVY8_2X8,
-+		      infmt->width, infmt->height);
++		      infmt->width, ipu_mem2mem_vdic_active_height(infmt));
 +	ipu_vdi_set_field_order(priv->vdi, V4L2_STD_UNKNOWN, infmt->field);
 +	ipu_vdi_set_motion(priv->vdi, MED_MOTION);
 +
@@ -792,7 +814,7 @@ index 000000000..d7e02f773
 +
 +	/* Enable the IC */
 +	ret = ipu_ic_task_init(priv->ic, &csc,
-+			       infmt->width, infmt->height,
++			       infmt->width, ipu_mem2mem_vdic_active_height(infmt),
 +			       outfmt->width, outfmt->height);
 +	if (ret)
 +		return ret;

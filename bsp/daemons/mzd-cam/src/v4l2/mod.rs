@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! RAII single-path Linux V4L2 pipeline: `ipu2_csi1 capture` (`720x480 UYVY SEQ_TB`) ->
-//! zero-copy DMA-BUF -> `ipu2_vdic_m2m` (`MED_MOTION`, 1:1 progressive) -> `800x480 RGB565`.
+//! RAII single-path Linux V4L2 pipeline: `ipu2_csi1 capture` (`720x486 UYVY INTERLACED_TB`) ->
+//! zero-copy DMA-BUF -> `ipu2_vdic_m2m` (`MED_MOTION`, 486->480 crop, 1:1 progressive) -> `800x480 RGB565`.
 
 pub mod subdev;
 
@@ -26,7 +26,7 @@ use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const REQ_CSI_W: u32 = 720;
-const REQ_CSI_H: u32 = 480;
+const REQ_CSI_H: u32 = 486;
 pub const CSI_RAW_BUFS: u32 = 5;
 pub const VDIC_OUT_BUFS: u32 = 4;
 pub const NOMINAL_FPS_X10: u32 = 300;
@@ -401,7 +401,7 @@ fn negotiate_csi_format(
     fmt.fmt.pix.width = REQ_CSI_W;
     fmt.fmt.pix.height = REQ_CSI_H;
     fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_UYVY;
-    fmt.fmt.pix.field = V4L2_FIELD_SEQ_TB;
+    fmt.fmt.pix.field = V4L2_FIELD_INTERLACED_TB;
     unsafe { xioctl_ptr(fd, VIDIOC_S_FMT, &mut fmt, stop) }.map_err(|e| {
         cam_log!("V4L2_CAM_ERR: CSI VIDIOC_S_FMT({dev}) failed: {e}");
         "csi_s_fmt_failed"

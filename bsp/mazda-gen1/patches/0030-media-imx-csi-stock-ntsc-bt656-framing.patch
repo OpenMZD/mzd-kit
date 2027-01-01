@@ -1,26 +1,31 @@
 From: OpenMZD <dev@openmzd.org>
-Subject: [PATCH] media: imx: match i.MX6Q BT.656-4 active sensor frame height for CSI->IDMAC
+Subject: [PATCH] media: imx: match i.MX6Q BT.656-4 active 720x486 framing and VSC=0 for NTSC CSI->IDMAC
 
 On Mazda Gen-1 i.MX6Q hardware (`ADV7182` in ITU-R BT.656-4 `NEWAVMODE=0`
-feeding `IPU2_CSI1 -> SMFC -> IDMAC` `/dev/video7`), mainline `ipu-csi.c`
-wrote `CSI_SENS_FRM_SIZE` height as total blanking+active lines (`525` NTSC /
-`625` PAL). With standard BT.656-4 active framing, `IPU2_CSI1` pushed 483
-lines per NTSC frame into the 480-line SMFC/IDMAC buffer (measured 30.155 fps /
-33,162 us vs nominal 29.970 fps / 33,367 us on car hardware), causing smooth
-downward vertical rolling (+3 raw lines/frame) and periodic
-`V4L2_EVENT_IMX_FRAME_INTERVAL_ERROR` resyncs every 3.50 s.
+feeding `IPU2_CSI1 -> SMFC -> IDMAC`), mainline `ipu-csi.c` wrote
+`CSI_SENS_FRM_SIZE = 720x525` and `imx-media-csi.c` cropped NTSC to
+`720x480` with `VSC = 2`. Because standard BT.656-4 NTSC fields are
+asymmetric (243 + 244 active lines), capturing 480 lines either overflows
+IDMAC and scrolls vertically (`VSC = 2/3`) or truncates Field 0 to 239
+lines (`VSC = 4`), shifting Field 1 up by one row and leaving unwritten
+trailing bytes at the bottom of the frame.
 
-Set `CSI_SENS_FRM_SIZE` height to active frame lines (`486` for NTSC
-`720x480`, `576` for PAL `720x576`) in `ipu_csi_init_interface()`, matching
-factory i.MX6Q BT.656-4 active-line framing while preserving mainline's NTSC
-vertical crop offset (`VSC = 2` in `imx-media-csi.c`, avoiding bottom
-blanking/unwritten lines at `y = 478..479`).
+Match Stock 74.00.324A i.MX6Q BT.656-4 framing on the same board:
+1. Set `CSI_SENS_FRM_SIZE` height to active frame lines (`486` NTSC /
+   `576` PAL) instead of `525`/`625` in `ipu_csi_init_interface()`.
+2. Set `CSI_ACT_FRM_SIZE` to `720x486` and `CSI_OUT_FRM_CTRL` `VSC = 0`
+   in `csi_try_crop()` for BT.656 interlaced NTSC so both fields land
+   cleanly in `720x486` IDMAC interweave (`V4L2_FIELD_INTERLACED_TB`),
+   leaving the downstream VDIC to crop `486 -> 480`.
 ---
 --- a/drivers/gpu/ipu-v3/ipu-csi.c
 +++ b/drivers/gpu/ipu-v3/ipu-csi.c
-@@ -467,10 +467,10 @@
+@@ -465,12 +465,12 @@
+ 		ipu_csi_write(csi, 0xFF0000, CSI_CCIR_CODE_3);
+ 		break;
  	case IPU_CSI_CLK_MODE_CCIR656_INTERLACED:
- 		if (width == 720 && height == 480) {
+-		if (width == 720 && height == 480) {
++		if (width == 720 && (height == 480 || height == 486)) {
  			std = V4L2_STD_NTSC;
 -			height = 525;
 +			height = 486;
@@ -31,3 +36,27 @@ blanking/unwritten lines at `y = 478..479`).
  		} else {
  			dev_err(csi->ipu->dev,
  				"Unsupported interlaced video mode\n");
+--- a/drivers/staging/media/imx/imx-media-csi.c
++++ b/drivers/staging/media/imx/imx-media-csi.c
+@@ -1224,16 +1224,15 @@
+ 		in_height *= 2;
+ 
+ 	/*
+-	 * FIXME: not sure why yet, but on interlaced bt.656,
+-	 * changing the vertical cropping causes loss of vertical
+-	 * sync, so fix it to NTSC/PAL active lines. NTSC contains
+-	 * 2 extra lines of active video that need to be cropped.
++	 * On interlaced BT.656-4 (ADV7182 NEWAVMODE=0), capture the full
++	 * 486 active NTSC lines with VSC=0 (matching factory i.MX6Q framing)
++	 * so both asymmetric fields fit cleanly in IDMAC interweave.
+ 	 */
+ 	if (mbus_cfg->type == V4L2_MBUS_BT656 &&
+ 	    (V4L2_FIELD_HAS_BOTH(infmt->field) ||
+ 	     infmt->field == V4L2_FIELD_ALTERNATE)) {
+-		crop->height = in_height;
+-		crop->top = (in_height == 480) ? 2 : 0;
++		crop->height = (in_height == 480) ? 486 : in_height;
++		crop->top = 0;
+ 	} else {
+ 		crop->height = min_t(__u32, in_height, crop->height);
+ 		if (crop->top + crop->height > in_height)
