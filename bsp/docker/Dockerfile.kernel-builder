@@ -29,6 +29,7 @@ RUN dpkg --add-architecture armhf \
         gcc \
         gcc-arm-linux-gnueabihf \
         gettext \
+        git \
         gzip \
         kmod \
         libc6-dev-armhf-cross \
