@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Core simulator injection (`mzdctl inject ...`) subcommand parsers.
 
+use super::inject_ext::{parse_inject_disc, parse_inject_hd_radio};
 use super::inject_ext::{parse_inject_gnss, parse_inject_time, parse_inject_usb_bundle};
 use super::{
     err, parse_bool, parse_car_key, parse_gear, parse_scaled_i16, parse_scaled_u16,
@@ -14,7 +15,7 @@ use mzd_protocol::{
 pub(super) fn parse_inject(args: &[&str]) -> Result<Vec<HalCommand>, ParseError> {
     if args.is_empty() {
         return Err(err(
-            "usage: mzdctl inject <reverse|acc|speed|battery|bose|audio-output-ready|dial|key|touch|wake|night|camera|time|gnss|usb-bundle> ...",
+            "usage: mzdctl inject <reverse|acc|speed|battery|bose|audio-output-ready|dial|key|touch|wake|night|camera|time|gnss|hd-radio|disc|aux|usb-bundle> ...",
         ));
     }
     let sub = &args[1..];
@@ -40,6 +41,16 @@ pub(super) fn parse_inject(args: &[&str]) -> Result<Vec<HalCommand>, ParseError>
         "camera" => parse_inject_camera(sub),
         "time" => parse_inject_time(sub),
         "gnss" | "gps" => parse_inject_gnss(sub),
+        "hd-radio" => parse_inject_hd_radio(sub),
+        "disc" => parse_inject_disc(sub),
+        "aux" => {
+            let connected = match sub {
+                ["in"] => true,
+                ["out"] => false,
+                _ => return Err(err("usage: mzdctl inject aux <in|out>")),
+            };
+            Ok(vec![HalCommand::SimInject(SimInject::Aux { connected })])
+        }
         "usb-bundle" | "usb_bundle" => parse_inject_usb_bundle(sub),
         other => Err(err(format!("unknown inject target '{other}'"))),
     }

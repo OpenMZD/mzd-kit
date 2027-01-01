@@ -14,6 +14,8 @@ pub struct HalHello {
     pub has_backup_camera: bool,
     pub has_carplay: bool,
     pub has_tuner: bool,
+    /// The car's AUX jack can be chosen ([`MediaSource::Aux`]).
+    pub has_aux: bool,
     pub has_hud: bool,
     pub hud_support: CapabilitySupport,
     pub hud_live_tx_enabled: bool,

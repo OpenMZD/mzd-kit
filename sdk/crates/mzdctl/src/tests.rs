@@ -8,6 +8,8 @@ use mzd_protocol::{
     MzdInputEvent, NightModePolicy, RadioBand, ReverseSource, RotaryId, SimInject, StateShmWriter,
     StateSnapshot, VehicleGear, MZD_HAL_HDR_SIZE,
 };
+use mzd_protocol::{DiscCommand, DiscFault, DiscShuffle, MediaSource, SimDisc};
+use mzd_protocol::{HdRadioCommand, HdRadioState, HdRadioStatus, RadioSearchCommand};
 use std::sync::atomic::AtomicUsize;
 use std::thread;
 
@@ -367,6 +369,7 @@ fn e2e_commands_skip_connect_burst_and_propagate_ack_status() {
                 has_backup_camera: true,
                 has_carplay: true,
                 has_tuner: true,
+                has_aux: true,
                 has_hud: false,
                 hud_support: mzd_protocol::CapabilitySupport::Unsupported,
                 hud_live_tx_enabled: false,
@@ -1190,4 +1193,113 @@ fn diag_skips_unknown_or_incompatible_connect_burst_frames_and_aborts_on_bad_mag
 
     server_thread.join().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn media_commands() {
+    for (name, source) in [("tuner", MediaSource::Tuner), ("aux", MediaSource::Aux)] {
+        let p = parse_args(&svec(&["media-source", name])).unwrap();
+        assert_eq!(
+            p.action,
+            Action::Commands(vec![HalCommand::SetMediaSource { source }])
+        );
+    }
+    assert!(parse_args(&svec(&["media-source", "cassette"])).is_err());
+    for (word, connected) in [("in", true), ("out", false)] {
+        let p = parse_args(&svec(&["inject", "aux", word])).unwrap();
+        let plug = HalCommand::SimInject(SimInject::Aux { connected });
+        assert_eq!(p.action, Action::Commands(vec![plug]));
+    }
+    assert!(parse_args(&svec(&["inject", "aux"])).is_err());
+
+    for (args, cmd) in [
+        (&["disc", "forward"][..], DiscCommand::FastForward),
+        (
+            &["disc", "shuffle", "disc"],
+            DiscCommand::SetShuffle(DiscShuffle::Disc),
+        ),
+        (
+            &["disc", "track", "7"],
+            DiscCommand::PlayTrack { list: 0, track: 7 },
+        ),
+        (
+            &["disc", "track", "7", "3"],
+            DiscCommand::PlayTrack { list: 3, track: 7 },
+        ),
+        (
+            &["disc", "list", "folder", "3", "2"],
+            DiscCommand::ListFolder { list: 3, folder: 2 },
+        ),
+    ] {
+        assert_eq!(
+            parse_args(&svec(args)).unwrap().action,
+            Action::Commands(vec![HalCommand::Disc(cmd)])
+        );
+    }
+    for bad in [
+        &["disc"][..],
+        &["disc", "track", "x"],
+        &["disc", "repeat"],
+        &["inject", "disc", "insert"],
+    ] {
+        assert!(parse_args(&svec(bad)).is_err(), "{bad:?}");
+    }
+    assert_eq!(
+        parse_args(&svec(&["inject", "disc", "error", "too-hot"]))
+            .unwrap()
+            .action,
+        Action::Commands(vec![HalCommand::SimInject(SimInject::Disc(
+            SimDisc::Fault(DiscFault::TooHot)
+        ))])
+    );
+
+    for (args, cmd) in [
+        (&["hd-radio", "off"][..], HdRadioCommand::SetOn(false)),
+        (
+            &["hd-radio", "tune", "89900", "2"],
+            HdRadioCommand::Tune {
+                freq_khz: 89_900,
+                channel: 2,
+            },
+        ),
+    ] {
+        assert_eq!(
+            parse_args(&svec(args)).unwrap().action,
+            Action::Commands(vec![HalCommand::HdRadio(cmd)])
+        );
+    }
+    assert_eq!(
+        parse_args(&svec(&["radio-search", "list"])).unwrap().action,
+        Action::Commands(vec![HalCommand::RadioSearch(RadioSearchCommand::List)])
+    );
+    for bad in [
+        &["radio-search"][..],
+        &["radio-search", "up"],
+        &["hd-radio"],
+        &["hd-radio", "tune", "89900"],
+        &["hd-radio", "tune", "89900", "two"],
+        &["inject", "hd-radio"],
+        &["inject", "hd-radio", "digital", "9"],
+        &["inject", "hd-radio", "digital", "1", "2", "3"],
+        &["inject", "hd-radio", "digital", "--title"],
+    ] {
+        assert!(parse_args(&svec(bad)).is_err(), "{bad:?}");
+    }
+    assert_eq!(
+        parse_args(&svec(&[
+            "inject", "hd-radio", "digital", "2", "3", "--title", "On-Ramp"
+        ]))
+        .unwrap()
+        .action,
+        Action::Commands(vec![HalCommand::SimInject(SimInject::HdRadio(
+            HdRadioState {
+                status: HdRadioStatus::Digital,
+                on: true,
+                channel: 2,
+                channels: 0b111,
+                title: Some("On-Ramp".into()),
+                ..HdRadioState::default()
+            }
+        ))])
+    );
 }

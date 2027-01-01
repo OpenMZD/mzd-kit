@@ -381,6 +381,13 @@ pub(super) fn decode_event(op: HalOpcode, payload: &[u8]) -> Result<HalEvent, Pr
         HalOpcode::EvtVehicleClock => {
             Ok(HalEvent::VehicleClock(decode_vehicle_clock_event(payload)?))
         }
+        HalOpcode::EvtDisc => Ok(HalEvent::Disc(disc::decode_disc_state(payload)?)),
+        HalOpcode::EvtDiscNames => Ok(HalEvent::DiscNames(disc::decode_disc_names(payload)?)),
+        HalOpcode::EvtDiscList => Ok(HalEvent::DiscList(disc::decode_disc_list(payload)?)),
+        HalOpcode::EvtHdRadio => Ok(HalEvent::HdRadio(hd_radio::decode_hd_radio_state(payload)?)),
+        HalOpcode::EvtRadioSearch => Ok(HalEvent::RadioSearch(
+            radio_search::decode_radio_search_state(payload)?,
+        )),
         other => Err(ProtocolError::UnknownOpcode(other as u16)),
     }
 }

@@ -4,6 +4,7 @@
 use super::tau_types::{
     AccWakeWindow, AmpTrimDecision, CachedLastMode, TauRoutePhase, TauWakeReadiness,
 };
+use super::TauMediaInput;
 use super::{
     AUDIO_SRC_NONE, TAU_BOSE_TRANSIENT_SUPPRESS_MS, TAU_POST_BOSE_WAKE_SETTLE_MS,
     TAU_PREWAKE_BOSE_MIN_ELAPSED_MS, TAU_PREWAKE_MIN_CONNECT_ELAPSED_MS,
@@ -12,6 +13,7 @@ use crate::bus::{
     AmpStatus2Snapshot, HwBusCommand, SoundSelectStatusSnapshot, TauStatusSnapshot,
     TAU_CONNECT_CONNECTED, TAU_CONNECT_DISCONNECTED, TAU_CONNECT_STANDBY,
 };
+use mzd_protocol::RadioBand;
 
 /// Observe-only boot & post-ACC closed-loop wake gate for external amp `CMUMEDIA` routing.
 ///
@@ -21,6 +23,7 @@ use crate::bus::{
 /// `0x019B`, and never emits bus commands while `audio_allowed == false`.
 #[derive(Debug, Default, Clone)]
 pub struct TauRouteGate {
+    pub(super) tau_session_ready: bool,
     pub(super) media_route: super::media::MediaRoute,
     pub(super) phase: TauRoutePhase,
     pub(super) wait_started_ms: Option<u64>,
@@ -30,7 +33,14 @@ pub struct TauRouteGate {
     pub(super) last_tau_status: Option<TauStatusSnapshot>,
     pub(super) last_sound_select: Option<SoundSelectStatusSnapshot>,
     pub(super) last_route_tx_ms: Option<u64>,
-    pub(super) tau_session_ready: bool,
+    /// Source that every route, re-route and retry selects.
+    pub(super) media: TauMediaInput,
+    /// `media` was replaced and still has to be sent to the amplifier.
+    pub(super) change_due: bool,
+    /// Source playing before the latest change; `None` for the boot and wake routes.
+    pub(super) changed_from: Option<u8>,
+    /// A call or voice session owns the amplifier input, so source changes wait.
+    pub(super) input_held: bool,
 }
 
 impl TauRouteGate {
@@ -114,6 +124,163 @@ impl TauRouteGate {
 
     pub fn has_pending_bose_transient(&self) -> bool {
         self.acc_wake.is_some_and(|w| w.pending_bose_false_drop)
+    }
+
+    pub(super) fn route_source(&self) -> u8 {
+        self.media_route
+            .explicit_input()
+            .map_or_else(|| self.media.source_index(), super::MediaInput::source)
+    }
+
+    pub const fn media_input(&self) -> TauMediaInput {
+        self.media
+    }
+
+    /// Choose the entertainment source. While routed, the change runs as its own sequence after
+    /// whatever is in flight; before that, the coming route simply selects it.
+    pub fn set_media_input(&mut self, input: TauMediaInput) {
+        if input == self.media {
+            return;
+        }
+        if !self.change_due {
+            self.change_due = true;
+            self.changed_from = Some(self.media.source_index());
+        }
+        self.media = input;
+    }
+
+    /// A call or voice session takes the input or gives it back. Handing back selects the tuner but
+    /// does not tune it, so a route to it that was still unconfirmed runs again.
+    pub fn set_input_held(&mut self, held: bool) {
+        if self.input_held
+            && !held
+            && self.media.is_tuner()
+            && matches!(
+                self.phase,
+                TauRoutePhase::RoutedAwaitingAck {
+                    next_retry_at_ms: Some(_),
+                    ..
+                }
+            )
+        {
+            self.change_due = true;
+        }
+        self.input_held = held;
+    }
+
+    /// Tune the chosen tuner. Returns the command when it is playing `band` right now (Stock does
+    /// not mute for this either); otherwise the station goes out with the next source select.
+    #[must_use = "forward outbound radio tune command to VIP bus"]
+    pub fn tune(
+        &mut self,
+        band: RadioBand,
+        freq_khz: u32,
+        hd_channel: u8,
+        audio_allowed: bool,
+    ) -> Option<HwBusCommand> {
+        if !self.media.is_tuner() {
+            return None;
+        }
+        let cmd = HwBusCommand::RadioDirectTune {
+            band,
+            freq_khz,
+            hd_channel,
+        };
+        let input = TauMediaInput::Tuner {
+            band,
+            freq_khz: Some(freq_khz),
+            hd_channel,
+        };
+        if audio_allowed && self.is_tuner_playing(band) {
+            self.media = input;
+            return Some(cmd);
+        }
+        // The running sequence has not tuned this band yet: let it tune the new station instead.
+        let queued = if let TauRoutePhase::TransmittingSequence(st) = &mut self.phase {
+            st.pending_tx.iter_mut().find(
+                |tx| matches!(tx.cmd, HwBusCommand::RadioDirectTune { band: b, .. } if b == band),
+            )
+        } else {
+            None
+        };
+        match queued {
+            Some(tx) if !self.change_due => {
+                tx.cmd = cmd;
+                self.media = input;
+            }
+            _ => self.set_media_input(input),
+        }
+        None
+    }
+
+    /// Seek with the chosen tuner while it is playing. It stops by itself, so later selects leave
+    /// its station alone. Otherwise tune one channel further (`next_khz`).
+    #[must_use = "forward outbound radio seek command to VIP bus"]
+    pub fn seek(&mut self, up: bool, next_khz: u32, audio_allowed: bool) -> Option<HwBusCommand> {
+        let TauMediaInput::Tuner { band, .. } = self.media else {
+            return None;
+        };
+        if !(audio_allowed && self.is_tuner_playing(band)) {
+            return self.tune(band, next_khz, 1, audio_allowed);
+        }
+        self.leave_station_to_tuner();
+        Some(HwBusCommand::RadioSeek { up })
+    }
+
+    /// The tuner that is playing goes to other stations by itself now.
+    fn leave_station_to_tuner(&mut self) {
+        if let TauMediaInput::Tuner { band, .. } = self.media {
+            self.media = TauMediaInput::Tuner {
+                band,
+                freq_khz: None,
+                hd_channel: 1,
+            };
+        }
+    }
+
+    /// A sequence to or from another source than the Guest is under way. If something else took the
+    /// input over in between, the rest of it would take the input back;
+    /// [`AudioController::sync_tau_router_after_route`] follows as soon as it is done.
+    pub(super) fn is_switching_source(&self) -> bool {
+        self.has_pending_tx() && (!self.media.is_guest() || self.changed_from.is_some())
+    }
+
+    /// The amplifier input is on `band` and nothing under way or waiting will change that.
+    fn is_tuner_playing(&self, band: RadioBand) -> bool {
+        self.playing_tuner() == Some(band)
+    }
+
+    /// Band of the tuner if it is what one hears.
+    pub fn playing_tuner(&self) -> Option<RadioBand> {
+        self.selected_tuner().filter(|_| !self.input_held)
+    }
+
+    /// Band of the tuner once it is the entertainment source and has its station. A call or a voice
+    /// session on top does not change that.
+    pub fn selected_tuner(&self) -> Option<RadioBand> {
+        let TauMediaInput::Tuner { band, .. } = self.media else {
+            return None;
+        };
+        let selected = match &self.phase {
+            TauRoutePhase::TransmittingSequence(st) => {
+                st.source_select_sent
+                    && !st.pending_tx.iter().any(|tx| {
+                        matches!(
+                            tx.cmd,
+                            HwBusCommand::TauSourceSelect { .. }
+                                | HwBusCommand::RadioDirectTune { .. }
+                        )
+                    })
+            }
+            _ => self.is_routed(),
+        };
+        (selected && !self.change_due).then_some(band)
+    }
+
+    /// Retries wait while a newer source is due. Those of a source change also wait for the end of
+    /// a call or voice session instead of cutting into it.
+    pub(super) const fn retries_held(&self) -> bool {
+        self.change_due || (self.input_held && self.changed_from.is_some())
     }
 
     #[inline]
@@ -242,7 +409,13 @@ impl TauRouteGate {
         });
         self.last_sound_select = Some(snap);
 
-        let newly_confirmed = self.confirm_source(snap.active_src, now_ms);
+        let newly_confirmed = if self.media_route.explicit_input().is_some() {
+            self.confirm_source(snap.active_src, now_ms)
+        } else if snap.active_src == self.media.source_index() {
+            self.phase.mark_confirmed()
+        } else {
+            false
+        };
         if audio_allowed && !self.is_explicitly_disconnected() {
             let cold_boot_active = self.acc_wake.is_none()
                 && !self.last_tau_status.is_some_and(|s| s.is_not_ready())
@@ -260,7 +433,9 @@ impl TauRouteGate {
     pub fn on_amp_status2_ack(&mut self, st: AmpStatus2Snapshot, audio_allowed: bool) -> bool {
         let confirmed = if st.volume.is_some_and(|v| v > 0) && st.event_mute != Some(true) {
             // An explicit switch requires a source reply even if the amplifier is active.
-            self.media_route.explicit_input().is_none() && self.phase.mark_confirmed()
+            self.changed_from.is_none()
+                && self.media_route.explicit_input().is_none()
+                && self.phase.mark_confirmed()
         } else {
             false
         };

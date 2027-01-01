@@ -17,8 +17,8 @@ mod conformance_suite;
 use conformance_suite::backend_mzdd::RealMzddBackend;
 use conformance_suite::backend_vm::MzdVmBackend;
 use conformance_suite::{
-    scenarios_core, scenarios_display_power, scenarios_hw_quirks, scenarios_telemetry,
-    scenarios_usb_boot, ConformanceBackend,
+    scenarios_core, scenarios_display_power, scenarios_hw_quirks, scenarios_media,
+    scenarios_telemetry, scenarios_usb_boot, ConformanceBackend,
 };
 
 // `xtask/src/evidence.rs` verifies every `catalog.rs` `conformance_scenario` (`"fn scenario_..."`)
@@ -147,3 +147,13 @@ conformance_test!(
 fn mzdd_absorbs_mazda_hardware_quirks_below_api() {
     scenarios_hw_quirks::run_mzdd_absorbs_mazda_hardware_quirks_below_api();
 }
+
+conformance_test!(media_source_tuner_and_guest,fn scenario_media_source_tuner_and_guest => scenarios_media::scenario_media_source_tuner_and_guest);
+
+conformance_test!(hd_radio_opt_in_tune_and_switch,fn scenario_hd_radio_opt_in_tune_and_switch => scenarios_media::scenario_hd_radio_opt_in_tune_and_switch);
+
+conformance_test!(radio_scan_and_station_list,fn scenario_radio_scan_and_station_list => scenarios_media::scenario_radio_scan_and_station_list);
+
+conformance_test!(disc_opt_in_play_and_eject,fn scenario_disc_opt_in_play_and_eject => scenarios_media::scenario_disc_opt_in_play_and_eject);
+
+conformance_test!(aux_choose_and_unplug,fn scenario_aux_choose_and_unplug => scenarios_media::scenario_aux_choose_and_unplug);

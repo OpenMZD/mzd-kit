@@ -301,13 +301,10 @@ fn expect_tuner_state(hal: &mut HalClient, expected: mzd_protocol::TunerState, f
 pub fn scenario_tuner_na_bounds_and_seek(b: &mut dyn ConformanceBackend) {
     let ctx = b.name();
     let (mut hal, hello, _) = connect_hal(b.run_dir());
-    // The real trace backend has no active tuner. Only the simulator can
-    // acknowledge and report a channel without actual TAU readback.
-    let supported = b.simulates_tuner();
-    assert_eq!(
-        hello.has_tuner, supported,
-        "[{ctx}] unexpected tuner policy"
-    );
+    // Both backends expose media source selection. Only the simulator
+    // confirms a station without an opt-in native FM session.
+    let simulated = b.simulates_tuner();
+    assert!(hello.has_tuner, "[{ctx}] missing local tuner support");
     let (_, replay) = send_cmd_expect(
         &mut hal,
         10,
@@ -317,7 +314,7 @@ pub fn scenario_tuner_na_bounds_and_seek(b: &mut dyn ConformanceBackend) {
         AckStatus::Ok,
         ctx,
     );
-    let expected_state = if supported {
+    let expected_state = if simulated {
         mzd_protocol::TunerState::Released
     } else {
         mzd_protocol::TunerState::Unavailable
@@ -329,11 +326,6 @@ pub fn scenario_tuner_na_bounds_and_seek(b: &mut dyn ConformanceBackend) {
         }),
         "[{ctx}] missing tuner replay"
     );
-    let valid_status = if supported {
-        AckStatus::Ok
-    } else {
-        AckStatus::DisabledByPolicy
-    };
 
     send_cmd_expect(
         &mut hal,
@@ -342,10 +334,10 @@ pub fn scenario_tuner_na_bounds_and_seek(b: &mut dyn ConformanceBackend) {
             band: RadioBand::Fm,
             freq_khz: 97_500,
         },
-        valid_status,
+        AckStatus::Ok,
         ctx,
     );
-    if supported {
+    if simulated {
         let freq = recv_event_matching(&mut hal, Duration::from_secs(1), |ev| match ev {
             HalEvent::Tuner {
                 band: RadioBand::Fm,
@@ -385,7 +377,7 @@ pub fn scenario_tuner_na_bounds_and_seek(b: &mut dyn ConformanceBackend) {
             band: RadioBand::Am,
             freq_khz: 1_000,
         },
-        valid_status,
+        AckStatus::Ok,
         ctx,
     );
     send_cmd_expect(
@@ -402,10 +394,10 @@ pub fn scenario_tuner_na_bounds_and_seek(b: &mut dyn ConformanceBackend) {
         &mut hal,
         5,
         HalCommand::SeekRadio { up: true },
-        valid_status,
+        AckStatus::Ok,
         ctx,
     );
-    if supported {
+    if simulated {
         let sought = recv_event_matching(&mut hal, Duration::from_secs(1), |ev| match ev {
             HalEvent::Tuner {
                 band: RadioBand::Am,
@@ -416,8 +408,13 @@ pub fn scenario_tuner_na_bounds_and_seek(b: &mut dyn ConformanceBackend) {
         });
         assert_eq!(sought, 1_010, "[{ctx}]");
     }
-    send_cmd_expect(&mut hal, 6, HalCommand::ReleaseTuner, valid_status, ctx);
-    if supported {
+    let release_status = if simulated {
+        AckStatus::Ok
+    } else {
+        AckStatus::DisabledByPolicy
+    };
+    send_cmd_expect(&mut hal, 6, HalCommand::ReleaseTuner, release_status, ctx);
+    if simulated {
         expect_tuner_state(&mut hal, mzd_protocol::TunerState::Released, 0);
     }
 }

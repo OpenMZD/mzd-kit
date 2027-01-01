@@ -3,6 +3,7 @@
 
 use super::state::MzdCoreEngine;
 use super::types::{DrmFailoverMode, EngineStepOutput};
+use crate::audio::TauMediaInput;
 use crate::power::{
     evaluate_lifecycle_interlock, BatteryFlashGate, InterlockInputs, StockBackupStatus,
 };
@@ -35,6 +36,7 @@ impl MzdCoreEngine {
             hud_brightness: hud_prefs.brightness,
             hud_calibration: hud_prefs.calibration,
             hud_height: hud_prefs.height,
+            hd_radio: self.hd_radio.is_on(),
             eq: self.audio.eq_values().clone(),
         };
         prefs.sanitize(self.audio.max_volume());
@@ -47,7 +49,8 @@ impl MzdCoreEngine {
             display: [800, 480],
             has_backup_camera: self.cfg.hw.has_backup_camera,
             has_carplay: true,
-            has_tuner: self.cfg.allow_sim_inject || self.live_fm_enabled(),
+            has_aux: true,
+            has_tuner: !self.tuner.bus_tx_enabled || self.live_fm_enabled(),
             has_hud: self.hud.has_hud_hello(self.oem.policy.hud_support),
             hud_support: self.oem.policy.hud_support,
             hud_live_tx_enabled: self.oem.policy.hud_live_tx,
@@ -137,6 +140,15 @@ impl MzdCoreEngine {
             if active {
                 flags |= bit;
             }
+        }
+        flags |= match self.audio.tau_gate.media_input() {
+            TauMediaInput::CmuMedia => 0,
+            TauMediaInput::Tuner { .. } => MzdFlags::MEDIA_SOURCE_TUNER,
+            TauMediaInput::Disc => MzdFlags::MEDIA_SOURCE_DISC,
+            TauMediaInput::Aux => MzdFlags::MEDIA_SOURCE_AUX,
+        };
+        if self.aux_jack.is_connected() {
+            flags |= MzdFlags::AUX_CONNECTED;
         }
         flags
     }

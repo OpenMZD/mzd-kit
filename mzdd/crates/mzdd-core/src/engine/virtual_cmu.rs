@@ -259,6 +259,20 @@ impl MzdCoreEngine {
         let mut cfg = EngineConfig::virtual_cmu(guest_dir, bose_amp);
         cfg.hw_prefs_path = Some(guest_dir.join(".mzd-vm-hw-prefs.cfg"));
         let mut engine = Self::new(cfg, Arc::new(DualSourceReverse::new()));
+        engine.virtual_media = Some(Box::new(super::virtual_media::VirtualMedia::new(
+            engine.tuner.freq_khz,
+        )));
+        engine
+            .audio
+            .tau_gate
+            .on_last_mode(crate::audio::CachedLastMode {
+                ent_muted: false,
+                active_src: crate::audio::LAST_MODE_SRC_CARPLAY,
+                prev_src: 0,
+                current_src: crate::audio::AUDIO_SRC_CMUMEDIA,
+                broadcast_src: 0,
+            });
+        engine.audio.tau_gate.on_vbs_ready(0);
         engine.set_hal_ready(true);
         engine.audio_sync.set_sim_tau_present(true);
         engine.audio.tau_gate.set_session_ready_for_sim(true);

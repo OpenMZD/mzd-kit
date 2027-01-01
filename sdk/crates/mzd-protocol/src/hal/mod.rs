@@ -11,6 +11,9 @@
 //! `SOCK_STREAM` on macOS dev/sim (`mzd-vm`) carrying the exact same `[hdr(16) || payload]` bytes.
 //! 100 Hz touch / rotary / buttons NEVER travel over `hal.sock` — use [`crate::input`] instead.
 
+use crate::disc::{self, DiscCommand, DiscList, DiscNames, DiscState, SimDisc};
+use crate::hd_radio::{self, HdRadioCommand, HdRadioState};
+use crate::radio_search::{self, RadioSearchCommand, RadioSearchState};
 mod body_clock;
 mod capabilities;
 mod chassis;

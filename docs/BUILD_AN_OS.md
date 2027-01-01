@@ -159,6 +159,9 @@ Blank lines and `#` comments are ignored. Every command below is generated direc
 | `audio-output-ready` | `audio-output-ready <on\|off>` | Simulate physical TAU audio sink presence (off = no-TAU bench CMU, on = car TAU) |
 | `camera` | `camera <unknown\|no-signal\|locked> [ntsc\|pal]` | Set backup camera decoder lock state & video standard |
 | `tuner` | `tuner <fm\|am> <freq_khz> [station]` | Inject FM/AM tuner frequency and optional RDS PS station name |
+| `hd-radio` | `hd-radio <unknown\|off\|analog\|acquiring\|digital\|weak> [channel] [number_of_channels] [title...]` | Let the tuner report this about HD Radio until the next station is tuned |
+| `disc` | `disc <insert <audio\|data>\|eject\|error <unreadable\|unsupported\|too-hot\|other>>` | Put a disc with invented names into the CD drive, push it out, or let the drive fail |
+| `aux` | `aux <in\|out>` | Plug something into the AUX jack, or pull it out |
 | `time` | `time <gnss\|rtc\|vehicle-bus\|sim> <utc_ms\|invalid> [utc_off_min] [dst_min] [unc_ms]` | Inject a normalized EvtTimeObservation sample |
 | `vehicle-clock` | `vehicle-clock [--grt-ds N] [--ig-timer N] [--power-mode N] [--mono-ms N] [--reset]` | Merge (or --reset) BCM GlobalRealTime / IG-on timer EvtVehicleClock (0x0025) fields |
 | `eco` | `eco [--bars 0..6] [--regen-bar 0..10] [--cap-to-elec on\|off] [--avg-fuel RAW] [--dist-unit km\|mi\|1\|2] [--fuel-unit l100km\|kml\|1\|2] [--soc 0..100] [--regen-ctl 0..2] [--regen-w W] [--load-w W] [--regen-type N] [--fuel-type N] [--ctl-start\|--dir-rly\|--forced-term\|--rstrt-swtch\|--capa-dchrg on\|off] [--out-u N] [--over-u N] [--reset]` | Merge (or --reset) i-ELOOP / Fuel Economy / DC-DC EvtEnergyEconomy fields |

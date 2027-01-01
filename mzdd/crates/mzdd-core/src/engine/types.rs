@@ -221,6 +221,8 @@ pub struct EngineStepOutput {
     /// `hud_live_tx`) changed and `MzdRuntimeServer` must broadcast a fresh `HalFrame::Hello` to
     /// all connected clients BEFORE draining `hal_events`.
     pub broadcast_hello: bool,
+    /// A state.shm flag changed without a corresponding HAL event (e.g. AUX removal).
+    pub state_changed: bool,
     pub hal_events: Vec<HalEvent>,
     /// Unicast events sent strictly to the requesting client BEFORE `Ack` (e.g. `EvtFlightRecorder`).
     pub unicast_events: Vec<HalEvent>,
@@ -253,7 +255,8 @@ impl EngineStepOutput {
     /// True when this step produced IPC, SHM, or persistence outputs that must be dispatched by
     /// `MzdRuntimeServer::dispatch_outputs_at()`.
     pub fn has_ipc_outputs(&self) -> bool {
-        self.broadcast_hello
+        self.state_changed
+            || self.broadcast_hello
             || !self.hal_events.is_empty()
             || !self.input_events.is_empty()
             || self.drm_failover_changed.is_some()

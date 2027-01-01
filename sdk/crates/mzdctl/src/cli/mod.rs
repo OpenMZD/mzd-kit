@@ -6,8 +6,9 @@ mod inject;
 mod inject_ext;
 
 use commands::{
-    parse_backlight_scale, parse_brightness, parse_bt, parse_coex, parse_eq, parse_evict_wifi_sta,
-    parse_mute, parse_night_trim, parse_seek, parse_theme, parse_tune, parse_usb_update, parse_vol,
+    parse_backlight_scale, parse_brightness, parse_bt, parse_coex, parse_disc, parse_eq,
+    parse_evict_wifi_sta, parse_hd_radio, parse_media_source, parse_mute, parse_night_trim,
+    parse_radio_search, parse_seek, parse_theme, parse_tune, parse_usb_update, parse_vol,
     parse_watch,
 };
 use inject::parse_inject;
@@ -81,8 +82,20 @@ COMMANDS:
   theme <day|night|auto>              Set night mode (alias: set-night-mode)
   eq <param> <val>                    Set EQ (bass|treble|fade|balance|
                                       speed_volume|centerpoint|audiopilot)
+  media-source <guest|tuner|disc|aux> Play Guest media, the FM/AM tuner, the CD drive or AUX
+                                      (alias: set-media-source; resets to guest if zero
+                                      Guests are connected)
   tune <fm|am> <khz>                  Tune radio frequency (kHz)
   seek <up|down>                      Seek radio station
+  radio-search <scan|list|stop>       Play each station for five seconds, or find
+                                      the strongest ones
+  hd-radio <on|off>                   Use HD Radio on all stations or on none
+  hd-radio tune <khz> <1..8>          Tune an HD Radio channel of an FM station
+  disc <play|pause|next|previous|forward|rewind|eject>
+                                      Control the CD drive (play ends forward/rewind)
+  disc repeat <off|track|folder> | disc shuffle <off|folder|disc>
+  disc track <n> [listing]            Play a track (of a folder listing on a data disc)
+  disc list <playing|root|parent <listing>|folder <listing> <n>>
   bt <info|pair|cancel|clear|connect <addr>|disconnect <addr>|forget <addr>>
                                       Inspect or control Bluetooth adapter/devices (alias: bt-info)
   coex <wifi|bt>                      Set WL1285Q radio coex priority
@@ -107,6 +120,9 @@ COMMANDS:
     inject camera <unknown|no-signal|locked> [ntsc|pal] [on|off]
     inject time <gnss|rtc|vehicle-bus|sim> <utc_ms|invalid> [--offset-min N] [--dst-min N] [--uncertainty-ms N]
     inject gnss <invalid|gps|dgps|dr> [--lat DEG --lon DEG] [--sats N] [--alt-m M] [--speed-kph K] [--hdg DEG] [--hdop H] [--utc-ms MS] [--nmea SENTENCE]
+    inject hd-radio <unknown|off|analog|acquiring|digital|weak> [channel] [number of channels] [--station|--title|--artist|--album TEXT]...
+    inject disc <insert audio|insert data|eject|error <unreadable|unsupported|too-hot|other>>
+    inject aux <in|out>
     inject usb-bundle <insert [name] [--dir PATH] [--sha256 HEX] [--no-install]|remove>
 "
 }
@@ -143,6 +159,12 @@ fn dispatch_subcommand(cmd: &str, sub: &[&str]) -> Result<Action, ParseError> {
         }
         "theme" | "set-night-mode" => Ok(Action::Commands(vec![parse_theme(sub)?])),
         "eq" | "set-eq" => Ok(Action::Commands(vec![parse_eq(sub)?])),
+        "media-source" | "set-media-source" => Ok(Action::Commands(vec![parse_media_source(sub)?])),
+        "radio-search" => Ok(Action::Commands(vec![parse_radio_search(sub)?])),
+        "hd-radio" => Ok(Action::Commands(vec![HalCommand::HdRadio(parse_hd_radio(
+            sub,
+        )?)])),
+        "disc" => Ok(Action::Commands(vec![HalCommand::Disc(parse_disc(sub)?)])),
         "tune" | "tune-radio" => Ok(Action::Commands(vec![parse_tune(sub)?])),
         "seek" | "seek-radio" => Ok(Action::Commands(vec![parse_seek(sub)?])),
         "bt" => {

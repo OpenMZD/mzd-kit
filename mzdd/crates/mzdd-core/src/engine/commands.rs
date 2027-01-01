@@ -10,6 +10,7 @@ use mzd_protocol::{
     AckStatus, AudioEqParam, AudioStream, HalAck, HalCommand, HalEvent, NightModePolicy,
     VolumeEventOrigin, BRIGHTNESS_STEP_MAX, BRIGHTNESS_STEP_MIN, GUEST_CAP_EXTENDED_TELEMETRY,
 };
+use mzd_protocol::{GUEST_CAP_DISC, GUEST_CAP_HD_RADIO, GUEST_CAP_RADIO_SEARCH};
 
 impl MzdCoreEngine {
     pub fn handle_command(&mut self, cmd: HalCommand, now_ms: u64) -> (HalAck, EngineStepOutput) {
@@ -289,6 +290,25 @@ impl MzdCoreEngine {
         if (caps & GUEST_CAP_EXTENDED_TELEMETRY) != 0 {
             self.replay_extended_telemetry(out);
         }
+        if (caps & GUEST_CAP_DISC) != 0 {
+            out.unicast_events.extend(
+                self.virtual_media
+                    .as_ref()
+                    .map_or_else(|| self.disc.events(), |m| m.disc.events()),
+            );
+        }
+        if (caps & GUEST_CAP_HD_RADIO) != 0 {
+            let state = self
+                .virtual_media
+                .as_ref()
+                .map_or_else(|| self.hd_radio.state(), |m| m.hd.state())
+                .clone();
+            out.unicast_events.push(HalEvent::HdRadio(state));
+        }
+        if (caps & GUEST_CAP_RADIO_SEARCH) != 0 {
+            let state = self.radio_search.state().clone();
+            out.unicast_events.push(HalEvent::RadioSearch(state));
+        }
         self.evaluate_drm_failover(now_ms, out);
         ok_ack("normal mode signaled", false)
     }
@@ -469,6 +489,7 @@ impl MzdCoreEngine {
         let mut out = EngineStepOutput::default();
         let o = &mut out;
         let rev = self.dual_rev.is_effective_reverse();
+        let native_fm = self.tuner.bus_tx_enabled;
         let f = &mut self.flight;
 
         // Single-destructure exhaustive match over all `HalCommand` variants (zero wildcards).
@@ -494,11 +515,30 @@ impl MzdCoreEngine {
                 seconds: s,
                 wake_for_nav: w,
             } => self.handle_set_screen_off_timeout(s, w, t, o),
-            C::TuneRadio { band, freq_khz } => {
+            C::Disc(cmd) => self.handle_media_disc(cmd, t),
+            C::SetMediaSource { source } => self.handle_media_source(source, cid, t),
+            C::TuneRadio { band, freq_khz } if native_fm => {
                 self.radio_command(super::radio::Request::Tune { band, freq_khz }, t, o)
             }
+            C::SeekRadio { up } if native_fm => {
+                self.radio_command(super::radio::Request::Seek { up }, t, o)
+            }
+            C::TuneRadio { band, freq_khz } => match self.tune_radio(band, freq_khz, 1, t, o) {
+                Ok(()) => {
+                    if self.cfg.allow_sim_inject {
+                        self.set_fm_phase(super::radio::FmPhase::Tuned, o);
+                    }
+                    ok_ack("tuned", true)
+                }
+                Err(status) => err_ack(status, "invalid radio frequency"),
+            },
+            C::HdRadio(cmd) => match self.hd_radio_command(cmd, t, o) {
+                Ok(done) => ok_ack(done, true),
+                Err((status, why)) => err_ack(status, why),
+            },
+            C::RadioSearch(cmd) => self.handle_media_search(cmd, t, o),
+            C::SeekRadio { up } => self.handle_media_seek(up, t, o),
             C::ReleaseTuner => self.release_tuner(t, o),
-            C::SeekRadio { up } => self.radio_command(super::radio::Request::Seek { up }, t, o),
             C::SetHudNav {
                 source: s,
                 maneuver: m,

@@ -348,6 +348,27 @@ fn encode_lifecycle_event(ev: &HalEvent) -> Result<Vec<u8>, ProtocolError> {
 
 pub(super) fn encode_event(ev: &HalEvent) -> Result<Vec<u8>, ProtocolError> {
     match ev {
+        HalEvent::Disc(state) => {
+            let p = disc::encode_disc_state(state);
+            finish_frame(HalOpcode::EvtDisc, HalFlags::EVENT, 0, 0, &p)
+        }
+        HalEvent::DiscNames(names) => {
+            let p = disc::encode_disc_names(names)?;
+            finish_frame(HalOpcode::EvtDiscNames, HalFlags::EVENT, 0, 0, &p)
+        }
+        HalEvent::DiscList(list) => {
+            let p = disc::encode_disc_list(list)?;
+            finish_frame(HalOpcode::EvtDiscList, HalFlags::EVENT, 0, 0, &p)
+        }
+        HalEvent::HdRadio(state) => {
+            let p = hd_radio::encode_hd_radio_state(state)?;
+            finish_frame(HalOpcode::EvtHdRadio, HalFlags::EVENT, 0, 0, &p)
+        }
+        HalEvent::RadioSearch(state) => {
+            let p = radio_search::encode_radio_search_state(state)?;
+            finish_frame(HalOpcode::EvtRadioSearch, HalFlags::EVENT, 0, 0, &p)
+        }
+
         HalEvent::Reverse { .. }
         | HalEvent::Camera { .. }
         | HalEvent::Audio { .. }

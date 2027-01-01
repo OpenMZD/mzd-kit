@@ -153,6 +153,7 @@ impl MzdCoreEngine {
         let mut out = EngineStepOutput::default();
         self.guest.set_connected_count(count);
         if count == 0 {
+            self.release_media_source(now_ms);
             if self.guest.clear_primary_guest() {
                 out.healthy_file_state = Some(false);
             }
@@ -257,6 +258,9 @@ impl MzdCoreEngine {
         }
         if is_primary || remaining_clients == 0 || self.hud.is_nav_owner_client(client_id) {
             self.clear_hud_for_safety("guest_disconnect", now_ms, &mut out);
+        }
+        if is_primary || remaining_clients == 0 || self.media_source_owner_id == Some(client_id) {
+            self.release_media_source(now_ms);
         }
 
         if self.drm.is_boot_menu_yield_pending()

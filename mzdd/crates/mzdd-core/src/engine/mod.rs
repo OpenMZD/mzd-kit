@@ -11,6 +11,7 @@ mod drm;
 mod guest_session;
 mod hud;
 mod input;
+mod media;
 mod oem_lifecycle;
 mod power_sync;
 mod radio;
@@ -23,6 +24,7 @@ mod types;
 mod usb_prompt;
 mod vip_diag;
 mod virtual_cmu;
+mod virtual_media;
 mod warnings;
 
 #[cfg(test)]

@@ -7,6 +7,7 @@ pub mod client_helpers;
 pub mod scenarios_core;
 pub mod scenarios_display_power;
 pub mod scenarios_hw_quirks;
+pub mod scenarios_media;
 pub mod scenarios_telemetry;
 pub mod scenarios_usb_boot;
 
@@ -84,6 +85,19 @@ pub enum CarStimulus {
     VehicleDynamicsTurnAndBrake,
     HudStatusAndTsr,
     VehicleWarningsMultiSource,
+    /// An audio CD has been read and waits.
+    DiscReady,
+    /// The drive follows a `Play`.
+    DiscPlays,
+    DiscEjected,
+    /// The tuner has found HD2 of a station that also has HD1 and HD3.
+    Hd2Plays,
+    /// The amplifier and the tuner are awake.
+    AmplifierReady,
+    /// The tuner has listed the strongest stations, among them 89.9 `MZD-FM` and 101.1 `FAR FM`.
+    StationsListed,
+    /// Something is plugged into the AUX jack, or nothing any more.
+    AuxPlug(bool),
 }
 
 pub trait ConformanceBackend {

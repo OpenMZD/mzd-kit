@@ -3,12 +3,15 @@
 //! `0x01AA`, `0x0242`, `0x0245`).
 
 use super::wire::{decode_amp_bool_flag, parse_continuation_pid_mask};
+use crate::text::{latin1, readable};
+use mzd_protocol::RadioBand;
 use mzd_protocol::{AudioEqParam, AudioStream};
 use mzdd_core::audio::AMP_MAX_VOLUME;
 use mzdd_core::bus::{
     AmpStatus1Snapshot, AmpStatus2Snapshot, FmChannelSnapshot, FmChannelStatus, HwBusEvent,
     SoundSelectStatusSnapshot, TauStatusSnapshot,
 };
+use mzdd_core::radio_search::TunerMode;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AmpStatus2 {
@@ -264,6 +267,33 @@ pub fn decode_sound_select_status(payload: &[u8]) -> Option<SoundSelectStatusSna
         }
         .with_raw(&payload[..raw_end]),
     )
+}
+
+/// Decode Mazda Gen-1 `0x0198` (`MSG_TUNER_STATUS`, 13 B `[0x07, mode, band, channel_lo, channel_hi,
+/// name[8]]`): the channel the tuner is on, what it is doing there, and the station's name (RDS).
+///
+/// Read from the code of Stock `74.00.324A` (`libjcimod_can @ 0x188b8`, `libjcimod_radio @ 0x1a558`),
+/// which puts the mode first and only uses messages with all three parts. In a 2016 CX-5 the channel
+/// was right.
+pub fn decode_tuner_status(payload: &[u8]) -> Option<HwBusEvent> {
+    let [0x07, mode, band, channel_lo, channel_hi, ref name @ ..] = *payload else {
+        return None;
+    };
+    Some(HwBusEvent::TunerChannel {
+        band: match band {
+            0x00 => RadioBand::Fm,
+            0x10 => RadioBand::Am,
+            _ => return None,
+        },
+        channel: u16::from_le_bytes([channel_lo, channel_hi]),
+        mode: match mode {
+            1 => TunerMode::Settled,
+            6 | 7 => TunerMode::Seeking,
+            10 => TunerMode::Listing,
+            _ => TunerMode::Other,
+        },
+        name: readable(&latin1(name)),
+    })
 }
 
 /// Decode VIP VolMgr prompt-volume snapshot `0x0245` (`[bthf_vol, ringtone_vol, navi_vol]`).

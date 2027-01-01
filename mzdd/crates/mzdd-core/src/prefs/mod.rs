@@ -53,6 +53,8 @@ pub struct HwPrefs {
     /// -> pre-seed `regen_type = 2` + `EEM_VALID_REGEN_EQUIP` on cold boot), `Some(false)`
     /// (explicit `0x0123 BF10 regen_type == 0` non-i-ELOOP car).
     pub ieloop_equipped: Option<bool>,
+    /// Whether the tuner may use HD Radio (`CmdHdRadio`).
+    pub hd_radio: bool,
     /// Persisted ADD HUD active display toggle (`0x0133 [DD 5D]`), `None` if never set by user.
     pub hud_active: Option<bool>,
     /// Persisted ADD HUD auto-brightness toggle (`0x0133 [DD 5F]`), `None` if never set by user.
@@ -94,6 +96,7 @@ impl Default for HwPrefs {
             camera_ever_detected: false,
             hud_equipped: None,
             ieloop_equipped: None,
+            hd_radio: true,
             hud_active: None,
             hud_auto_brightness: None,
             hud_brightness: None,
@@ -172,6 +175,7 @@ impl HwPrefs {
         write_opt_i8(&mut out, "hud_brightness", self.hud_brightness);
         write_opt_i8(&mut out, "hud_calibration", self.hud_calibration);
         write_opt_i8(&mut out, "hud_height", self.hud_height);
+        let _ = writeln!(out, "hd_radio={}", u8::from(self.hd_radio));
         for (&param, &val) in &self.eq {
             let name = match param {
                 AudioEqParam::Bass => "eq_bass",
@@ -224,6 +228,7 @@ impl HwPrefs {
             "nav_vol" => parse_u8(&mut self.nav_vol, val),
             "call_vol" => parse_u8(&mut self.call_vol, val),
             "music_muted" => self.music_muted = matches!(val, "1" | "true"),
+            "hd_radio" => self.hd_radio = matches!(val, "1" | "true"),
             "camera_ever_detected" => self.camera_ever_detected = matches!(val, "1" | "true"),
             "hud_equipped" => parse_opt_bool(&mut self.hud_equipped, val),
             "ieloop_equipped" => parse_opt_bool(&mut self.ieloop_equipped, val),

@@ -22,6 +22,7 @@ use mzd_protocol::{
     VEH_CAP_FEAT_LHD, WARN_BMS, WARN_EPB_MALFUNCTION, WARN_LOW_FUEL, WARN_MIL, WARN_OVER_REV,
     WARN_SRC_0102, WARN_SRC_0106, WARN_SRC_0143, WARN_SRC_0157, WARN_SRC_0158, WARN_TPMS,
 };
+use mzd_protocol::{DiscKind, SimDisc};
 use mzd_vm::sim_server::SimServerHandle;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -368,6 +369,17 @@ impl ConformanceBackend for MzdVmBackend {
             CarStimulus::AmpProfile { bose_amp } => {
                 self.send_inject(SimInject::AmpProfile { bose_amp });
             }
+            CarStimulus::DiscReady => {
+                self.send_inject(SimInject::Disc(SimDisc::Insert(DiscKind::Audio)));
+                self.advance_ms(2_000);
+            }
+            CarStimulus::DiscPlays => self.advance_ms(1_000),
+            CarStimulus::DiscEjected => self.send_inject(SimInject::Disc(SimDisc::Eject)),
+            // The tuner of the simulator finds it by itself.
+            CarStimulus::Hd2Plays => self.advance_ms(5_000),
+            CarStimulus::AmplifierReady => {}
+            CarStimulus::StationsListed => self.advance_ms(6_000),
+            CarStimulus::AuxPlug(connected) => self.send_inject(SimInject::Aux { connected }),
             CarStimulus::Illumination {
                 night_mode,
                 dimmer_level,

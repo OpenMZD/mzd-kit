@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! External amp per-stream source & interrupt transition state machine.
 
-use super::{MediaInput, AUDIO_SRC_BTHF, AUDIO_SRC_RINGTONE_PROMPT};
 use crate::bus::HwBusCommand;
 use mzd_protocol::AudioStream;
 
@@ -15,20 +14,28 @@ enum TauActiveMode {
 }
 
 impl TauActiveMode {
-    fn source_id(self, input: MediaInput) -> u8 {
+    const fn source_id(self, srcs: TauStreamSources) -> u8 {
         match self {
-            Self::Media | Self::Nav => input.source(),
-            Self::Voice => AUDIO_SRC_RINGTONE_PROMPT,
-            Self::Call => AUDIO_SRC_BTHF,
+            Self::Media | Self::Nav => srcs.media,
+            Self::Voice => srcs.voice,
+            Self::Call => srcs.call,
         }
     }
+}
+
+/// Amplifier inputs [`TauAudioStreamRouter`] switches between.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TauStreamSources {
+    /// The chosen entertainment source, which every other stream hands back to.
+    pub media: u8,
+    pub voice: u8,
+    pub call: u8,
 }
 
 /// External amp per-stream source & interrupt transition state machine.
 #[derive(Debug, Default, Clone)]
 pub struct TauAudioStreamRouter {
     current: TauActiveMode,
-    pub(super) media_input: MediaInput,
 }
 
 impl TauAudioStreamRouter {
@@ -36,6 +43,11 @@ impl TauAudioStreamRouter {
     /// self-healing `CMUMEDIA` re-route so any active `Nav`/`Voice`/`Call` focus re-syncs cleanly).
     pub fn reset_to_media(&mut self) {
         self.current = TauActiveMode::Media;
+    }
+
+    /// Returns `true` while a voice session or call has taken over the amplifier input.
+    pub const fn holds_input(&self) -> bool {
+        matches!(self.current, TauActiveMode::Voice | TauActiveMode::Call)
     }
 
     /// Returns `true` if the external amp bus is currently switched to `stream`'s channel.
@@ -51,11 +63,12 @@ impl TauAudioStreamRouter {
 
     pub fn sync(
         &mut self,
-        cmumedia_routed: bool,
+        media_routed: bool,
+        srcs: TauStreamSources,
         active_stream: AudioStream,
         hud_hold: bool,
     ) -> Vec<HwBusCommand> {
-        if !cmumedia_routed {
+        if !media_routed {
             return Vec::new();
         }
         let target = match active_stream {
@@ -79,10 +92,10 @@ impl TauAudioStreamRouter {
         if from == TauActiveMode::Nav {
             out.push(HwBusCommand::TauNaviInterrupt(false));
         }
-        if from.source_id(self.media_input) != target.source_id(self.media_input) {
+        if from.source_id(srcs) != target.source_id(srcs) {
             out.push(HwBusCommand::TauSourceSelect {
-                new_src: target.source_id(self.media_input),
-                old_src: from.source_id(self.media_input),
+                new_src: target.source_id(srcs),
+                old_src: from.source_id(srcs),
             });
         }
         if target == TauActiveMode::Nav {

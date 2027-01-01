@@ -44,6 +44,20 @@ pub const GUEST_CAP_BT_PAIRING_EVENTS: u32 = 1 << 3;
 /// Opt in per connection to tuner ownership replay and transitions (EvtTunerState).
 pub const GUEST_CAP_TUNER_STATE: u32 = 1 << 4;
 
+/// Guest capability flag (`CmdGuestReady::caps`): Guest wants the events of the car's CD drive
+/// (`EvtDisc` `0x0030`, `EvtDiscNames` `0x0031`, `EvtDiscList` `0x0032`).
+///
+/// Like the extended telemetry, they are never sent to clients that did not ask for them.
+pub const GUEST_CAP_DISC: u32 = 1 << 6;
+
+/// Guest capability flag (`CmdGuestReady::caps`): Guest wants to know about HD Radio
+/// (`EvtHdRadio` `0x0033`), which is never sent to clients that did not ask for it.
+pub const GUEST_CAP_HD_RADIO: u32 = 1 << 7;
+
+/// Guest capability flag (`CmdGuestReady::caps`): Guest wants to know what the tuner looks for and finds
+/// (`EvtRadioSearch` `0x0034`), which is never sent to clients that did not ask for it.
+pub const GUEST_CAP_RADIO_SEARCH: u32 = 1 << 8;
+
 /// Bitmask flags for [`MzdHalHdr::flags`].
 pub struct HalFlags;
 
@@ -82,6 +96,16 @@ pub mod tlv_tags {
     pub const BUNDLE_PATH: u16 = 0x0017;
     pub const BUNDLE_VERSION: u16 = 0x0018;
     pub const NMEA_SENTENCE: u16 = 0x0019;
+    pub const DISC_TITLE: u16 = 0x001A;
+    pub const DISC_FOLDER: u16 = 0x001B;
+    pub const DISC_TRACK: u16 = 0x001C;
+    pub const DISC_ARTIST: u16 = 0x001D;
+    pub const DISC_ENTRY: u16 = 0x001E;
+    pub const HD_TITLE: u16 = 0x001F;
+    pub const HD_ARTIST: u16 = 0x0020;
+    pub const HD_ALBUM: u16 = 0x0021;
+    /// `freq_khz:u32`, then the name of the station, if it is known.
+    pub const RADIO_STATION: u16 = 0x0022;
 }
 
 /// Exact 16-byte binary frame header (`struct mzd_hal_hdr` in `sdk/include/mzd.h`).
@@ -186,6 +210,11 @@ pub enum HalOpcode {
     EvtBtPairingEnded = 0x0024,
     EvtVehicleClock = 0x0025,
     EvtTunerState = 0x0026,
+    EvtDisc = 0x0030,
+    EvtDiscNames = 0x0031,
+    EvtDiscList = 0x0032,
+    EvtHdRadio = 0x0033,
+    EvtRadioSearch = 0x0034,
     Ack = 0x00FF,
 
     // Commands (Guest -> `mzdd`)
@@ -195,6 +224,7 @@ pub enum HalOpcode {
     CmdSetAudioFocus = 0x0103,
     CmdSetVolumeHudHold = 0x0104,
     CmdSetEq = 0x0105,
+    CmdSetMediaSource = 0x0106,
     CmdSetBrightness = 0x0110,
     CmdSetBrightnessStep = 0x0111,
     CmdSetNightMode = 0x0112,
@@ -208,6 +238,8 @@ pub enum HalOpcode {
     CmdTuneRadio = 0x0120,
     CmdSeekRadio = 0x0121,
     CmdReleaseTuner = 0x0122,
+    CmdHdRadio = 0x0124,
+    CmdRadioSearch = 0x0123,
     CmdSetHudNav = 0x0130,
     CmdSetHudBrightness = 0x0131,
     CmdClearHud = 0x0132,
@@ -234,6 +266,7 @@ pub enum HalOpcode {
     CmdEnterBootMenu = 0x0169,
     CmdPing = 0x016A,
     CmdCameraTestPattern = 0x0170,
+    CmdDisc = 0x0180,
 
     // Simulator-only injection (real `mzdd` ALWAYS returns `AckStatus::Unsupported`)
     CmdSimInject = 0x0F00,
@@ -280,6 +313,11 @@ impl TryFrom<u16> for HalOpcode {
             0x0024 => Ok(Self::EvtBtPairingEnded),
             0x0025 => Ok(Self::EvtVehicleClock),
             0x0026 => Ok(Self::EvtTunerState),
+            0x0030 => Ok(Self::EvtDisc),
+            0x0031 => Ok(Self::EvtDiscNames),
+            0x0032 => Ok(Self::EvtDiscList),
+            0x0033 => Ok(Self::EvtHdRadio),
+            0x0034 => Ok(Self::EvtRadioSearch),
             0x00FF => Ok(Self::Ack),
             0x0100 => Ok(Self::CmdSetVolume),
             0x0101 => Ok(Self::CmdAdjustVolume),
@@ -287,6 +325,7 @@ impl TryFrom<u16> for HalOpcode {
             0x0103 => Ok(Self::CmdSetAudioFocus),
             0x0104 => Ok(Self::CmdSetVolumeHudHold),
             0x0105 => Ok(Self::CmdSetEq),
+            0x0106 => Ok(Self::CmdSetMediaSource),
             0x0110 => Ok(Self::CmdSetBrightness),
             0x0111 => Ok(Self::CmdSetBrightnessStep),
             0x0112 => Ok(Self::CmdSetNightMode),
@@ -299,6 +338,8 @@ impl TryFrom<u16> for HalOpcode {
             0x0120 => Ok(Self::CmdTuneRadio),
             0x0121 => Ok(Self::CmdSeekRadio),
             0x0122 => Ok(Self::CmdReleaseTuner),
+            0x0124 => Ok(Self::CmdHdRadio),
+            0x0123 => Ok(Self::CmdRadioSearch),
             0x0130 => Ok(Self::CmdSetHudNav),
             0x0131 => Ok(Self::CmdSetHudBrightness),
             0x0132 => Ok(Self::CmdClearHud),
@@ -325,6 +366,7 @@ impl TryFrom<u16> for HalOpcode {
             0x0169 => Ok(Self::CmdEnterBootMenu),
             0x016A => Ok(Self::CmdPing),
             0x0170 => Ok(Self::CmdCameraTestPattern),
+            0x0180 => Ok(Self::CmdDisc),
             0x0F00 => Ok(Self::CmdSimInject),
             other => Err(other),
         }

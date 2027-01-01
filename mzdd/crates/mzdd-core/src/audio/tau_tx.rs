@@ -8,9 +8,9 @@ use super::tau_types::{
     TransmittingRouteState,
 };
 use super::{
-    AMP_BOOT_SETTLE_MS, AUDIO_SRC_CMUMEDIA, AUDIO_SRC_NONE, LAST_MODE_SRC_CARPLAY, MUTE_TYPE_EVENT,
+    TauMediaInput, AMP_BOOT_SETTLE_MS, AUDIO_SRC_NONE, LAST_MODE_SRC_CARPLAY, MUTE_TYPE_EVENT,
     MUTE_TYPE_SOFT, TAU_BOSE_TRANSIENT_SUPPRESS_MS, TAU_LAST_MODE_WAIT_TIMEOUT_MS,
-    TAU_ROUTE_CMD_SPACING_MS, TAU_ROUTE_RETRY_OFFSETS_MS,
+    TAU_ROUTE_CMD_SPACING_MS, TAU_ROUTE_RETRY_OFFSETS_MS, TAU_TUNE_AFTER_SELECT_MS,
 };
 use crate::bus::HwBusCommand;
 use std::collections::VecDeque;
@@ -39,6 +39,9 @@ impl TauRouteGate {
             earliest = Some(earliest.map_or(dl, |cur| cur.min(dl)));
         };
 
+        if self.change_due && !self.input_held && self.is_routed() && !self.has_pending_tx() {
+            consider(0);
+        }
         match &self.phase {
             TauRoutePhase::TransmittingSequence(st) => {
                 if let Some(front) = st.pending_tx.front() {
@@ -73,8 +76,8 @@ impl TauRouteGate {
                 if let Some(reroute_at) = late_bose_reroute_at_ms {
                     consider(*reroute_at);
                 }
-                if let Some(retry_at) = next_retry_at_ms {
-                    consider(*retry_at);
+                if let Some(retry_at) = next_retry_at_ms.filter(|_| !self.retries_held()) {
+                    consider(retry_at);
                 }
             }
             TauRoutePhase::Confirmed {
@@ -111,6 +114,7 @@ impl TauRouteGate {
             .or_else(|| self.routed_at_ms())
             .is_some_and(|t0| now_ms.saturating_sub(t0) < AMP_BOOT_SETTLE_MS);
         let in_unconfirmed_acc_retry = self.acc_wake.is_some()
+            && !self.retries_held()
             && matches!(
                 self.phase,
                 TauRoutePhase::RoutedAwaitingAck {
@@ -156,6 +160,22 @@ impl TauRouteGate {
             TauRoutePhase::TransmittingSequence(_) => {
                 return self.drain_due_steps(now_ms, false);
             }
+            TauRoutePhase::Confirmed { routed_at_ms, .. }
+            | TauRoutePhase::RoutedAwaitingAck { routed_at_ms, .. }
+                if self.change_due && !self.input_held =>
+            {
+                SequenceLaunch {
+                    reason: TauRouteReason::SourceChange,
+                    attempt: 1,
+                    include_last_mode: false,
+                    include_status_query: false,
+                    source_select_sent: false,
+                    first_attempt_started_ms: now_ms,
+                    next_retry_idx: 0,
+                    prior_routed_at_ms: Some(*routed_at_ms),
+                    late_bose_reroute_at_ms: None,
+                }
+            }
             TauRoutePhase::Confirmed {
                 routed_at_ms,
                 late_bose_reroute_at_ms: Some(at),
@@ -170,7 +190,9 @@ impl TauRouteGate {
             } => {
                 if late_bose_reroute_at_ms.is_some_and(|at| now_ms >= at) {
                     Self::late_bose_launch(now_ms, *routed_at_ms)
-                } else if next_retry_at_ms.is_some_and(|retry_at| now_ms >= retry_at) {
+                } else if !self.retries_held()
+                    && next_retry_at_ms.is_some_and(|retry_at| now_ms >= retry_at)
+                {
                     let new_retry_idx = *next_retry_idx + 1;
                     let attempt = (new_retry_idx + 1) as u8;
                     SequenceLaunch {
@@ -243,13 +265,20 @@ impl TauRouteGate {
     }
 
     fn resolve_route_params(&self) -> (u8, bool, Option<(u8, u8, u8)>) {
+        let off_src = |playing: u8| {
+            if playing == self.media.source_index() {
+                AUDIO_SRC_NONE
+            } else {
+                playing
+            }
+        };
+        if let Some(from) = self.changed_from {
+            // Only the source changes: the user's mute and the stored LastMode stay as they are.
+            return (off_src(from), false, None);
+        }
         match self.cached_last_mode {
             Some(lm) => {
-                let off = if lm.current_src == AUDIO_SRC_CMUMEDIA {
-                    AUDIO_SRC_NONE
-                } else {
-                    lm.current_src
-                };
+                let off = off_src(lm.current_src);
                 let set_lm = if lm.active_src == LAST_MODE_SRC_CARPLAY {
                     None
                 } else {
@@ -262,8 +291,16 @@ impl TauRouteGate {
     }
 
     fn start_spaced_sequence(&mut self, now_ms: u64, launch: SequenceLaunch) -> TauRouteEmission {
+        // Every sequence sends the latest choice; a retry repeats the route it belongs to.
+        self.change_due = false;
+        if !matches!(
+            launch.reason,
+            TauRouteReason::SourceChange | TauRouteReason::ClosedLoopRetry { .. }
+        ) {
+            self.changed_from = None;
+        }
+        let new_src = self.route_source();
         let (off_src, ent_muted, set_last_mode) = match self.media_route.explicit_input() {
-            // Explicit switches preserve the driver's soft mute and LastMode.
             Some(input) => (input.other().source(), false, None),
             None => self.resolve_route_params(),
         };
@@ -285,11 +322,31 @@ impl TauRouteGate {
         pending_tx.push_back(ScheduledTauTx {
             due_ms: t_src,
             cmd: HwBusCommand::TauSourceSelect {
-                new_src: self.media_input().source(),
+                new_src,
                 old_src: off_src,
             },
         });
-        let t_unmute = t_src.saturating_add(TAU_ROUTE_CMD_SPACING_MS);
+        // Tuner only (`t + 260 ms`): tune the station (`0x01A1`) before anything is heard.
+        let mut t_selected = t_src;
+        if let TauMediaInput::Tuner {
+            band,
+            freq_khz: Some(freq_khz),
+            hd_channel,
+        } = self.media
+        {
+            t_selected = t_src.saturating_add(TAU_TUNE_AFTER_SELECT_MS);
+            pending_tx.push_back(ScheduledTauTx {
+                due_ms: t_selected,
+                cmd: HwBusCommand::RadioDirectTune {
+                    band,
+                    freq_khz,
+                    hd_channel,
+                },
+            });
+        }
+        // Step 2 (`t + 120 ms`, tuner `t + 320 ms`): EventMute OFF (`0x0187 [A0,24,01,02]`)
+        let t_unmute = t_selected.saturating_add(TAU_ROUTE_CMD_SPACING_MS);
+
         pending_tx.push_back(ScheduledTauTx {
             due_ms: t_unmute,
             cmd: HwBusCommand::TauMute {

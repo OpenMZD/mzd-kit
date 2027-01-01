@@ -559,6 +559,15 @@ impl Drop for RealMzddBackend {
     }
 }
 
+impl RealMzddBackend {
+    fn push_disc_status(&mut self, operation: u8) {
+        let status = [0xFF, 0x03, operation, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0];
+        self.push_stim(TraceHwStim::VipWire(
+            VipMessage::new(0x01a4, &status).encode(),
+        ));
+    }
+}
+
 impl ConformanceBackend for RealMzddBackend {
     fn simulates_tuner(&self) -> bool {
         false
@@ -574,6 +583,60 @@ impl ConformanceBackend for RealMzddBackend {
 
     fn stimulate(&mut self, stim: CarStimulus) {
         match stim {
+            // VIP `0x01a4` (drive state) and `0x01bf` (track and time) as Stock 74.00.324A reads
+            // them: operation in byte 2, disc type in byte 6, ready in byte 12.
+            CarStimulus::DiscReady => self.push_disc_status(16),
+            CarStimulus::DiscPlays => {
+                self.push_disc_status(5);
+                self.push_stim(TraceHwStim::VipWire(
+                    VipMessage::new(0x01bf, &[0x01, 1, 0, 0, 0, 3, 30, 0, 0, 1]).encode(),
+                ));
+            }
+            CarStimulus::DiscEjected => self.push_disc_status(2),
+            // VIP `0x0199` as Stock 74.00.324A reads it: digital, in HD, no fault, channel from 0,
+            // and one byte for each channel from HD8 to HD1.
+            CarStimulus::Hd2Plays => {
+                let status = [0x03, 1, 1, 1, 0, 1, 0, 0, 0, 0, 0, 1, 1, 1, 0];
+                self.push_stim(TraceHwStim::VipWire(
+                    VipMessage::new(0x0199, &status).encode(),
+                ));
+            }
+            CarStimulus::AmplifierReady => {
+                self.push_stim(TraceHwStim::VipWire(
+                    VipMessage::new(0x0144, &[0x01]).encode(),
+                ));
+            }
+            // VIP `0x0198` says first that the tuner is listing and then that it has settled on a
+            // station; `0x0194` gives a station of the list in three pieces, the strongest first.
+            // Both as Stock 74.00.324A reads them, with the channel counted from 87.7 MHz.
+            CarStimulus::StationsListed => {
+                for mode in [10, 1] {
+                    let status = [&[0x07, mode, 0, 12, 0][..], b"        "].concat();
+                    self.push_stim(TraceHwStim::VipWire(
+                        VipMessage::new(0x0198, &status).encode(),
+                    ));
+                }
+                let stations = [(68, b"FAR FM  "), (12, b"MZD-FM  "), (0, b"        ")];
+                for (i, (channel, name)) in stations.iter().enumerate() {
+                    let pieces = [
+                        vec![0x01, 0, 2, i as u8 + 1, *channel, 0, 0, 0, 0],
+                        [&[0x01, 1], &name[..7]].concat(),
+                        vec![0x01, 2, name[7]],
+                    ];
+                    for piece in pieces {
+                        self.push_stim(TraceHwStim::VipWire(
+                            VipMessage::new(0x0194, &piece).encode(),
+                        ));
+                    }
+                }
+            }
+            // VIP `0x0195` as a real car sends it, and Stock 74.00.324A reads the plug in byte 6.
+            CarStimulus::AuxPlug(connected) => {
+                let status = [0x7f, 0, 1, 1, 1, 0, u8::from(connected), 0];
+                self.push_stim(TraceHwStim::VipWire(
+                    VipMessage::new(0x0195, &status).encode(),
+                ));
+            }
             CarStimulus::VolumeKnob(_)
             | CarStimulus::SwcVolUpTap
             | CarStimulus::SwcVolDownTap

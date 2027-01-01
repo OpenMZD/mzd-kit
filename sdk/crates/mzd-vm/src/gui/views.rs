@@ -299,7 +299,7 @@ fn view_telemetry_card(gui: &MzdVmGui, tok: NativeTokens) -> Element<'_, Message
         text(if gui.camera_selector.is_some() {
             "P Park · R Reverse · D Drive · K Speed · V View · Enter Cycle · Esc Back · C Camera · S PNG"
         } else {
-            "Shortcuts: S PNG · L Logs · R Reverse · N Night · A ACC · M Mute · Arrows/Enter Commander · Esc/Bksp Back · [ ] Dial · -/+ Volume"
+            "Shortcuts: S PNG · L Logs · R Reverse · N Night · A ACC · M Mute · C/E CD · Arrows/Enter Commander · Esc/Bksp Back · [ ] Dial · -/+ Volume"
         })
             .size(11.5)
             .font(FONT_REGULAR)

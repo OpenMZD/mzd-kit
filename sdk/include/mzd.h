@@ -148,6 +148,10 @@ MZD_UNUSED static inline size_t mzd_align4(size_t len) {
 #define MZD_FLAG_POWER_HOLD_ACTIVE (1u << 19)
 #define MZD_FLAG_BATTERY_FRESH          (1u << 20)
 #define MZD_FLAG_LIVE_USB               (1u << 21)
+#define MZD_FLAG_MEDIA_SOURCE_TUNER (1u << 26)
+#define MZD_FLAG_MEDIA_SOURCE_DISC  (1u << 27)
+#define MZD_FLAG_MEDIA_SOURCE_AUX   (1u << 28)
+#define MZD_FLAG_AUX_CONNECTED      (1u << 25) /* something is plugged into the AUX jack */
 #define MZD_FLAG_HAS_DISPLAY_POWER_MODE (1u << 22)
 #define MZD_FLAG_HAS_AUDIO_OUTPUT_READY (1u << 23)
 #define MZD_FLAG_AUDIO_OUTPUT_READY     (1u << 24)
@@ -157,6 +161,92 @@ MZD_UNUSED static inline size_t mzd_align4(size_t len) {
 #define MZD_STREAM_VOICE     2u
 #define MZD_STREAM_CALL      3u
 #define MZD_STREAM_CHIME     4u
+
+/* CmdSetMediaSource (0x0106) payload[0]; bytes 1..4 are 0 */
+#define MZD_MEDIA_SOURCE_GUEST 0u
+#define MZD_MEDIA_SOURCE_TUNER 1u
+#define MZD_MEDIA_SOURCE_DISC  2u
+#define MZD_MEDIA_SOURCE_AUX   3u /* only with MZD_HELLO_CAP_AUX */
+
+/* The car's CD drive: EvtDisc (0x0030) fields */
+#define MZD_DISC_DRIVE_NO_ANSWER 0u
+#define MZD_DISC_DRIVE_EMPTY     1u
+#define MZD_DISC_DRIVE_LOADING   2u
+#define MZD_DISC_DRIVE_READY     3u
+#define MZD_DISC_DRIVE_EJECTING  4u
+#define MZD_DISC_DRIVE_FAULT     5u
+
+#define MZD_DISC_FAULT_NONE        0u
+#define MZD_DISC_FAULT_UNREADABLE  1u
+#define MZD_DISC_FAULT_UNSUPPORTED 2u
+#define MZD_DISC_FAULT_TOO_HOT     3u
+#define MZD_DISC_FAULT_OTHER       4u
+
+#define MZD_DISC_KIND_UNKNOWN 0u
+#define MZD_DISC_KIND_AUDIO   1u
+#define MZD_DISC_KIND_DATA    2u
+
+#define MZD_DISC_PLAYBACK_STOPPED      0u
+#define MZD_DISC_PLAYBACK_PLAYING      1u
+#define MZD_DISC_PLAYBACK_PAUSED       2u
+#define MZD_DISC_PLAYBACK_FAST_FORWARD 3u
+#define MZD_DISC_PLAYBACK_REWIND       4u
+
+#define MZD_DISC_REPEAT_OFF    0u
+#define MZD_DISC_REPEAT_TRACK  1u
+#define MZD_DISC_REPEAT_FOLDER 2u
+
+#define MZD_DISC_SHUFFLE_OFF    0u
+#define MZD_DISC_SHUFFLE_FOLDER 1u
+#define MZD_DISC_SHUFFLE_DISC   2u
+
+#define MZD_DISC_FOLDER_UNKNOWN 0xFFFFu
+
+/* EvtDiscList (0x0032) entry & flags */
+#define MZD_DISC_ENTRY_NONE     0u
+#define MZD_DISC_ENTRY_FOLDER   1u
+#define MZD_DISC_ENTRY_TRACK    2u
+#define MZD_DISC_LIST_FLAG_ROOT (1u << 0)
+
+/* CmdDisc (0x0180) op */
+#define MZD_DISC_OP_PLAY         1u  /* also ends fast forward and rewind */
+#define MZD_DISC_OP_PAUSE        2u
+#define MZD_DISC_OP_NEXT         3u
+#define MZD_DISC_OP_PREVIOUS     4u
+#define MZD_DISC_OP_FAST_FORWARD 5u  /* until MZD_DISC_OP_PLAY */
+#define MZD_DISC_OP_REWIND       6u  /* until MZD_DISC_OP_PLAY */
+#define MZD_DISC_OP_EJECT        7u
+#define MZD_DISC_OP_SET_REPEAT   8u  /* arg = MZD_DISC_REPEAT_* */
+#define MZD_DISC_OP_SET_SHUFFLE  9u  /* arg = MZD_DISC_SHUFFLE_* */
+#define MZD_DISC_OP_PLAY_TRACK   10u /* arg = listing id (0 on an audio disc), value = track */
+#define MZD_DISC_OP_LIST_PLAYING 11u
+#define MZD_DISC_OP_LIST_ROOT    12u
+#define MZD_DISC_OP_LIST_PARENT  13u /* arg = listing id */
+#define MZD_DISC_OP_LIST_FOLDER  14u /* arg = listing id, value = folder index in it */
+
+/* EvtHdRadio (0x0033) status & flags */
+#define MZD_HD_RADIO_UNKNOWN   0u /* the tuner has not said anything; the car may not have HD Radio */
+#define MZD_HD_RADIO_OFF       1u
+#define MZD_HD_RADIO_ANALOG    2u /* the station is not in HD */
+#define MZD_HD_RADIO_ACQUIRING 3u /* HD1 plays the analog sound, other channels none */
+#define MZD_HD_RADIO_DIGITAL   4u
+#define MZD_HD_RADIO_WEAK      5u /* like ACQUIRING, but for a while already */
+#define MZD_HD_RADIO_FLAG_ON   (1u << 0) /* the setting */
+
+/* CmdHdRadio (0x0124) op */
+#define MZD_HD_RADIO_OP_SET_ON 1u /* value = 0 or 1 */
+#define MZD_HD_RADIO_OP_TUNE   2u /* value = channel from 1 = HD1 to 8 = HD8, freq_khz on FM */
+
+/* EvtRadioSearch (0x0034) activity */
+#define MZD_RADIO_SEARCH_IDLE     0u
+#define MZD_RADIO_SEARCH_SEEKING  1u /* on its way to the next station */
+#define MZD_RADIO_SEARCH_SCANNING 2u /* plays each station for some seconds */
+#define MZD_RADIO_SEARCH_LISTING  3u /* looks for the strongest stations, silently */
+
+/* CmdRadioSearch (0x0123) op */
+#define MZD_RADIO_SEARCH_OP_SCAN 1u
+#define MZD_RADIO_SEARCH_OP_LIST 2u
+#define MZD_RADIO_SEARCH_OP_STOP 3u
 
 #define MZD_GEAR_UNKNOWN     0u
 #define MZD_GEAR_PARK        1u
@@ -324,6 +414,11 @@ struct mzd_input_event {
 #define MZD_OP_EVT_BT_PAIRING_ENDED     0x0024u
 #define MZD_OP_EVT_VEHICLE_CLOCK        0x0025u
 #define MZD_OP_EVT_TUNER_STATE          0x0026u
+#define MZD_OP_EVT_DISC                 0x0030u
+#define MZD_OP_EVT_DISC_NAMES           0x0031u
+#define MZD_OP_EVT_DISC_LIST            0x0032u
+#define MZD_OP_EVT_HD_RADIO             0x0033u
+#define MZD_OP_EVT_RADIO_SEARCH         0x0034u
 #define MZD_OP_ACK                    0x00FFu
 
 /* Commands (Guest -> mzdd) */
@@ -333,6 +428,7 @@ struct mzd_input_event {
 #define MZD_OP_CMD_SET_AUDIO_FOCUS    0x0103u
 #define MZD_OP_CMD_SET_VOLUME_HOLD    0x0104u
 #define MZD_OP_CMD_SET_EQ             0x0105u
+#define MZD_OP_CMD_SET_MEDIA_SOURCE   0x0106u
 #define MZD_OP_CMD_SET_BRIGHTNESS     0x0110u
 #define MZD_OP_CMD_SET_BRIGHT_STEP    0x0111u
 #define MZD_OP_CMD_SET_NIGHT_MODE     0x0112u
@@ -346,6 +442,8 @@ struct mzd_input_event {
 #define MZD_OP_CMD_TUNE_RADIO         0x0120u
 #define MZD_OP_CMD_SEEK_RADIO         0x0121u
 #define MZD_OP_CMD_RELEASE_TUNER      0x0122u /* no payload */
+#define MZD_OP_CMD_HD_RADIO           0x0124u
+#define MZD_OP_CMD_RADIO_SEARCH       0x0123u
 #define MZD_OP_CMD_SET_HUD_NAV        0x0130u
 #define MZD_OP_CMD_SET_HUD_BRIGHTNESS 0x0131u
 #define MZD_OP_CMD_CLEAR_HUD          0x0132u
@@ -373,6 +471,7 @@ struct mzd_input_event {
 #define MZD_OP_CMD_PING               0x016Au
 #define MZD_OP_CMD_CAM_TEST_PATTERN   0x0170u
 /* Simulator-only inject (real mzdd ALWAYS replies MZD_STATUS_UNSUPPORTED) */
+#define MZD_OP_CMD_DISC               0x0180u
 #define MZD_OP_CMD_SIM_INJECT         0x0F00u
 
 #define MZD_SIM_INJECT_REVERSE        1u
@@ -403,6 +502,9 @@ struct mzd_input_event {
 #define MZD_SIM_INJECT_HUD_STATUS           26u
 #define MZD_SIM_INJECT_VEHICLE_WARNINGS     27u
 #define MZD_SIM_INJECT_AUDIO_OUTPUT_READY   28u
+#define MZD_SIM_INJECT_DISC                 31u
+#define MZD_SIM_INJECT_HD_RADIO             29u /* followed by struct mzd_evt_hd_radio and its TLVs */
+#define MZD_SIM_INJECT_AUX                  30u /* followed by 4 bytes: 1 = something is plugged in, or 0 */
 
 /* 4-byte-aligned Netlink-style TLV tags */
 #define MZD_TLV_DETAIL_TEXT        0x0001u
@@ -430,6 +532,15 @@ struct mzd_input_event {
 #define MZD_TLV_BUNDLE_PATH        0x0017u
 #define MZD_TLV_BUNDLE_VERSION     0x0018u
 #define MZD_TLV_NMEA_SENTENCE      0x0019u
+#define MZD_TLV_DISC_TITLE         0x001Au
+#define MZD_TLV_DISC_FOLDER        0x001Bu
+#define MZD_TLV_DISC_TRACK         0x001Cu
+#define MZD_TLV_DISC_ARTIST        0x001Du
+#define MZD_TLV_DISC_ENTRY         0x001Eu
+#define MZD_TLV_HD_TITLE           0x001Fu
+#define MZD_TLV_HD_ARTIST          0x0020u
+#define MZD_TLV_HD_ALBUM           0x0021u
+#define MZD_TLV_RADIO_STATION      0x0022u /* u32 freq_khz, then the name in UTF-8, if it is known */
 
 /* HAL Enumeration Constants */
 #define MZD_CAP_UNSUPPORTED         0u
@@ -551,6 +662,9 @@ struct mzd_input_event {
 #define MZD_GUEST_CAP_REVERSE_RENDER     (1u << 0) /* Guest owns Reverse rendering (zero interference) */
 #define MZD_GUEST_CAP_BOOT_UI            (1u << 1) /* Guest owns USB OS bundle prompt (zero interference) */
 #define MZD_GUEST_CAP_EXTENDED_TELEMETRY (1u << 2) /* Guest opts in to EvtVehicleCapabilities (0x0018), EvtKeylessAndDriver (0x0019), EvtBodyLightingWipers (0x001A), EvtSafetyAndAdas (0x001B), EvtParkingSensors (0x001C), EvtVehicleDynamics (0x001D), EvtEnergyEconomy (0x001E), EvtHudStatus (0x0020), EvtMaintenance (0x0021), EvtVehicleWarnings (0x0022), & EvtVehicleClock (0x0025) */
+#define MZD_GUEST_CAP_DISC               (1u << 6) /* Guest opts in to EvtDisc (0x0030), EvtDiscNames (0x0031), & EvtDiscList (0x0032) */
+#define MZD_GUEST_CAP_HD_RADIO           (1u << 7) /* Guest opts in to EvtHdRadio (0x0033) */
+#define MZD_GUEST_CAP_RADIO_SEARCH       (1u << 8) /* Guest opts in to EvtRadioSearch (0x0034) */
 #define MZD_GUEST_CAP_BT_PAIRING_EVENTS  (1u << 3) /* Guest opts in to EvtBtDeviceBonded (0x0023) & EvtBtPairingEnded (0x0024) */
 #define MZD_GUEST_CAP_TUNER_STATE        (1u << 4) /* Tuner ownership replay and updates */
 
@@ -865,6 +979,7 @@ struct mzd_input_event {
 #define MZD_HELLO_CAP_HUD_LIVE_TX   (1u << 3)
 #define MZD_HELLO_CAP_BOSE_AMP      (1u << 4)
 #define MZD_HELLO_CAP_HUD           (1u << 5)
+#define MZD_HELLO_CAP_AUX           (1u << 6) /* MZD_MEDIA_SOURCE_AUX can be chosen */
 
 struct mzd_hal_hdr {
     uint16_t magic_ver;   /* 0..2   MZD_HAL_MAGIC_VER (0x4D01) */
@@ -1004,9 +1119,51 @@ struct mzd_evt_tuner {
     uint32_t freq_khz;      /* 0..4 */
     uint8_t  band;          /* 4 MZD_BAND_* */
     uint8_t  signal;        /* 5 0..=100 */
-    uint8_t  hd_subchannel; /* 6 0xFF=none */
+    uint8_t  hd_subchannel; /* 6 1=HD1 while HD Radio plays digitally; 0xFF=none */
     uint8_t  flags;         /* 7 bit0=stereo */
     uint8_t  _reserved[4];  /* 8..12 0 */
+};
+
+struct mzd_evt_disc {
+    uint8_t  drive;     /* 0 MZD_DISC_DRIVE_* */
+    uint8_t  fault;     /* 1 MZD_DISC_FAULT_* */
+    uint8_t  kind;      /* 2 MZD_DISC_KIND_* */
+    uint8_t  playback;  /* 3 MZD_DISC_PLAYBACK_* */
+    uint8_t  repeat;    /* 4 MZD_DISC_REPEAT_* */
+    uint8_t  shuffle;   /* 5 MZD_DISC_SHUFFLE_* */
+    uint16_t track;     /* 6..8 from 1; 0=unknown */
+    uint16_t tracks;    /* 8..10 on the audio disc or in the playing folder; 0=unknown */
+    uint16_t folder;    /* 10..12 the drive's number; 0xFFFF=unknown */
+    uint32_t elapsed_s; /* 12..16 */
+};
+
+/* EvtDiscNames is TLVs only: MZD_TLV_DISC_{TITLE,FOLDER,TRACK,ARTIST}, each optional */
+
+/* Followed by MZD_TLV_DISC_ENTRY when entry != MZD_DISC_ENTRY_NONE */
+struct mzd_evt_disc_list {
+    uint8_t  id;      /* 0 listing id for CmdDisc; 0=the drive did not answer */
+    uint8_t  entry;   /* 1 MZD_DISC_ENTRY_* */
+    uint8_t  flags;   /* 2 MZD_DISC_LIST_FLAG_* */
+    uint8_t  _pad;    /* 3 0 */
+    uint16_t folder;  /* 4..6 the drive's number of the listed folder */
+    uint16_t folders; /* 6..8 folders inside it */
+    uint16_t tracks;  /* 8..10 files inside it */
+    uint16_t index;   /* 10..12 entry number from 1; 0=no entry */
+};
+
+/* Followed by MZD_TLV_STATION_NAME and MZD_TLV_HD_{TITLE,ARTIST,ALBUM}, each optional */
+struct mzd_evt_hd_radio {
+    uint8_t status;   /* 0 MZD_HD_RADIO_* */
+    uint8_t channel;  /* 1 chosen channel from 1=HD1 to 8=HD8; 0=unknown */
+    uint8_t channels; /* 2 channels of the station: bit0=HD1 .. bit7=HD8 */
+    uint8_t flags;    /* 3 MZD_HD_RADIO_FLAG_* */
+};
+
+/* Followed by at most ten MZD_TLV_RADIO_STATION, by frequency */
+struct mzd_evt_radio_search {
+    uint8_t activity; /* 0 MZD_RADIO_SEARCH_* */
+    uint8_t band;     /* 1 MZD_BAND_* of the list */
+    uint8_t _pad[2];  /* 2..4 0 */
 };
 
 #define MZD_BT_FLAG_DISCOVERABLE (1u << 0)
@@ -1372,6 +1529,24 @@ struct mzd_cmd_hud_nav {
     uint8_t  _pad;            /* 7    0 */
 };
 
+struct mzd_cmd_disc {
+    uint8_t  op;    /* 0 MZD_DISC_OP_* */
+    uint8_t  arg;   /* 1 mode or listing id */
+    uint16_t value; /* 2..4 track or folder */
+};
+
+struct mzd_cmd_hd_radio {
+    uint8_t  op;       /* 0 MZD_HD_RADIO_OP_* */
+    uint8_t  value;    /* 1 on/off or channel */
+    uint8_t  _pad[2];  /* 2..4 0 */
+    uint32_t freq_khz; /* 4..8 MZD_HD_RADIO_OP_TUNE only */
+};
+
+struct mzd_cmd_radio_search {
+    uint8_t op;      /* 0 MZD_RADIO_SEARCH_OP_* */
+    uint8_t _pad[3]; /* 1..4 0 */
+};
+
 struct mzd_sim_inject_hdr {
     uint8_t kind;    /* 0    MZD_SIM_INJECT_* */
     uint8_t _pad[3]; /* 1..4 0 */
@@ -1382,6 +1557,12 @@ struct mzd_sim_inject_bt_ssp {
     uint32_t passkey; /* 0..4 6-digit SSP numeric comparison passkey */
     uint8_t  clear;   /* 4    0=emit EvtBtSspRequest, 1=emit EvtBtSspCleared */
     uint8_t  _pad[3]; /* 5..8 0 */
+};
+
+struct mzd_sim_inject_disc {
+    uint8_t op;      /* 0 1=insert, 2=eject, 3=fault */
+    uint8_t arg;     /* 1 MZD_DISC_KIND_* or MZD_DISC_FAULT_* */
+    uint8_t _pad[2]; /* 2..4 0 */
 };
 
 /* ── 4. /run/mzd/camera.shm & /run/mzd/{camera,video}.sock (DMABUF C-ABI) ── */
@@ -1552,6 +1733,16 @@ MZD_STATIC_ASSERT(offsetof(struct mzd_evt_watchdog, uptime_ms) == 8, "uptime_ms 
 MZD_STATIC_ASSERT(sizeof(struct mzd_evt_vehicle) == 12, "mzd_evt_vehicle must be 12 bytes");
 MZD_STATIC_ASSERT(sizeof(struct mzd_evt_tuner_state) == 8, "mzd_evt_tuner_state must be 8 bytes");
 MZD_STATIC_ASSERT(sizeof(struct mzd_evt_tuner) == 12, "mzd_evt_tuner must be 12 bytes");
+MZD_STATIC_ASSERT(sizeof(struct mzd_evt_disc) == 16, "mzd_evt_disc must be 16 bytes");
+MZD_STATIC_ASSERT(offsetof(struct mzd_evt_disc, elapsed_s) == 12, "disc elapsed_s offset must be 12");
+MZD_STATIC_ASSERT(sizeof(struct mzd_evt_disc_list) == 12, "mzd_evt_disc_list must be 12 bytes");
+MZD_STATIC_ASSERT(sizeof(struct mzd_cmd_disc) == 4, "mzd_cmd_disc must be 4 bytes");
+MZD_STATIC_ASSERT(sizeof(struct mzd_evt_hd_radio) == 4, "mzd_evt_hd_radio must be 4 bytes");
+MZD_STATIC_ASSERT(sizeof(struct mzd_cmd_hd_radio) == 8, "mzd_cmd_hd_radio must be 8 bytes");
+MZD_STATIC_ASSERT(offsetof(struct mzd_cmd_hd_radio, freq_khz) == 4, "hd_radio freq_khz offset must be 4");
+MZD_STATIC_ASSERT(sizeof(struct mzd_evt_radio_search) == 4, "mzd_evt_radio_search must be 4 bytes");
+MZD_STATIC_ASSERT(sizeof(struct mzd_cmd_radio_search) == 4, "mzd_cmd_radio_search must be 4 bytes");
+MZD_STATIC_ASSERT(sizeof(struct mzd_sim_inject_disc) == 4, "mzd_sim_inject_disc must be 4 bytes");
 MZD_STATIC_ASSERT(sizeof(struct mzd_evt_bluetooth) == 8, "mzd_evt_bluetooth must be 8 bytes");
 MZD_STATIC_ASSERT(sizeof(struct mzd_evt_bt_ssp) == 4, "mzd_evt_bt_ssp must be 4 bytes");
 MZD_STATIC_ASSERT(sizeof(struct mzd_evt_bt_device_bonded) == 4, "mzd_evt_bt_device_bonded must be 4 bytes");

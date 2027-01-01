@@ -9,15 +9,19 @@
 //! Safety Gate `[12/20]`.
 
 pub mod audio;
+pub mod aux_jack;
 pub mod backlight;
 pub mod bus;
+pub mod disc;
 pub mod eco;
 pub mod engine;
 pub mod flight;
 pub mod gnss;
+pub mod hd_radio;
 pub mod hud;
 pub mod power;
 pub mod prefs;
+pub mod radio_search;
 pub mod rds;
 pub mod reverse;
 pub mod server;

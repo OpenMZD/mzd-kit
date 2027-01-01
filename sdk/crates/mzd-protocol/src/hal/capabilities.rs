@@ -47,6 +47,35 @@ impl TryFrom<u8> for AudioStream {
     }
 }
 
+/// Entertainment source feeding the amplifier (`CmdSetMediaSource`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum MediaSource {
+    /// The Guest's own media stream (default).
+    #[default]
+    Guest = 0,
+    /// The car's FM/AM tuner, on the band selected with `CmdTuneRadio`.
+    Tuner = 1,
+    /// The disc in the car's CD drive, controlled with `CmdDisc`.
+    Disc = 2,
+    /// Whatever is plugged into the car's AUX jack. Only if [`HalHello::has_aux`] is set: an older
+    /// `mzdd` closes the connection.
+    Aux = 3,
+}
+
+impl TryFrom<u8> for MediaSource {
+    type Error = u8;
+    fn try_from(v: u8) -> Result<Self, u8> {
+        match v {
+            0 => Ok(Self::Guest),
+            1 => Ok(Self::Tuner),
+            2 => Ok(Self::Disc),
+            3 => Ok(Self::Aux),
+            other => Err(other),
+        }
+    }
+}
+
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum AudioEqParam {

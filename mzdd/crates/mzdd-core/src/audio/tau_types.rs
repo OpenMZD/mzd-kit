@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Typed phase enum and supporting types for [`super::TauRouteGate`].
 
+use super::{AUDIO_SRC_AM, AUDIO_SRC_AUX, AUDIO_SRC_CD, AUDIO_SRC_CMUMEDIA, AUDIO_SRC_FM};
 use super::{
     TAU_POST_BOSE_WAKE_SETTLE_MS, TAU_PREWAKE_BOSE_FALLBACK_MS, TAU_PREWAKE_NONBOSE_SETTLE_MS,
     TAU_ROUTE_RETRY_OFFSETS_MS,
 };
 use crate::bus::HwBusCommand;
+use mzd_protocol::RadioBand;
 use std::collections::VecDeque;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -15,6 +17,66 @@ pub struct CachedLastMode {
     pub prev_src: u8,
     pub broadcast_src: u8,
     pub current_src: u8,
+}
+
+/// Entertainment source the amplifier plays underneath calls, voice and prompts
+/// (`CmdSetMediaSource`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TauMediaInput {
+    /// The head unit's own line, carrying Guest media.
+    #[default]
+    CmuMedia,
+    /// The FM/AM tuner. `0x01A1` does not name a band, so `freq_khz` is tuned right after its band
+    /// is selected; `None` leaves the tuner on its last station.
+    Tuner {
+        band: RadioBand,
+        freq_khz: Option<u32>,
+        /// HD Radio channel of that station, `1` = HD1.
+        hd_channel: u8,
+    },
+    /// The built-in CD drive.
+    Disc,
+    /// The AUX jack.
+    Aux,
+}
+
+impl TauMediaInput {
+    /// Source index in `0x01B4` / `0x019D`.
+    pub const fn source_index(self) -> u8 {
+        match self {
+            Self::CmuMedia => AUDIO_SRC_CMUMEDIA,
+            Self::Tuner {
+                band: RadioBand::Fm,
+                ..
+            } => AUDIO_SRC_FM,
+            Self::Tuner {
+                band: RadioBand::Am,
+                ..
+            } => AUDIO_SRC_AM,
+            Self::Disc => AUDIO_SRC_CD,
+            Self::Aux => AUDIO_SRC_AUX,
+        }
+    }
+
+    pub const fn is_tuner(self) -> bool {
+        matches!(self, Self::Tuner { .. })
+    }
+
+    /// The Guest's own media; the other sources reach the amplifier without the head unit.
+    pub const fn is_guest(self) -> bool {
+        matches!(self, Self::CmuMedia)
+    }
+
+    /// Name in flight recorder lines.
+    pub const fn label(self) -> &'static str {
+        match self.source_index() {
+            AUDIO_SRC_FM => "fm",
+            AUDIO_SRC_AM => "am",
+            AUDIO_SRC_CD => "disc",
+            AUDIO_SRC_AUX => "aux",
+            _ => "cmumedia",
+        }
+    }
 }
 
 /// Decision returned when feeding a hardware `0x019c` (`AmpTrim { bose_amp }`) event into
@@ -45,6 +107,8 @@ pub enum TauRouteReason {
     /// Bounded closed-loop retry (`attempt = 2..=5`) after neither `0x019D` (`active_src == 0x10`)
     /// nor a post-route non-zero `0x019B` volume ACK confirmed TAU accepted `CMUMEDIA`.
     ClosedLoopRetry { attempt: u8 },
+    /// `CmdSetMediaSource` or a tuner band change replaced the source while already routed.
+    SourceChange,
 }
 
 /// Emission bundle returned by [`super::TauRouteGate::poll_route_detailed`].

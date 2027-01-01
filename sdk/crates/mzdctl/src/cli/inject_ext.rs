@@ -6,6 +6,7 @@ use mzd_protocol::{
     is_valid_gnss_nmea_sentence, GnssFixObservation, GnssFixQuality, HalCommand, SimInject,
     TimeObservation, TimeSource, UsbBundleInfo, MAX_GNSS_NMEA_SENTENCES,
 };
+use mzd_protocol::{DiscFault, DiscKind, HdRadioState, HdRadioStatus, SimDisc, HD_CHANNELS};
 
 pub(super) fn parse_inject_time(args: &[&str]) -> Result<Vec<HalCommand>, ParseError> {
     if args.len() < 2 {
@@ -236,6 +237,70 @@ pub(super) fn parse_inject_gnss(args: &[&str]) -> Result<Vec<HalCommand>, ParseE
         return Err(err("--lat and --lon must be specified together"));
     }
     Ok(vec![HalCommand::SimInject(SimInject::GnssFix(fix))])
+}
+
+pub(super) fn parse_inject_hd_radio(args: &[&str]) -> Result<Vec<HalCommand>, ParseError> {
+    let usage = || {
+        err("usage: mzdctl inject hd-radio <unknown|off|analog|acquiring|digital|weak> [channel] [number of channels] [--station|--title|--artist|--album TEXT]...")
+    };
+    let mut state = HdRadioState {
+        on: true,
+        ..HdRadioState::default()
+    };
+    let mut positional = Vec::new();
+    let mut args = args.iter();
+    while let Some(&arg) = args.next() {
+        let text = match arg {
+            "--station" => &mut state.station,
+            "--title" => &mut state.title,
+            "--artist" => &mut state.artist,
+            "--album" => &mut state.album,
+            other => {
+                positional.push(other);
+                continue;
+            }
+        };
+        *text = Some(args.next().ok_or_else(usage)?.to_string());
+    }
+    let number = |at: usize| match positional.get(at) {
+        Some(raw) => raw.parse::<u8>().map_err(|_| usage()),
+        None => Ok(1),
+    };
+    let (channel, count) = (number(1)?, number(2)?);
+    let is_known = HD_CHANNELS.contains(&channel) && HD_CHANNELS.contains(&count);
+    if !is_known || positional.len() > 3 {
+        return Err(usage());
+    }
+    state.status = match positional.first().copied() {
+        Some("unknown") => HdRadioStatus::Unknown,
+        Some("off") => HdRadioStatus::Off,
+        Some("analog") => HdRadioStatus::Analog,
+        Some("acquiring") => HdRadioStatus::Acquiring,
+        Some("digital") => HdRadioStatus::Digital,
+        Some("weak") => HdRadioStatus::Weak,
+        _ => return Err(usage()),
+    };
+    state.channel = channel;
+    state.channels = u8::MAX >> (8 - count);
+    Ok(vec![HalCommand::SimInject(SimInject::HdRadio(state))])
+}
+
+pub(super) fn parse_inject_disc(args: &[&str]) -> Result<Vec<HalCommand>, ParseError> {
+    let sim = match args {
+        ["insert", "audio"] => SimDisc::Insert(DiscKind::Audio),
+        ["insert", "data"] => SimDisc::Insert(DiscKind::Data),
+        ["eject"] => SimDisc::Eject,
+        ["error", "unreadable"] => SimDisc::Fault(DiscFault::Unreadable),
+        ["error", "unsupported"] => SimDisc::Fault(DiscFault::Unsupported),
+        ["error", "too-hot"] => SimDisc::Fault(DiscFault::TooHot),
+        ["error", "other"] => SimDisc::Fault(DiscFault::Other),
+        _ => {
+            return Err(err(
+                "usage: mzdctl inject disc <insert audio|insert data|eject|error <unreadable|unsupported|too-hot|other>>",
+            ))
+        }
+    };
+    Ok(vec![HalCommand::SimInject(SimInject::Disc(sim))])
 }
 
 pub(super) fn parse_inject_usb_bundle(args: &[&str]) -> Result<Vec<HalCommand>, ParseError> {

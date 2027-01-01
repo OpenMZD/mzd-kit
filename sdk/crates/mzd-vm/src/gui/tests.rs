@@ -18,6 +18,7 @@ use iced::mouse::ScrollDelta;
 use iced::widget::{button, image};
 use iced::{Point, Size};
 use mzd_protocol::{CarKey, MzdFlags, MzdStateShm};
+use mzd_protocol::{DiscKind, SimDisc};
 use std::time::{Duration, Instant};
 
 #[test]
@@ -189,43 +190,70 @@ fn keyboard_shortcuts_preserve_os_chords_and_map_bench_keys() {
         repeat: false,
     };
 
+    let shortcut = |code, modifiers| map_keyboard_shortcut(&key_press(code, modifiers), false);
     assert!(matches!(
-        map_keyboard_shortcut(&key_press(key::Code::Escape, keyboard::Modifiers::empty())),
+        map_keyboard_shortcut(
+            &key_press(key::Code::KeyC, keyboard::Modifiers::empty()),
+            true
+        ),
+        Some(Message::CycleCameraProfile)
+    ));
+    assert!(matches!(
+        shortcut(key::Code::Escape, keyboard::Modifiers::empty()),
         Some(Message::ButtonTap(CarKey::Back, _))
     ));
     assert!(matches!(
-        map_keyboard_shortcut(&key_press(key::Code::KeyS, keyboard::Modifiers::empty())),
+        shortcut(key::Code::KeyS, keyboard::Modifiers::empty()),
         Some(Message::SaveScreenshot)
     ));
     assert!(matches!(
-        map_keyboard_shortcut(&key_press(key::Code::KeyS, keyboard::Modifiers::SHIFT)),
+        shortcut(key::Code::KeyS, keyboard::Modifiers::SHIFT),
         Some(Message::SaveBenchScreenshot)
     ));
     assert!(matches!(
-        map_keyboard_shortcut(&key_press(key::Code::KeyL, keyboard::Modifiers::empty())),
+        shortcut(key::Code::KeyX, keyboard::Modifiers::empty()),
+        Some(Message::ToggleAux)
+    ));
+    for (code, modifiers, wanted) in [
+        (
+            key::Code::KeyC,
+            keyboard::Modifiers::empty(),
+            SimDisc::Insert(DiscKind::Audio),
+        ),
+        (
+            key::Code::KeyC,
+            keyboard::Modifiers::SHIFT,
+            SimDisc::Insert(DiscKind::Data),
+        ),
+        (
+            key::Code::KeyE,
+            keyboard::Modifiers::empty(),
+            SimDisc::Eject,
+        ),
+    ] {
+        assert!(matches!(
+            shortcut(code, modifiers),
+            Some(Message::Disc(sim, _)) if sim == wanted
+        ));
+    }
+    assert!(matches!(
+        shortcut(key::Code::KeyL, keyboard::Modifiers::empty()),
         Some(Message::SaveLogs)
     ));
     assert!(matches!(
-        map_keyboard_shortcut(&key_press(key::Code::KeyR, keyboard::Modifiers::empty())),
+        shortcut(key::Code::KeyR, keyboard::Modifiers::empty()),
         Some(Message::ToggleReverse)
     ));
     assert!(matches!(
-        map_keyboard_shortcut(&key_press(
-            key::Code::BracketRight,
-            keyboard::Modifiers::empty()
-        )),
+        shortcut(key::Code::BracketRight, keyboard::Modifiers::empty()),
         Some(Message::CommanderRotary(1))
     ));
     assert!(matches!(
-        map_keyboard_shortcut(&key_press(key::Code::Minus, keyboard::Modifiers::empty())),
+        shortcut(key::Code::Minus, keyboard::Modifiers::empty()),
         Some(Message::VolumeRotary(-1))
     ));
-    assert!(
-        map_keyboard_shortcut(&key_press(key::Code::KeyH, keyboard::Modifiers::COMMAND)).is_none()
-    );
-    assert!(
-        map_keyboard_shortcut(&key_press(key::Code::KeyS, keyboard::Modifiers::CTRL)).is_none()
-    );
+    assert!(shortcut(key::Code::KeyH, keyboard::Modifiers::COMMAND).is_none());
+    assert!(shortcut(key::Code::KeyS, keyboard::Modifiers::CTRL).is_none());
 }
 
 #[test]

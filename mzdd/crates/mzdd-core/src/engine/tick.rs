@@ -3,6 +3,7 @@
 
 use super::state::MzdCoreEngine;
 use super::types::EngineStepOutput;
+use crate::audio::TauMediaInput;
 
 impl MzdCoreEngine {
     pub fn tick(&mut self, now_ms: u64) -> EngineStepOutput {
@@ -30,6 +31,16 @@ impl MzdCoreEngine {
         let rev = self.dual_rev.is_effective_reverse();
         self.tick_power(now_ms, rev, &mut out);
         self.tick_tau_audio(now_ms, &mut out);
+        let before = self.audio.tau_gate.media_input();
+        self.sync_disc(now_ms, &mut out);
+        self.sync_radio_search(now_ms, &mut out);
+        self.sync_hd_radio(now_ms, &mut out);
+        let is_aux = self.audio.tau_gate.media_input() == TauMediaInput::Aux;
+        if self.aux_jack.is_unplugged_now(now_ms) && is_aux {
+            self.release_media_source(now_ms);
+        }
+
+        out.state_changed |= self.audio.tau_gate.media_input() != before;
         self.sync_camera_power(now_ms, &mut out);
 
         let speed_x10 = self.telem.speed_kph_x10();

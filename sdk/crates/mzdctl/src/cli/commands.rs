@@ -5,6 +5,9 @@ use super::{err, parse_audio_stream, parse_bool, Action, ParseError};
 use mzd_protocol::{
     AudioEqParam, AudioStream, HalCommand, NightModePolicy, RadioBand, UsbUpdateMode,
 };
+use mzd_protocol::{
+    DiscCommand, DiscRepeat, DiscShuffle, HdRadioCommand, MediaSource, RadioSearchCommand,
+};
 
 pub(super) fn parse_watch(args: &[&str]) -> Result<Action, ParseError> {
     let mut hal = true;
@@ -248,6 +251,24 @@ pub(super) fn parse_eq(args: &[&str]) -> Result<HalCommand, ParseError> {
     Ok(HalCommand::SetEq { param, value })
 }
 
+pub(super) fn parse_media_source(args: &[&str]) -> Result<HalCommand, ParseError> {
+    if args.len() != 1 {
+        return Err(err("usage: mzdctl media-source <guest|tuner|disc|aux>"));
+    }
+    let source = match args[0].to_ascii_lowercase().as_str() {
+        "guest" => MediaSource::Guest,
+        "tuner" => MediaSource::Tuner,
+        "disc" => MediaSource::Disc,
+        "aux" => MediaSource::Aux,
+        other => {
+            return Err(err(format!(
+                "invalid media source '{other}' (expected guest|tuner|disc|aux)"
+            )))
+        }
+    };
+    Ok(HalCommand::SetMediaSource { source })
+}
+
 pub(super) fn parse_tune(args: &[&str]) -> Result<HalCommand, ParseError> {
     if args.len() != 2 {
         return Err(err("usage: mzdctl tune <fm|am> <khz>"));
@@ -284,6 +305,70 @@ pub(super) fn parse_seek(args: &[&str]) -> Result<HalCommand, ParseError> {
         }
     };
     Ok(HalCommand::SeekRadio { up })
+}
+
+pub(super) fn parse_radio_search(args: &[&str]) -> Result<HalCommand, ParseError> {
+    Ok(HalCommand::RadioSearch(match args {
+        ["scan"] => RadioSearchCommand::Scan,
+        ["list"] => RadioSearchCommand::List,
+        ["stop"] => RadioSearchCommand::Stop,
+        _ => return Err(err("usage: mzdctl radio-search <scan|list|stop>")),
+    }))
+}
+
+pub(super) fn parse_hd_radio(args: &[&str]) -> Result<HdRadioCommand, ParseError> {
+    let usage = || err("usage: mzdctl hd-radio <on|off|tune <khz> <1..8>>");
+    match args {
+        ["on"] => Ok(HdRadioCommand::SetOn(true)),
+        ["off"] => Ok(HdRadioCommand::SetOn(false)),
+        ["tune", freq_khz, channel] => Ok(HdRadioCommand::Tune {
+            freq_khz: freq_khz.parse().map_err(|_| usage())?,
+            channel: channel.parse().map_err(|_| usage())?,
+        }),
+        _ => Err(usage()),
+    }
+}
+
+pub(super) fn parse_disc(args: &[&str]) -> Result<DiscCommand, ParseError> {
+    fn num<T: std::str::FromStr>(raw: &str) -> Result<T, ParseError> {
+        raw.parse()
+            .map_err(|_| err(format!("invalid disc number '{raw}'")))
+    }
+    Ok(match args {
+        ["play"] => DiscCommand::Play,
+        ["pause"] => DiscCommand::Pause,
+        ["next"] => DiscCommand::Next,
+        ["previous"] => DiscCommand::Previous,
+        ["forward"] => DiscCommand::FastForward,
+        ["rewind"] => DiscCommand::Rewind,
+        ["eject"] => DiscCommand::Eject,
+        ["repeat", "off"] => DiscCommand::SetRepeat(DiscRepeat::Off),
+        ["repeat", "track"] => DiscCommand::SetRepeat(DiscRepeat::Track),
+        ["repeat", "folder"] => DiscCommand::SetRepeat(DiscRepeat::Folder),
+        ["shuffle", "off"] => DiscCommand::SetShuffle(DiscShuffle::Off),
+        ["shuffle", "folder"] => DiscCommand::SetShuffle(DiscShuffle::Folder),
+        ["shuffle", "disc"] => DiscCommand::SetShuffle(DiscShuffle::Disc),
+        ["track", track] => DiscCommand::PlayTrack {
+            list: 0,
+            track: num(track)?,
+        },
+        ["track", track, list] => DiscCommand::PlayTrack {
+            list: num(list)?,
+            track: num(track)?,
+        },
+        ["list", "playing"] => DiscCommand::ListPlaying,
+        ["list", "root"] => DiscCommand::ListRoot,
+        ["list", "parent", list] => DiscCommand::ListParent { list: num(list)? },
+        ["list", "folder", list, folder] => DiscCommand::ListFolder {
+            list: num(list)?,
+            folder: num(folder)?,
+        },
+        _ => {
+            return Err(err(
+                "usage: mzdctl disc <play|pause|next|previous|forward|rewind|eject|repeat|shuffle|track|list> ...",
+            ))
+        }
+    })
 }
 
 pub(super) fn parse_bt(args: &[&str]) -> Result<HalCommand, ParseError> {

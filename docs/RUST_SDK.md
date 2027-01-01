@@ -250,6 +250,14 @@ impl MzdFlags {
     pub const HAS_AUDIO_OUTPUT_READY: u32 = 1 << 23;
     /// External vehicle audio output (TAU/speakers) is online and ready for playback
     pub const AUDIO_OUTPUT_READY: u32 = 1 << 24;
+    /// `CmdSetMediaSource` chose the car's FM/AM tuner. Without any `MEDIA_SOURCE_*` bit it is the
+    pub const MEDIA_SOURCE_TUNER: u32 = 1 << 26;
+    /// `CmdSetMediaSource` chose the disc in the car's CD drive.
+    pub const MEDIA_SOURCE_DISC: u32 = 1 << 27;
+    /// `CmdSetMediaSource` chose the car's AUX jack.
+    pub const MEDIA_SOURCE_AUX: u32 = 1 << 28;
+    /// Something is plugged into the AUX jack.
+    pub const AUX_CONNECTED: u32 = 1 << 25;
 }
 ```
 
@@ -302,6 +310,10 @@ impl MzdStateShm {
     /// Authoritative normalized Layer-1 [`crate::DisplayPowerMode`], automatically falling back to
     pub fn display_power_mode(&self) -> crate::DisplayPowerMode;
     pub fn is_display_awake(&self) -> bool;
+    pub fn is_media_source_tuner(&self) -> bool;
+    pub fn is_media_source_disc(&self) -> bool;
+    pub fn is_media_source_aux(&self) -> bool;
+    pub fn is_aux_connected(&self) -> bool;
     /// Returns `true` when external vehicle audio output (TAU / speakers) is online and ready.
     pub fn is_audio_output_ready(&self) -> bool;
     pub fn speed_kph(&self) -> f32;
@@ -517,6 +529,12 @@ pub const GUEST_CAP_EXTENDED_TELEMETRY: u32 = 1 << 2;
 pub const GUEST_CAP_BT_PAIRING_EVENTS: u32 = 1 << 3;
 /// Opt in per connection to tuner ownership replay and transitions (EvtTunerState).
 pub const GUEST_CAP_TUNER_STATE: u32 = 1 << 4;
+/// Guest capability flag (`CmdGuestReady::caps`): Guest wants the events of the car's CD drive
+pub const GUEST_CAP_DISC: u32 = 1 << 6;
+/// Guest capability flag (`CmdGuestReady::caps`): Guest wants to know about HD Radio
+pub const GUEST_CAP_HD_RADIO: u32 = 1 << 7;
+/// Guest capability flag (`CmdGuestReady::caps`): Guest wants to know what the tuner looks for and finds
+pub const GUEST_CAP_RADIO_SEARCH: u32 = 1 << 8;
 /// Maximum transient backlight PWM ramp duration (`MZD_BACKLIGHT_SCALE_MAX_RAMP_MS` in `sdk/include/mzd.h`).
 pub const BACKLIGHT_SCALE_MAX_RAMP_MS: u16 = 3_000;
 /// Flag bits for [`HalEvent::Bluetooth`] (`MZD_BT_FLAG_*` in `sdk/include/mzd.h`).
@@ -879,6 +897,11 @@ pub enum HalOpcode {
     EvtBtPairingEnded = 0x0024,
     EvtVehicleClock = 0x0025,
     EvtTunerState = 0x0026,
+    EvtDisc = 0x0030,
+    EvtDiscNames = 0x0031,
+    EvtDiscList = 0x0032,
+    EvtHdRadio = 0x0033,
+    EvtRadioSearch = 0x0034,
     Ack = 0x00FF,
     CmdSetVolume = 0x0100,
     CmdAdjustVolume = 0x0101,
@@ -886,6 +909,7 @@ pub enum HalOpcode {
     CmdSetAudioFocus = 0x0103,
     CmdSetVolumeHudHold = 0x0104,
     CmdSetEq = 0x0105,
+    CmdSetMediaSource = 0x0106,
     CmdSetBrightness = 0x0110,
     CmdSetBrightnessStep = 0x0111,
     CmdSetNightMode = 0x0112,
@@ -898,6 +922,8 @@ pub enum HalOpcode {
     CmdTuneRadio = 0x0120,
     CmdSeekRadio = 0x0121,
     CmdReleaseTuner = 0x0122,
+    CmdHdRadio = 0x0124,
+    CmdRadioSearch = 0x0123,
     CmdSetHudNav = 0x0130,
     CmdSetHudBrightness = 0x0131,
     CmdClearHud = 0x0132,
@@ -924,6 +950,7 @@ pub enum HalOpcode {
     CmdEnterBootMenu = 0x0169,
     CmdPing = 0x016A,
     CmdCameraTestPattern = 0x0170,
+    CmdDisc = 0x0180,
     CmdSimInject = 0x0F00,
 }
 // impl TryFrom<u16> for HalOpcode
@@ -970,6 +997,24 @@ pub enum AudioStream {
     Chime = 4,
 }
 // impl TryFrom<u8> for AudioStream
+```
+
+#### `MediaSource` (enum)
+
+```rust
+/// Entertainment source feeding the amplifier (`CmdSetMediaSource`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum MediaSource {
+    /// The Guest's own media stream (default).
+    Guest = 0,
+    /// The car's FM/AM tuner, on the band selected with `CmdTuneRadio`.
+    Tuner = 1,
+    /// The disc in the car's CD drive, controlled with `CmdDisc`.
+    Disc = 2,
+    /// Whatever is plugged into the car's AUX jack. Only if [`HalHello::has_aux`] is set: an older
+    Aux = 3,
+}
+// impl TryFrom<u8> for MediaSource
 ```
 
 #### `AudioEqParam` (enum)
@@ -1204,6 +1249,8 @@ pub struct HalHello {
     pub has_backup_camera: bool,
     pub has_carplay: bool,
     pub has_tuner: bool,
+    /// The car's AUX jack can be chosen ([`MediaSource::Aux`]).
+    pub has_aux: bool,
     pub has_hud: bool,
     pub hud_support: CapabilitySupport,
     pub hud_live_tx_enabled: bool,
@@ -2187,6 +2234,11 @@ pub enum HalEvent {
     Maintenance(MaintenanceEvent),
     VehicleWarnings(VehicleWarningsEvent),
     VehicleClock(VehicleClockEvent),
+    Disc(DiscState),
+    DiscNames(DiscNames),
+    DiscList(DiscList),
+    HdRadio(HdRadioState),
+    RadioSearch(RadioSearchState),
 }
 
 impl HalEvent {
@@ -2231,6 +2283,11 @@ pub enum SimInject {
     HudStatus(HudStatusEvent),
     VehicleWarnings(VehicleWarningsEvent),
     AudioOutputReady { ready: bool },
+    Disc(SimDisc),
+    /// The tuner reports this; its setting (`on`) stays as it is.
+    HdRadio(HdRadioState),
+    /// Something is plugged into the AUX jack, or nothing any more.
+    Aux { connected: bool },
 }
 ```
 
@@ -2246,6 +2303,8 @@ pub enum HalCommand {
     SetAudioFocus { stream: AudioStream, active: bool },
     SetVolumeHudHold { active: bool },
     SetEq { param: AudioEqParam, value: i8 },
+    /// Choose what the amplifier plays: the Guest's own media, the FM/AM tuner or the CD drive.
+    SetMediaSource { source: MediaSource },
     SetBrightness { percent: u8 },
     SetBrightnessStep { step: i8 },
     SetNightMode { mode: NightModePolicy },
@@ -2260,6 +2319,10 @@ pub enum HalCommand {
     /// Return from native tuning to CMU media. Await EvtTunerState::Released.
     ReleaseTuner,
     SeekRadio { up: bool },
+    /// Switch HD Radio on or off, or tune one of a station's HD channels.
+    HdRadio(HdRadioCommand),
+    /// Let the tuner scan, or list the strongest stations.
+    RadioSearch(RadioSearchCommand),
     SetHudNav { source: HudGuidanceSource, maneuver: String, distance_m: u32, road: Option<String>, speed_limit_kph: Option<u16> },
     SetHudBrightness { percent: u8 },
     ClearHud { source: HudGuidanceSource },
@@ -2288,6 +2351,8 @@ pub enum HalCommand {
     /// Zero-side-effect utility ping (`0x016A`) identifying read-only CLI peers.
     Ping,
     CameraTestPattern { enabled: bool },
+    /// Control the car's CD drive.
+    Disc(DiscCommand),
     /// Simulator-only signal injection (`0x0F00`); real `mzdd` ALWAYS replies `Unsupported`.
     SimInject(SimInject),
 }
@@ -2421,6 +2486,16 @@ pub const BUNDLE_SHA256: u16 = 0x0016;
 pub const BUNDLE_PATH: u16 = 0x0017;
 pub const BUNDLE_VERSION: u16 = 0x0018;
 pub const NMEA_SENTENCE: u16 = 0x0019;
+pub const DISC_TITLE: u16 = 0x001A;
+pub const DISC_FOLDER: u16 = 0x001B;
+pub const DISC_TRACK: u16 = 0x001C;
+pub const DISC_ARTIST: u16 = 0x001D;
+pub const DISC_ENTRY: u16 = 0x001E;
+pub const HD_TITLE: u16 = 0x001F;
+pub const HD_ARTIST: u16 = 0x0020;
+pub const HD_ALBUM: u16 = 0x0021;
+/// `freq_khz:u32`, then the name of the station, if it is known.
+pub const RADIO_STATION: u16 = 0x0022;
 ```
 
 
@@ -3066,7 +3141,12 @@ pub enum CapabilityId {
     AudioFocusAndMicBias,
     AudioBoseEq,
     RadioTuneAndSeek,
+    RadioMediaSource,
     RadioTunerAndRdsStatus,
+    HdRadio,
+    RadioStationSearch,
+    DiscPlayer,
+    AuxJack,
     CameraReverseInterlock,
     CameraLiveVideoStreams,
     CameraBenchTestPattern,
@@ -3204,6 +3284,10 @@ pub enum StateShmFlag {
     HasDisplayPowerMode,
     HasAudioOutputReady,
     AudioOutputReady,
+    MediaSourceDisc,
+    MediaSourceAux,
+    AuxConnected,
+    MediaSourceTuner,
 }
 ```
 

@@ -9,6 +9,10 @@ use super::constants::{
     MSG_RADIO_DIRECT_CONTROL, MSG_RADIO_TUNE_SEEK, VBS_CMD_PREFIX,
 };
 use super::wire::VipMessage;
+use crate::{
+    disc::encode_disc_request, hd_radio::encode_hd_radio_request,
+    radio_search::encode_radio_search_request,
+};
 use mzd_protocol::{AudioEqParam, MaintenanceAction, MaintenanceActionKind, RadioBand};
 use mzdd_core::audio::AMP_MAX_VOLUME;
 use mzdd_core::bus::HwBusCommand;
@@ -29,7 +33,7 @@ fn encode_tau_eq(param: AudioEqParam, value: i8) -> VipMessage {
     VipMessage::new(MSG_AM_AUDIO_SETTINGS, &[VBS_CMD_PREFIX, pid, wire_val])
 }
 
-fn encode_radio_direct_tune(band: RadioBand, freq_khz: u32) -> VipMessage {
+fn encode_radio_direct_tune(band: RadioBand, freq_khz: u32, hd_channel: u8) -> VipMessage {
     // 1-based step (+ 1) and sub_band = 0x00 for both US FM and US AM (0x01 is EU/China AM LW).
     let (step, sub_band) = match band {
         RadioBand::Fm => (
@@ -44,7 +48,16 @@ fn encode_radio_direct_tune(band: RadioBand, freq_khz: u32) -> VipMessage {
     let [slo, shi] = step.to_le_bytes();
     VipMessage::new(
         MSG_RADIO_DIRECT_CONTROL,
-        &[VBS_CMD_PREFIX, 0x09, slo, shi, 0, 0, 0, sub_band],
+        &[
+            VBS_CMD_PREFIX,
+            0x09,
+            slo,
+            shi,
+            0,
+            0,
+            hd_channel.saturating_sub(1),
+            sub_band,
+        ],
     )
 }
 
@@ -179,9 +192,11 @@ pub fn encode_hw_command(cmd: HwBusCommand) -> VipMessage {
             ],
         ),
         HwBusCommand::TauEq { param, value } => encode_tau_eq(param, value),
-        HwBusCommand::RadioDirectTune { band, freq_khz } => {
-            encode_radio_direct_tune(band, freq_khz)
-        }
+        HwBusCommand::RadioDirectTune {
+            band,
+            freq_khz,
+            hd_channel,
+        } => encode_radio_direct_tune(band, freq_khz, hd_channel),
         HwBusCommand::RadioSeek { up } => VipMessage::new(
             MSG_RADIO_TUNE_SEEK,
             &[VBS_CMD_PREFIX, 0x03, if up { 0x02 } else { 0x03 }],
@@ -221,6 +236,9 @@ pub fn encode_hw_command(cmd: HwBusCommand) -> VipMessage {
             let n = usize::from(len).min(payload.len());
             VipMessage::new(msg_id, &payload[..n])
         }
+        HwBusCommand::Disc(request) => encode_disc_request(request),
+        HwBusCommand::HdRadio(request) => encode_hd_radio_request(request),
+        HwBusCommand::RadioSearch(request) => encode_radio_search_request(request),
     }
 }
 

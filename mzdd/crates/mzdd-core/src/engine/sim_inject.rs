@@ -216,6 +216,7 @@ impl MzdCoreEngine {
         }
     }
 
+    #[allow(clippy::too_many_lines)] // Keep the simulated protocol dispatch exhaustive.
     pub(super) fn apply_sim_inject(
         &mut self,
         inj: SimInject,
@@ -280,6 +281,18 @@ impl MzdCoreEngine {
                     },
                     out,
                 );
+            }
+            SimInject::Disc(disc) => match &mut self.virtual_media {
+                Some(m) => m.disc.inject(disc, now_ms),
+                None => self.disc.inject(disc, now_ms),
+            },
+            SimInject::HdRadio(state) => match &mut self.virtual_media {
+                Some(m) => m.hd.inject(state),
+                None => self.hd_radio.inject(state, now_ms),
+            },
+            SimInject::Aux { connected } => {
+                out.state_changed |= self.aux_jack.is_connected() != connected;
+                self.aux_jack.set_connected(connected, now_ms);
             }
             SimInject::AmpProfile { bose_amp } => {
                 self.audio.set_bose_amp(bose_amp);

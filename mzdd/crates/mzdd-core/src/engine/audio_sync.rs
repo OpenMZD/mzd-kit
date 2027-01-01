@@ -98,6 +98,30 @@ impl AudioSyncState {
 }
 
 impl MzdCoreEngine {
+    fn confirm_virtual_route(
+        &mut self,
+        commands: &[HwBusCommand],
+        now_ms: u64,
+        out: &mut EngineStepOutput,
+    ) {
+        if self.virtual_media.is_some() {
+            // The virtual amplifier accepts each input. Without the status response,
+            // closed-loop retries would keep interrupting the virtual tuner.
+            for cmd in commands {
+                if let HwBusCommand::TauSourceSelect { new_src, .. } = cmd {
+                    self.handle_bus_sound_select(
+                        SoundSelectStatusSnapshot {
+                            active_src: *new_src,
+                            ..Default::default()
+                        },
+                        now_ms,
+                        out,
+                    );
+                }
+            }
+        }
+    }
+
     pub(super) fn format_bus_tx_suffix(&self, cmd: HwBusCommand) -> String {
         match self.cfg.bus_tx_wire_fmt {
             Some(fmt_fn) => format!(" tx={}", fmt_fn(cmd)),
@@ -129,6 +153,12 @@ impl MzdCoreEngine {
                         "audio",
                         &format!("tau_stream mute={muted} type=0x{mute_type:02x}{tx_suffix}"),
                     );
+                }
+                HwBusCommand::RadioDirectTune { .. }
+                | HwBusCommand::RadioSeek { .. }
+                | HwBusCommand::RadioSearch(_) => {
+                    self.flight
+                        .record(now_ms, "audio", &format!("tuner {cmd:?}{tx_suffix}"));
                 }
                 _ => {}
             }
@@ -319,6 +349,7 @@ impl MzdCoreEngine {
         now_ms: u64,
         out: &mut EngineStepOutput,
     ) {
+        self.aux_jack.on_tau_status(&snap, now_ms);
         let audio_allowed = self.is_tau_audio_allowed();
         if self
             .audio
@@ -387,7 +418,7 @@ impl MzdCoreEngine {
         }
         self.sync_audio_output_ready(now_ms, out);
         if snap.active_src != crate::audio::AUDIO_SRC_FM
-            && self.audio.tau_gate.media_input() != crate::audio::MediaInput::Fm
+            && self.audio.tau_gate.native_fm_input() != crate::audio::MediaInput::Fm
         {
             self.fm_observed = None;
         } else if self.fm_confirmed() {
@@ -532,24 +563,16 @@ impl MzdCoreEngine {
                 _ => String::new(),
             };
             if em.seq_started {
-                let reason_suffix = match em.reason {
-                    TauRouteReason::ColdBoot => String::new(),
-                    TauRouteReason::MediaChange => " media_change=true".to_string(),
-                    TauRouteReason::PrewakeAccWake { bose_confirmed } => {
-                        format!(" prewake_acc_wake=true bose_confirmed={bose_confirmed}")
-                    }
-                    TauRouteReason::LateBoseReroute => " reroute_on_bose_wake=true".to_string(),
-                    TauRouteReason::ClosedLoopRetry { attempt } => {
-                        format!(" retry=true attempt={attempt}")
-                    }
-                };
+                let reason_suffix = route_suffix(em.reason);
                 self.flight.record(
                     now_ms,
                     "audio",
                     &format!(
                         "tau_routed {} off_src=0x{:02x} timeout={} soft_unmute={}{reason_suffix}{tx_suffix}",
-                        if self.audio.tau_gate.media_input() == crate::audio::MediaInput::Fm { "fm" } else { "cmumedia" },
-                        em.off_src, !had_last_mode, em.soft_unmute
+                        self.audio.tau_gate.media_input().label(),
+                        em.off_src,
+                        !had_last_mode,
+                        em.soft_unmute
                     ),
                 );
             } else {
@@ -562,6 +585,7 @@ impl MzdCoreEngine {
                     ),
                 );
             }
+            self.confirm_virtual_route(&em.cmds, now_ms, out);
             out.bus_tx.extend(em.cmds);
             if em.seq_completed {
                 if matches!(em.reason, TauRouteReason::ClosedLoopRetry { .. })
@@ -583,7 +607,9 @@ impl MzdCoreEngine {
                 }
                 let force_resync = matches!(
                     em.reason,
-                    TauRouteReason::LateBoseReroute | TauRouteReason::ClosedLoopRetry { .. }
+                    TauRouteReason::LateBoseReroute
+                        | TauRouteReason::ClosedLoopRetry { .. }
+                        | TauRouteReason::SourceChange
                 );
                 let stream_tx = self.audio.sync_tau_router_after_route(now_ms, force_resync);
                 if !stream_tx.is_empty() {
@@ -592,5 +618,20 @@ impl MzdCoreEngine {
                 }
             }
         }
+    }
+}
+
+fn route_suffix(reason: TauRouteReason) -> String {
+    match reason {
+        TauRouteReason::ColdBoot => String::new(),
+        TauRouteReason::PrewakeAccWake { bose_confirmed } => {
+            format!(" prewake_acc_wake=true bose_confirmed={bose_confirmed}")
+        }
+        TauRouteReason::LateBoseReroute => " reroute_on_bose_wake=true".to_string(),
+        TauRouteReason::ClosedLoopRetry { attempt } => {
+            format!(" retry=true attempt={attempt}")
+        }
+        TauRouteReason::MediaChange => " media_change=true".to_string(),
+        TauRouteReason::SourceChange => " source_change=true".to_string(),
     }
 }
