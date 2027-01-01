@@ -2,7 +2,8 @@
 //! Fail-closed Live-USB directory & Two-Stage `rootfs.tar` bundle verifier (`mzd-pack verify`).
 
 use crate::verify_strict::{
-    verify_guest_initramfs_strict, verify_slot_initramfs_strict, verify_stage2_overlay_strict,
+    verify_guest_initramfs_with_required, verify_slot_initramfs_strict,
+    verify_stage2_overlay_strict,
 };
 use crate::{
     INSTALL_TIPS_REL_PATH, MAX_INSTALL_TIPS_FILE_BYTES, MAX_SLOT_INITRAMFS_BYTES,
@@ -290,6 +291,17 @@ pub fn verify_live_usb_dir_strict(
     allow_no_rootfs: bool,
     strict_consumer: bool,
 ) -> Result<LiveUsbManifest, PackError> {
+    verify_live_usb_dir_with_required_files(dir, allow_no_rootfs, strict_consumer, &[])
+}
+
+/// Verify an already-packed FAT32 Live-USB directory with optional strict consumer checks and
+/// explicit required non-empty regular file paths inside the packed guest `initramfs`.
+pub fn verify_live_usb_dir_with_required_files(
+    dir: &Path,
+    allow_no_rootfs: bool,
+    strict_consumer: bool,
+    required_initramfs_files: &[String],
+) -> Result<LiveUsbManifest, PackError> {
     let raw = read_regular_no_symlink(&dir.join("cmu-boot.toml"), 64 * 1024)?;
     let text = std::str::from_utf8(&raw)
         .map_err(|_| PackError::Integrity("cmu-boot.toml is not UTF-8".to_string()))?;
@@ -347,9 +359,17 @@ pub fn verify_live_usb_dir_strict(
             "initramfs",
             strict_consumer,
         )?;
-        if strict_consumer {
-            verify_guest_initramfs_strict(&ir_bytes)?;
+        if strict_consumer || !required_initramfs_files.is_empty() {
+            verify_guest_initramfs_with_required(
+                &ir_bytes,
+                strict_consumer,
+                required_initramfs_files,
+            )?;
         }
+    } else if !required_initramfs_files.is_empty() {
+        return Err(PackError::Safety(
+            "cmu-boot.toml has no initramfs entry to satisfy --require-initramfs-file".to_string(),
+        ));
     }
     if let (Some(ko_path), Some(expected)) = (&manifest.kexec_module, manifest.kexec_module_sha256)
     {

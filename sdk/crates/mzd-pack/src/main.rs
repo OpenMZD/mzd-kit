@@ -10,7 +10,7 @@ use mzd_pack::{
     BaseBundleOptions, OutputFormat, PackExtras, PackOptions, SlotInitramfsOptions,
     Stage1PackOptions, check_lock_bundle_compatibility, pack_base_bundle, pack_guest_with_extras,
     pack_layer_tarball, pack_slot_initramfs, pack_stage1_bin, pack_stage2_overlay,
-    verify_live_usb_dir_strict, verify_stage1_bin, write_lock_for_bundle_and_layers,
+    verify_live_usb_dir_with_required_files, verify_stage1_bin, write_lock_for_bundle_and_layers,
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -142,6 +142,9 @@ struct VerifyArgs {
     allow_no_rootfs: bool,
     #[arg(long)]
     strict_consumer: bool,
+    /// Fail closed unless the packed guest initramfs contains this non-empty regular file path (repeatable)
+    #[arg(long = "require-initramfs-file")]
+    require_initramfs_files: Vec<String>,
 }
 
 #[derive(Args)]
@@ -500,7 +503,12 @@ fn run_lock(a: LockArgs) -> i32 {
 }
 
 fn run_verify(a: VerifyArgs) -> i32 {
-    match verify_live_usb_dir_strict(&a.dir, a.allow_no_rootfs, a.strict_consumer) {
+    match verify_live_usb_dir_with_required_files(
+        &a.dir,
+        a.allow_no_rootfs,
+        a.strict_consumer,
+        &a.require_initramfs_files,
+    ) {
         Ok(m) => {
             println!(
                 "MZD_VERIFY_OK: name={} board={} kernel={} dtb={} initramfs={}",
