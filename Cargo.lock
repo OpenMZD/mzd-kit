@@ -1795,11 +1795,13 @@ dependencies = [
 name = "mzd-boot-kexec"
 version = "0.5.2"
 dependencies = [
+ "flate2",
  "libc",
  "mzd-boot-layout",
  "serde",
  "thiserror 2.0.21",
  "toml",
+ "zip",
 ]
 
 [[package]]

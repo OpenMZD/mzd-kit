@@ -20,6 +20,39 @@ use std::sync::atomic::{AtomicBool, Ordering};
 const MAX_KEXEC_MODULE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_STAGE2_OVERLAY_BYTES: u64 = 12 * 1024 * 1024;
 
+pub(super) enum BundleSource<'a> {
+    Dir(&'a Path),
+    Mzd(&'a mut super::mzd_bundle::MzdBundleReader),
+}
+
+impl BundleSource<'_> {
+    fn read_bounded(
+        &mut self,
+        rel: &Path,
+        max_bytes: u64,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<u8>, KexecError> {
+        match self {
+            Self::Dir(root) => read_artifact_under_root_cancellable(root, rel, max_bytes, cancel),
+            Self::Mzd(r) => r.read_entry_bounded(&rel.to_string_lossy(), max_bytes, cancel),
+        }
+    }
+
+    fn stream_hash_bounded(
+        &mut self,
+        rel: &Path,
+        max_bytes: u64,
+        cancel: &AtomicBool,
+    ) -> Result<StreamedArtifactHash, KexecError> {
+        match self {
+            Self::Dir(root) => {
+                stream_hash_artifact_under_root_cancellable(root, rel, max_bytes, cancel)
+            }
+            Self::Mzd(r) => r.stream_hash_entry_bounded(&rel.to_string_lossy(), max_bytes, cancel),
+        }
+    }
+}
+
 /// Resolve a relative path strictly beneath `root`, verifying NO path component is a symlink.
 pub(super) fn resolve_artifact_under_root(root: &Path, rel: &Path) -> Result<PathBuf, KexecError> {
     let mut cur = root.to_path_buf();
@@ -144,6 +177,16 @@ pub fn check_initramfs_file_installable(path: &Path) -> Result<(), String> {
     validate_install_initramfs_magic(&buf[..n])
 }
 
+/// Verified payload buffers optionally retained during bundle verification so host tools
+/// (`mzd-pack verify`) inspect the exact SHA-256-verified bytes in a single read pass.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct RetainedBundlePayloads {
+    pub dtb: Option<Vec<u8>>,
+    pub initramfs: Option<Vec<u8>>,
+    pub stage2_overlay: Option<Vec<u8>>,
+    pub slot_initramfs: Option<Vec<u8>>,
+}
+
 /// Verified read-only summary of an OS-agnostic `cmu-boot.toml` bundle directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedBundleReport {
@@ -183,6 +226,7 @@ pub struct VerifiedBundleReport {
     pub mzd_boot_payload_sha256: Option<String>,
     pub rootfs_tar_sha256: Option<String>,
     pub cmdline: Option<String>,
+    pub install_tips: Vec<String>,
     pub max_unsettled_boots: u32,
     pub defer_on_reverse: bool,
     pub escape_hatch: String,
@@ -250,6 +294,16 @@ struct VerifiedOptionalArtifact {
     sha256: Option<String>,
     prefix: [u8; 16],
     prefix_len: usize,
+    data: Option<Vec<u8>>,
+}
+
+struct OptionalArtifactSpec<'a> {
+    label: &'a str,
+    rel: Option<&'a PathBuf>,
+    expected: Option<&'a Digest>,
+    max_bytes: u64,
+    magic_check: InitramfsMagicCheck,
+    retain: bool,
 }
 
 struct VerifiedStage1Artifact {
@@ -294,60 +348,73 @@ fn read_and_parse_bundle_manifest(
         .map_err(|e| KexecError::InvalidInput(format!("invalid cmu-boot.toml: {e}")))
 }
 
-fn verify_streamed_optional_artifact(
-    boot_dir: &Path,
-    label: &str,
-    rel: Option<&PathBuf>,
-    expected: Option<&Digest>,
-    max_bytes: u64,
-    magic_check: InitramfsMagicCheck,
+fn verify_optional_artifact(
+    src: &mut BundleSource<'_>,
+    spec: OptionalArtifactSpec<'_>,
     cancel: &AtomicBool,
 ) -> Result<VerifiedOptionalArtifact, KexecError> {
-    let (Some(rel), Some(expected)) = (rel, expected) else {
+    let (Some(rel), Some(expected)) = (spec.rel, spec.expected) else {
         return Ok(VerifiedOptionalArtifact {
             bytes: None,
             sha256: None,
             prefix: [0u8; 16],
             prefix_len: 0,
+            data: None,
         });
     };
-    let info = stream_hash_artifact_under_root_cancellable(boot_dir, rel, max_bytes, cancel)?;
-    if info.digest != *expected {
+    let (bytes, digest, prefix, prefix_len, data) = if spec.retain {
+        let buf = src.read_bounded(rel, spec.max_bytes, cancel)?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(KexecError::Cancelled);
+        }
+        let digest = Sha256::hash_bytes(&buf);
+        let mut prefix = [0u8; 16];
+        let prefix_len = buf.len().min(prefix.len());
+        prefix[..prefix_len].copy_from_slice(&buf[..prefix_len]);
+        (buf.len(), digest, prefix, prefix_len, Some(buf))
+    } else {
+        let info = src.stream_hash_bounded(rel, spec.max_bytes, cancel)?;
+        (info.bytes, info.digest, info.prefix, info.prefix_len, None)
+    };
+    if digest != *expected {
         return Err(KexecError::IntegrityMismatch(format!(
-            "{label} SHA-256 mismatch: got {}, expected {expected}",
-            info.digest
+            "{} SHA-256 mismatch: got {digest}, expected {expected}",
+            spec.label
         )));
     }
-    let prefix = &info.prefix[..info.prefix_len];
-    match magic_check {
+    let prefix_slice = &prefix[..prefix_len];
+    match spec.magic_check {
         InitramfsMagicCheck::None => {}
         InitramfsMagicCheck::StockCompatible => {
-            if !has_valid_initramfs_magic(prefix, false) {
+            if !has_valid_initramfs_magic(prefix_slice, false) {
                 return Err(KexecError::InvalidInput(format!(
-                    "{label} {} must be gzip or uncompressed newc CPIO (Stock 3.0.35 compatible)",
+                    "{} {} must be gzip or uncompressed newc CPIO (Stock 3.0.35 compatible)",
+                    spec.label,
                     rel.display()
                 )));
             }
         }
         InitramfsMagicCheck::ModernAllowed => {
-            if !has_valid_initramfs_magic(prefix, true) {
+            if !has_valid_initramfs_magic(prefix_slice, true) {
                 return Err(KexecError::InvalidInput(format!(
-                    "{label} {} missing lz4-legacy/zstd/gzip/newc CPIO magic",
+                    "{} {} missing lz4-legacy/zstd/gzip/newc CPIO magic",
+                    spec.label,
                     rel.display()
                 )));
             }
         }
     }
     Ok(VerifiedOptionalArtifact {
-        bytes: Some(info.bytes),
-        sha256: Some(info.digest.to_hex()),
-        prefix: info.prefix,
-        prefix_len: info.prefix_len,
+        bytes: Some(bytes),
+        sha256: Some(digest.to_hex()),
+        prefix,
+        prefix_len,
+        data,
     })
 }
 
 fn verify_stage1_bin_artifact(
-    boot_dir: &Path,
+    src: &mut BundleSource<'_>,
     rel: Option<&PathBuf>,
     expected: Option<&Digest>,
     cancel: &AtomicBool,
@@ -359,12 +426,7 @@ fn verify_stage1_bin_artifact(
             version: None,
         });
     };
-    let buf = read_artifact_under_root_cancellable(
-        boot_dir,
-        rel,
-        mzd_boot_layout::mzd1::MZD1_MAX_BYTES as u64,
-        cancel,
-    )?;
+    let buf = src.read_bounded(rel, mzd_boot_layout::mzd1::MZD1_MAX_BYTES as u64, cancel)?;
     if cancel.load(Ordering::Relaxed) {
         return Err(KexecError::Cancelled);
     }
@@ -406,16 +468,16 @@ struct VerifiedDtbArtifact {
     bytes: usize,
     sha256: String,
     bootargs: Option<String>,
+    data: Vec<u8>,
 }
 
 fn verify_kernel_artifact(
-    boot_dir: &Path,
+    src: &mut BundleSource<'_>,
     rel: &Path,
     expected: &Digest,
     cancel: &AtomicBool,
 ) -> Result<VerifiedKernelArtifact, KexecError> {
-    let kernel =
-        read_artifact_under_root_cancellable(boot_dir, rel, MAX_ZIMAGE_BYTES as u64, cancel)?;
+    let kernel = src.read_bounded(rel, MAX_ZIMAGE_BYTES as u64, cancel)?;
     if cancel.load(Ordering::Relaxed) {
         return Err(KexecError::Cancelled);
     }
@@ -433,13 +495,12 @@ fn verify_kernel_artifact(
 }
 
 fn verify_dtb_artifact(
-    boot_dir: &Path,
+    src: &mut BundleSource<'_>,
     rel: &Path,
     expected: &Digest,
     cancel: &AtomicBool,
 ) -> Result<VerifiedDtbArtifact, KexecError> {
-    let dtb =
-        read_artifact_under_root_cancellable(boot_dir, rel, MAX_LINUX_DTB_BYTES as u64, cancel)?;
+    let dtb = src.read_bounded(rel, MAX_LINUX_DTB_BYTES as u64, cancel)?;
     if cancel.load(Ordering::Relaxed) {
         return Err(KexecError::Cancelled);
     }
@@ -455,6 +516,7 @@ fn verify_dtb_artifact(
         bytes: dtb.len(),
         sha256: actual_d.to_hex(),
         bootargs,
+        data: dtb,
     })
 }
 
@@ -479,73 +541,60 @@ pub fn verify_os_bundle_cancellable(
         return Err(KexecError::Cancelled);
     }
     let manifest = read_and_parse_bundle_manifest(boot_dir, cancel)?;
+    verify_bundle_from_source(
+        &mut BundleSource::Dir(boot_dir),
+        manifest,
+        Some(boot_dir),
+        false,
+        false,
+        cancel,
+    )
+    .map(|(rep, _)| rep)
+}
 
-    let kexec_mod = verify_streamed_optional_artifact(
-        boot_dir,
-        "kexec_module",
-        manifest.kexec_module.as_ref(),
-        manifest.kexec_module_sha256.as_ref(),
-        MAX_KEXEC_MODULE_BYTES,
-        InitramfsMagicCheck::None,
-        cancel,
-    )?;
-    let kernel =
-        verify_kernel_artifact(boot_dir, &manifest.kernel, &manifest.kernel_sha256, cancel)?;
-    let dtb = verify_dtb_artifact(boot_dir, &manifest.dtb, &manifest.dtb_sha256, cancel)?;
-    let initramfs = verify_streamed_optional_artifact(
-        boot_dir,
-        "initramfs",
-        manifest.initramfs.as_ref(),
-        manifest.initramfs_sha256.as_ref(),
-        MAX_LINUX_INITRD_BYTES as u64,
-        InitramfsMagicCheck::None,
-        cancel,
-    )?;
+struct VerifiedBundleArtifacts {
+    kexec_mod: VerifiedOptionalArtifact,
+    kernel: VerifiedKernelArtifact,
+    dtb: VerifiedDtbArtifact,
+    initramfs: VerifiedOptionalArtifact,
+    stage1: VerifiedStage1Artifact,
+    stage2: VerifiedOptionalArtifact,
+    slot_initramfs: VerifiedOptionalArtifact,
+}
+
+fn assemble_verified_bundle(
+    manifest: LiveUsbManifest,
+    legacy_dir: Option<&Path>,
+    retain_strict_extras: bool,
+    art: VerifiedBundleArtifacts,
+) -> (VerifiedBundleReport, RetainedBundlePayloads) {
     let initramfs_install_error = if manifest.initramfs.is_some() {
-        validate_install_initramfs_magic(&initramfs.prefix[..initramfs.prefix_len]).err()
+        validate_install_initramfs_magic(&art.initramfs.prefix[..art.initramfs.prefix_len]).err()
     } else {
-        Some("bundle cmu-boot.toml has no initramfs entry for install".to_string())
+        Some("bundle manifest has no initramfs entry for install".to_string())
     };
-    let stage1 = verify_stage1_bin_artifact(
-        boot_dir,
-        manifest.stage1_bin.as_ref(),
-        manifest.stage1_bin_sha256.as_ref(),
-        cancel,
-    )?;
-    let stage2 = verify_streamed_optional_artifact(
-        boot_dir,
-        "stage2_overlay",
-        manifest.stage2_overlay.as_ref(),
-        manifest.stage2_overlay_sha256.as_ref(),
-        MAX_STAGE2_OVERLAY_BYTES,
-        InitramfsMagicCheck::StockCompatible,
-        cancel,
-    )?;
-    let slot_initramfs = verify_streamed_optional_artifact(
-        boot_dir,
-        "slot_initramfs",
-        manifest.slot_initramfs.as_ref(),
-        manifest.slot_initramfs_sha256.as_ref(),
-        MAX_LINUX_INITRD_BYTES as u64,
-        InitramfsMagicCheck::ModernAllowed,
-        cancel,
-    )?;
-
-    // Fingerprint the standalone `mzd-boot` payload destined for `/dev/ffx00`:
-    // strictly the verified Two-Stage `MZD1` Stage 1 binary SHA-256.
-    let mzd_boot_payload_sha256 = stage1.sha256.clone();
+    let mzd_boot_payload_sha256 = art.stage1.sha256.clone();
     let display_name = manifest.display_name();
-    let mzd_boot_version = stage1
+    let mzd_boot_version = art
+        .stage1
         .version
         .clone()
         .or(manifest.mzd_boot_version)
-        .or_else(|| resolve_sidecar_mzd_boot_version(boot_dir));
+        .or_else(|| legacy_dir.and_then(resolve_sidecar_mzd_boot_version));
     let rootfs_tar_sha256 = manifest.rootfs_tar_sha256.map(|d| d.to_hex()).or_else(|| {
-        lookup_bundle_sha256sums_entry(boot_dir, "rootfs.tar")
-            .or_else(|| lookup_bundle_sha256sums_entry(boot_dir, "boot/rootfs.tar"))
+        legacy_dir.and_then(|d| {
+            lookup_bundle_sha256sums_entry(d, "rootfs.tar")
+                .or_else(|| lookup_bundle_sha256sums_entry(d, "boot/rootfs.tar"))
+        })
     });
 
-    Ok(VerifiedBundleReport {
+    let retained = RetainedBundlePayloads {
+        dtb: retain_strict_extras.then_some(art.dtb.data),
+        initramfs: art.initramfs.data,
+        stage2_overlay: art.stage2.data,
+        slot_initramfs: art.slot_initramfs.data,
+    };
+    let report = VerifiedBundleReport {
         schema: manifest.schema,
         id: manifest.id,
         name: manifest.name,
@@ -553,35 +602,121 @@ pub fn verify_os_bundle_cancellable(
         display_name,
         board: manifest.board,
         kexec_module_path: manifest.kexec_module,
-        kexec_module_bytes: kexec_mod.bytes,
-        kexec_module_sha256: kexec_mod.sha256,
+        kexec_module_bytes: art.kexec_mod.bytes,
+        kexec_module_sha256: art.kexec_mod.sha256,
         kernel_path: manifest.kernel,
-        kernel_bytes: kernel.bytes,
-        kernel_sha256: kernel.sha256,
+        kernel_bytes: art.kernel.bytes,
+        kernel_sha256: art.kernel.sha256,
         dtb_path: manifest.dtb,
-        dtb_bytes: dtb.bytes,
-        dtb_sha256: dtb.sha256,
-        dtb_bootargs: dtb.bootargs,
+        dtb_bytes: art.dtb.bytes,
+        dtb_sha256: art.dtb.sha256,
+        dtb_bootargs: art.dtb.bootargs,
         initramfs_path: manifest.initramfs,
-        initramfs_bytes: initramfs.bytes,
-        initramfs_sha256: initramfs.sha256,
+        initramfs_bytes: art.initramfs.bytes,
+        initramfs_sha256: art.initramfs.sha256,
         initramfs_install_error,
         stage1_bin_path: manifest.stage1_bin,
-        stage1_bin_bytes: stage1.bytes,
-        stage1_bin_sha256: stage1.sha256,
-        stage1_version: stage1.version,
+        stage1_bin_bytes: art.stage1.bytes,
+        stage1_bin_sha256: art.stage1.sha256,
+        stage1_version: art.stage1.version,
         stage2_overlay_path: manifest.stage2_overlay,
-        stage2_overlay_bytes: stage2.bytes,
-        stage2_overlay_sha256: stage2.sha256,
+        stage2_overlay_bytes: art.stage2.bytes,
+        stage2_overlay_sha256: art.stage2.sha256,
         slot_initramfs_path: manifest.slot_initramfs,
-        slot_initramfs_bytes: slot_initramfs.bytes,
-        slot_initramfs_sha256: slot_initramfs.sha256,
+        slot_initramfs_bytes: art.slot_initramfs.bytes,
+        slot_initramfs_sha256: art.slot_initramfs.sha256,
         mzd_boot_version,
         mzd_boot_payload_sha256,
         rootfs_tar_sha256,
         cmdline: manifest.cmdline,
+        install_tips: manifest.install_tips,
         max_unsettled_boots: manifest.safety.max_unsettled_boots,
         defer_on_reverse: manifest.safety.defer_on_reverse,
         escape_hatch: manifest.safety.escape_hatch,
-    })
+    };
+    (report, retained)
+}
+
+pub(super) fn verify_bundle_from_source(
+    src: &mut BundleSource<'_>,
+    manifest: LiveUsbManifest,
+    legacy_dir: Option<&Path>,
+    retain_strict_extras: bool,
+    retain_initramfs: bool,
+    cancel: &AtomicBool,
+) -> Result<(VerifiedBundleReport, RetainedBundlePayloads), KexecError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(KexecError::Cancelled);
+    }
+    let kexec_mod = verify_optional_artifact(
+        src,
+        OptionalArtifactSpec {
+            label: "kexec_module",
+            rel: manifest.kexec_module.as_ref(),
+            expected: manifest.kexec_module_sha256.as_ref(),
+            max_bytes: MAX_KEXEC_MODULE_BYTES,
+            magic_check: InitramfsMagicCheck::None,
+            retain: false,
+        },
+        cancel,
+    )?;
+    let kernel = verify_kernel_artifact(src, &manifest.kernel, &manifest.kernel_sha256, cancel)?;
+    let dtb = verify_dtb_artifact(src, &manifest.dtb, &manifest.dtb_sha256, cancel)?;
+    let initramfs = verify_optional_artifact(
+        src,
+        OptionalArtifactSpec {
+            label: "initramfs",
+            rel: manifest.initramfs.as_ref(),
+            expected: manifest.initramfs_sha256.as_ref(),
+            max_bytes: MAX_LINUX_INITRD_BYTES as u64,
+            magic_check: InitramfsMagicCheck::None,
+            retain: retain_initramfs,
+        },
+        cancel,
+    )?;
+    let stage1 = verify_stage1_bin_artifact(
+        src,
+        manifest.stage1_bin.as_ref(),
+        manifest.stage1_bin_sha256.as_ref(),
+        cancel,
+    )?;
+    let stage2 = verify_optional_artifact(
+        src,
+        OptionalArtifactSpec {
+            label: "stage2_overlay",
+            rel: manifest.stage2_overlay.as_ref(),
+            expected: manifest.stage2_overlay_sha256.as_ref(),
+            max_bytes: MAX_STAGE2_OVERLAY_BYTES,
+            magic_check: InitramfsMagicCheck::StockCompatible,
+            retain: retain_strict_extras,
+        },
+        cancel,
+    )?;
+    let slot_initramfs = verify_optional_artifact(
+        src,
+        OptionalArtifactSpec {
+            label: "slot_initramfs",
+            rel: manifest.slot_initramfs.as_ref(),
+            expected: manifest.slot_initramfs_sha256.as_ref(),
+            max_bytes: MAX_LINUX_INITRD_BYTES as u64,
+            magic_check: InitramfsMagicCheck::ModernAllowed,
+            retain: retain_strict_extras,
+        },
+        cancel,
+    )?;
+
+    Ok(assemble_verified_bundle(
+        manifest,
+        legacy_dir,
+        retain_strict_extras,
+        VerifiedBundleArtifacts {
+            kexec_mod,
+            kernel,
+            dtb,
+            initramfs,
+            stage1,
+            stage2,
+            slot_initramfs,
+        },
+    ))
 }

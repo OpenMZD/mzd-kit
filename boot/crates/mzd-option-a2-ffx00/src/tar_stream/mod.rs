@@ -38,7 +38,7 @@ pub use archive::{archive_dir_to_tar, archive_dir_to_tar_with_policy, verify_tar
 pub use cpio_zst::{
     CpioZstExtractReport, MAX_CPIO_ZST_COMPRESSED_BYTES, MAX_CPIO_ZST_UNCOMPRESSED_BYTES,
     MAX_INITRAMFS_FRAMES, MAX_ZSTD_WINDOW_BYTES, extract_cpio_zst_to_dir_with_writeback,
-    has_cpio_zst_or_newc_magic, verify_cpio_zst_file,
+    has_cpio_zst_or_newc_magic, verify_cpio_zst_bytes, verify_cpio_zst_file,
 };
 pub use extract::{
     extract_tar_to_dir, extract_tar_to_dir_with_policy, extract_tar_to_dir_with_writeback,

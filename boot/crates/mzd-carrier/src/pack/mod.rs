@@ -118,6 +118,7 @@ pub fn pack_boot_dir(opts: &PackOptions) -> Result<PackResult, PackError> {
         stage2_overlay: None,
         slot_initramfs: None,
         cmdline: opts.cmdline.clone(),
+        install_tips: Vec::new(),
         sha256: Sha256Manifest {
             kexec_module: Some(kexec_sha),
             kernel: kernel_sha,

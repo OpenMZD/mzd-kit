@@ -28,9 +28,7 @@ pub const MAX_TOML_BYTES: u64 = 64 * 1024;
 /// Maximum guest identifier length (`guest-<id>` fits in 48-byte `mzd-persist` vault limit).
 pub const MAX_GUEST_ID_LEN: usize = 42;
 /// Maximum number of OS-sourced first-time install tips in `mzd-guest.toml` (`install_tips`).
-pub const MAX_INSTALL_TIPS: usize = 8;
-/// Maximum byte length of each printable-ASCII install tip (fits `INTER_REG_22` 736 px footer).
-pub const MAX_INSTALL_TIP_BYTES: usize = 72;
+pub use mzd_boot_kexec::manifest::{MAX_INSTALL_TIP_BYTES, MAX_INSTALL_TIPS};
 
 /// Manifest parsing or validation error.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

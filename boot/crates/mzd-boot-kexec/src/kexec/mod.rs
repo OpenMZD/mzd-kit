@@ -16,6 +16,7 @@
 mod bundle;
 mod linux_ffi;
 mod live_usb;
+mod mzd_bundle;
 mod planner;
 mod shim;
 #[cfg(test)]
@@ -25,7 +26,7 @@ mod usb_scan;
 pub use bundle::{
     check_initramfs_file_installable, ensure_internal_fastboot_cmdline,
     validate_install_initramfs_magic, verify_os_bundle, verify_os_bundle_cancellable,
-    VerifiedBundleReport,
+    RetainedBundlePayloads, VerifiedBundleReport,
 };
 #[cfg(not(target_os = "linux"))]
 pub use linux_ffi::HostStubKexecTransport;
@@ -38,6 +39,10 @@ pub use linux_ffi::{
 pub use live_usb::{
     cmdline_has_token, is_escape_hatch_triggered, is_removable_usb_block_name, parse_gpio_value,
     probe_reverse_engaged, run_live_usb_override, unescape_proc_mounts_field, usb_parent_disk_name,
+};
+pub use mzd_bundle::{
+    is_mzd_bundle_path, read_mzd_bundle_manifest, verify_mzd_bundle, verify_mzd_bundle_cancellable,
+    MzdBundleReader, BUNDLE_README_TEXT,
 };
 pub use planner::{
     align_up_page, plan_linux_kexec, plan_stock_kexec, plan_stock_kexec_from_toob_file,

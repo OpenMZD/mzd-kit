@@ -83,9 +83,40 @@ pub fn verify_cpio_zst_file(
     expected_sha256: Option<Digest>,
 ) -> Result<CpioZstExtractReport, OptionA2Error> {
     let total_bytes = validate_archive_regular_file(archive_path)?;
+    let file = File::open(archive_path)
+        .map_err(|e| OptionA2Error::Io(format!("open {}: {e}", archive_path.display())))?;
+    verify_cpio_zst_reader(
+        file,
+        total_bytes,
+        &archive_path.display().to_string(),
+        expected_sha256,
+    )
+}
+
+/// Stream-verify unified OS initramfs bytes (`.cpio.zst` / `.cpio`) in memory without temp files.
+pub fn verify_cpio_zst_bytes(
+    bytes: &[u8],
+    expected_sha256: Option<Digest>,
+) -> Result<CpioZstExtractReport, OptionA2Error> {
+    let total_bytes = bytes.len() as u64;
+    if total_bytes == 0 || total_bytes > MAX_CPIO_ZST_COMPRESSED_BYTES {
+        return Err(OptionA2Error::InvalidInput(format!(
+            "initramfs archive size {total_bytes} outside 1..={MAX_CPIO_ZST_COMPRESSED_BYTES}"
+        )));
+    }
+    verify_cpio_zst_reader(bytes, total_bytes, "initramfs", expected_sha256)
+}
+
+fn verify_cpio_zst_reader<R: Read>(
+    reader: R,
+    total_bytes: u64,
+    label: &str,
+    expected_sha256: Option<Digest>,
+) -> Result<CpioZstExtractReport, OptionA2Error> {
     let mut sink = CpioSink::<OsWritebackBackend>::VerifyOnly(VerifySink::default());
-    let rep = run_cpio_zst_stream(
-        archive_path,
+    let rep = run_cpio_zst_reader(
+        reader,
+        label,
         total_bytes,
         expected_sha256,
         MAX_CPIO_ZST_UNCOMPRESSED_BYTES,
@@ -95,8 +126,7 @@ pub fn verify_cpio_zst_file(
     )?;
     if rep.extracted_files == 0 {
         return Err(OptionA2Error::InvalidInput(format!(
-            "initramfs archive {} contains zero regular files",
-            archive_path.display()
+            "initramfs archive {label} contains zero regular files"
         )));
     }
     Ok(rep)
@@ -319,8 +349,36 @@ where
 {
     let file = File::open(archive_path)
         .map_err(|e| OptionA2Error::Io(format!("open {}: {e}", archive_path.display())))?;
+    run_cpio_zst_reader(
+        file,
+        &archive_path.display().to_string(),
+        total_archive_bytes,
+        expected_sha256,
+        max_uncompressed,
+        max_window,
+        sink,
+        on_progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_cpio_zst_reader<R, B, F>(
+    reader: R,
+    label: &str,
+    total_archive_bytes: u64,
+    expected_sha256: Option<Digest>,
+    max_uncompressed: u64,
+    max_window: u64,
+    sink: &mut CpioSink<'_, B>,
+    on_progress: F,
+) -> Result<CpioZstExtractReport, OptionA2Error>
+where
+    R: Read,
+    B: WritebackBackend,
+    F: FnMut(u64, u64),
+{
     let compressed_consumed = Cell::new(0u64);
-    let mut source = PeekSource::new(file, &compressed_consumed);
+    let mut source = PeekSource::new(reader, &compressed_consumed);
     let mut progress = ProgressTracker::new(&compressed_consumed, total_archive_bytes, on_progress);
     let mut uncompressed_bytes = 0u64;
     let mut frame_count = 0usize;
@@ -366,8 +424,7 @@ where
 
     if frame_count == 0 {
         return Err(OptionA2Error::InvalidInput(format!(
-            "initramfs archive {} contains zero frames",
-            archive_path.display()
+            "initramfs archive {label} contains zero frames"
         )));
     }
 
@@ -375,8 +432,7 @@ where
     let (archive_sha256, archive_bytes) = source.finalize()?;
     if let Some(exp) = expected_sha256.filter(|exp| archive_sha256 != *exp) {
         return Err(OptionA2Error::IntegrityMismatch(format!(
-            "initramfs archive {} SHA-256 mismatch during extract (expected {exp}, got {archive_sha256})",
-            archive_path.display()
+            "initramfs archive {label} SHA-256 mismatch during extract (expected {exp}, got {archive_sha256})"
         )));
     }
     progress.emit_complete();
