@@ -3,7 +3,10 @@
 //! discovery, `iw`/`wlcore` parsers, USB probe cache, monotonic `boot-NNN` pruning,
 //! incremental append, SHA-256 skip, and allowlisted `prev-shutdown` export.
 
-use mzd_diag::collector::{EdgeLogCache, FlushState, UsbProbeCache, allocate_boot_dir};
+use mzd_diag::collector::{
+    EdgeLogCache, FlushState, PERIODIC_FLUSH_INTERVAL, UsbProbeCache, allocate_boot_dir,
+    should_flush_now,
+};
 use mzd_diag::probes::{
     WifiSample, WifiStallDetector, append_capped_stage_text, capture_proc_snapshot,
     discover_sidecar_log_files, format_wifi_anomaly_snapshot, is_fat_boot_sector, is_sd_disk_name,
@@ -14,7 +17,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 fn tmp_dir(tag: &str) -> PathBuf {
     let ts = SystemTime::now()
@@ -718,4 +721,43 @@ fn flush_propagates_dst_write_errors_and_preserves_offsets_and_hashes() {
     );
     assert_eq!(fs::read_to_string(&cam_dst).unwrap(), "mode=updated\n");
     let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn flush_cadence_fires_immediately_on_detect_on_events_and_every_5s() {
+    let t0 = Instant::now();
+    // Initial USB target detection (or hotplug reset) flushes immediately regardless of uptime.
+    assert!(should_flush_now(false, false, false, None, t0));
+    // Immediately after a flush, idle ticks wait until PERIODIC_FLUSH_INTERVAL (5 s).
+    assert_eq!(PERIODIC_FLUSH_INTERVAL, Duration::from_secs(5));
+    assert!(!should_flush_now(
+        false,
+        false,
+        false,
+        Some(t0),
+        t0 + Duration::from_secs(4)
+    ));
+    assert!(should_flush_now(
+        false,
+        false,
+        false,
+        Some(t0),
+        t0 + Duration::from_secs(5)
+    ));
+    // Lifecycle event snapshots (e.g. REV_EXIT) and urgent signals bypass the 5 s wait.
+    assert!(should_flush_now(
+        false,
+        false,
+        true,
+        Some(t0),
+        t0 + Duration::from_millis(500)
+    ));
+    assert!(should_flush_now(
+        false,
+        true,
+        false,
+        Some(t0),
+        t0 + Duration::from_millis(100)
+    ));
+    assert!(should_flush_now(true, false, false, Some(t0), t0));
 }
