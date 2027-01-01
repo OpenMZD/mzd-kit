@@ -30,16 +30,12 @@ fn hw_prefs_sanitization_drops_secrets() {
     let raw = "\
 display_brightness=80
 wifi_psk=SuperSecretPassword
-camera_vdic_enabled=1
 homekit_key=0123456789abcdef
 audio_balance=-2
 bad_val=1;rm -rf /
 ";
     let clean = sanitize_hw_prefs(raw);
-    assert_eq!(
-        clean,
-        "display_brightness=80\ncamera_vdic_enabled=1\naudio_balance=-2\n"
-    );
+    assert_eq!(clean, "display_brightness=80\naudio_balance=-2\n");
     assert!(!clean.contains("Secret"));
     assert!(!clean.contains("homekit"));
 }
@@ -628,7 +624,7 @@ fn boot_dir_pruning_incremental_flush_sidecar_and_prev_shutdown() {
     fs::create_dir_all(&stage).unwrap();
     fs::create_dir_all(&prev).unwrap();
     fs::write(stage.join("wifi-1hz.jsonl"), "{\"ts_s\":1}\n").unwrap();
-    fs::write(stage.join("drive-diag-heavy-cam.txt"), "mode=weave_30i\n").unwrap();
+    fs::write(stage.join("drive-diag-heavy-cam.txt"), "signal=locked\n").unwrap();
     fs::write(prev.join("meta.txt"), "reason=acc_off\n").unwrap();
     fs::write(prev.join("unallowlisted-secret.key"), "DO_NOT_COPY\n").unwrap();
 

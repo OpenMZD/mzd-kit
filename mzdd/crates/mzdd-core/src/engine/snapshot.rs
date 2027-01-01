@@ -28,7 +28,6 @@ impl MzdCoreEngine {
             call_vol: self.audio.call_volume(),
             music_muted: self.audio.is_music_muted(),
             camera_ever_detected: self.cam.ever_detected(),
-            camera_mode: self.cam.mode.next,
             hud_equipped: self.hud.equipped(),
             ieloop_equipped: self.telem.ieloop_equipped(),
             hud_active: hud_prefs.active,

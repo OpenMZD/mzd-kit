@@ -2,10 +2,9 @@
 //! Minimal ARMv7 PID-1 entrypoint (`mzd-init`) with tiny direct worker subcommands.
 
 use mzd_init::hardware::{
-    CameraPipelineMode, DEFAULT_CAM_MODE_FILE, DEFAULT_GPIO_ROOT, apply_irq_affinity,
-    bring_up_loopback, configure_camera_pipeline, discover_imx_drm_node, init_alsa_mixer,
-    init_cold_gpio_safety, parse_camera_boot_mode_token, reprobe_early_usb_wifi,
-    spawn_early_wdi_kicker, tune_early_sysctls,
+    DEFAULT_CAM_READY_FILE, DEFAULT_GPIO_ROOT, apply_irq_affinity, bring_up_loopback,
+    configure_camera_pipeline, discover_imx_drm_node, init_alsa_mixer, init_cold_gpio_safety,
+    reprobe_early_usb_wifi, spawn_early_wdi_kicker, tune_early_sysctls,
 };
 use mzd_init::mounts::{
     SHADER_MAX_BYTES, SHADER_PERSIST_DIR, SHADER_TMPFS_DIR, mount_early_filesystems,
@@ -16,9 +15,9 @@ use mzd_init::supervisor::{
     RestartPolicy, ServiceSpec, Supervisor, SupervisorCmd, SupervisorHandle, create_wakeup_channel,
 };
 use mzd_init::util::{
-    BootCmdline, CmdlineOverride, RUN_BOOT_DIR, RUN_INIT_DIR, RUN_MZD_DIR, boot_stage, ensure_dir,
-    init_log, is_exec, is_regular, read_file, read_first_line, run_capture, run_quiet, sync_all_fs,
-    validate_posix_tz, write_atomic,
+    BootCmdline, RUN_BOOT_DIR, RUN_INIT_DIR, RUN_MZD_DIR, boot_stage, ensure_dir, init_log,
+    is_exec, is_regular, read_file, read_first_line, run_quiet, sync_all_fs, validate_posix_tz,
+    write_atomic,
 };
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -29,24 +28,15 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("camera-pipeline") => {
-            let mode = match args
-                .windows(2)
-                .find(|w| w[0] == "--mode")
-                .map(|w| w[1].as_str())
-            {
-                Some("vdic") => CameraPipelineMode::Vdic,
-                Some("weave") => CameraPipelineMode::Weave,
-                _ => CameraPipelineMode::Auto,
-            };
-            let vdic = std::env::var("MZD_CAM_VDIC").ok().as_deref() == Some("1");
             match configure_camera_pipeline(
-                mode,
-                vdic,
                 Path::new("/usr/bin/media-ctl"),
-                Path::new(DEFAULT_CAM_MODE_FILE),
+                Path::new(DEFAULT_CAM_READY_FILE),
             ) {
                 Ok(_) => ExitCode::SUCCESS,
-                Err(_) => ExitCode::FAILURE,
+                Err(msg) => {
+                    init_log(&format!("camera-pipeline failed: {msg}"));
+                    ExitCode::FAILURE
+                }
             }
         }
         Some("boot-alsa") => {
@@ -104,25 +94,6 @@ fn cmd_settle_boot() -> ExitCode {
         thread::sleep(Duration::from_millis(250));
     }
     ExitCode::FAILURE
-}
-
-/// Resolve `(MZD_CAM_VDIC, MZD_CAM_BOOT_PREFERENCE, MZD_CAM_ACCESS)` from cmdline and `mzdd`.
-fn resolve_camera_boot_env(
-    cam_vdic: CmdlineOverride,
-    launch_mzdd: bool,
-    p4_active: bool,
-) -> (&'static str, &'static str, &'static str) {
-    match cam_vdic {
-        CmdlineOverride::ForceOn => ("1", "progressive", "override"),
-        CmdlineOverride::ForceOff => ("0", "standard", "override"),
-        CmdlineOverride::Default if launch_mzdd && p4_active && is_exec(Path::new("/bin/mzdd")) => {
-            let tok =
-                run_capture(Path::new("/bin/mzdd"), &["--camera-boot-mode"]).unwrap_or_default();
-            let (vdic, pref) = parse_camera_boot_mode_token(&tok);
-            (vdic, pref, "persistent")
-        }
-        CmdlineOverride::Default => ("0", "standard", "volatile"),
-    }
 }
 
 fn run_pid1() {
@@ -186,8 +157,6 @@ fn run_pid1() {
         Path::new("/etc/mzd/mzdd-disabled"),
         guest.as_ref().is_none_or(GuestManifest::wants_mzdd),
     );
-    let (cam_vdic, cam_pref, cam_access) =
-        resolve_camera_boot_env(cmd.cam_vdic, launch_mzdd, p4_active);
     let mut env: Vec<(String, String)> = [
         (
             "PATH",
@@ -202,9 +171,6 @@ fn run_pid1() {
         ("MESA_SHADER_CACHE_MAX_SIZE", "32M"),
         ("XDG_CACHE_HOME", "/tmp"),
         ("MZD_GUEST_LOG_DIR", "/tmp/mzd-guest-logs"),
-        ("MZD_CAM_VDIC", cam_vdic),
-        ("MZD_CAM_BOOT_PREFERENCE", cam_pref),
-        ("MZD_CAM_ACCESS", cam_access),
         ("MZD_LIVE_USB_BOOT", if cmd.live_usb { "1" } else { "0" }),
         (
             "MZD_CAMERA_DIAGNOSTICS",
@@ -347,7 +313,7 @@ fn orchestrate(sup: SupervisorHandle, p: BootPlan) {
     let _ = thread::Builder::new()
         .name("mzd-cam-start".into())
         .spawn(move || {
-            wait_for(1_500, 10, || is_regular(Path::new(DEFAULT_CAM_MODE_FILE)));
+            wait_for(1_500, 10, || is_regular(Path::new(DEFAULT_CAM_READY_FILE)));
             if is_exec(Path::new("/usr/bin/mzd-cam")) {
                 cam_sup.send(SupervisorCmd::AddAndStart(ServiceSpec {
                     name: "mzd-cam".into(),

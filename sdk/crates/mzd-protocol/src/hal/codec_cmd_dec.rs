@@ -288,12 +288,6 @@ pub(super) fn decode_command(op: HalOpcode, payload: &[u8]) -> Result<HalCommand
                 enabled: payload[0] != 0,
             })
         }
-        HalOpcode::CmdSetCameraMode => match *payload {
-            [mode, 0, 0, 0] => Ok(HalCommand::SetCameraMode {
-                mode: CameraMode::try_from(mode)?,
-            }),
-            _ => Err(ProtocolError::InvalidField("set_camera_mode.payload")),
-        },
         HalOpcode::CmdSimInject => Ok(HalCommand::SimInject(decode_sim_inject(payload)?)),
         other => Err(ProtocolError::UnknownOpcode(other as u16)),
     }

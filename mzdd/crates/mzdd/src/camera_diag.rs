@@ -60,7 +60,6 @@ pub(crate) struct CameraDiagContext {
     pub(crate) snap: StateSnapshot,
     pub(crate) cam_power_en: Option<bool>,
     pub(crate) cam_demand: Option<bool>,
-    pub(crate) cam_mode: u32,
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -70,7 +69,6 @@ struct Evidence {
     signal: u8,
     cam_power_en: Option<bool>,
     cam_demand: Option<bool>,
-    cam_mode: u32,
     discrete: Option<(u8, u8)>,
     gear: Option<VehicleGear>,
     lamp: Option<bool>,
@@ -256,7 +254,6 @@ impl CameraDiag {
         s.signal = snap.camera_sig_state;
         s.cam_power_en = ctx.cam_power_en;
         s.cam_demand = ctx.cam_demand;
-        s.cam_mode = ctx.cam_mode;
         s.set_flag(EV_GEAR_FRESH, fresh(self.gear_ms));
         s.set_flag(EV_LAMP_FRESH, fresh(self.lamp_ms));
         s.set_flag(EV_VIEW_FRESH, fresh(self.view_ms));
@@ -273,14 +270,13 @@ impl CameraDiag {
             .map_or_else(|| "none".to_string(), |r| format_hex_bytes(r.as_slice()));
         let utc_ms = synced_utc_ms();
         eprintln!(
-            "CAMERA_HW: t_ms={ms} utc_ms={utc_ms:?} context={} gpio43={} vip_latched={} takeover={} cam_power_en={:?} cam_demand={:?} cam_mode={} signal={} vip_drops={} vip_raw_pg={:?} vip_age_ms={:?} gear={:?} gear_age_ms={:?} lamp={:?} lamp_age_ms={:?} view_sys_cam={:?} raw_0102={raw_0102_hex} view_age_ms={:?} change_age_ms={:?} sonar_flags={:?} sonar_var={:?} sonar_zones={:?} sonar_age_ms={:?} top_wide={:?} settings_0148={:?} settings_age_ms={:?} speed_x10={} ignition={} brake={} coalesced={}",
+            "CAMERA_HW: t_ms={ms} utc_ms={utc_ms:?} context={} gpio43={} vip_latched={} takeover={} cam_power_en={:?} cam_demand={:?} signal={} vip_drops={} vip_raw_pg={:?} vip_age_ms={:?} gear={:?} gear_age_ms={:?} lamp={:?} lamp_age_ms={:?} view_sys_cam={:?} raw_0102={raw_0102_hex} view_age_ms={:?} change_age_ms={:?} sonar_flags={:?} sonar_var={:?} sonar_zones={:?} sonar_age_ms={:?} top_wide={:?} settings_0148={:?} settings_age_ms={:?} speed_x10={} ignition={} brake={} coalesced={}",
             s.context(),
             s.flag(EV_GPIO),
             s.flag(EV_VIP),
             s.flag(EV_TAKEOVER),
             s.cam_power_en,
             s.cam_demand,
-            s.cam_mode,
             s.signal,
             s.vip_drops,
             s.discrete,

@@ -348,20 +348,6 @@ fn encode_lifecycle_event(ev: &HalEvent) -> Result<Vec<u8>, ProtocolError> {
 
 pub(super) fn encode_event(ev: &HalEvent) -> Result<Vec<u8>, ProtocolError> {
     match ev {
-        HalEvent::CameraMode(s) => {
-            if s.actual == Some(CameraMode::Auto) {
-                return Err(ProtocolError::InvalidField("camera_mode.actual"));
-            }
-            event_frame(
-                HalOpcode::EvtCameraMode,
-                &[
-                    s.boot as u8,
-                    s.actual.map_or(0, |a| a as u8),
-                    s.next as u8,
-                    s.access as u8,
-                ],
-            )
-        }
         HalEvent::Reverse { .. }
         | HalEvent::Camera { .. }
         | HalEvent::Audio { .. }

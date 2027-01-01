@@ -64,21 +64,6 @@ impl ReactorCtx {
 
         // Step 2 (< 5 ms): map state.shm (0640) + bind input.sock + hal.sock BEFORE VIP/LVDS settle!
         let mut engine = init_engine_with_rtc(cfg, Arc::clone(&dual_rev));
-        // Supervisor restarts inherit the same selection, including an explicit
-        // override. Never grant writes based on the launch environment alone.
-        let boot_mode = match std::env::var("MZD_CAM_BOOT_PREFERENCE").as_deref() {
-            Ok("progressive") => mzd_protocol::CameraMode::Progressive,
-            Ok("auto") => mzd_protocol::CameraMode::Auto,
-            _ => mzd_protocol::CameraMode::Standard,
-        };
-        let access = match std::env::var("MZD_CAM_ACCESS").as_deref() {
-            Ok("override") => mzd_protocol::CameraModeAccess::Override,
-            Ok("persistent") if mode.p3_persist_active && !mode.live_usb => {
-                mzd_protocol::CameraModeAccess::Persistent
-            }
-            _ => mzd_protocol::CameraModeAccess::Volatile,
-        };
-        engine.set_camera_boot(boot_mode, access);
         // Keep LVDS dark (0) at boot until DRM modeset completes (`CmdGuestReady` or `DRM_FAILOVER`).
         if engine.power.is_prewake_active() {
             engine.flight.record(
@@ -281,7 +266,6 @@ impl ReactorCtx {
                     snap: self.server.engine.snapshot(now_ms),
                     cam_power_en: self.server.engine.cam_pwr.last_enabled(),
                     cam_demand: self.cam_demand.last_written(),
-                    cam_mode: self.cam_demand.read_capture_mode().unwrap_or(0),
                 },
             );
         }
@@ -412,9 +396,6 @@ impl ReactorCtx {
         // transitions back into `MzdCoreEngine` so `camera_ever_detected` latches & persists!
         let eff_reverse = self.server.engine.dual_rev.is_effective_reverse();
         let _ = self.cam_demand.sync(eff_reverse);
-        self.server
-            .engine
-            .update_camera_capture(self.cam_demand.capture_mode(), agg);
         if let Some(cam_sig) = self.cam_demand.poll_signal_state() {
             merge_step(
                 agg,

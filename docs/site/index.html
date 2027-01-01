@@ -2664,17 +2664,17 @@ cargo run --release --bin mzd-pack -- pack \
                 <a class="cap-spec-link" href="#timing" data-api-anchor="#timing" data-from-cap="screen-and-camera" title="Open PROTOCOL_V1 §3 &amp; §4 in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
-            <article class="cap-card" data-status="car" data-search="screen &amp; camera live backup camera feed verified on car verified on car stream live 60 fps video straight from the rear bumper camera into your own ui if you want custom guidelines or overlays, plus live signal-lock status so you never display static. zero-copy adv7182/ipu2 `800x480` `rg16` dmabuf frames on `/run/mzd/camera.sock` (4 weave / 6 vdic 60p), `evtcamera` ntsc/pal lock status, and `/run/mzd/camera.shm` failover ring. car → os">
+            <article class="cap-card" data-status="car" data-search="screen &amp; camera live backup camera feed verified on car verified on car stream live progressive video straight from the rear bumper camera into your own ui if you want custom guidelines or overlays, plus live signal-lock status so you never display static. the stock-matching csi→ram→mem2mem vdic (med_motion, ~29.97p) pipeline awaits live in-car ntsc verification; pal is untested. zero-copy adv7182/ipu2 csi-&gt;mem + mem2mem vdic (med_motion, 3-field temporal ~29.97p; awaiting live car ntsc verification, pal untested) progressive `800x480` `rg16` dmabuf frames on `/run/mzd/camera.sock`, `evtcamera` lock status, and `/run/mzd/camera.shm` failover ring. car → os">
               <div class="cap-card-meta">
                 <span class="cap-badge dot-car" title="Verified on car"><span class="cap-dot" aria-hidden="true"></span>Verified on car</span>
                 <span class="cap-dir-chip" title="Event sent from the car to your OS">Car → OS</span>
               </div>
               <h3 class="cap-card-title">Live backup camera feed</h3>
-              <p class="cap-card-desc">Stream live 60 fps video straight from the rear bumper camera into your own UI if you want custom guidelines or overlays, plus live signal-lock status so you never display static.</p>
+              <p class="cap-card-desc">Stream live progressive video straight from the rear bumper camera into your own UI if you want custom guidelines or overlays, plus live signal-lock status so you never display static. The Stock-matching CSI→RAM→mem2mem VDIC (MED_MOTION, ~29.97p) pipeline awaits live in-car NTSC verification; PAL is untested.</p>
               <div class="cap-card-foot">
                 <details class="cap-tech">
                   <summary>Technical details</summary>
-                  <p class="cap-tech-body">Zero-copy ADV7182/IPU2 <code>800x480</code> <code>RG16</code> DMABUF frames on <code>/run/mzd/camera.sock</code> (4 weave / 6 VDIC 60p), <code>EvtCamera</code> NTSC/PAL lock status, and <code>/run/mzd/camera.shm</code> failover ring.</p>
+                  <p class="cap-tech-body">Zero-copy ADV7182/IPU2 CSI-&gt;MEM + mem2mem VDIC (MED_MOTION, 3-field temporal ~29.97p; awaiting live car NTSC verification, PAL untested) progressive <code>800x480</code> <code>RG16</code> DMABUF frames on <code>/run/mzd/camera.sock</code>, <code>EvtCamera</code> lock status, and <code>/run/mzd/camera.shm</code> failover ring.</p>
                 </details>
                 <a class="cap-spec-link" href="#dmabuf" data-api-anchor="#dmabuf" data-from-cap="screen-and-camera" title="Open PROTOCOL_V1 §7.1 &amp; §7.2 in API Reference">Wire spec &rarr;</a>
               </div>
@@ -4010,7 +4010,7 @@ cargo run --release --bin mzd-pack -- pack \
           </div>
           <div class="card">
             <h4><span class="badge b-green">LIVE</span> <code>bsp/</code>: Mainline 7.3.7 Base OS</h4>
-            <p>Hard-RO eMMC Patch <code>0010</code> (<code>MAZDA_P4_PARTNO = 4</code>), Mesa <code>24.0.9</code> tmpfs shader cache, <code>mzd-vpu</code> (CODA960 H.264), <code>mzd-cam</code> (ADV7182 60p VDIC), <code>mzd-persist</code> (Live-USB) / <code>p4:/mzd-boot/persist/</code> (Two-Stage), and reproducible <code>mzd-kit-base</code> builder.</p>
+            <p>Hard-RO eMMC Patch <code>0010</code> (<code>MAZDA_P4_PARTNO = 4</code>), Mesa <code>24.0.9</code> tmpfs shader cache, <code>mzd-vpu</code> (CODA960 H.264), <code>mzd-cam</code> (ADV7182 m2m VDIC), <code>mzd-persist</code> (Live-USB) / <code>p4:/mzd-boot/persist/</code> (Two-Stage), and reproducible <code>mzd-kit-base</code> builder.</p>
           </div>
           <div class="card">
             <h4><span class="badge b-green">LIVE</span> <code>mzdd/</code>: Optional HAL Daemon &amp; <code>libmzd</code></h4>
@@ -4071,14 +4071,14 @@ cargo run --release --bin mzd-pack -- pack \
                 <td class="mono">/run/mzd/camera.sock</td>
                 <td><code>mzd-cam</code></td>
                 <td><code>SOCK_SEQPACKET</code> + <code>SCM_RIGHTS</code></td>
-                <td class="num">30i / 60p (0% CPU)</td>
+                <td class="num">~30p (0% CPU)</td>
                 <td>Zero-copy <code>RG16</code> (<code>800×480</code>) backup camera DMABUF frames</td>
               </tr>
               <tr>
                 <td class="mono">/run/mzd/camera.shm</td>
                 <td><code>mzd-cam</code></td>
                 <td><code>mmap RO</code> (<code>GLPR</code> 1,388,544 B RGB565 ring)</td>
-                <td class="num">30i / 60p</td>
+                <td class="num">~30p</td>
                 <td>4 KiB hdr + 2&times;692,224 B ping-pong failover buffer for <code>mzdd</code> DRM takeover</td>
               </tr>
               <tr>
@@ -4315,7 +4315,6 @@ cargo run --release --bin mzd-pack -- pack \
                 <tr><td class="num">0x0024</td><td><code>EvtBtPairingEnded</code> (<code>4 B</code>): opt-in authoritative Bluetooth pairing-window end reason</td></tr>
                 <tr><td class="num">0x0025</td><td><code>EvtVehicleClock</code> (<code>16 B</code>): opt-in BCM GlobalRealTime clock, IG-on timer &amp; power mode</td></tr>
                 <tr><td class="num">0x0026</td><td><code>EvtTunerState</code> (<code>8 B</code>): native FM ownership and confirmed station</td></tr>
-                <tr><td class="num">0x0027</td><td><code>EvtCameraMode</code> (<code>4 B</code>): boot, negotiated and next-boot capture modes, persistence policy</td></tr>
                 <tr><td class="num">0x00FF</td><td><code>Ack</code> (<code>0 B</code>): status, correlation id, PERSISTED &amp; opt DETAIL_TEXT</td></tr>
                 <!-- generated:site-hal-events:end -->
               </tbody>
@@ -4371,7 +4370,6 @@ cargo run --release --bin mzd-pack -- pack \
                 <tr><td class="num">0x0169</td><td><code>CmdEnterBootMenu</code>: interlock-guarded entry into standalone mzd-boot menu</td></tr>
                 <tr><td class="num">0x016A</td><td><code>CmdPing</code>: zero-side-effect read-only utility peer handshake</td></tr>
                 <tr><td class="num">0x0170</td><td><code>CmdCameraTestPattern</code>: bench diagnostic camera test pattern</td></tr>
-                <tr><td class="num">0x0171</td><td><code>CmdSetCameraMode</code>: save next-boot capture preference</td></tr>
                 <tr><td class="num">0x0F00</td><td><code>CmdSimInject</code>: simulator-only inject (real mzdd -&gt; Unsupported)</td></tr>
                 <!-- generated:site-hal-commands:end -->
               </tbody>

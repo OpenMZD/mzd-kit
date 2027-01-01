@@ -343,10 +343,6 @@ fn format_lifecycle_event_json(ev: &HalEvent) -> String {
 
 fn format_hal_event_json(ev: &HalEvent) -> String {
     match ev {
-        HalEvent::CameraMode(s) => format!(
-            "{{\"source\":\"hal\",\"type\":\"camera_mode\",\"boot\":{},\"actual\":{},\"next\":{},\"access\":{}}}",
-            s.boot as u8, s.actual.map_or(0, |v| v as u8), s.next as u8, s.access as u8
-        ),
         HalEvent::Reverse { .. }
         | HalEvent::Camera { .. }
         | HalEvent::Audio { .. }

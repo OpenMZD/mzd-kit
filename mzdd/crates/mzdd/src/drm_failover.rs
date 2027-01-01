@@ -46,7 +46,6 @@ use std::time::Duration;
 const CAM_SHM_MAGIC_BYTE_OFFSET: usize = offset_of!(CamShmHeader, magic);
 const CAM_SHM_DEMAND_BYTE_OFFSET: usize = offset_of!(CamShmHeader, demand);
 const CAM_SHM_SIGNAL_STATE_BYTE_OFFSET: usize = offset_of!(CamShmHeader, camera_signal_state);
-const CAM_SHM_CAPTURE_MODE_BYTE_OFFSET: usize = offset_of!(CamShmHeader, reserved_tail);
 
 struct CamDemandMap {
     _file: File,
@@ -144,19 +143,6 @@ impl CamDemandMap {
             CameraSignalState::Unknown
         })
     }
-
-    fn read_capture_mode(&self) -> Option<u32> {
-        // SAFETY: `self.ptr` is a page-aligned RW mmap >= CAM_SHM_HEADER_SIZE; magic(0) and
-        // reserved_tail[0] (reserved[6], offset 52) are 4-byte aligned.
-        let magic = unsafe { &*(self.ptr.add(CAM_SHM_MAGIC_BYTE_OFFSET) as *const AtomicU32) }
-            .load(Ordering::Acquire);
-        if magic != CAM_SHM_MAGIC {
-            return None;
-        }
-        let raw = unsafe { &*(self.ptr.add(CAM_SHM_CAPTURE_MODE_BYTE_OFFSET) as *const AtomicU32) }
-            .load(Ordering::Acquire);
-        Some(raw)
-    }
 }
 
 impl Drop for CamDemandMap {
@@ -190,25 +176,6 @@ impl CamDemandDriver {
         }
     }
 
-    /// The first reserved tail word reports negotiated layout even when the
-    /// producer is idling with no frames. Unknown values include older daemons.
-    pub fn capture_mode(&self) -> Option<mzd_protocol::CameraMode> {
-        let map = self.map.as_ref()?;
-        // SAFETY: mapped header is 64 bytes, the reserved tail begins on a 4-byte boundary.
-        let value = unsafe {
-            &*map
-                .ptr
-                .add(offset_of!(CamShmHeader, reserved_tail))
-                .cast::<AtomicU32>()
-        }
-        .load(Ordering::Acquire);
-        match value {
-            1 => Some(mzd_protocol::CameraMode::Standard),
-            2 => Some(mzd_protocol::CameraMode::Progressive),
-            _ => None,
-        }
-    }
-
     /// Poll `CamShmHeader::camera_signal_state` from the currently mapped `/run/mzd/camera.shm`,
     /// returning `Some(signal)` strictly on state transitions (`Locked` <-> `Unknown`) so `mzdd`
     /// can latch `camera_ever_detected` and broadcast live camera lock state with zero syscalls.
@@ -234,12 +201,6 @@ impl CamDemandDriver {
     /// Last `CamShmHeader::demand` state written to `/run/mzd/camera.shm`, if mapped and synced.
     pub fn last_written(&self) -> Option<bool> {
         self.last_written
-    }
-
-    /// Read optional `CamShmHeader::reserved_tail[0]` (`reserved[6]`) active capture mode code
-    /// (`0` when unset/unknown on standalone `main`, `1=weave_30i`, `2=vdic_60p` when populated).
-    pub fn read_capture_mode(&self) -> Option<u32> {
-        self.map.as_ref()?.read_capture_mode()
     }
 
     /// Synchronize `CamShmHeader::demand` to `want_demand`, validating `O_NOFOLLOW`, regular file,

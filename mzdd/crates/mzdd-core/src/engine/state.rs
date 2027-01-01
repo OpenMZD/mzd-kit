@@ -157,7 +157,7 @@ impl MzdCoreEngine {
                 audio.apply_prefs(&prefs);
                 flight.record(0, "prefs", "hydrated persisted hw-prefs");
                 return (
-                    CameraController::new(prefs.camera_ever_detected, prefs.camera_mode),
+                    CameraController::new(prefs.camera_ever_detected),
                     prefs.hud_equipped,
                     prefs.ieloop_equipped,
                     prefs.hud_settings_prefs(),
@@ -165,7 +165,7 @@ impl MzdCoreEngine {
             }
         }
         (
-            CameraController::new(false, mzd_protocol::CameraMode::Standard),
+            CameraController::new(false),
             None,
             None,
             PersistedHudPrefs::default(),

@@ -257,9 +257,6 @@ pub(super) fn encode_command(
         HalCommand::CameraTestPattern { enabled } => {
             cmd_byte(HalOpcode::CmdCameraTestPattern, f, id, u8::from(*enabled))
         }
-        HalCommand::SetCameraMode { mode } => {
-            cmd_byte(HalOpcode::CmdSetCameraMode, f, id, *mode as u8)
-        }
         HalCommand::SimInject(sim) => {
             cmd_frame(HalOpcode::CmdSimInject, f, id, &encode_sim_inject(sim)?)
         }

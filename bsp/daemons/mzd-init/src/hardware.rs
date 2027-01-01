@@ -13,7 +13,7 @@ use std::thread;
 use std::time::Duration;
 
 pub const DEFAULT_GPIO_ROOT: &str = "/sys/class/gpio";
-pub const DEFAULT_CAM_MODE_FILE: &str = "/run/mzd-init/camera-pipeline-mode";
+pub const DEFAULT_CAM_READY_FILE: &str = "/run/mzd-init/camera-pipeline-ready";
 
 fn export_gpio(root: &Path, pin: u32) {
     if !root.join(format!("gpio{pin}")).is_dir() {
@@ -418,73 +418,6 @@ fn ensure_codec_mclk() {
     );
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CameraPipelineMode {
-    Auto,
-    Vdic,
-    Weave,
-}
-
-pub fn verify_vdic_topology(topo: &str) -> bool {
-    let (mut cur, mut pad, mut flags) = ("", -1i32, 0u16);
-    for line in topo.lines() {
-        if line.starts_with("- entity ") {
-            cur = ["ipu2_csi1", "ipu2_vdic", "ipu2_ic_prp", "ipu2_ic_prpvf"]
-                .into_iter()
-                .find(|e| line.contains(&format!(": {e} (")))
-                .unwrap_or("");
-            pad = -1;
-            continue;
-        }
-        if let Some(p) = line
-            .trim_start()
-            .strip_prefix("pad")
-            .and_then(|r| r.split_once(':'))
-            .and_then(|(n, _)| n.parse().ok())
-        {
-            pad = p;
-        }
-        match (cur, pad) {
-            ("ipu2_csi1", 1) => {
-                if line.contains("-> \"ipu2_vdic\":0 [ENABLED]") {
-                    flags |= 1 << 0;
-                }
-                if line.contains("-> \"ipu2_ic_prp\":0 [ENABLED]") {
-                    flags |= 1 << 7;
-                }
-            }
-            ("ipu2_csi1", 2) if line.contains("-> \"ipu2_csi1 capture\":0 [ENABLED]") => {
-                flags |= 1 << 8
-            }
-            ("ipu2_vdic", 0) if line.contains("720x480") && line.contains("field:seq-bt") => {
-                flags |= 1 << 1
-            }
-            ("ipu2_vdic", 2) => {
-                if line.contains("720x480") && line.contains("field:none") {
-                    flags |= 1 << 2;
-                }
-                if line.contains("-> \"ipu2_ic_prp\":0 [ENABLED]") {
-                    flags |= 1 << 3;
-                }
-            }
-            ("ipu2_ic_prp", 1) if line.contains("-> \"ipu2_ic_prpenc\":0 [ENABLED]") => {
-                flags |= 1 << 9
-            }
-            ("ipu2_ic_prp", 2) if line.contains("-> \"ipu2_ic_prpvf\":0 [ENABLED]") => {
-                flags |= 1 << 4
-            }
-            ("ipu2_ic_prpvf", 0) if line.contains("720x480") && line.contains("field:none") => {
-                flags |= 1 << 5
-            }
-            ("ipu2_ic_prpvf", 1) if line.contains("-> \"ipu2_ic_prpvf capture\":0 [ENABLED]") => {
-                flags |= 1 << 6
-            }
-            _ => {}
-        }
-    }
-    (flags & 0x007F) == 0x007F && (flags & 0x0380) == 0
-}
-
 fn apply_mctl(mctl: &Path, sensor: &str, steps: &[&str]) -> bool {
     steps.iter().all(|&step| {
         if step == "-r" {
@@ -498,58 +431,20 @@ fn apply_mctl(mctl: &Path, sensor: &str, steps: &[&str]) -> bool {
     })
 }
 
-/// Map `mzdd --camera-boot-mode` token (`standard`, `progressive`, `auto-standard`,
-/// `auto-progressive`) to `(MZD_CAM_VDIC, MZD_CAM_BOOT_PREFERENCE)`.
-pub fn parse_camera_boot_mode_token(tok: &str) -> (&'static str, &'static str) {
-    match tok.trim() {
-        "progressive" => ("1", "progressive"),
-        "auto-progressive" => ("1", "auto"),
-        "auto-standard" => ("0", "auto"),
-        _ => ("0", "standard"),
-    }
-}
-
-pub fn configure_camera_pipeline(
-    req: CameraPipelineMode,
-    vdic_enabled: bool,
-    mctl: &Path,
-    mode_file: &Path,
-) -> Result<String, String> {
-    const VDIC: &[&str] = &[
+/// Configure the single Stock-matching CSI->MEM capture topology (`adv7182 -> ipu2_csi1_mux ->
+/// ipu2_csi1 -> ipu2_csi1 capture` at `720x486 seq-tb` on the CSI pad so IDMAC interweaves
+/// `720x486 INTERLACED_TB` with Stock's `CSI_CCIR_CODE_1/2` `0x010D07DF`/`0x00040596` and
+/// `VSC=0`); `mzd-cam` crops `486->480` and deinterlaces via m2m VDIC.
+pub fn configure_camera_pipeline(mctl: &Path, ready_file: &Path) -> Result<String, String> {
+    const CSI_MEM: &[&str] = &[
         "-r",
         "-l '{s}':0->'ipu2_csi1_mux':1[1]",
         "-l 'ipu2_csi1_mux':2->'ipu2_csi1':0[1]",
-        "-l 'ipu2_csi1':2->'ipu2_csi1 capture':0[0]",
-        "-l 'ipu2_csi1':1->'ipu2_ic_prp':0[0]",
-        "-l 'ipu2_csi1':1->'ipu2_vdic':0[1]",
-        "-l 'ipu2_vdic':2->'ipu2_ic_prp':0[1]",
-        "-l 'ipu2_ic_prp':2->'ipu2_ic_prpvf':0[1]",
-        "-l 'ipu2_ic_prpvf':1->'ipu2_ic_prpvf capture':0[1]",
+        "-l 'ipu2_csi1':2->'ipu2_csi1 capture':0[1]",
         "-V '{s}':0[fmt:UYVY8_2X8/720x240 field:alternate]",
         "-V 'ipu2_csi1_mux':2[fmt:UYVY8_2X8/720x240 field:alternate]",
         "-V 'ipu2_csi1':0[fmt:UYVY8_2X8/720x240@1001/30000 field:alternate]",
-        "-V 'ipu2_csi1':1[fmt:AYUV8_1X32/720x480@1001/30000 field:seq-bt]",
-        "-V 'ipu2_vdic':0[fmt:AYUV8_1X32/720x480@1001/30000 field:seq-bt]",
-        "-V 'ipu2_vdic':2[fmt:AYUV8_1X32/720x480@1001/60000 field:none]",
-        "-V 'ipu2_ic_prp':0[fmt:AYUV8_1X32/720x480@1001/60000 field:none]",
-        "-V 'ipu2_ic_prpvf':0[fmt:AYUV8_1X32/720x480@1001/60000 field:none]",
-        "-V 'ipu2_ic_prpvf':1[fmt:AYUV8_1X32/720x480@1001/60000 field:none]",
-    ];
-    const WEAVE: &[&str] = &[
-        "-r",
-        "-l '{s}':0->'ipu2_csi1_mux':1[1]",
-        "-l 'ipu2_csi1_mux':2->'ipu2_csi1':0[1]",
-        "-l 'ipu2_csi1':2->'ipu2_csi1 capture':0[0]",
-        "-l 'ipu2_csi1':1->'ipu2_ic_prp':0[1]",
-        "-l 'ipu2_ic_prp':2->'ipu2_ic_prpvf':0[1]",
-        "-l 'ipu2_ic_prpvf':1->'ipu2_ic_prpvf capture':0[1]",
-        "-V '{s}':0[fmt:UYVY8_2X8/720x240 field:alternate]",
-        "-V 'ipu2_csi1_mux':2[fmt:UYVY8_2X8/720x240 field:alternate]",
-        "-V 'ipu2_csi1':0[fmt:UYVY8_2X8/720x240@1001/30000 field:alternate]",
-        "-V 'ipu2_csi1':1[fmt:AYUV8_1X32/720x480@1001/30000 field:seq-bt]",
-        "-V 'ipu2_ic_prp':0[fmt:AYUV8_1X32/720x480 field:seq-bt]",
-        "-V 'ipu2_ic_prpvf':0[fmt:AYUV8_1X32/720x480 field:seq-bt]",
-        "-V 'ipu2_ic_prpvf':1[fmt:AYUV8_1X32/720x480 field:seq-bt]",
+        "-V 'ipu2_csi1':2[fmt:AYUV8_1X32/720x486@1001/30000 field:seq-tb]",
     ];
     if !mctl.exists() {
         return Err("media-ctl missing".into());
@@ -560,21 +455,11 @@ pub fn configure_camera_pipeline(
     } else {
         "adv7180 1-0020"
     };
-    if topo.contains("ipu2_vdic")
-        && (req == CameraPipelineMode::Vdic || (req == CameraPipelineMode::Auto && vdic_enabled))
-        && apply_mctl(mctl, sensor, VDIC)
-        && verify_vdic_topology(&run_capture(mctl, &["-p"]).unwrap_or_default())
-    {
-        let _ = write_atomic(mode_file, b"vdic_60p\n", 0o644);
-        let msg = format!("CAMERA_PIPELINE_MODE: mode=vdic_60p sensor={sensor}");
-        init_log(&msg);
-        return Ok(msg);
+    if !apply_mctl(mctl, sensor, CSI_MEM) {
+        return Err(format!("media-ctl CSI->MEM pipeline failed for {sensor}"));
     }
-    if !apply_mctl(mctl, sensor, WEAVE) {
-        return Err(format!("media-ctl weave pipeline failed for {sensor}"));
-    }
-    let _ = write_atomic(mode_file, b"weave_30i\n", 0o644);
-    let msg = format!("CAMERA_PIPELINE_MODE: mode=weave_30i sensor={sensor}");
+    let _ = write_atomic(ready_file, b"ready\n", 0o644);
+    let msg = format!("CAMERA_PIPELINE: csi_mem_m2m_vdic sensor={sensor}");
     init_log(&msg);
     Ok(msg)
 }

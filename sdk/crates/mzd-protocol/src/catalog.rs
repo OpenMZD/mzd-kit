@@ -438,7 +438,7 @@ const EV_FLIGHT_REC: VerificationEvidence = VerificationEvidence {
 
 const EV_CAM_DMABUF: VerificationEvidence = VerificationEvidence {
     file: "bsp/daemons/mzd-cam/tests/cam_tests.rs",
-    symbol: "fn test_six_buffer_vdic_60p_vsync_headroom",
+    symbol: "fn test_dmabuf_ring_vsync_headroom",
 };
 
 const EV_VPU_DMABUF: VerificationEvidence = VerificationEvidence {
@@ -756,8 +756,8 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
             title: "Live backup camera feed",
             direction: CapabilityDirection::CarToOsEvent,
             status: VerificationStatus::VerifiedOnCar,
-            notes: "Stream live 60 fps video straight from the rear bumper camera into your own UI if you want custom guidelines or overlays, plus live signal-lock status so you never display static.",
-            tech_note: "Zero-copy ADV7182/IPU2 `800x480` `RG16` DMABUF frames on `/run/mzd/camera.sock` (4 weave / 6 VDIC 60p), `EvtCamera` NTSC/PAL lock status, and `/run/mzd/camera.shm` failover ring.",
+            notes: "Stream live progressive video straight from the rear bumper camera into your own UI if you want custom guidelines or overlays, plus live signal-lock status so you never display static. The Stock-matching CSI→RAM→mem2mem VDIC (MED_MOTION, ~29.97p) pipeline awaits live in-car NTSC verification; PAL is untested.",
+            tech_note: "Zero-copy ADV7182/IPU2 CSI->MEM + mem2mem VDIC (MED_MOTION, 3-field temporal ~29.97p; awaiting live car NTSC verification, PAL untested) progressive `800x480` `RG16` DMABUF frames on `/run/mzd/camera.sock`, `EvtCamera` lock status, and `/run/mzd/camera.shm` failover ring.",
             wire_ref: WireRef::Protocol {
                 label: "PROTOCOL_V1 §7.1 & §7.2",
                 protocol_anchor: "7-zero-copy-media-endpoints-camerasock-camerashm-videosock-vpu-streamsock",
@@ -1941,7 +1941,6 @@ pub const fn car_key_capability(key: CarKey) -> CapabilityId {
 pub const fn hal_event_opcode(ev: &HalEvent) -> HalOpcode {
     match ev {
         HalEvent::Reverse { .. } => HalOpcode::EvtReverse,
-        HalEvent::CameraMode(_) => HalOpcode::EvtCameraMode,
         HalEvent::Camera { .. } => HalOpcode::EvtCamera,
         HalEvent::Audio { .. } => HalOpcode::EvtAudio,
         HalEvent::Display { .. } => HalOpcode::EvtDisplay,
@@ -2027,7 +2026,6 @@ pub const fn hal_command_opcode(cmd: &HalCommand) -> HalOpcode {
         HalCommand::EnterBootMenu => HalOpcode::CmdEnterBootMenu,
         HalCommand::Ping => HalOpcode::CmdPing,
         HalCommand::CameraTestPattern { .. } => HalOpcode::CmdCameraTestPattern,
-        HalCommand::SetCameraMode { .. } => HalOpcode::CmdSetCameraMode,
         HalCommand::SimInject(_) => HalOpcode::CmdSimInject,
     }
 }
@@ -2087,7 +2085,6 @@ pub const ALL_HAL_OPCODES: &[HalOpcode] = &[
     HalOpcode::EvtBtPairingEnded,
     HalOpcode::EvtVehicleClock,
     HalOpcode::EvtTunerState,
-    HalOpcode::EvtCameraMode,
     HalOpcode::Ack,
     // Commands (Guest -> `mzdd`)
     HalOpcode::CmdSetVolume,
@@ -2134,7 +2131,6 @@ pub const ALL_HAL_OPCODES: &[HalOpcode] = &[
     HalOpcode::CmdEnterBootMenu,
     HalOpcode::CmdPing,
     HalOpcode::CmdCameraTestPattern,
-    HalOpcode::CmdSetCameraMode,
     HalOpcode::CmdSimInject,
 ];
 
@@ -2160,24 +2156,6 @@ pub const fn hal_opcode_meta(op: HalOpcode) -> HalOpcodeMeta {
             wire_details: "`engaged:u8`, `source:u8` (`0`=gpio, `1`=vip, `2`=sim); mirrored `< 50 ns` in `state.shm`",
             site_brief: "engaged + source (gpio/vip/sim)",
             capability: CapabilityId::CameraReverseInterlock,
-        },
-        HalOpcode::EvtCameraMode => HalOpcodeMeta {
-            opcode: op,
-            wire_name: "EvtCameraMode",
-            is_command: false,
-            payload_spec: "`4 B`",
-            wire_details: "`boot:u8, actual:u8, next:u8, access:u8` (see §7.5). Opt in with `GUEST_CAP_CAMERA_MODE`.",
-            site_brief: "boot, negotiated and next-boot capture modes, persistence policy",
-            capability: CapabilityId::CameraLiveVideoStreams,
-        },
-        HalOpcode::CmdSetCameraMode => HalOpcodeMeta {
-            opcode: op,
-            wire_name: "CmdSetCameraMode",
-            is_command: true,
-            payload_spec: "`4 B`",
-            wire_details: "`mode:u8, reserved[3]=0` for the next boot. Stationary, parked and outside Reverse.",
-            site_brief: "save next-boot capture preference",
-            capability: CapabilityId::CameraLiveVideoStreams,
         },
         HalOpcode::EvtCamera => HalOpcodeMeta {
             opcode: op,

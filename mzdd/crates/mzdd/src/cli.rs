@@ -68,23 +68,6 @@ pub(crate) fn default_prefs_file() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/var/lib/mzd/system/hw-prefs.cfg"))
 }
 
-/// Resolve the `--camera-boot-mode` token (`standard`, `progressive`, `auto-standard`, or
-/// `auto-progressive`) from `hw-prefs.cfg`, treating a missing file as defaults.
-pub(crate) fn resolve_camera_boot_mode(prefs_path: &Path) -> std::io::Result<&'static str> {
-    use mzd_protocol::CameraMode;
-    let prefs = match mzdd_core::prefs::HwPrefs::load_file(prefs_path, 63) {
-        Ok(prefs) => prefs,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
-        Err(e) => return Err(e),
-    };
-    Ok(match prefs.camera_mode {
-        CameraMode::Standard => "standard",
-        CameraMode::Progressive => "progressive",
-        CameraMode::Auto if prefs.camera_ever_detected => "auto-progressive",
-        CameraMode::Auto => "auto-standard",
-    })
-}
-
 impl RawCliOpts {
     fn from_env() -> Self {
         let run_dir = runtime_dir();

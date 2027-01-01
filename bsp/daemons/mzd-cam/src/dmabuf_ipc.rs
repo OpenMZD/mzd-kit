@@ -8,7 +8,7 @@ use mzd_protocol::dmabuf::{
     DMABUF_CMD_REGISTER_V2, DmabufRegV2, FOURCC_RG16, PRESENT_FLAG_CAM_SIGNAL,
 };
 
-/// Maximum V4L2 MMAP/DMA-BUF ring slots (`6` for VDIC 60p, `4` for weave 30i).
+/// Maximum V4L2 MMAP/DMA-BUF ring slots (`4` progressive VDIC output slots).
 pub const CAM_DMABUF_MAX_BUFS: usize = 6;
 /// Minimum buffers strictly kept queued in IPU2 IDMAC so DMA never starves.
 pub const CAM_DMABUF_MIN_V4L2_QUEUED: u32 = 2;

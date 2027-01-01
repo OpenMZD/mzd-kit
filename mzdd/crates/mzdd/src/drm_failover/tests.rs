@@ -73,7 +73,7 @@ fn rgb565_to_xrgb8888_and_ping_pong_shm_blitter_match_cam_shm_header_abi() {
     write_u32(&mut shm, 8, 42); // frame_seq = 42
     write_u32(&mut shm, 12, 720); // width = 720
     write_u32(&mut shm, 16, 480); // height = 480
-    write_u32(&mut shm, 20, 600); // fps_x10 = 60.0 (VDIC 60p)
+    write_u32(&mut shm, 20, 600); // fps_x10 = 60.0
     write_u32(&mut shm, 24, 3); // provider_kind = 3 (mzd-cam)
     write_u32(&mut shm, 28, 1); // reserved[0] = demand
     write_u32(&mut shm, 36, 2); // reserved[2] = sig_state (2 = LOCKED)

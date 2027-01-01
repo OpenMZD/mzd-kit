@@ -38,6 +38,8 @@ pub const fn fourcc(bytes: &[u8; 4]) -> u32 {
 pub const V4L2_BUF_TYPE_VIDEO_CAPTURE: u32 = 1;
 pub const V4L2_BUF_TYPE_VIDEO_OUTPUT: u32 = 2;
 pub const V4L2_MEMORY_MMAP: u32 = 1;
+pub const V4L2_MEMORY_DMABUF: u32 = 4;
+pub const V4L2_COLORSPACE_SMPTE170M: u32 = 1;
 pub const V4L2_FIELD_ANY: u32 = 0;
 pub const V4L2_FIELD_NONE: u32 = 1;
 pub const V4L2_FIELD_TOP: u32 = 2;
@@ -51,8 +53,6 @@ pub const V4L2_FIELD_INTERLACED_BT: u32 = 9;
 pub const V4L2_BUF_FLAG_ERROR: u32 = 0x0040;
 pub const V4L2_SUBDEV_FORMAT_ACTIVE: u32 = 1;
 pub const V4L2_EVENT_SOURCE_CHANGE: u32 = 5;
-/// Linux UAPI `V4L2_CID_DEINTERLACING_MODE` (`V4L2_CID_IMAGE_PROC_CLASS_BASE + 4`).
-pub const V4L2_CID_DEINTERLACING_MODE: u32 = 0x009f_0904;
 
 pub const V4L2_PIX_FMT_H264: u32 = fourcc(b"H264");
 pub const V4L2_PIX_FMT_NV12: u32 = fourcc(b"NV12");
@@ -207,6 +207,28 @@ pub fn mmap_buffer(buf_type: u32, index: u32) -> V4l2Buffer {
         type_: buf_type,
         memory: V4L2_MEMORY_MMAP,
         index,
+        ..V4l2Buffer::default()
+    }
+}
+
+/// Construct a `V4L2_MEMORY_DMABUF` `V4l2Buffer` for zero-copy M2M buffer handoff.
+#[inline]
+pub fn dmabuf_buffer(
+    buf_type: u32,
+    index: u32,
+    dmabuf_fd: RawFd,
+    bytesused: u32,
+    length: u32,
+    field: u32,
+) -> V4l2Buffer {
+    V4l2Buffer {
+        type_: buf_type,
+        memory: V4L2_MEMORY_DMABUF,
+        index,
+        bytesused,
+        length,
+        field,
+        m: V4l2BufferM { fd: dmabuf_fd },
         ..V4l2Buffer::default()
     }
 }
@@ -503,10 +525,30 @@ pub fn reqbufs_mmap(
     count: u32,
     stop: Option<&AtomicBool>,
 ) -> io::Result<u32> {
+    reqbufs(fd, buf_type, V4L2_MEMORY_MMAP, count, stop)
+}
+
+/// Request `count` `V4L2_MEMORY_DMABUF` buffer slots for `buf_type` and return the granted count.
+pub fn reqbufs_dmabuf(
+    fd: RawFd,
+    buf_type: u32,
+    count: u32,
+    stop: Option<&AtomicBool>,
+) -> io::Result<u32> {
+    reqbufs(fd, buf_type, V4L2_MEMORY_DMABUF, count, stop)
+}
+
+fn reqbufs(
+    fd: RawFd,
+    buf_type: u32,
+    memory: u32,
+    count: u32,
+    stop: Option<&AtomicBool>,
+) -> io::Result<u32> {
     let mut req = V4l2RequestBuffers {
         count,
         type_: buf_type,
-        memory: V4L2_MEMORY_MMAP,
+        memory,
         ..Default::default()
     };
     unsafe { xioctl_inner(fd, VIDIOC_REQBUFS, &raw mut req, stop) }?;

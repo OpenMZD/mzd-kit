@@ -23,8 +23,6 @@ mod staged_ack;
 mod wakeup;
 
 #[cfg(test)]
-mod camera_tests;
-#[cfg(test)]
 mod tests;
 
 pub use clients::{ClientSlot, MAX_HAL_CLIENTS, MAX_SIM_HAL_CLIENTS};
@@ -82,7 +80,6 @@ pub struct MzdRuntimeServer {
     pub(super) prefs_writer: AsyncHwPrefsWriter,
     defer_hw_prefs: bool,
     pub(super) defer_apply_staged_ack: bool,
-    pending_camera: Option<clients::CameraWrite>,
     pub(super) pending_apply_staged_ack: Option<(u64, u32, bool)>,
     pub(super) pending_deferred_hw_prefs: bool,
     guest_ready_marker_written: bool,
@@ -182,7 +179,6 @@ impl MzdRuntimeServer {
             prefs_writer: AsyncHwPrefsWriter::new(),
             defer_hw_prefs: false,
             defer_apply_staged_ack: false,
-            pending_camera: None,
             pending_apply_staged_ack: None,
             pending_deferred_hw_prefs: false,
             guest_ready_marker_written: false,
@@ -249,11 +245,8 @@ impl MzdRuntimeServer {
 
     pub(super) fn submit_hw_prefs_now(&mut self) {
         if let Some(path) = self.engine.hw_prefs_path().map(Path::to_path_buf) {
-            let mut prefs = self.engine.export_hw_prefs();
-            if let Some(pending) = &self.pending_camera {
-                prefs.camera_mode = pending.mode;
-            }
-            self.prefs_writer.submit(path, prefs);
+            self.prefs_writer
+                .submit(path, self.engine.export_hw_prefs());
         }
     }
 
@@ -322,11 +315,6 @@ impl MzdRuntimeServer {
     }
 
     pub fn dispatch_outputs_at(&mut self, out: &mut EngineStepOutput, now_ms: u64) {
-        if let Some(mode) = out.persistence.camera_mode.take() {
-            if let Err(ack) = self.start_camera_write(mode, None) {
-                eprintln!("mzdd: {}", ack.detail);
-            }
-        }
         if let Some(healthy) = out.healthy_file_state.take() {
             if healthy {
                 self.ensure_guest_ready_marker_before_healthy();
@@ -361,10 +349,7 @@ impl MzdRuntimeServer {
 
     /// Wait via persistent `epoll` + `eventfd` on Linux (1 syscall, zero allocs) or stack `poll(2)`,
     /// automatically monitoring `EPOLLOUT` / `POLLOUT` only on peers with queued outbound frames.
-    pub fn wait_readable(&self, mut timeout_ms: i32) {
-        if self.pending_camera.is_some() && !(0..=10).contains(&timeout_ms) {
-            timeout_ms = 10;
-        }
+    pub fn wait_readable(&self, timeout_ms: i32) {
         #[cfg(target_os = "linux")]
         if self.epfd >= 0 {
             let mut events = [libc::epoll_event { events: 0, u64: 0 }; 8];
@@ -464,7 +449,6 @@ impl MzdRuntimeServer {
         sim_hook: &mut impl SimCommandHook,
     ) -> EngineStepOutput {
         let mut agg = EngineStepOutput::default();
-        self.finish_camera_write(now_ms, &mut agg);
         let clients_before = self.clients.len();
         let next_cid_before = self.next_client_id;
         let input_before = self.input_server.client_count();
@@ -532,9 +516,6 @@ pub fn merge_step(dst: &mut EngineStepOutput, mut src: EngineStepOutput) {
     dst.lvds_wake_requested |= src.lvds_wake_requested;
     dst.persistence.guest_storage_sync |= src.persistence.guest_storage_sync;
     dst.persistence.hw_prefs |= src.persistence.hw_prefs;
-    if let Some(mode) = src.persistence.camera_mode {
-        dst.persistence.camera_mode = Some(mode);
-    }
     if src.healthy_file_state.is_some() {
         dst.healthy_file_state = src.healthy_file_state;
     }

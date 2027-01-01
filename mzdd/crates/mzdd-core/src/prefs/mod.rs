@@ -12,8 +12,7 @@ mod tests;
 
 use crate::settings::PersistedHudPrefs;
 use mzd_protocol::{
-    AudioEqParam, CameraMode, NightModePolicy, BRIGHTNESS_STEP_MAX, BRIGHTNESS_STEP_MIN,
-    PROMPT_MIN_VOLUME,
+    AudioEqParam, NightModePolicy, BRIGHTNESS_STEP_MAX, BRIGHTNESS_STEP_MIN, PROMPT_MIN_VOLUME,
 };
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -45,7 +44,6 @@ pub struct HwPrefs {
     /// on this vehicle so `CameraPowerPolicy` keeps the 6 V rear camera rail warm below 15 km/h
     /// even across `IDLE_STREAMOFF` and on forward-pullout drives (stays `false` on cameraless/bench CMUs).
     pub camera_ever_detected: bool,
-    pub camera_mode: CameraMode,
     /// Persisted Mazda ADD HUD equipment state observed passively from HEC `0x0124`/`0x0134`:
     /// `None` (unknown/legacy), `Some(true)` (HUD-equipped car -> pre-enable on cold boot),
     /// `Some(false)` (non-HUD car -> stay fail-closed with zero `0x0145` TX).
@@ -94,7 +92,6 @@ impl Default for HwPrefs {
             call_vol: 30,
             music_muted: false,
             camera_ever_detected: false,
-            camera_mode: CameraMode::Standard,
             hud_equipped: None,
             ieloop_equipped: None,
             hud_active: None,
@@ -153,12 +150,6 @@ impl HwPrefs {
             NightModePolicy::Night => "night",
         };
         let _ = writeln!(out, "version=1");
-        let camera_mode = match self.camera_mode {
-            CameraMode::Standard => "standard",
-            CameraMode::Progressive => "progressive",
-            CameraMode::Auto => "auto",
-        };
-        let _ = writeln!(out, "camera_mode={camera_mode}");
         let _ = writeln!(out, "night_mode={mode}");
         let _ = writeln!(out, "day_pct={}", self.day_pct);
         let _ = writeln!(out, "night_pct={}", self.night_pct);
@@ -233,17 +224,6 @@ impl HwPrefs {
             "nav_vol" => parse_u8(&mut self.nav_vol, val),
             "call_vol" => parse_u8(&mut self.call_vol, val),
             "music_muted" => self.music_muted = matches!(val, "1" | "true"),
-            "camera_mode" => {
-                self.camera_mode = match val {
-                    "auto" => CameraMode::Auto,
-                    "progressive" => CameraMode::Progressive,
-                    "standard" => CameraMode::Standard,
-                    _ => {
-                        eprintln!("mzdd: unknown camera_mode in hw-prefs.cfg, using standard");
-                        CameraMode::Standard
-                    }
-                }
-            }
             "camera_ever_detected" => self.camera_ever_detected = matches!(val, "1" | "true"),
             "hud_equipped" => parse_opt_bool(&mut self.hud_equipped, val),
             "ieloop_equipped" => parse_opt_bool(&mut self.ieloop_equipped, val),
@@ -346,7 +326,6 @@ struct PrefsWriterState {
     pending: Option<(PathBuf, HwPrefs)>,
     submitted_gen: u64,
     completed_gen: u64,
-    successful_gen: u64,
     stop: bool,
 }
 
@@ -377,7 +356,6 @@ impl AsyncHwPrefsWriter {
                     pending: None,
                     submitted_gen: 0,
                     completed_gen: 0,
-                    successful_gen: 0,
                     stop: false,
                 }),
                 Condvar::new(),
@@ -410,14 +388,10 @@ impl AsyncHwPrefsWriter {
                         }
                     };
                     if let Some((path, prefs)) = job {
-                        let result = prefs.save_file_atomic(&path);
-                        if let Err(ref e) = result {
+                        if let Err(e) = prefs.save_file_atomic(&path) {
                             eprintln!("mzdd: failed to persist hw-prefs {}: {e}", path.display());
                         }
                         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        if result.is_ok() {
-                            st.successful_gen = gen;
-                        }
                         if gen > st.completed_gen {
                             st.completed_gen = gen;
                         }
@@ -447,25 +421,12 @@ impl AsyncHwPrefsWriter {
         self.enqueue(path, prefs);
     }
 
-    /// Keep a potentially slow disk write out of the reactor even if thread creation fails.
-    pub(crate) fn submit_tracked(&mut self, path: PathBuf, prefs: HwPrefs) -> Option<u64> {
-        self.ensure_worker_started()
-            .then(|| self.enqueue(path, prefs))
-    }
-
-    /// A later coalesced snapshot also contains the pending camera preference.
-    pub(crate) fn completion(&self, generation: u64) -> Option<bool> {
-        let st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
-        (st.completed_gen >= generation).then_some(st.successful_gen >= generation)
-    }
-
-    fn enqueue(&self, path: PathBuf, prefs: HwPrefs) -> u64 {
+    fn enqueue(&self, path: PathBuf, prefs: HwPrefs) {
         let (lock, cv) = &*self.shared;
         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
         st.submitted_gen = st.submitted_gen.saturating_add(1);
         st.pending = Some((path, prefs));
         cv.notify_one();
-        st.submitted_gen
     }
 
     /// Block until every previously submitted `HwPrefs` snapshot has finished its atomic disk write.

@@ -2,7 +2,7 @@
 
 **License:** `GPL-3.0-or-later` · **ABI Version:** `v1` · **Platform:** Mazda Connect Gen-1 (`i.MX6` / Vivante GC2000 / `800×480 @ 60 Hz`)
 
-`mzd-kit` encapsulates Mazda Connect Gen-1's hardware quirks (Renesas VIP SPI, Stock `74.00.324A` LVDS PWM curves (`100..=9800` Day / `10..=1500` Night / Reverse floors), Bose vs. non-Bose TAU routing, `0x004b` camera keep-warm, `MSG_MIC_PWR_EN` mic bias, GPIO43/VIP Reverse fusion, 400 ms `DO_WDI` watchdog, ADV7182/IPU2 60p VDIC capture, CODA960 H.264 decode, MFi 2.0C, WL1285Q single-writer coex, and Mazda's 410 ms ACC-OFF power-cut window) behind a **pure binary C-ABI + Netlink-style TLV** `/run/mzd/` interface.
+`mzd-kit` encapsulates Mazda Connect Gen-1's hardware quirks (Renesas VIP SPI, Stock `74.00.324A` LVDS PWM curves (`100..=9800` Day / `10..=1500` Night / Reverse floors), Bose vs. non-Bose TAU routing, `0x004b` camera keep-warm, `MSG_MIC_PWR_EN` mic bias, GPIO43/VIP Reverse fusion, 400 ms `DO_WDI` watchdog, ADV7182/IPU2 mem2mem VDIC progressive capture, CODA960 H.264 decode, MFi 2.0C, WL1285Q single-writer coex, and Mazda's 410 ms ACC-OFF power-cut window) behind a **pure binary C-ABI + Netlink-style TLV** `/run/mzd/` interface.
 
 > **Looking for a plain-English overview of what your OS and your Mazda can exchange?** Start with the human-scannable [**Capability Catalog (`docs/CAPABILITIES.md`)**](CAPABILITIES.md). For exact compiler-synced Rust signatures, helpers, and cookbook patterns (`mzd-protocol`, `mzd-display`, `mzd-dmabuf-egl`), see [**Rust SDK Reference (`docs/RUST_SDK.md`)**](RUST_SDK.md).
 >
@@ -19,8 +19,8 @@ When the default optional `mzdd` daemon is enabled, Layer-1 daemons bind every `
 | `/run/mzd/state.shm` | `mzdd` | `mmap` `RO` (64 B `MZDS` seqlock) | 60 Hz (`< 50 ns`) | Zero-syscall live vehicle snapshot for render loops |
 | `/run/mzd/input.sock` | `mzdd` | `AF_UNIX` `SOCK_SEQPACKET` (16 B C-ABI) | 100 Hz (`< 5 µs`) | Binary 100 Hz LVDS touch, Commander dial, & non-volume buttons (volume/mute consumed in L1) |
 | `/run/mzd/hal.sock` | `mzdd` | `AF_UNIX` `SOCK_SEQPACKET` (16 B hdr + LE + TLV) | `~0–5 msgs/s` | Binary control, capabilities, RDS, HUD, BT, coex, DRM yield, flight log, & `Ack` |
-| `/run/mzd/camera.sock` | `mzd-cam` | `AF_UNIX` `SOCK_SEQPACKET` + `SCM_RIGHTS` | 30i / 60p (0% CPU) | Zero-copy `RG16` (`800×480`) rear camera DMABUF frames (4 weave / 6 VDIC 60p) |
-| `/run/mzd/camera.shm` | `mzd-cam` | `mmap` `RO` (`1,388,544 B` `GLPR` RGB565 ring) | 30i / 60p | Crash-failover 2-slot ping-pong RGB565 backing buffer for `mzdd` DRM takeover |
+| `/run/mzd/camera.sock` | `mzd-cam` | `AF_UNIX` `SOCK_SEQPACKET` + `SCM_RIGHTS` | ~30p (0% CPU) | Zero-copy `RG16` (`800×480`) progressive rear camera DMABUF frames (4 slots) |
+| `/run/mzd/camera.shm` | `mzd-cam` | `mmap` `RO` (`1,388,544 B` `GLPR` RGB565 ring) | ~30p | Crash-failover 2-slot ping-pong RGB565 backing buffer for `mzdd` DRM takeover |
 | `/run/mzd/video.sock` | `mzd-vpu` | `AF_UNIX` `SOCK_SEQPACKET` + `SCM_RIGHTS` | 60 fps (0% CPU) | Zero-copy CODA960 `NV12`/`YU12` (`800×480`) decoded video DMABUF frames |
 | `/run/mzd/vpu-stream.sock` | `mzd-vpu` | `AF_UNIX` `SOCK_STREAM` | 60 fps | Raw `[u32 LE len][H.264 Annex-B]` producer ingress (e.g. `cprxd` → `mzd-vpu`) |
 | `/run/mzd/healthy` | `mzdd` | Sentinel file | Once at boot | Written by `mzdd` upon `CmdGuestReady` (stops early `DO_WDI` kicker & settles `MZB1 v2` trial) |
@@ -227,7 +227,6 @@ Strictly low-rate (`~0–5 msgs/s`): **never carries 100 Hz input or pixel data*
 | `0x0024` | `EvtBtPairingEnded` | `4 B` | Opt-in (`GUEST_CAP_BT_PAIRING_EVENTS`): `reason:u8` (`0`=bonded, `1`=cancelled, `2`=timed_out, `3`=fault); authoritative edge event when a Layer-1 pairing window closes |
 | `0x0025` | `EvtVehicleClock` | `16 B` | Opt-in (`GUEST_CAP_EXTENDED_TELEMETRY`): `observed_mono_ms:u64`, `global_real_time_ds:u32` (`0x0123 0xC000`, `0.1 s/LSB`, `u32::MAX` SNA), `ig_on_timer_s:u16` (`0x0123 0xBF00`, `1 s/LSB`, `u16::MAX` SNA), `flags:u8` (`MZD_VEHICLE_CLOCK_FLAG_*`), `power_mode_raw:u8` (`0x0123 0xC000 p[6]` `pwMdeExtern_D_Actl`); emitted immediately on first observation, power-mode change, or discontinuity, and rate-limited (`>= 10 s`) during steady monotonic ticking |
 | `0x0026` | `EvtTunerState` | `8 B` | Opt-in (`GUEST_CAP_TUNER_STATE`) `freq_khz:u32` (nonzero only when tuned), `state:u8` (0 unavailable, 1 released, 2 tuning, 3 tuned, 4 releasing, 5 lost), 3 reserved bytes |
-| `0x0027` | `EvtCameraMode` | `4 B` | `boot:u8, actual:u8, next:u8, access:u8` (see §7.5). Opt in with `GUEST_CAP_CAMERA_MODE`. |
 | `0x00FF` | `Ack` | `0 B` | Header carries `status`, `id`, and `PERSISTED` flag + opt `DETAIL_TEXT` TLV |
 <!-- generated:protocol-hal-events:end -->
 
@@ -280,7 +279,6 @@ Strictly low-rate (`~0–5 msgs/s`): **never carries 100 Hz input or pixel data*
 | `0x0169` | `CmdEnterBootMenu` | `0 B` | Interlock-guarded reboot/handover into standalone `mzd-boot` menu (stationary `0 km/h`, `ACC ON`, not Reverse) |
 | `0x016A` | `CmdPing` | `0 B` | Zero-side-effect utility ping; identifies read-only CLI peers (`mzdctl bt info`, `mzdctl watch`) so disconnect never increments Guest crash-loop failover |
 | `0x0170` | `CmdCameraTestPattern` | `4 B`: `[enabled:u8]` | Bench diagnostic only; rejected while moving or in Reverse |
-| `0x0171` | `CmdSetCameraMode` | `4 B` | `mode:u8, reserved[3]=0` for the next boot. Stationary, parked and outside Reverse. |
 | `0x0F00` | `CmdSimInject` | `4 B` `[sim_kind:u8]` + body | **Simulator only (`mzd-vm`)**; real `mzdd` ALWAYS fails closed with `Unsupported` |
 <!-- generated:protocol-hal-commands:end -->
 
@@ -546,7 +544,7 @@ Layer 1 (`mzd-cam`, `mzd-vpu`) binds `/run/mzd/camera.sock` and `/run/mzd/video.
 | `STOP` | `3` | L1 → Guest | `4 B` | `[3]` (stream ended: hide surface, keep socket & VPU warm) |
 | `RELEASE` | `10` | Guest → L1 | `8 B` | `[10, buf_idx]` (return buffer post-VSYNC so producer can `QBUF`) |
 
-- **FourCCs:** `camera.sock` = `'RG16'` (`0x3631_4752`, `800×480`, `y_stride=1600`, `buf_size=768000`, `4` weave 30i or `6` VDIC 60p buffers); `video.sock` = `'NV12'` (`0x3231_564E`) or `'YU12'` (`0x3231_5559`).
+- **FourCCs:** `camera.sock` = `'RG16'` (`0x3631_4752`, `800×480` progressive, `y_stride=1600`, `buf_size=768000`, `4` buffers); `video.sock` = `'NV12'` (`0x3231_564E`) or `'YU12'` (`0x3231_5559`).
 - **`PRESENT.meta_word`:** `0x100 | avg_y` = right-edge Y luma (`0..=255`, `video.sock`); `0x200 | sig_state` = camera lock state (`0`=unknown, `1`=no_signal → clear black immediately, `2`=locked, `camera.sock`).
 - **Ownership:** Producers never `QBUF` a presented `buf_idx` until `RELEASE(buf_idx)`. Guests MUST immediately `RELEASE` superseded frames and close any unexpected/excess `SCM_RIGHTS` FDs.
 
@@ -570,25 +568,6 @@ Created exclusively by `mzd-vm` (`<run_dir>/display.shm`, `0660`, `3,076,096 B`)
   - `32..36` `active_slot: u32` (`0` or `1`) · `36..40` `slot_stride_bytes: u32` (`1,536,000`) · `40..64` `_reserved: [u8; 24]`
 - **Ping-pong slots:** Slot `0` at offset `4096` (`1,536,000 B`), Slot `1` at offset `1,540,096` (`1,536,000 B`). Guests draw into `1 - (active_slot & 1)` and atomically flip `seq` (`odd -> update pixel_format & active_slot -> even`, `Release`) via `DisplayShmGuest` (Rust) or `mzd_display_shm_present()` (`sdk/include/mzd.h`).
 - **DRM Failover Override:** Whenever `state.shm` sets `MZD_FLAG_DRM_FAILOVER`, `mzd-vm` (both `--gui` and headless `screenshot`) overrides Guest pixels with a live simulated Reverse camera test card when `MZD_FLAG_REVERSE_ACTIVE` is set, or the simulated USB Boot Prompt overlay outside Reverse.
-
-### 7.5 Optional camera capture mode
-
-Subscribe with `GUEST_CAP_CAMERA_MODE` (bit 5) in `CmdGuestReady`. A supporting kit replays `EvtCameraMode` (0x0027) to that connection and then publishes changes to subscribers. Guests should hide mode controls until they receive this event. Legacy clients receive no new opcode. Camera signal, DMA delivery, Reverse priority and the existing 64-byte camera header layout stay unchanged.
-
-The event carries four bytes in order.
-
-| Byte | Field | Values |
-|---|---|---|
-| 0 | boot | Selection frozen at startup. Standard = 1, Progressive = 2, Auto = 3. |
-| 1 | actual | Negotiated capture path. Unknown = 0, weave 30i = 1, VDIC 60p = 2. |
-| 2 | next | Saved next-boot preference using the same values as boot. |
-| 3 | access | Persistent = 1, Volatile = 2, Override = 3. Only Persistent allows writes. |
-
-`CmdSetCameraMode` (0x0171) accepts a mode byte and three zero bytes. Request an ACK. The daemon rejects Reverse, movement, Drive or Low, missing or stale speed observations, ACC off, shutdown and read-only configurations. Neutral is allowed so a stationary manual-transmission vehicle can change modes. A busy or unavailable writer rejects the request. The runtime replies with `Ok` and `persisted=true` only after the hardware preferences worker completes atomic persistence. The event then reports the new next-boot selection. The command never changes live capture.
-
-The hardware service owns `camera_mode=standard|progressive|auto` in `hw-prefs.cfg`. Standard is the default. Auto requests progressive only after a prior camera lock was recorded. A kernel override takes priority and Live USB ignores saved preferences. A fallback to weave can leave the actual mode different from the selected mode. A negotiated path alone does not establish signal lock, frame rate or image quality.
-
-`mzd-cam` reports its negotiated path in the first reserved tail word of `camera.shm` at offset 52, using the same values as actual. Older producers leave the word zero. Guest code uses the HAL status event.
 
 ## 8. Optional External CarPlay Sidecar (`/run/cprxd/*`: Quarantined Outside `mzd-kit`)
 

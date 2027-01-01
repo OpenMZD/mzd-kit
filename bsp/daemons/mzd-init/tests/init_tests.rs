@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Focused unit tests for `mzd-init`: cmdline parsing, BusyBox symlink exec guard,
-//! GNSS straps, imx-drm lookup, VDIC/camera boot mode, Mesa shader staging/sync,
+//! GNSS straps, imx-drm lookup, camera pipeline error propagation, Mesa shader staging/sync,
 //! declarative `services.d/*.toml` (`wait_for` + quarantine), and supervisor logic.
 
 use mzd_init::hardware::{
-    CameraPipelineMode, bring_up_interface, bring_up_loopback, configure_camera_pipeline,
-    discover_imx_drm_node, init_gnss_board_gpio, parse_camera_boot_mode_token,
-    reprobe_early_usb_wifi, verify_vdic_topology,
+    bring_up_interface, bring_up_loopback, configure_camera_pipeline, discover_imx_drm_node,
+    init_gnss_board_gpio, reprobe_early_usb_wifi,
 };
 use mzd_init::mounts::{stage_mesa_shader_cache, sync_mesa_shader_cache};
 use mzd_init::services::{GuestManifest, ServiceManifest, TemplateVars};
@@ -32,17 +31,16 @@ fn tmp_dir(tag: &str) -> PathBuf {
 #[test]
 fn cmdline_clean_room_and_busybox_exec() {
     let cfg = BootCmdline::parse(
-        "console=ttymxc0 mzd_boot.live_usb=1 mzd.cam_vdic=1 mzd.mzdd=0 mzd.tz=CST6CDT,M3.2.0,M11.1.0",
+        "console=ttymxc0 mzd_boot.live_usb=1 mzd.mzdd=0 mzd.tz=CST6CDT,M3.2.0,M11.1.0",
     );
     assert!(cfg.live_usb);
-    assert_eq!(cfg.cam_vdic, CmdlineOverride::ForceOn);
     assert_eq!(cfg.mzdd_override, CmdlineOverride::ForceOff);
     assert_eq!(cfg.tz_cmdline.as_deref(), Some("CST6CDT,M3.2.0,M11.1.0"));
     assert!(!cfg.should_launch_mzdd(Path::new("/nonexistent"), true));
 
     // Layer-1 must ignore non-mzd prefixes.
-    let ignored = BootCmdline::parse("amber.cam_vdic=1 amber.tz=EST5EDT");
-    assert_eq!(ignored.cam_vdic, CmdlineOverride::Default);
+    let ignored = BootCmdline::parse("amber.mzdd=0 amber.tz=EST5EDT");
+    assert_eq!(ignored.mzdd_override, CmdlineOverride::Default);
     assert_eq!(ignored.tz_cmdline, None);
 
     assert!(validate_posix_tz("UTC0"));
@@ -155,30 +153,16 @@ fn usb_wifi_reprobe_touches_only_dongles_on_installed_boots() {
 }
 
 #[test]
-fn camera_boot_modes_vdic_and_weave_error_propagation() {
-    assert_eq!(parse_camera_boot_mode_token("standard"), ("0", "standard"));
-    assert_eq!(
-        parse_camera_boot_mode_token("progressive"),
-        ("1", "progressive")
-    );
-    assert_eq!(parse_camera_boot_mode_token("auto-standard"), ("0", "auto"));
-    assert_eq!(
-        parse_camera_boot_mode_token("auto-progressive\n"),
-        ("1", "auto")
-    );
-
+fn camera_pipeline_error_propagation_and_drm_discovery() {
     let d = tmp_dir("cam-fail");
     let fake_mctl = d.join("media-ctl");
     fs::write(&fake_mctl, "#!/bin/sh\nexit 1\n").unwrap();
     fs::set_permissions(&fake_mctl, fs::Permissions::from_mode(0o755)).unwrap();
-    let mode_file = d.join("mode");
+    let ready_file = d.join("ready");
+    assert!(configure_camera_pipeline(&fake_mctl, &ready_file).is_err());
     assert!(
-        configure_camera_pipeline(CameraPipelineMode::Weave, false, &fake_mctl, &mode_file)
-            .is_err()
-    );
-    assert!(
-        !mode_file.exists(),
-        "must not stamp weave_30i when media-ctl fails"
+        !ready_file.exists(),
+        "must not stamp camera-pipeline-ready when media-ctl fails"
     );
 
     fs::create_dir_all(d.join("card0/device")).unwrap();
@@ -190,30 +174,6 @@ fn camera_boot_modes_vdic_and_weave_error_propagation() {
         Some(PathBuf::from("/dev/dri/card1"))
     );
     let _ = fs::remove_dir_all(&d);
-
-    let good = "\
-- entity 1: ipu2_csi1 (3 pads)
-  pad1: Source
-    -> \"ipu2_vdic\":0 [ENABLED]
-- entity 2: ipu2_vdic (3 pads)
-  pad0: Sink
-    [fmt:AYUV8_1X32/720x480 field:seq-bt]
-  pad2: Source
-    [fmt:AYUV8_1X32/720x480 field:none]
-    -> \"ipu2_ic_prp\":0 [ENABLED]
-- entity 3: ipu2_ic_prp (3 pads)
-  pad2: Source
-    -> \"ipu2_ic_prpvf\":0 [ENABLED]
-- entity 4: ipu2_ic_prpvf (2 pads)
-  pad0: Sink
-    [fmt:AYUV8_1X32/720x480 field:none]
-  pad1: Source
-    -> \"ipu2_ic_prpvf capture\":0 [ENABLED]
-";
-    assert!(verify_vdic_topology(good));
-    assert!(!verify_vdic_topology(&format!(
-        "{good}\n- entity 1: ipu2_csi1 (3 pads)\n  pad2: Source\n    -> \"ipu2_csi1 capture\":0 [ENABLED]\n"
-    )));
 }
 
 #[test]

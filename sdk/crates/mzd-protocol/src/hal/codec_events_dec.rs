@@ -311,22 +311,6 @@ pub(super) fn decode_event(op: HalOpcode, payload: &[u8]) -> Result<HalEvent, Pr
         | HalOpcode::EvtLifecycle
         | HalOpcode::EvtVolumeUi
         | HalOpcode::EvtYieldDrmMaster => decode_core_simple_event(op, payload),
-        HalOpcode::EvtCameraMode => {
-            let [boot, actual, next, access] = *payload else {
-                return Err(ProtocolError::InvalidField("camera_mode.len"));
-            };
-            let actual = match actual {
-                0 => None,
-                1 | 2 => Some(CameraMode::try_from(actual)?),
-                _ => return Err(ProtocolError::InvalidField("camera_mode.actual")),
-            };
-            Ok(HalEvent::CameraMode(CameraModeStatus {
-                boot: CameraMode::try_from(boot)?,
-                actual,
-                next: CameraMode::try_from(next)?,
-                access: CameraModeAccess::try_from(access)?,
-            }))
-        }
         HalOpcode::EvtAudio => decode_audio_event(payload),
         HalOpcode::EvtDisplay => decode_display_event(payload),
         HalOpcode::EvtPower => decode_power_event(payload),

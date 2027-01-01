@@ -259,10 +259,6 @@ impl MzdCoreEngine {
         let mut cfg = EngineConfig::virtual_cmu(guest_dir, bose_amp);
         cfg.hw_prefs_path = Some(guest_dir.join(".mzd-vm-hw-prefs.cfg"));
         let mut engine = Self::new(cfg, Arc::new(DualSourceReverse::new()));
-        engine.set_camera_boot(
-            engine.camera_mode_status().next,
-            mzd_protocol::CameraModeAccess::Persistent,
-        );
         engine.set_hal_ready(true);
         engine.audio_sync.set_sim_tau_present(true);
         engine.audio.tau_gate.set_session_ready_for_sim(true);

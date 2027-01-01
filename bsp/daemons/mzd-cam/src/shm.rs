@@ -2,8 +2,6 @@
 //! Lock-free 2-slot ping-pong RGB565 `/run/mzd/camera.shm` writer and RAII `MmapRegion` guard.
 
 use crate::dmabuf_ipc::downsample_rgb565_row;
-use crate::pipeline::{V4L2_FIELD_SEQ_BT, V4L2_FIELD_SEQ_TB};
-use crate::pixel::CamYuvLut;
 pub use mzd_media_sys::mmap::MmapRegion;
 use mzd_media_sys::mmap::open_rw_shm_file;
 use mzd_protocol::dmabuf::{
@@ -38,7 +36,6 @@ const HDR_W_SIG_STATE: usize = 9;
 const HDR_W_ACTIVE_SLOT: usize = 10;
 const HDR_W_PIXFMT: usize = 11;
 const HDR_W_SLOT_STRIDE: usize = 12;
-const HDR_W_CAPTURE_MODE: usize = 13;
 
 pub const fn slot_offset(slot: u32) -> usize {
     CAM_SHM_SLOT0_OFFSET + ((slot & 1) as usize) * CAM_SHM_SLOT_STRIDE_BYTES
@@ -126,16 +123,13 @@ impl Default for ShmScratchRows {
     }
 }
 
-/// Parameters describing how to copy/convert one captured V4L2 frame into a ping-pong SHM slot.
+/// Parameters describing how to copy one progressive RGB565 frame into a ping-pong SHM slot.
 #[derive(Clone, Copy, Debug)]
 pub struct ShmFrameFormat {
     pub src_w: usize,
     pub src_h: usize,
     pub bpl: usize,
     pub shm_out_w: usize,
-    pub field: u32,
-    pub rg16_capture: bool,
-    pub is_yuyv: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -155,11 +149,9 @@ impl CamShmMap {
     /// `CAM_SHM_TOTAL_BYTES`, and map RW.
     pub fn open_or_create(path: &Path) -> io::Result<Self> {
         let fd = open_rw_shm_file(path, 0o640, CAM_SHM_TOTAL_BYTES, true)?;
-        let shm = Self {
+        Ok(Self {
             region: MmapRegion::map_rw_shared(fd.as_raw_fd(), CAM_SHM_TOTAL_BYTES, 0)?,
-        };
-        shm.set_capture_mode(0);
-        Ok(shm)
+        })
     }
 
     fn header_words(&self) -> &[AtomicU32; 16] {
@@ -185,10 +177,6 @@ impl CamShmMap {
         self.header_words()[HDR_W_DEMAND].load(Ordering::Acquire)
     }
 
-    pub fn set_capture_mode(&self, mode: u32) {
-        self.header_words()[HDR_W_CAPTURE_MODE].store(mode, Ordering::Release);
-    }
-
     pub fn set_signal_state(&self, sig_state: u32) {
         self.header_words()[HDR_W_SIG_STATE].store(sig_state, Ordering::Release);
         fence(Ordering::SeqCst);
@@ -201,7 +189,8 @@ impl CamShmMap {
         fence(Ordering::SeqCst);
     }
 
-    /// Write one captured frame into `meta.slot` using caller-owned L1 row buffers (zero allocs).
+    /// Write one progressive RGB565 frame into `meta.slot` using caller-owned L1 row buffers
+    /// (zero heap allocations).
     ///
     /// Validates all geometry and buffer bounds up front and borrows strictly the inactive pixel
     /// slot slice (never aliasing the `0..64` header concurrently accessed by `mzdd`). Returns
@@ -210,7 +199,6 @@ impl CamShmMap {
         &mut self,
         src: &[u8],
         fmt: ShmFrameFormat,
-        yuv_lut: &CamYuvLut,
         scratch: &mut ShmScratchRows,
         meta: ShmPublishMeta,
         seq: &mut u32,
@@ -232,7 +220,6 @@ impl CamShmMap {
             || fmt.shm_out_w == 0
             || fmt.src_w > CAM_MAX_WIDTH
             || fmt.shm_out_w > CAM_MAX_WIDTH
-            || (!fmt.rg16_capture && fmt.shm_out_w > fmt.src_w)
             || fmt.bpl < row_bytes
             || src.len() < src_min_bytes
             || dst_frame_bytes > CAM_SHM_SLOT_STRIDE_BYTES
@@ -240,7 +227,6 @@ impl CamShmMap {
             return false;
         }
 
-        let half_h = fmt.src_h / 2;
         let slot_base = slot_offset(meta.slot);
         let Some(slot_bytes) = self
             .region
@@ -250,43 +236,16 @@ impl CamShmMap {
         };
 
         for dy in 0..fmt.src_h {
-            let sy = match fmt.field {
-                V4L2_FIELD_SEQ_TB => {
-                    if (dy & 1) != 0 {
-                        half_h + (dy >> 1)
-                    } else {
-                        dy >> 1
-                    }
-                }
-                V4L2_FIELD_SEQ_BT => {
-                    if (dy & 1) != 0 {
-                        dy >> 1
-                    } else {
-                        half_h + (dy >> 1)
-                    }
-                }
-                _ => dy,
-            }
-            .min(fmt.src_h - 1);
-
             let line_buf = &mut scratch.line_bytes[..row_bytes];
-            line_buf.copy_from_slice(&src[sy * fmt.bpl..sy * fmt.bpl + row_bytes]);
-            if fmt.rg16_capture {
-                let (pairs, _) = line_buf.as_chunks::<2>();
-                for (dst_px, &pair) in scratch.line_u16[..fmt.src_w].iter_mut().zip(pairs) {
-                    *dst_px = u16::from_ne_bytes(pair);
-                }
-                downsample_rgb565_row(
-                    &scratch.line_u16[..fmt.src_w],
-                    &mut scratch.rgb565_row[..fmt.shm_out_w],
-                );
-            } else {
-                yuv_lut.convert_yuv422_row_to_rgb565(
-                    line_buf,
-                    &mut scratch.rgb565_row[..fmt.shm_out_w],
-                    fmt.is_yuyv,
-                );
+            line_buf.copy_from_slice(&src[dy * fmt.bpl..dy * fmt.bpl + row_bytes]);
+            let (pairs, _) = line_buf.as_chunks::<2>();
+            for (dst_px, &pair) in scratch.line_u16[..fmt.src_w].iter_mut().zip(pairs) {
+                *dst_px = u16::from_ne_bytes(pair);
             }
+            downsample_rgb565_row(
+                &scratch.line_u16[..fmt.src_w],
+                &mut scratch.rgb565_row[..fmt.shm_out_w],
+            );
             let dst_off = dy * out_row_bytes;
             let (dst_pairs, _) = slot_bytes[dst_off..dst_off + out_row_bytes].as_chunks_mut::<2>();
             for (dst_pair, &px) in dst_pairs
@@ -306,11 +265,5 @@ impl CamShmMap {
             seq,
         );
         true
-    }
-}
-
-impl Drop for CamShmMap {
-    fn drop(&mut self) {
-        self.set_capture_mode(0);
     }
 }
