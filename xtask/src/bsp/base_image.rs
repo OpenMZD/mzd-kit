@@ -700,9 +700,13 @@ fn stage_mesa_config_firmware_and_init(stage: &Path, allow_no_fw: bool) -> Resul
     Ok(())
 }
 
-fn apply_kernel_patches_and_build_slot_init(linux_dir: &Path) -> Result<(), String> {
+fn apply_kernel_patches_and_build_slot_init(
+    linux_dir: &Path,
+    obj_dir: &Path,
+) -> Result<(), String> {
     sync_kernel_patches(
         linux_dir,
+        obj_dir,
         Path::new("/gl/bsp/mazda-gen1/patches"),
         &[
             (
@@ -863,8 +867,7 @@ fn build_kernel_slot_init_and_kexec(
 ) -> Result<(), String> {
     let linux_dir = Path::new("/build/linux");
     let obj_dir = Path::new("/build/obj");
-    fs::create_dir_all(obj_dir).map_err(|e| format!("mkdir {}: {e}", obj_dir.display()))?;
-    apply_kernel_patches_and_build_slot_init(linux_dir)?;
+    apply_kernel_patches_and_build_slot_init(linux_dir, obj_dir)?;
 
     let cfg_path = obj_dir.join(".config");
     let kbuild_make = |args: &[&str]| {
