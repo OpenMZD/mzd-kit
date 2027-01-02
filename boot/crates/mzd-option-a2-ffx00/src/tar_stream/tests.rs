@@ -1,162 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Unit tests for streaming POSIX USTAR tar archiving, extraction, path/symlink validation,
-//! pipelined SHA-256 hashing, and double-buffered incremental writeback pacing.
+//! Unit tests for streaming POSIX USTAR tar archiving/extraction (`Strict` `p1` RelFS policy),
+//! path/symlink validation, and pipelined SHA-256 hashing.
 
 #![forbid(unsafe_code)]
 
-use super::extract::extract_tar_to_dir_inner;
 use super::header::build_ustar_header;
 use super::pipeline::PipelinedSha256;
-use super::tree::{
-    EntryKind, collect_sorted_entries, validate_extract_relpath, validate_symlink_for_policy,
-};
-use super::writeback::{WritebackBackend, WritebackPacer};
+use super::tree::{validate_extract_relpath, validate_symlink_for_policy};
 use super::*;
 use crate::OptionA2Error;
 use crate::sha256::Sha256;
-use std::collections::{BTreeMap, HashSet};
-use std::fs::{self, File};
-use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
-use std::path::{Path, PathBuf};
-
-#[derive(Default)]
-struct MockWriteback {
-    /// Map of `(ino, offset, len)` -> kicked but not yet waited.
-    inflight_ranges: BTreeMap<(u64, u64, u64), usize>,
-    /// Map of `ino` -> all completed `(offset, len)` slices in order.
-    waited_by_ino: BTreeMap<u64, Vec<(u64, u64)>>,
-    kicks: usize,
-    waits: usize,
-    max_concurrent_open_inos: usize,
-}
-
-impl WritebackBackend for MockWriteback {
-    fn kick_async(&mut self, file: &File, offset: u64, len: u64) {
-        let ino = file.metadata().expect("fstat ino").ino();
-        assert!(len > 0, "zero-length kick_async");
-        let prev = self.inflight_ranges.insert((ino, offset, len), self.kicks);
-        assert!(
-            prev.is_none(),
-            "duplicate kick_async for ({ino}, {offset}, {len})"
-        );
-        self.kicks += 1;
-        let distinct_inos: HashSet<u64> = self.inflight_ranges.keys().map(|&(i, _, _)| i).collect();
-        self.max_concurrent_open_inos = self.max_concurrent_open_inos.max(distinct_inos.len());
-    }
-
-    fn wait_range(&mut self, file: &File, offset: u64, len: u64) {
-        let ino = file.metadata().expect("fstat ino").ino();
-        assert!(
-            self.inflight_ranges.remove(&(ino, offset, len)).is_some(),
-            "wait_range without prior kick_async for ({ino}, {offset}, {len})"
-        );
-        self.waits += 1;
-        self.waited_by_ino
-            .entry(ino)
-            .or_default()
-            .push((offset, len));
-    }
-}
-
-fn seed_writeback_pacer_fixture(src: &Path) {
-    fs::create_dir_all(src.join("small")).unwrap();
-    fs::create_dir_all(src.join("big")).unwrap();
-    fs::create_dir_all(src.join("ro_dir")).unwrap();
-
-    // 1. 72 tiny files (> max_batch_files=16) exercising FD-cap batch rotation.
-    for i in 0..72u32 {
-        fs::write(
-            src.join(format!("small/f-{i:03}.txt")),
-            format!("tiny-payload-{i:04}-data").as_bytes(),
-        )
-        .unwrap();
-    }
-    // 2. Empty file (`size == 0`) — must never emit zero-length kicks/waits.
-    fs::write(src.join("small/empty.bin"), b"").unwrap();
-    // 3. Exact-batch-multiple file (`2 * 64 KiB = 128 KiB`).
-    fs::write(
-        src.join("big/exact_two_batches.bin"),
-        vec![0xA5u8; 128 * 1024],
-    )
-    .unwrap();
-    // 4. Non-multiple multi-batch file (`3 * 64 KiB + 17,321 B = 213,929 B`).
-    let mut odd_big = vec![0u8; 3 * 64 * 1024 + 17_321];
-    for (idx, b) in odd_big.iter_mut().enumerate() {
-        *b = (idx % 251) as u8;
-    }
-    fs::write(src.join("big/non_multiple.bin"), &odd_big).unwrap();
-    // 5. Read-only regular file inside a directory whose mode will be tightened to 0o555.
-    fs::write(src.join("ro_dir/const.bin"), vec![0x3Cu8; 9_000]).unwrap();
-    fs::set_permissions(
-        src.join("ro_dir/const.bin"),
-        fs::Permissions::from_mode(0o444),
-    )
-    .unwrap();
-    fs::set_permissions(src.join("ro_dir"), fs::Permissions::from_mode(0o555)).unwrap();
-}
-
-fn assert_contiguous_writeback_coverage(dst_mock: &Path, backend: &MockWriteback) {
-    let mut checked_non_empty = 0usize;
-    for entry in collect_sorted_entries(dst_mock, TarTreePolicy::OsRootfs).unwrap() {
-        if let EntryKind::File { size } = entry.kind {
-            let ino = fs::symlink_metadata(&entry.abs_path).unwrap().ino();
-            if size == 0 {
-                assert!(
-                    !backend.waited_by_ino.contains_key(&ino),
-                    "empty file must not be scheduled for writeback"
-                );
-            } else {
-                let mut slices = backend
-                    .waited_by_ino
-                    .get(&ino)
-                    .expect("non-empty file must be waited")
-                    .clone();
-                slices.sort_by_key(|&(off, _)| off);
-                let mut cursor = 0u64;
-                for (off, len) in slices {
-                    assert_eq!(
-                        off, cursor,
-                        "gap or overlap in writeback slices for {}",
-                        entry.rel_posix
-                    );
-                    cursor += len;
-                }
-                assert_eq!(
-                    cursor, size,
-                    "incomplete writeback coverage for {}",
-                    entry.rel_posix
-                );
-                checked_non_empty += 1;
-            }
-        }
-    }
-    assert_eq!(checked_non_empty, 75);
-}
-
-fn assert_monotonic_progress(progress: &[(u64, u64)], expected_total: u64) {
-    assert_eq!(progress.first().copied(), Some((0, expected_total)));
-    assert_eq!(
-        progress.last().copied(),
-        Some((expected_total, expected_total))
-    );
-    let mut prev_done = 0u64;
-    let mut distinct_done = HashSet::new();
-    for &(done, total) in progress {
-        assert_eq!(total, expected_total);
-        assert!(done <= total);
-        assert!(
-            done >= prev_done,
-            "committed progress regressed: {done} < {prev_done}"
-        );
-        prev_done = done;
-        distinct_done.insert(done);
-    }
-    assert!(
-        distinct_done.len() >= 10,
-        "expected smooth intermediate progress points, got {}",
-        distinct_done.len()
-    );
-}
+use std::fs;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::Path;
 
 #[test]
 fn tar_round_trip_long_paths_symlinks_and_tree_sha256_exact() {
@@ -230,59 +86,14 @@ fn extract_rejects_path_traversal_and_escaping_symlink() {
     assert!(
         validate_symlink_for_policy(Path::new("a/link"), "../ok", TarTreePolicy::Strict).is_ok()
     );
-}
-
-#[test]
-fn os_rootfs_policy_allows_internal_abs_symlinks_while_strict_rejects() {
-    let base = std::env::temp_dir().join(format!("mzd-tar-osrootfs-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&base);
-    let src = base.join("rootfs_src");
-    let dst = base.join("rootfs_dst");
-    let tar = base.join("slot.tar");
-
-    fs::create_dir_all(src.join("lib/arm-linux-gnueabihf")).unwrap();
-    fs::create_dir_all(src.join("usr/sbin")).unwrap();
-    fs::create_dir_all(src.join("var/run")).unwrap();
-    fs::write(
-        src.join("lib/arm-linux-gnueabihf/ld-linux-armhf.so.3"),
-        b"ld",
-    )
-    .unwrap();
-    // Exact 3 absolute symlinks encountered on real Linux 7 rootfs bundles (P0-4):
-    symlink(
-        "/lib/arm-linux-gnueabihf/ld-linux-armhf.so.3",
-        src.join("lib/ld-linux-armhf.so.3"),
-    )
-    .unwrap();
-    symlink(
-        "/usr/libexec/bluetooth/bluetoothd",
-        src.join("usr/sbin/bluetoothd"),
-    )
-    .unwrap();
-    symlink("/run/dbus", src.join("var/run/dbus")).unwrap();
-
-    // Strict policy MUST reject absolute symlinks (protects Stock p1 RelFS backup/restore).
-    assert!(archive_dir_to_tar(&src, &tar, |_, _| {}).is_err());
-
-    // OsRootfs policy MUST round-trip them cleanly with exact tree SHA-256 parity!
-    let rep = archive_dir_to_tar_with_policy(&src, &tar, TarTreePolicy::OsRootfs, |_, _| {})
-        .expect("archive OsRootfs");
-    extract_tar_to_dir_with_policy(
-        &tar,
-        &dst,
-        Some(rep.tar_sha256),
-        TarTreePolicy::OsRootfs,
-        |_, _| {},
-    )
-    .expect("extract OsRootfs");
-    let verify = hash_dir_tree_with_policy(&dst, TarTreePolicy::OsRootfs, |_, _| {}).expect("hash");
-    assert_eq!(verify.tree_sha256, rep.tree_sha256);
-    assert_eq!(
-        fs::read_link(dst.join("lib/ld-linux-armhf.so.3")).unwrap(),
-        PathBuf::from("/lib/arm-linux-gnueabihf/ld-linux-armhf.so.3")
+    assert!(
+        validate_symlink_for_policy(
+            Path::new("lib/ld-linux-armhf.so.3"),
+            "/lib/arm-linux-gnueabihf/ld-linux-armhf.so.3",
+            TarTreePolicy::OsRootfs
+        )
+        .is_ok()
     );
-
-    // Escaping absolute symlink MUST still be rejected under OsRootfs!
     assert!(
         validate_symlink_for_policy(
             Path::new("a/link"),
@@ -291,78 +102,37 @@ fn os_rootfs_policy_allows_internal_abs_symlinks_while_strict_rejects() {
         )
         .is_err()
     );
-    let _ = fs::remove_dir_all(&base);
 }
 
 #[test]
-fn os_rootfs_tar_extract_supports_pax_hardlinks_and_skips_dev_nodes_while_strict_rejects() {
-    let base = std::env::temp_dir().join(format!("mzd-tar-pax-{}", std::process::id()));
+fn strict_tar_rejects_abs_symlinks_pax_hardlinks_and_dev_nodes() {
+    let base = std::env::temp_dir().join(format!("mzd-tar-strict-{}", std::process::id()));
     let _ = fs::remove_dir_all(&base);
-    fs::create_dir_all(&base).unwrap();
-    let tar_path = base.join("rootfs.tar");
-
-    // Assemble a valid USTAR tar containing PAX 'x' header, regular file, hardlink '1', and char dev '3'.
-    let mut raw = Vec::new();
-    let push_block = |out: &mut Vec<u8>, data: &[u8]| {
-        out.extend_from_slice(data);
-        let rem = data.len() % TAR_BLOCK;
-        if rem != 0 {
-            out.resize(out.len() + (TAR_BLOCK - rem), 0u8);
-        }
-    };
-
-    let pax_val = "path=bin/busybox\n";
-    let pax_rec = format!("{} {pax_val}", pax_val.len() + 3);
-    let pax_hdr = build_ustar_header(
-        "PaxHeaders/busybox",
-        0o644,
-        pax_rec.len() as u64,
-        0,
-        b'x',
-        "",
+    let src = base.join("src");
+    fs::create_dir_all(src.join("lib")).unwrap();
+    symlink(
+        "/lib/arm-linux-gnueabihf/ld-linux-armhf.so.3",
+        src.join("lib/ld-linux-armhf.so.3"),
     )
     .unwrap();
-    raw.extend_from_slice(&pax_hdr);
-    push_block(&mut raw, pax_rec.as_bytes());
+    assert!(archive_dir_to_tar(&src, &base.join("out.tar"), |_, _| {}).is_err());
 
-    let bb_data = b"ELF-BUSYBOX";
-    let bb_hdr =
-        build_ustar_header("placeholder", 0o755, bb_data.len() as u64, 0, b'0', "").unwrap();
-    raw.extend_from_slice(&bb_hdr);
-    push_block(&mut raw, bb_data);
+    for (label, tf, link) in [
+        ("pax", b'x', ""),
+        ("hardlink", b'1', "bin/busybox"),
+        ("chardev", b'3', ""),
+    ] {
+        let tar_path = base.join(format!("{label}.tar"));
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&build_ustar_header("item", 0o644, 0, 0, tf, link).unwrap());
+        raw.extend_from_slice(&[0u8; TAR_BLOCK * 2]);
+        fs::write(&tar_path, &raw).unwrap();
+        assert!(
+            extract_tar_to_dir(&tar_path, &base.join(label), None, |_, _| {}).is_err(),
+            "Strict tar extract must reject {label}"
+        );
+    }
 
-    let hl_hdr = build_ustar_header("bin/sh", 0o755, 0, 0, b'1', "bin/busybox").unwrap();
-    raw.extend_from_slice(&hl_hdr);
-
-    let dev_hdr = build_ustar_header("dev/null", 0o666, 0, 0, b'3', "").unwrap();
-    raw.extend_from_slice(&dev_hdr);
-
-    raw.extend_from_slice(&[0u8; TAR_BLOCK * 2]);
-    fs::write(&tar_path, &raw).unwrap();
-
-    assert_eq!(
-        validate_tar_file_header(&tar_path).unwrap(),
-        raw.len() as u64
-    );
-
-    // Strict policy MUST reject hardlink/device entries!
-    let strict_dst = base.join("strict");
-    assert!(extract_tar_to_dir(&tar_path, &strict_dst, None, |_, _| {}).is_err());
-
-    // OsRootfs policy MUST extract PAX-renamed file + hardlink and cleanly skip dev/null!
-    let os_dst = base.join("os");
-    let rep = extract_tar_to_dir_with_policy(
-        &tar_path,
-        &os_dst,
-        None,
-        TarTreePolicy::OsRootfs,
-        |_, _| {},
-    )
-    .expect("OsRootfs extract");
-    assert_eq!(rep.extracted_files, 2);
-    assert_eq!(fs::read(os_dst.join("bin/busybox")).unwrap(), bb_data);
-    assert_eq!(fs::read(os_dst.join("bin/sh")).unwrap(), bb_data);
-    assert!(!os_dst.join("dev/null").exists());
     let _ = fs::remove_dir_all(&base);
 }
 
@@ -373,28 +143,20 @@ fn extract_rejects_u32_wrapping_metadata_sizes_fail_closed() {
     fs::create_dir_all(&base).unwrap();
 
     let wrapped_len = (1u64 << 32) + 32;
-    for (label, typeflag) in [("gnu_longname", b'L'), ("pax_ext", b'x')] {
-        let tar_path = base.join(format!("{label}.tar"));
-        let dst = base.join(format!("dst-{label}"));
-        let mut raw = Vec::new();
-        let hdr = build_ustar_header("././@LongLink", 0o644, wrapped_len, 0, typeflag, "").unwrap();
-        raw.extend_from_slice(&hdr);
-        raw.extend_from_slice(&[0u8; TAR_BLOCK * 2]);
-        fs::write(&tar_path, &raw).unwrap();
+    let tar_path = base.join("gnu_longname.tar");
+    let dst = base.join("dst-gnu");
+    let mut raw = Vec::new();
+    let hdr = build_ustar_header("././@LongLink", 0o644, wrapped_len, 0, b'L', "").unwrap();
+    raw.extend_from_slice(&hdr);
+    raw.extend_from_slice(&[0u8; TAR_BLOCK * 2]);
+    fs::write(&tar_path, &raw).unwrap();
 
-        let err = extract_tar_to_dir_with_policy(
-            &tar_path,
-            &dst,
-            None,
-            TarTreePolicy::OsRootfs,
-            |_, _| {},
-        )
+    let err = extract_tar_to_dir(&tar_path, &dst, None, |_, _| {})
         .expect_err("must reject 32-bit-wrapping metadata size");
-        assert!(
-            matches!(err, OptionA2Error::InvalidInput(_)),
-            "expected InvalidInput for {label}, got {err:?}"
-        );
-    }
+    assert!(
+        matches!(err, OptionA2Error::InvalidInput(_)),
+        "expected InvalidInput, got {err:?}"
+    );
 
     // Exact 4 GiB file entry on truncated archive must fail closed with IntegrityMismatch
     // (never infinite-loop with `want == 0` on 32-bit targets).
@@ -405,9 +167,8 @@ fn extract_rejects_u32_wrapping_metadata_sizes_fail_closed() {
     raw.extend_from_slice(&hdr);
     raw.extend_from_slice(&[0u8; TAR_BLOCK]);
     fs::write(&tar_4g, &raw).unwrap();
-    let err =
-        extract_tar_to_dir_with_policy(&tar_4g, &dst_4g, None, TarTreePolicy::OsRootfs, |_, _| {})
-            .expect_err("must reject truncated 4 GiB entry");
+    let err = extract_tar_to_dir(&tar_4g, &dst_4g, None, |_, _| {})
+        .expect_err("must reject truncated 4 GiB entry");
     assert!(
         matches!(err, OptionA2Error::IntegrityMismatch(_)),
         "expected IntegrityMismatch, got {err:?}"
@@ -537,89 +298,5 @@ fn dir_cache_never_relaxes_symlink_escape_or_overwrite_protection() {
     fs::write(&tar2, &raw2).unwrap();
     assert!(extract_tar_to_dir(&tar2, &base.join("dst2"), None, |_, _| {}).is_err());
 
-    let _ = fs::remove_dir_all(&base);
-}
-
-#[test]
-fn incremental_writeback_pacer_covers_all_bytes_double_buffered_and_monotonic() {
-    let base = std::env::temp_dir().join(format!(
-        "mzd-tar-wb-pacer-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let _ = fs::remove_dir_all(&base);
-    let src = base.join("src");
-    seed_writeback_pacer_fixture(&src);
-
-    let tar_path = base.join("rootfs.tar");
-    let archived =
-        archive_dir_to_tar_with_policy(&src, &tar_path, TarTreePolicy::OsRootfs, |_, _| {})
-            .expect("archive_dir_to_tar_with_policy");
-
-    // Extract with mock pacer (`batch_bytes = 64 KiB`, `max_batch_files = 16`).
-    let dst_mock = base.join("dst_mock");
-    let mut pacer = Some(WritebackPacer::with_limits(
-        MockWriteback::default(),
-        64 * 1024,
-        16,
-    ));
-    let mut progress: Vec<(u64, u64)> = Vec::new();
-    let ext_mock = extract_tar_to_dir_inner(
-        &tar_path,
-        &dst_mock,
-        Some(archived.tar_sha256),
-        TarTreePolicy::OsRootfs,
-        &mut pacer,
-        |done, total| progress.push((done, total)),
-    )
-    .expect("incremental mock extract");
-
-    let pacer = pacer.unwrap();
-    assert_eq!(pacer.pending_bytes(), 0);
-    assert!(pacer.backend.inflight_ranges.is_empty());
-    assert_eq!(pacer.backend.kicks, pacer.backend.waits);
-    assert!(
-        pacer.backend.kicks >= 75,
-        "expected kicks for all non-empty files + mid-file chunks, got {}",
-        pacer.backend.kicks
-    );
-    // Concurrent open FDs in pacer MUST stay bounded by `<= 2 * max_batch_files`.
-    assert!(
-        pacer.backend.max_concurrent_open_inos <= 32,
-        "exceeded FD cap: max_concurrent_open_inos={}",
-        pacer.backend.max_concurrent_open_inos
-    );
-
-    assert_contiguous_writeback_coverage(&dst_mock, &pacer.backend);
-    assert_monotonic_progress(&progress, archived.tar_bytes);
-
-    // Real OS `TarWritebackMode::Incremental` matches `Disabled` bit-for-bit (`tree_sha256` & `tar_sha256`)!
-    let dst_inc = base.join("dst_inc");
-    let ext_inc = extract_tar_to_dir_with_writeback(
-        &tar_path,
-        &dst_inc,
-        Some(archived.tar_sha256),
-        TarTreePolicy::OsRootfs,
-        TarWritebackMode::Incremental,
-        |_, _| {},
-    )
-    .expect("OS incremental extract");
-    assert_eq!(ext_inc.tar_sha256, ext_mock.tar_sha256);
-    assert_eq!(ext_inc.extracted_files, ext_mock.extracted_files);
-    assert_eq!(ext_inc.extracted_bytes, ext_mock.extracted_bytes);
-    let hashed_mock =
-        hash_dir_tree_with_policy(&dst_mock, TarTreePolicy::OsRootfs, |_, _| {}).unwrap();
-    let hashed_inc =
-        hash_dir_tree_with_policy(&dst_inc, TarTreePolicy::OsRootfs, |_, _| {}).unwrap();
-    assert_eq!(hashed_mock.tree_sha256, archived.tree_sha256);
-    assert_eq!(hashed_inc.tree_sha256, archived.tree_sha256);
-
-    // Restore write bit before removing temp test dir so macOS/Linux cleanup always succeeds.
-    for root in [&src, &dst_mock, &dst_inc] {
-        let _ = fs::set_permissions(root.join("ro_dir"), fs::Permissions::from_mode(0o755));
-    }
     let _ = fs::remove_dir_all(&base);
 }

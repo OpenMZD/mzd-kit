@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! IEEE CRC-32, binary wire encode/decode, dual-sector arbitration, legacy `v1` upgrade parsers,
+//! IEEE CRC-32, binary wire encode/decode, dual-sector arbitration,
 //! and the pure-Rust Stage 1 boot-decision mirror for `MZB1 v2`.
 
 #![forbid(unsafe_code)]
@@ -8,109 +8,14 @@ use super::{
     Mzb1Arbitration, Mzb1ControlBlock, Mzb1Error, Mzb1NextAction, Mzb1Stage1Decision,
     Mzb1Stage1Target, MZB1_CRC_OFFSET, MZB1_MAGIC, MZB1_MAX_ATTEMPTS_CAP, MZB1_MAX_DATA_PART,
     MZB1_MIN_ATTEMPTS, MZB1_MIN_DATA_PART, MZB1_RC_ABI_TOO_OLD, MZB1_RC_OK,
-    MZB1_RC_STRIKE_EXHAUSTED, MZB1_SCHEMA_VER, MZB1_SCHEMA_VER_LEGACY_V1, MZB1_SECTOR_A,
-    MZB1_SECTOR_B, MZB1_SIZE, MZB1_STAGE1_ABI_V2, MZB1_TRIAL_PENDING, MZB1_TRIAL_SETTLED,
+    MZB1_RC_STRIKE_EXHAUSTED, MZB1_SCHEMA_VER, MZB1_SECTOR_A, MZB1_SECTOR_B, MZB1_SIZE,
+    MZB1_TRIAL_PENDING, MZB1_TRIAL_SETTLED,
 };
 use crate::os_meta::DefaultOs;
 
 /// Standard IEEE 802.3 CRC-32 (`0xEDB88320` reflected polynomial, matching `mzb1_crc32_ieee`).
 pub fn crc32_ieee(bytes: &[u8]) -> u32 {
     crc32fast::hash(bytes)
-}
-
-/// Fail-closed detector for a valid-CRC retired legacy `MZB1` `schema_ver == 1` sector
-/// (exact mirror of `mzb1.h::mzb1_is_legacy_v1()`).
-pub fn is_legacy_v1_sector(buf: &[u8]) -> bool {
-    if buf.len() != MZB1_SIZE {
-        return false;
-    }
-    if buf[0..4] != MZB1_MAGIC {
-        return false;
-    }
-    let schema_ver = u16::from_le_bytes([buf[0x004], buf[0x005]]);
-    if schema_ver != MZB1_SCHEMA_VER_LEGACY_V1 {
-        return false;
-    }
-    let stored_crc = u32::from_le_bytes([
-        buf[MZB1_CRC_OFFSET],
-        buf[MZB1_CRC_OFFSET + 1],
-        buf[MZB1_CRC_OFFSET + 2],
-        buf[MZB1_CRC_OFFSET + 3],
-    ]);
-    crc32_ieee(&buf[..MZB1_CRC_OFFSET]) == stored_crc
-}
-
-/// Extract the highest `seq` among any valid-CRC legacy `MZB1 v1` copies (used to keep monotonic
-/// `seq` moving forward when upgrading an existing `v1` car cleanly to `MZB1 v2`).
-pub fn max_legacy_v1_seq(copy_a: &[u8; MZB1_SIZE], copy_b: &[u8; MZB1_SIZE]) -> Option<u64> {
-    let seq_a = is_legacy_v1_sector(copy_a).then(|| {
-        u64::from_le_bytes([
-            copy_a[0x008],
-            copy_a[0x009],
-            copy_a[0x00A],
-            copy_a[0x00B],
-            copy_a[0x00C],
-            copy_a[0x00D],
-            copy_a[0x00E],
-            copy_a[0x00F],
-        ])
-    });
-    let seq_b = is_legacy_v1_sector(copy_b).then(|| {
-        u64::from_le_bytes([
-            copy_b[0x008],
-            copy_b[0x009],
-            copy_b[0x00A],
-            copy_b[0x00B],
-            copy_b[0x00C],
-            copy_b[0x00D],
-            copy_b[0x00E],
-            copy_b[0x00F],
-        ])
-    });
-    match (seq_a, seq_b) {
-        (Some(a), Some(b)) => Some(a.max(b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    }
-}
-
-/// Extract preserved eMMC partition geometry, `default_os`, `max_attempts`, and `seq` from a
-/// valid-CRC retired legacy `MZB1 v1` sector (`schema_ver == 1`) into a validated `MZB1 v2` block
-/// for seamless power-cut-safe `v1 -> v2` in-place upgrade in Stage 2.
-pub fn parse_legacy_v1_sector_for_upgrade(buf: &[u8; MZB1_SIZE]) -> Option<Mzb1ControlBlock> {
-    if !is_legacy_v1_sector(buf) {
-        return None;
-    }
-    let seq = u64::from_le_bytes(buf[0x008..0x010].try_into().ok()?);
-    let default_os = u8_to_default_os(buf[0x012])?;
-    let max_attempts = buf[0x014];
-    let stage2_part_num = buf[0x016];
-    let os_part_num = buf[0x017];
-    let p3_start_lba = u64::from_le_bytes(buf[0x020..0x028].try_into().ok()?);
-    let p3_sectors = u64::from_le_bytes(buf[0x028..0x030].try_into().ok()?);
-    let p4_start_lba = u64::from_le_bytes(buf[0x030..0x038].try_into().ok()?);
-    let p4_sectors = u64::from_le_bytes(buf[0x038..0x040].try_into().ok()?);
-    let blk = Mzb1ControlBlock {
-        schema_ver: MZB1_SCHEMA_VER,
-        flags: 0,
-        seq: seq.max(1),
-        trial_pending: true,
-        default_os,
-        boot_attempts: 0,
-        max_attempts,
-        next_action: Mzb1NextAction::None,
-        stage2_part_num,
-        os_part_num,
-        last_stage1_rc: MZB1_RC_OK,
-        min_stage1_abi: MZB1_STAGE1_ABI_V2,
-        p3_start_lba,
-        p3_sectors,
-        p4_start_lba,
-        p4_sectors,
-    };
-    blk.validate().ok()?;
-    Some(blk)
 }
 
 const fn default_os_to_u8(os: DefaultOs) -> u8 {

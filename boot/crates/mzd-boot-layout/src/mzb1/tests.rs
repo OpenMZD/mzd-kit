@@ -69,7 +69,6 @@ fn golden_v2_crc_matches_c11_header() {
     // Exact cross-language golden CRC-32 verified against C11 boot/stage1/tests/mzb1_v2_test.c:
     let crc = u32::from_le_bytes(raw[MZB1_CRC_OFFSET..MZB1_SIZE].try_into().unwrap());
     assert_eq!(crc, MZB1_GOLDEN_V2_CRC32);
-    assert!(!is_legacy_v1_sector(&raw));
     assert_eq!(Mzb1ControlBlock::decode(&raw).expect("decode v2"), block);
 }
 
@@ -157,38 +156,6 @@ fn validation_matrix_rejects_corrupt_header_and_out_of_range_fields() {
             })
         );
     }
-}
-
-#[test]
-fn legacy_v1_detection_is_fail_closed() {
-    let mut v1 = [0u8; MZB1_SIZE];
-    v1[0x000..0x004].copy_from_slice(&MZB1_MAGIC);
-    v1[0x004..0x006].copy_from_slice(&MZB1_SCHEMA_VER_LEGACY_V1.to_le_bytes());
-    v1[0x008..0x010].copy_from_slice(&7u64.to_le_bytes());
-    v1[0x010] = 0; // v1 active_slot = A
-    v1[0x011] = 0xFF; // v1 pending_slot = NONE
-    v1[0x014] = 3;
-    v1[0x016] = 3;
-    v1[0x017] = 4;
-    let crc = crc32_ieee(&v1[..MZB1_CRC_OFFSET]);
-    v1[MZB1_CRC_OFFSET..MZB1_SIZE].copy_from_slice(&crc.to_le_bytes());
-
-    assert_eq!(
-        Mzb1ControlBlock::decode(&v1),
-        Err(Mzb1Error::UnsupportedSchema(1))
-    );
-    assert!(is_legacy_v1_sector(&v1));
-    assert_eq!(max_legacy_v1_seq(&v1, &[0u8; MZB1_SIZE]), Some(7));
-
-    // Corrupted v1 fails closed.
-    let mut bad_v1 = v1;
-    bad_v1[MZB1_CRC_OFFSET] ^= 0x80;
-    assert!(!is_legacy_v1_sector(&bad_v1));
-    assert_eq!(max_legacy_v1_seq(&bad_v1, &[0xFFu8; MZB1_SIZE]), None);
-
-    // Blank sectors fail both.
-    assert!(!is_legacy_v1_sector(&[0u8; MZB1_SIZE]));
-    assert!(!is_legacy_v1_sector(&[0xFFu8; MZB1_SIZE]));
 }
 
 #[test]

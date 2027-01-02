@@ -5,15 +5,14 @@
 use crate::OptionA2Error;
 use std::path::Path;
 
-/// Strictly permitted VIP MCU SPI bus node (`ecspi2 @ 0x0200c000`). `spidev0.*` (SPI NOR) is
-/// unconditionally rejected by [`validate_vip_spi_dev`].
-pub const VIP_SPI_DEV: &str = "/dev/spidev1.0";
-/// Renesas VIP SPI bus clock (`4 MHz`).
-pub const VIP_SPI_SPEED_HZ: u32 = 4_000_000;
-/// Renesas VIP SPI mode (`SPI_MODE_3`: `CPOL=1 | CPHA=1`).
-pub const VIP_SPI_MODE: u8 = 3;
-/// Renesas VIP SPI IRQ GPIO (`GPIO2_IO10`, falling-edge).
-pub const VIP_IRQ_GPIO: u32 = 42;
+/// Canonical Renesas VIP SPI protocol constants, frame codec, and stop-and-wait link owned by
+/// `mzd-boot-kexec::vip`.
+pub use mzd_boot_kexec::vip::{
+    VIP_FRAME_ACK, VIP_FRAME_IDLE, VIP_FRAME_LEN, VIP_FRAME_NACK, VIP_IRQ_GPIO, VIP_MSG_HB_REQ,
+    VIP_MSG_HB_RESP, VIP_MSG_MAP_NORMAL_MODE, VIP_MSG_MAP_POWERDOWN_READY, VIP_MSG_POWER_HOLD,
+    VIP_MSG_SPI_COMM_READY, VIP_MSG_SYS_HELLO, VIP_SPI_DEV, VIP_SPI_MODE, VIP_SPI_SPEED_HZ,
+    VipRxFrame, VipSpiLink, decode_vip_rx, encode_vip_frame, vip_checksum,
+};
 
 /// Single-source Mazda Gen-1 Stock `3.0.35` / Linux `7.x` board GPIO definitions, post-export
 /// alias resolver, write-only LVDS wake/brightness codecs, Stock `74.00.324A` Day/Night PWM
@@ -144,103 +143,21 @@ where
     true
 }
 
-/// Fixed Renesas VIP SPI full-duplex frame length (bytes).
-pub const VIP_FRAME_LEN: usize = 20;
-
-/// Renesas VIP SPI control frames (byte 19 is `0x00`, NOT checksummed).
-pub const VIP_FRAME_IDLE: [u8; VIP_FRAME_LEN] = [0u8; VIP_FRAME_LEN];
-pub const VIP_FRAME_ACK: [u8; VIP_FRAME_LEN] = [
-    0xc1, 0x03, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-];
-pub const VIP_FRAME_NACK: [u8; VIP_FRAME_LEN] = [
-    0xc2, 0x03, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-];
-
-/// Verified Renesas VIP SPI keepalive MsgIDs (`10-bit` on RX, LE `u16` on wire).
-pub const VIP_MSG_SYS_HELLO: u16 = 0x0002;
-pub const VIP_MSG_HB_RESP: u16 = 0x0030;
-pub const VIP_MSG_HB_REQ: u16 = 0x0031;
-pub const VIP_MSG_POWER_HOLD: u16 = 0x0043;
-pub const VIP_MSG_MAP_NORMAL_MODE: u16 = 0x0050;
-pub const VIP_MSG_MAP_POWERDOWN_READY: u16 = 0x0051;
+/// Commander-knob OK press / release MsgIDs decoded alongside canonical `VipSpiLink` keepalive.
 pub const VIP_MSG_ALL_BUTTONS_RELEASED: u16 = 0x008a;
 pub const VIP_MSG_CMD_PUSH_ALT: u16 = 0x009e;
 pub const VIP_MSG_CMD_PUSH: u16 = 0x00ab;
-pub const VIP_MSG_SPI_COMM_READY: u16 = 0x0160;
 
 /// Enforce that VIP keepalive ONLY ever opens `/dev/spidev1.0` (`ecspi2`), never `spidev0.*` (SPI NOR).
 pub fn validate_vip_spi_dev(path: &str) -> Result<(), OptionA2Error> {
-    if path != VIP_SPI_DEV {
-        return Err(OptionA2Error::ForbiddenTarget(format!(
-            "refusing non-VIP SPI device `{path}` (only `{VIP_SPI_DEV}` is permitted; SPI NOR forbidden)"
-        )));
-    }
-    Ok(())
+    mzd_boot_kexec::vip::validate_vip_spi_dev(path).map_err(OptionA2Error::ForbiddenTarget)
 }
 
-/// 8-bit wrapping sum checksum over bytes `0..19` of a Renesas VIP SPI data frame.
-pub fn vip_checksum(bytes: &[u8]) -> u8 {
-    bytes.iter().fold(0u8, |acc, &b| acc.wrapping_add(b))
-}
-
-/// Encode a 20-byte Renesas VIP SPI data frame (`[id_lo, id_hi, len, payload.., 0.., sum]`).
-pub fn encode_vip_frame(msg_id: u16, payload: &[u8]) -> [u8; VIP_FRAME_LEN] {
-    let mut frame = [0u8; VIP_FRAME_LEN];
-    let id = msg_id.to_le_bytes();
-    frame[0] = id[0];
-    frame[1] = id[1];
-    let len = payload.len().min(16);
-    frame[2] = len as u8;
-    frame[3..3 + len].copy_from_slice(&payload[..len]);
-    frame[19] = vip_checksum(&frame[..19]);
-    frame
-}
-
-/// Decoded 20-byte Renesas VIP SPI RX frame.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VipRxFrame {
-    Idle,
-    Ack,
-    Nack,
-    Data { msg_id: u16, len: u8 },
-    BadChecksum,
-}
-
-/// Decode a 20-byte Renesas VIP SPI RX frame (matching `greenlight-hal-mazda-gen1::vip::decode_rx`).
-pub fn decode_vip_rx(raw: &[u8; VIP_FRAME_LEN]) -> VipRxFrame {
-    if raw[0] == 0x00 && raw[1] == 0x00 {
-        return VipRxFrame::Idle;
-    }
-    if raw[0] == 0xc1 && raw[1] == 0x03 {
-        return VipRxFrame::Ack;
-    }
-    if raw[0] == 0xc2 && raw[1] == 0x03 {
-        return VipRxFrame::Nack;
-    }
-    if raw[19] != vip_checksum(&raw[..19]) {
-        return VipRxFrame::BadChecksum;
-    }
-    let msg_id = u16::from_le_bytes([raw[0], raw[1]]) & 0x03ff;
-    let len = raw[2].min(16);
-    VipRxFrame::Data { msg_id, len }
-}
-
-/// Minimal, zero-dependency Renesas VIP SPI stop-and-wait keepalive state machine (`#56`).
+/// PID-1 keepalive wrapper around canonical [`VipSpiLink`], adding Commander `OK` edge counting
+/// (`0x009e`/`0x00ab`/`0x008a`) and live CAN/HEC illumination tracking (`0x00E0`/`0x0118`).
 #[derive(Debug, Default)]
 pub struct VipLinkMini {
-    tx_queue: std::collections::VecDeque<[u8; VIP_FRAME_LEN]>,
-    in_flight: Option<[u8; VIP_FRAME_LEN]>,
-    awaiting_ack: bool,
-    send_count: u8,
-    tx_ctrl_kind: u8, // 0=none, 1=ACK, 2=NACK
-    pub rx_acks: u64,
-    pub rx_valid: u64,
-    pub rx_nacks: u64,
-    pub rx_bad_csum: u64,
-    pub hb_queued: u64,
-    pub transfers: u64,
-    pub cs_change: u8,
-    cs_fallback_done: bool,
+    pub link: VipSpiLink,
     ok_held: bool,
     pub ok_presses: u64,
     pub illumination: VipIlluminationState,
@@ -255,123 +172,38 @@ impl VipLinkMini {
         self.illumination = state;
     }
 
-    pub fn enqueue_frame(&mut self, frame: [u8; VIP_FRAME_LEN]) {
-        if self.tx_queue.len() < 32 {
-            self.tx_queue.push_back(frame);
-        }
-    }
-
-    /// Queue the exact 6-frame Renesas VIP startup handshake (`0x0030` HB_RESP first!).
     pub fn enqueue_startup_handshake(&mut self) {
-        self.enqueue_heartbeat();
-        self.enqueue_frame(encode_vip_frame(VIP_MSG_POWER_HOLD, b"1"));
-        self.enqueue_frame(encode_vip_frame(VIP_MSG_MAP_NORMAL_MODE, b"1"));
-        self.enqueue_frame(encode_vip_frame(VIP_MSG_MAP_POWERDOWN_READY, b"0"));
-        self.enqueue_frame(encode_vip_frame(VIP_MSG_SYS_HELLO, &[]));
-        self.enqueue_frame(encode_vip_frame(VIP_MSG_SPI_COMM_READY, &[]));
+        self.link.enqueue_startup_handshake();
     }
 
     pub fn enqueue_heartbeat(&mut self) {
-        self.enqueue_frame(encode_vip_frame(VIP_MSG_HB_RESP, &[]));
-        self.hb_queued = self.hb_queued.saturating_add(1);
+        self.link.enqueue_heartbeat();
     }
 
-    /// Select the next 20-byte TX frame and whether it is a data frame expecting ACK.
     pub fn next_tx_frame(&mut self) -> ([u8; VIP_FRAME_LEN], bool) {
-        if self.tx_ctrl_kind == 1 {
-            return (VIP_FRAME_ACK, false);
-        }
-        if self.tx_ctrl_kind == 2 {
-            return (VIP_FRAME_NACK, false);
-        }
-        if !self.awaiting_ack {
-            if self.in_flight.is_none()
-                && let Some(frame) = self.tx_queue.pop_front()
-            {
-                self.in_flight = Some(frame);
-                self.send_count = 0;
-            }
-            if let Some(frame) = self.in_flight {
-                return (frame, true);
-            }
-        }
-        (VIP_FRAME_IDLE, false)
+        self.link.next_tx_frame()
     }
 
-    /// Process a 20-byte RX frame from `SPI_IOC_MESSAGE(1)`, updating ACK/HB state and
-    /// triggering automatic `cs_change = 0 -> 1` fallback if Stock `3.0.35` `spi_imx` produces
-    /// zero ACKs/valid frames across the first 12 transfers.
     pub fn on_rx_frame(&mut self, raw: &[u8; VIP_FRAME_LEN], sent_data: bool) -> VipRxFrame {
-        self.transfers = self.transfers.saturating_add(1);
-        let decoded = decode_vip_rx(raw);
-        let pop_in_flight = self.awaiting_ack
-            && self.in_flight.is_some()
-            && (matches!(decoded, VipRxFrame::Ack) || self.send_count > 1);
-
-        match decoded {
-            VipRxFrame::Idle => self.tx_ctrl_kind = 0,
-            VipRxFrame::Ack => {
-                self.rx_acks = self.rx_acks.saturating_add(1);
-                self.tx_ctrl_kind = 0;
-            }
-            VipRxFrame::Nack => {
-                self.rx_nacks = self.rx_nacks.saturating_add(1);
-                self.tx_ctrl_kind = 0;
-            }
-            VipRxFrame::BadChecksum => {
-                self.rx_bad_csum = self.rx_bad_csum.saturating_add(1);
-                self.tx_ctrl_kind = 2;
-            }
-            VipRxFrame::Data { msg_id, len } => {
-                self.rx_valid = self.rx_valid.saturating_add(1);
-                self.tx_ctrl_kind = 1;
-                if msg_id == VIP_MSG_HB_REQ {
-                    self.enqueue_heartbeat();
-                } else if msg_id == VIP_MSG_SYS_HELLO {
-                    self.enqueue_frame(encode_vip_frame(VIP_MSG_SPI_COMM_READY, &[]));
-                } else if msg_id == VIP_MSG_ALL_BUTTONS_RELEASED {
-                    self.ok_held = false;
-                } else if msg_id == VIP_MSG_CMD_PUSH || msg_id == VIP_MSG_CMD_PUSH_ALT {
-                    let pressed = if len > 0 { raw[3] != 0 } else { true };
-                    if pressed {
-                        if !self.ok_held {
-                            self.ok_held = true;
-                            self.ok_presses = self.ok_presses.saturating_add(1);
-                        }
-                    } else {
-                        self.ok_held = false;
+        let decoded = self.link.on_rx_frame(raw, sent_data);
+        if let VipRxFrame::Data { msg_id, len } = decoded {
+            if msg_id == VIP_MSG_ALL_BUTTONS_RELEASED {
+                self.ok_held = false;
+            } else if msg_id == VIP_MSG_CMD_PUSH || msg_id == VIP_MSG_CMD_PUSH_ALT {
+                let pressed = if len > 0 { raw[3] != 0 } else { true };
+                if pressed {
+                    if !self.ok_held {
+                        self.ok_held = true;
+                        self.ok_presses = self.ok_presses.saturating_add(1);
                     }
                 } else {
-                    let payload = &raw[3..3 + usize::from(len)];
-                    let _ = self.illumination.on_vip_msg(msg_id, payload);
+                    self.ok_held = false;
                 }
+            } else {
+                let payload = &raw[3..3 + usize::from(len)];
+                let _ = self.illumination.on_vip_msg(msg_id, payload);
             }
         }
-
-        if sent_data {
-            self.awaiting_ack = true;
-            self.send_count = self.send_count.saturating_add(1);
-        } else {
-            self.awaiting_ack = false;
-        }
-        if pop_in_flight {
-            self.in_flight = None;
-            self.send_count = 0;
-        }
-
-        // Adaptive Stock 3.0.35 spi_imx fallback: if 12 transfers return 0 ACKs and 0 valid
-        // frames under cs_change=0, flip to cs_change=1 (matching Stock vim_app) and re-handshake!
-        if !self.cs_fallback_done && self.transfers >= 12 && self.rx_acks == 0 && self.rx_valid == 0
-        {
-            self.cs_fallback_done = true;
-            self.cs_change = 1;
-            self.in_flight = None;
-            self.awaiting_ack = false;
-            self.send_count = 0;
-            self.tx_queue.clear();
-            self.enqueue_startup_handshake();
-        }
-
         decoded
     }
 }

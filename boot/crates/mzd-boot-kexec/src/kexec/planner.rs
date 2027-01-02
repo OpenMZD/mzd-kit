@@ -13,10 +13,23 @@ use super::{
     PHYS_LINUX_INITRD, PHYS_LINUX_ZIMAGE, PHYS_LVDS_FB0_END, PHYS_LVDS_FB0_START, PHYS_SHIM_PAGE,
     PHYS_STOCK_INITRD, PHYS_STOCK_ZIMAGE,
 };
-use crate::sha256::Sha256;
+use crate::sha256::{Digest, Sha256};
 use crate::toob::extract_stock_from_toob_image;
 use crate::zimage::{validate_zimage_header, MAX_ZIMAGE_BYTES, MIN_ZIMAGE_BYTES};
 use std::path::Path;
+
+/// Configurable Stock `3.0.35` inputs for [`plan_stock_kexec_with_inputs`].
+#[derive(Debug, Clone)]
+pub struct StockKexecInputs {
+    pub zimage: Vec<u8>,
+    pub initrd: Option<Vec<u8>>,
+    pub cmdline: String,
+    pub mach_type: u32,
+    pub revision: u32,
+    pub mem_size_bytes: u32,
+    pub expected_zimage_sha256: Option<Digest>,
+    pub expected_initrd_sha256: Option<Digest>,
+}
 
 /// Round `len` up to the next 4 KiB page boundary (`None` on overflow).
 pub const fn align_up_page(len: usize) -> Option<usize> {
@@ -190,35 +203,59 @@ pub fn plan_linux_kexec(
     })
 }
 
-/// Plan a Linux-to-Stock-3.0.35 ATAGS `SYS_kexec_load` from extracted `"TOOB"` payloads.
+/// Plan a Linux-to-Stock-3.0.35 ATAGS `SYS_kexec_load` from extracted `"TOOB"` payloads
+/// using Mazda Gen-1 IBC 1.68.21 defaults.
 pub fn plan_stock_kexec(
     zimage: Vec<u8>,
     initrd: Option<Vec<u8>>,
     cmdline: &str,
 ) -> Result<KexecPlan, KexecError> {
-    if zimage.len() < MIN_ZIMAGE_BYTES {
+    plan_stock_kexec_with_inputs(StockKexecInputs {
+        zimage,
+        initrd,
+        cmdline: cmdline.to_string(),
+        mach_type: DEFAULT_STOCK_MACH_TYPE,
+        revision: DEFAULT_STOCK_ATAG_REVISION,
+        mem_size_bytes: DEFAULT_STOCK_MEM_SIZE_BYTES,
+        expected_zimage_sha256: None,
+        expected_initrd_sha256: None,
+    })
+}
+
+/// Plan a Stock `3.0.35` ATAGS `SYS_kexec_load` with explicit machine/ATAGS overrides and
+/// optional SHA-256 verification.
+pub fn plan_stock_kexec_with_inputs(inputs: StockKexecInputs) -> Result<KexecPlan, KexecError> {
+    if inputs.zimage.len() < MIN_ZIMAGE_BYTES {
         return Err(KexecError::InvalidInput(format!(
             "Stock zImage too small ({} bytes)",
-            zimage.len()
+            inputs.zimage.len()
         )));
     }
-    validate_zimage_header(&zimage)
+    validate_zimage_header(&inputs.zimage)
         .map_err(|e| KexecError::InvalidInput(format!("Stock zImage: {e}")))?;
 
-    let zimage_max = if initrd.is_some() {
+    let zimage_max = if inputs.initrd.is_some() {
         MAX_STOCK_ZIMAGE_WITH_INITRD
     } else {
         MAX_STOCK_ZIMAGE_SOLO
     };
-    if zimage.len() > zimage_max {
+    if inputs.zimage.len() > zimage_max {
         return Err(KexecError::InvalidInput(format!(
             "Stock zImage {} bytes exceeds ceiling {zimage_max}",
-            zimage.len()
+            inputs.zimage.len()
         )));
     }
 
-    let kernel_sha256 = Sha256::hash_bytes(&zimage);
-    let (initrd_spec, initrd_atag, initrd_sha256) = match initrd {
+    let kernel_sha256 = Sha256::hash_bytes(&inputs.zimage);
+    if let Some(expected) = inputs.expected_zimage_sha256 {
+        if kernel_sha256 != expected {
+            return Err(KexecError::IntegrityMismatch(format!(
+                "Stock zImage SHA-256 mismatch: got {kernel_sha256}, expected {expected}"
+            )));
+        }
+    }
+
+    let (initrd_spec, initrd_atag, initrd_sha256) = match inputs.initrd {
         Some(buf) => {
             if buf.is_empty() || buf.len() > MAX_STOCK_INITRD_BYTES {
                 return Err(KexecError::InvalidInput(format!(
@@ -227,6 +264,13 @@ pub fn plan_stock_kexec(
                 )));
             }
             let digest = Sha256::hash_bytes(&buf);
+            if let Some(expected) = inputs.expected_initrd_sha256 {
+                if digest != expected {
+                    return Err(KexecError::IntegrityMismatch(format!(
+                        "Stock initrd SHA-256 mismatch: got {digest}, expected {expected}"
+                    )));
+                }
+            }
             let mem_size = align_up_page(buf.len())
                 .ok_or_else(|| KexecError::InvalidInput("Stock initrd overflow".to_string()))?;
             let atag_sz = u32::try_from(buf.len())
@@ -242,17 +286,24 @@ pub fn plan_stock_kexec(
                 Some(digest),
             )
         }
-        None => (None, None, None),
+        None => {
+            if inputs.expected_initrd_sha256.is_some() {
+                return Err(KexecError::InvalidInput(
+                    "--initrd-sha256 was provided without --initrd".to_string(),
+                ));
+            }
+            (None, None, None)
+        }
     };
 
     let atags_page = build_ibc_atags_page(
-        DEFAULT_STOCK_ATAG_REVISION,
-        DEFAULT_STOCK_MEM_SIZE_BYTES,
+        inputs.revision,
+        inputs.mem_size_bytes,
         initrd_atag,
-        cmdline,
+        &inputs.cmdline,
     )?;
-    let shim = build_arm_kexec_shim(DEFAULT_STOCK_MACH_TYPE, PHYS_ATAGS_ADDR, PHYS_STOCK_ZIMAGE);
-    let zimage_memsz = align_up_page(zimage.len())
+    let shim = build_arm_kexec_shim(inputs.mach_type, PHYS_ATAGS_ADDR, PHYS_STOCK_ZIMAGE);
+    let zimage_memsz = align_up_page(inputs.zimage.len())
         .ok_or_else(|| KexecError::InvalidInput("Stock zImage overflow".to_string()))?;
 
     let mut segments = vec![
@@ -272,7 +323,7 @@ pub fn plan_stock_kexec(
             name: "stock-zimage",
             phys_addr: PHYS_STOCK_ZIMAGE,
             mem_size: zimage_memsz,
-            data: zimage,
+            data: inputs.zimage,
         },
     ];
     if let Some(ird) = initrd_spec {
@@ -284,7 +335,7 @@ pub fn plan_stock_kexec(
         target: KexecTarget::StockAtags,
         entry_phys: PHYS_SHIM_PAGE,
         arch_flags: KEXEC_ARCH_ARM,
-        mach_type: DEFAULT_STOCK_MACH_TYPE,
+        mach_type: inputs.mach_type,
         arg_phys: PHYS_ATAGS_ADDR,
         kernel_phys: PHYS_STOCK_ZIMAGE,
         kernel_sha256,

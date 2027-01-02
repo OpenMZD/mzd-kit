@@ -15,5 +15,3 @@ mod manifest_verify;
 mod platform_quiesce;
 #[path = "chainloader/stager_glk2.rs"]
 mod stager_glk2;
-#[path = "chainloader/vault_handoff.rs"]
-mod vault_handoff;

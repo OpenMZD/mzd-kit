@@ -775,19 +775,13 @@ fn pu_client_quiesce_guard_stops_galcore_and_vpu_clients_and_resumes_on_drop() {
 }
 
 #[test]
-fn stock_linux_3_0_35_128kib_stack_safety_for_verify_and_vault() {
-    use mzd_carrier::{MAX_VAULT_HANDOFF_BYTES, read_vault_handoff_mem, write_vault_handoff_mem};
-
+fn stock_linux_3_0_35_128kib_stack_safety_for_verify() {
     // Stock Mazda Linux 3.0.35 defaults to `ulimit -s 128` (128 KiB RLIMIT_STACK).
-    // Verify streaming `.mzd` payload hashing (`verify_mzd_streaming`) and 8 KiB vault handoff
-    // I/O (`write_vault_handoff_mem` / `read_vault_handoff_mem`) stay within a 128 KiB stack.
+    // Verify streaming `.mzd` payload hashing (`verify_mzd_streaming`) stays within a 128 KiB stack.
     let fix = Fixture::create("stock-128kib-stack", SafetyPolicy::default());
     let bundle_path = fix.bundle_path.clone();
-    let vault_backing = fix.boot_dir().join("vault-backing.bin");
-    fs::write(&vault_backing, vec![0u8; MAX_VAULT_HANDOFF_BYTES]).unwrap();
 
     let bundle_t = bundle_path.clone();
-    let vault_t = vault_backing.clone();
     let handle = std::thread::Builder::new()
         .name("gl-boot-128k-stack".to_string())
         .stack_size(128 * 1024)
@@ -795,15 +789,6 @@ fn stock_linux_3_0_35_128kib_stack_safety_for_verify_and_vault() {
             let (_, verified) =
                 verify_mzd_streaming(&bundle_t).expect("verify_mzd_streaming under 128 KiB stack");
             assert!(verified.total_bytes > 0);
-
-            let blob = vec![0xA5u8; 512];
-            write_vault_handoff_mem(&vault_t, 0, Some(&blob))
-                .expect("write_vault_handoff_mem under 128 KiB stack");
-            let read = read_vault_handoff_mem(Some(&vault_t), 0, true)
-                .expect("read_vault_handoff_mem scrub under 128 KiB stack");
-            assert_eq!(&read[..blob.len()], blob.as_slice());
-            let after_scrub = read_vault_handoff_mem(Some(&vault_t), 0, false).unwrap();
-            assert!(after_scrub.iter().all(|&b| b == 0));
         })
         .expect("spawn 128 KiB stack thread");
     handle.join().expect("128 KiB stack thread panicked");

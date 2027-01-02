@@ -30,7 +30,6 @@ pub fn build_stage2_try_usb_args(bundle_path: &Path, extra_cmdline: Option<&str>
         bundle_path.to_string_lossy().to_string(),
         "--extra-cmdline".to_string(),
         cmdline,
-        "--no-bootloop-track".to_string(),
     ]
 }
 

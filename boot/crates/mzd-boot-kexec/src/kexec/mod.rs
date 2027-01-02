@@ -16,6 +16,7 @@
 mod bundle;
 mod linux_ffi;
 mod live_usb;
+pub mod lvds;
 mod mzd_bundle;
 mod planner;
 mod shim;
@@ -31,21 +32,26 @@ pub use bundle::{
 pub use linux_ffi::HostStubKexecTransport;
 #[cfg(target_os = "linux")]
 pub use linux_ffi::LinuxKexecTransport;
-pub use linux_ffi::{
-    blank_lvds_backlight_best_effort, native_kexec_transport, switch_emmc_to_user_area,
-    LVDS_BACKLIGHT_BLANK_CMD,
-};
+pub use linux_ffi::{native_kexec_transport, switch_emmc_to_user_area};
 pub use live_usb::{
     cmdline_has_token, is_escape_hatch_triggered, is_removable_usb_block_name, parse_gpio_value,
     probe_reverse_engaged, run_live_usb_override, unescape_proc_mounts_field, usb_parent_disk_name,
 };
+pub use lvds::{
+    blank_lvds_backlight_best_effort, discover_pids_by_comm, is_pid_fully_stopped_or_gone,
+    parse_proc_stat_state, proc_pid_comm_matches, run_lvds_pre_kexec_disarm,
+    LVDS_BACKLIGHT_BLANK_CMD, LVDS_DESER_HDCP_OFF_CMD, LVDS_PRE_KEXEC_FRAME_GAP_MS,
+    LVDS_PRE_KEXEC_HDCP_OFF_PASSES, LVDS_SER_HDCP_OFF_CMD, STOCK_LVDS_SERVICE_COMM,
+};
+#[cfg(target_os = "linux")]
+pub use lvds::{blank_lvds_backlight_with_stopped_count, LvdsServicePauseGuard};
 pub use mzd_bundle::{
     discover_mzd_bundles_in_dir, is_mzd_bundle_path, read_mzd_bundle_manifest, verify_mzd_bundle,
     verify_mzd_bundle_cancellable, MzdBundleReader, BUNDLE_README_TEXT, MAX_DISCOVERED_MZD_BUNDLES,
 };
 pub use planner::{
     align_up_page, plan_linux_kexec, plan_stock_kexec, plan_stock_kexec_from_toob_file,
-    validate_kexec_segments,
+    plan_stock_kexec_with_inputs, validate_kexec_segments, StockKexecInputs,
 };
 pub use shim::{build_arm_kexec_shim, build_ibc_atags_page, ARM_SHIM_BYTES};
 
@@ -281,39 +287,4 @@ pub fn execute_kexec_plan(
         transport.reboot_kexec()?;
     }
     Ok(())
-}
-
-/// Deterministic mock [`KexecTransport`] for offline unit and integration tests.
-#[derive(Debug, Default)]
-pub struct MockKexecTransport {
-    pub calls: Vec<String>,
-    pub last_entry: Option<u32>,
-    pub last_segments: Vec<(String, u32, usize, usize)>,
-}
-
-impl KexecTransport for MockKexecTransport {
-    fn kexec_load(&mut self, plan: &KexecPlan) -> Result<(), KexecError> {
-        self.calls.push("kexec_load".to_string());
-        self.last_entry = Some(plan.entry_phys);
-        self.last_segments = plan
-            .segments
-            .iter()
-            .map(|s| (s.name.to_string(), s.phys_addr, s.data.len(), s.mem_size))
-            .collect();
-        Ok(())
-    }
-
-    fn sync_fs(&mut self) {
-        self.calls.push("sync".to_string());
-    }
-
-    fn prepare_emmc_user_area(&mut self) -> Result<(), KexecError> {
-        self.calls.push("prepare_emmc_user_area".to_string());
-        Ok(())
-    }
-
-    fn reboot_kexec(&mut self) -> Result<(), KexecError> {
-        self.calls.push("reboot_kexec".to_string());
-        Ok(())
-    }
 }

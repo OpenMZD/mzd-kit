@@ -34,7 +34,6 @@ typedef uint64_t u64;
 #endif
 
 #define MZB1_MAGIC_LE			0x31425A4DU	/* "MZB1" */
-#define MZB1_SCHEMA_VER_LEGACY_V1	1U
 #define MZB1_SCHEMA_VER			2U
 #define MZB1_SIZE			512U
 #define MZB1_CRC_OFFSET			508U
@@ -183,23 +182,6 @@ static inline bool mzb1_validate(const struct mzb1_block *blk)
 		return false;
 	if (blk->os_part_num < MZB1_MIN_DATA_PART ||
 	    blk->os_part_num > MZB1_MAX_DATA_PART)
-		return false;
-
-	return mzb1_crc32_ieee(blk, MZB1_CRC_OFFSET) == blk->crc32;
-}
-
-/*
- * Fail-closed legacy v1 detector: recognizes a valid-CRC schema_ver == 1 block
- * so Stage 1 v2 can route straight to Stage 2 Recovery (0 boot1 writes) instead
- * of falling into blank-MZB1 RAM-bench mode.
- */
-static inline bool mzb1_is_legacy_v1(const struct mzb1_block *blk)
-{
-	if (!blk)
-		return false;
-	if (blk->magic != MZB1_MAGIC_LE)
-		return false;
-	if (blk->schema_ver != MZB1_SCHEMA_VER_LEGACY_V1)
 		return false;
 
 	return mzb1_crc32_ieee(blk, MZB1_CRC_OFFSET) == blk->crc32;
@@ -471,8 +453,8 @@ static inline bool mzd_stage1_should_open_back_window(const struct mzb1_block *c
  * for genuine blank-MZB1 RAM-bench mode (`mmc_ok && !has_mzb1`) and QEMU
  * loader smoke (`!mmc_ok && entry_r1 == 0`). On any real IBC-booted Mazda CMU
  * (`entry_r1 == 0x0EFD`) where eMMC init failed after retries, OR whenever an
- * installed MZB1 (v2 or legacy v1) exhausted all boot targets, flush UART2 and
- * trigger a clean WDOG1 hardware reset instead of halting dark forever.
+ * installed MZB1 v2 exhausted all boot targets, flush UART2 and trigger a
+ * clean WDOG1 hardware reset instead of halting dark forever.
  */
 static inline bool mzd_stage1_should_auto_reset_on_halt(bool mmc_ok,
 							bool has_mzb1,

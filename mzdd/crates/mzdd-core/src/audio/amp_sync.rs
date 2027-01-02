@@ -176,9 +176,6 @@ impl AudioController {
         st: AmpStatus2Snapshot,
         now_ms: u64,
     ) -> Option<AmpStatus2Outcome> {
-        if let Some(m) = st.event_mute {
-            self.amp.event_mute = m;
-        }
         if let Some(m) = st.system_mute {
             self.amp.sys_mute = m;
         }

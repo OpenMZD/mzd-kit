@@ -8,7 +8,7 @@ use mzd_carrier::flash_helper::{
     build_stage2_overlay_initrd, patch_cmdline_for_stage2_menu,
 };
 use mzd_carrier::kexec_stock::{
-    KexecStockPlan, MAX_STOCK_CMDLINE_BYTES, MAX_STOCK_INITRD_BYTES, MAX_STOCK_ZIMAGE_SOLO,
+    KexecPlan, MAX_STOCK_CMDLINE_BYTES, MAX_STOCK_INITRD_BYTES, MAX_STOCK_ZIMAGE_SOLO,
     StockKexecInputs, execute_stock_kexec, execute_stock_pid1_via_module,
     extract_stock_from_toob_image, native_kexec_transport, plan_stock_kexec, read_regular_bounded,
 };
@@ -299,11 +299,7 @@ fn load_via_kexec_module(parsed: &KexecStockArgs) -> Result<Option<Vec<u8>>, Str
     Ok(Some(bytes))
 }
 
-fn print_dry_run_plan(
-    plan: &KexecStockPlan,
-    overlay: &OverlaySummary,
-    has_via_module: bool,
-) -> i32 {
+fn print_dry_run_plan(plan: &KexecPlan, overlay: &OverlaySummary, has_via_module: bool) -> i32 {
     let sp1h_note = if has_via_module {
         match prepare_stock_pid1_stage_payload(plan) {
             Ok((sp_plan, sp_prep)) => format!(
@@ -331,10 +327,10 @@ fn print_dry_run_plan(
         "KEXEC_STOCK_DRY_RUN: entry=0x{:08x} mach_type=0x{:04x} atags=0x{:08x} zimage=0x{:08x} segments={} zimage_sha256={}{}{}{}",
         plan.entry_phys,
         plan.mach_type,
-        plan.atags_phys,
-        plan.zimage_phys,
+        plan.arg_phys,
+        plan.kernel_phys,
         plan.segments.len(),
-        plan.zimage_sha256,
+        plan.kernel_sha256,
         plan.initrd_sha256
             .map(|d| format!(" initrd_sha256={d}"))
             .unwrap_or_default(),
@@ -355,7 +351,7 @@ fn print_dry_run_plan(
 
 fn execute_via_module(
     parsed: &KexecStockArgs,
-    plan: &KexecStockPlan,
+    plan: &KexecPlan,
     ko_bytes: &[u8],
     overlay: &OverlaySummary,
 ) -> i32 {
@@ -379,7 +375,7 @@ fn execute_via_module(
                 plan.mach_type,
                 summary.payload_aligned_bytes,
                 summary.fnv1a,
-                plan.zimage_sha256,
+                plan.kernel_sha256,
                 overlay_note,
             );
             0
@@ -391,11 +387,7 @@ fn execute_via_module(
     }
 }
 
-fn execute_via_native(
-    parsed: &KexecStockArgs,
-    plan: &KexecStockPlan,
-    overlay: &OverlaySummary,
-) -> i32 {
+fn execute_via_native(parsed: &KexecStockArgs, plan: &KexecPlan, overlay: &OverlaySummary) -> i32 {
     let load_only = parsed.exec_mode == KexecExecMode::LoadOnly;
     let mut transport = native_kexec_transport();
     match execute_stock_kexec(plan, transport.as_mut(), load_only) {
@@ -410,7 +402,7 @@ fn execute_via_native(
                 plan.mach_type,
                 plan.segments.len(),
                 usize::from(load_only),
-                plan.zimage_sha256,
+                plan.kernel_sha256,
                 stage2_note,
             );
             0

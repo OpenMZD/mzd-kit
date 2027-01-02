@@ -2,17 +2,15 @@
 //! `manifest_verify` integration tests for `mzd-carrier`.
 
 use crate::common::{
-    Fixture, MzdFixtureSpec, TempDir, build_synthetic_fdt_v17, synthetic_dtb_bytes,
-    synthetic_glk2_jump_module_bytes, synthetic_initramfs_bytes, synthetic_kexec_bytes,
-    synthetic_zimage_bytes, write_test_mzd_bundle,
+    Fixture, MockPlatform, MzdFixtureSpec, PlatformEvent, TempDir, build_synthetic_fdt_v17,
+    synthetic_dtb_bytes, synthetic_glk2_jump_module_bytes, synthetic_initramfs_bytes,
+    synthetic_kexec_bytes, synthetic_zimage_bytes, write_test_mzd_bundle,
 };
 use mzd_carrier::manifest::{
     BootManifest, EscapeHatch, MANIFEST_SCHEMA_V2, ManifestError, PayloadKind, SafeRelPath,
     SafetyPolicy,
 };
-use mzd_carrier::platform::{MockPlatform, PlatformEvent};
 use mzd_carrier::sha256::{Digest, Sha256};
-use mzd_carrier::state::{load_state, state_file_path};
 use mzd_carrier::verify::{
     MAX_DTB_BYTES, UIMAGE_MAGIC_BE, VerifyError, verify_and_load_mzd_boot_payloads,
     verify_mzd_streaming,
@@ -294,7 +292,7 @@ fn verifier_detects_bad_hash_on_every_payload() {
             "expected HashMismatch for {kind}, got {err:?}"
         );
 
-        let mut mock = MockPlatform::with_state_inspection(dir.path());
+        let mut mock = MockPlatform::default();
         let dry = dry_run(&bundle, &mut mock);
         assert!(matches!(
             dry,
@@ -304,7 +302,7 @@ fn verifier_detects_bad_hash_on_every_payload() {
             } if k == kind
         ));
 
-        let mut mock_boot = MockPlatform::with_state_inspection(dir.path());
+        let mut mock_boot = MockPlatform::default();
         let out = execute_boot(&bundle, "", &mut mock_boot);
         assert!(matches!(
             out,
@@ -312,7 +310,6 @@ fn verifier_detects_bad_hash_on_every_payload() {
                 reason: FallthroughReason::Integrity(VerifyError::HashMismatch { kind: k, .. })
             } if k == kind
         ));
-        assert!(!state_file_path(dir.path()).exists());
         assert!(!mock_boot.events.iter().any(|e| matches!(
             e,
             PlatformEvent::QuiesceStorage | PlatformEvent::KexecLoadModule { .. }
@@ -393,15 +390,7 @@ fn end_to_end_cli_verify_dry_run_settle_and_tamper_detection() {
     assert!(String::from_utf8_lossy(&dry_esc.stderr).contains("ESCAPE_HATCH_TRIGGERED"));
     fs::remove_file(&esc_flag).unwrap();
 
-    // 5. CLI `settle --bundle`
-    let settle_out = Command::new(bin)
-        .args(["settle", "--bundle", bundle_s])
-        .output()
-        .expect("run mzd-carrier settle");
-    assert!(settle_out.status.success());
-    assert!(String::from_utf8_lossy(&settle_out.stdout).contains("SETTLE_OK"));
-
-    // 6. Missing explicit --reverse-gpio fails closed with exit 13!
+    // 5. Missing explicit --reverse-gpio fails closed with exit 13!
     let missing_gpio = fix.boot_dir().join("does-not-exist-gpio");
     let dry_missing = Command::new(bin)
         .args([
@@ -504,7 +493,7 @@ fn verifier_rejects_empty_payload_oversized_dtb_and_invalid_magic_before_step_5(
         &b_empty,
         &MzdFixtureSpec::new("EmptyKO", Some(b""), &ok_kern, &ok_dtb, None),
     );
-    let mut mock = MockPlatform::with_state_inspection(dir.path());
+    let mut mock = MockPlatform::default();
     let out = execute_boot(&b_empty, "", &mut mock);
     assert!(
         matches!(
@@ -518,7 +507,6 @@ fn verifier_rejects_empty_payload_oversized_dtb_and_invalid_magic_before_step_5(
         ),
         "expected fail-closed empty kexec_module rejection, got {out:?}"
     );
-    assert!(load_state(dir.path()).unwrap().is_none());
     assert!(!mock.events.contains(&PlatformEvent::QuiesceStorage));
 
     // 2. Bad ELF magic on kexec_module (with matching SHA-256)

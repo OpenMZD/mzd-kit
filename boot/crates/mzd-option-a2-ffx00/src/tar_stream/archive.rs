@@ -13,33 +13,50 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Read};
 use std::path::Path;
 
+fn stream_file_into_tar<W: std::io::Write, F: FnMut(u64)>(
+    writer: &mut HashingWriter<W>,
+    tree_hasher: &mut PipelinedTreeHasher,
+    io_buf: &mut [u8],
+    abs_path: &Path,
+    size: u64,
+    mut on_chunk: F,
+) -> Result<(), OptionA2Error> {
+    let mut src = File::open(abs_path)
+        .map_err(|e| OptionA2Error::Io(format!("open {}: {e}", abs_path.display())))?;
+    let mut copied = 0u64;
+    while copied < size {
+        let want = (size - copied).min(io_buf.len() as u64) as usize;
+        let n = src
+            .read(&mut io_buf[..want])
+            .map_err(|e| OptionA2Error::Io(format!("read {}: {e}", abs_path.display())))?;
+        if n == 0 {
+            return Err(OptionA2Error::Io(format!(
+                "unexpected EOF reading {} ({copied}/{size} B)",
+                abs_path.display()
+            )));
+        }
+        tree_hasher.push_file_chunk(&io_buf[..n])?;
+        writer.write_all_hashed(&io_buf[..n])?;
+        copied += n as u64;
+        on_chunk(n as u64);
+    }
+    writer.write_zero_pad(size)
+}
+
 /// Stream directory `src_dir` into a single POSIX USTAR `.tar` archive at `tar_path` atomically
-/// (`tmp -> fsync -> rename`), returning BOTH `tar_sha256` and canonical `tree_sha256`.
+/// (`tmp -> fsync -> rename`) under [`TarTreePolicy::Strict`] (for `mmcblk0p1` RelFS backup/restore),
+/// returning BOTH `tar_sha256` and canonical `tree_sha256`.
 ///
 /// Calls `on_progress(bytes_done, total_bytes)` during streaming so UI/watchdog callers stay live.
 pub fn archive_dir_to_tar<F>(
     src_dir: &Path,
     tar_path: &Path,
-    on_progress: F,
-) -> Result<TarBackupReport, OptionA2Error>
-where
-    F: FnMut(u64, u64),
-{
-    archive_dir_to_tar_with_policy(src_dir, tar_path, TarTreePolicy::Strict, on_progress)
-}
-
-/// Policy-parameterized variant of [`archive_dir_to_tar`] (`Strict` for `mmcblk0p1` RelFS backups,
-/// `OsRootfs` for `mmcblk0p3` OS slot rootfs staging).
-pub fn archive_dir_to_tar_with_policy<F>(
-    src_dir: &Path,
-    tar_path: &Path,
-    policy: TarTreePolicy,
     mut on_progress: F,
 ) -> Result<TarBackupReport, OptionA2Error>
 where
     F: FnMut(u64, u64),
 {
-    let entries = collect_sorted_entries(src_dir, policy)?;
+    let entries = collect_sorted_entries(src_dir, TarTreePolicy::Strict)?;
     let total_bytes: u64 = entries
         .iter()
         .map(|e| match e.kind {
@@ -90,7 +107,11 @@ where
                 tree_hasher.push_dir(&entry.rel_posix, entry.mode)?;
             }
             EntryKind::Symlink { target } => {
-                validate_symlink_for_policy(Path::new(&entry.rel_posix), target, policy)?;
+                validate_symlink_for_policy(
+                    Path::new(&entry.rel_posix),
+                    target,
+                    TarTreePolicy::Strict,
+                )?;
                 if entry.rel_posix.len() > 100 {
                     writer.write_gnu_long_record(b'L', &entry.rel_posix)?;
                 }
@@ -109,29 +130,17 @@ where
                 let hdr =
                     build_ustar_header(&entry.rel_posix, entry.mode, *size, entry.mtime, b'0', "")?;
                 writer.write_all_hashed(&hdr)?;
-
-                let mut src = File::open(&entry.abs_path).map_err(|e| {
-                    OptionA2Error::Io(format!("open {}: {e}", entry.abs_path.display()))
-                })?;
-                let mut copied = 0u64;
-                while copied < *size {
-                    let want = (*size - copied).min(io_buf.len() as u64) as usize;
-                    let n = src.read(&mut io_buf[..want]).map_err(|e| {
-                        OptionA2Error::Io(format!("read {}: {e}", entry.abs_path.display()))
-                    })?;
-                    if n == 0 {
-                        return Err(OptionA2Error::Io(format!(
-                            "unexpected EOF reading {} ({copied}/{size} B)",
-                            entry.abs_path.display()
-                        )));
-                    }
-                    tree_hasher.push_file_chunk(&io_buf[..n])?;
-                    writer.write_all_hashed(&io_buf[..n])?;
-                    copied += n as u64;
-                    bytes_done = bytes_done.saturating_add(n as u64);
-                    on_progress(bytes_done, total_bytes);
-                }
-                writer.write_zero_pad(*size)?;
+                stream_file_into_tar(
+                    &mut writer,
+                    &mut tree_hasher,
+                    &mut io_buf,
+                    &entry.abs_path,
+                    *size,
+                    |n| {
+                        bytes_done = bytes_done.saturating_add(n);
+                        on_progress(bytes_done, total_bytes);
+                    },
+                )?;
                 tree_hasher.end_file(&entry.rel_posix, entry.mode, *size)?;
             }
         }

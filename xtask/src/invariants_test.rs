@@ -265,9 +265,7 @@ fn stage1_mzb1_v2_c11_host_test_passes() {
     assert!(out.status.success(), "mzb1_v2_test execution failed");
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
-        stdout.contains(
-            "MZB1_V2_C11_TESTS_OK: golden_crc=0xdcdc286a cases=12 legacy_v1=PASS bt_mac_le=PASS"
-        ),
+        stdout.contains("MZB1_V2_C11_TESTS_OK: golden_crc=0xdcdc286a cases=12 bt_mac_le=PASS"),
         "unexpected mzb1_v2_test output: {stdout}"
     );
 

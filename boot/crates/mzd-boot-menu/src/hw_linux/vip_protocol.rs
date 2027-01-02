@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Pure-safe Renesas VIP MCU SPI frame codec, stop-and-wait link state machine,
-//! Commander-only input decoder, and bounded burst drain.
+//! Pure-safe Renesas VIP MCU Commander-only input decoder, illumination tracker, and
+//! bounded burst drain built on top of [`mzd_boot_kexec::vip`].
 
 #![forbid(unsafe_code)]
 
@@ -9,36 +9,20 @@ use super::gpio_lvds::{
     LVDS_BRIGHTNESS_WAKE_SAFE,
 };
 use crate::state::MenuInput;
-use std::collections::VecDeque;
 use std::time::Duration;
 
-/// Strictly permitted Renesas VIP MCU SPI bus (`ecspi2 @ 0x0200c000`).
-pub const VIP_SPI_DEV: &str = "/dev/spidev1.0";
-pub const VIP_SPI_SPEED_HZ: u32 = 4_000_000;
-pub const VIP_SPI_MODE: u8 = 3;
-pub const VIP_FRAME_LEN: usize = 20;
-pub const VIP_IRQ_GPIO: u32 = 42;
+pub use mzd_boot_kexec::vip::{
+    encode_vip_frame, validate_vip_spi_dev, vip_checksum, VipRxFrame, VipSpiLink, VIP_FRAME_ACK,
+    VIP_FRAME_IDLE, VIP_FRAME_LEN, VIP_FRAME_NACK, VIP_IRQ_GPIO, VIP_MSG_HB_REQ, VIP_MSG_HB_RESP,
+    VIP_MSG_MAP_NORMAL_MODE, VIP_MSG_MAP_POWERDOWN_READY, VIP_MSG_POWER_HOLD,
+    VIP_MSG_SPI_COMM_READY, VIP_MSG_SYS_HELLO, VIP_SPI_DEV, VIP_SPI_MODE, VIP_SPI_SPEED_HZ,
+};
+
 /// Ordered `/sys/class/gpio/<name>` aliases for `VIP_IRQ_GPIO` (`gpio42`).
 pub const VIP_IRQ_ALIASES: [&str; 3] = ["VIP Interrupt", "SPI Interrupt", "gpio42"];
 
-/// Verified Renesas VIP SPI control frames & MsgIDs.
-pub const VIP_FRAME_IDLE: [u8; VIP_FRAME_LEN] = [0u8; VIP_FRAME_LEN];
-pub const VIP_FRAME_ACK: [u8; VIP_FRAME_LEN] = [
-    0xc1, 0x03, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-];
-pub const VIP_FRAME_NACK: [u8; VIP_FRAME_LEN] = [
-    0xc2, 0x03, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-];
-
-pub const VIP_MSG_SYS_HELLO: u16 = 0x0002;
-pub const VIP_MSG_HB_RESP: u16 = 0x0030;
-pub const VIP_MSG_HB_REQ: u16 = 0x0031;
-pub const VIP_MSG_POWER_HOLD: u16 = 0x0043;
-pub const VIP_MSG_MAP_NORMAL_MODE: u16 = 0x0050;
-pub const VIP_MSG_MAP_POWERDOWN_READY: u16 = 0x0051;
 pub const VIP_MSG_CAN_DAY_MODE: u16 = 0x00e0;
 pub const VIP_MSG_HEC_ILLUMINATION_STATUS: u16 = 0x0118;
-pub const VIP_MSG_SPI_COMM_READY: u16 = 0x0160;
 /// Renesas VIP 12 V battery ADC channel request/response (verified on DPS-150 Mazda Gen-1 silicon).
 pub const VIP_MSG_ATOD_REQUEST_1: u16 = 0x0080;
 pub const VIP_MSG_ATOD_RESPONSE_1: u16 = 0x0081;
@@ -53,13 +37,10 @@ pub const VIP_MSG_FAVORITES_BTN_LEGACY: u16 = 0x00b6;
 /// bursts from outrunning Renesas VIP MCU DMA re-arm after `VIP_FRAME_ACK`.
 pub const VIP_BLIND_POLL_INTER_FRAME_DELAY_MS: u64 = 2;
 
-/// Maximum consecutive VIP SPI frames drained per `pump_vip_burst()` call under live-car CAN load
-/// (23+ full stop-and-wait Data+ACK pairs in one burst, keeping `DO_WDI` well inside its 350 ms
-/// cadence while draining ~20+ queued vehicle CAN frames + Commander events without stalling).
+/// Maximum consecutive VIP SPI frames drained per `pump_vip_burst()` call under live-car CAN load.
 pub const VIP_PUMP_MAX_BURST: usize = 48;
 
-/// Idle sleep interval (ms) between menu iterations when VIP SPI is idle and no UI redraw ran
-/// (cut from 16 ms -> 4 ms for `< 8 ms` Commander responsiveness when idle).
+/// Idle sleep interval (ms) between menu iterations when VIP SPI is idle and no UI redraw ran.
 pub const VIP_MENU_IDLE_SLEEP_MS: u64 = 4;
 
 /// Return the inter-frame pacing delay between consecutive frames in a single `pump_vip` burst:
@@ -70,22 +51,6 @@ pub const fn vip_blind_poll_inter_frame_delay(vip_irq_asserted: bool) -> Option<
     } else {
         Some(Duration::from_millis(VIP_BLIND_POLL_INTER_FRAME_DELAY_MS))
     }
-}
-
-pub fn vip_checksum(bytes: &[u8]) -> u8 {
-    bytes.iter().fold(0u8, |acc, &b| acc.wrapping_add(b))
-}
-
-pub fn encode_vip_frame(msg_id: u16, payload: &[u8]) -> [u8; VIP_FRAME_LEN] {
-    let mut frame = [0u8; VIP_FRAME_LEN];
-    let id = msg_id.to_le_bytes();
-    frame[0] = id[0];
-    frame[1] = id[1];
-    let len = payload.len().min(16);
-    frame[2] = len as u8;
-    frame[3..3 + len].copy_from_slice(&payload[..len]);
-    frame[19] = vip_checksum(&frame[..19]);
-    frame
 }
 
 /// Decode Mazda Gen-1 VIP `0x0081` (`MSG_ATOD_RESPONSE_1`) battery channel ADC counts into
@@ -102,16 +67,6 @@ pub fn decode_vip_atod_battery_mv(payload: &[u8]) -> Option<u16> {
         return None;
     }
     Some(mv as u16)
-}
-
-/// Strictly validate VIP SPI device path (only `/dev/spidev1.0` permitted).
-pub fn validate_vip_spi_dev(path: &str) -> Result<(), String> {
-    if path != VIP_SPI_DEV {
-        return Err(format!(
-            "refusing non-VIP SPI path `{path}` (only `{VIP_SPI_DEV}` is permitted)"
-        ));
-    }
-    Ok(())
 }
 
 /// Shared pure-safe VIP illumination tracker decoded from `0x00E0` (`MSG_CAN_DAY_MODE`) and
@@ -150,9 +105,6 @@ impl VipIlluminationState {
 
     /// Decode Mazda HEC `0x0118` (`MSG_HEC_ILLUMINATION_STATUS`, 11 bytes, `payload[0] & 0x01 != 0`):
     /// `[3]=headlights`, `[4]=dimmer_pct (28..=100)`, `[5]=dimmer_cancel`.
-    /// Honors authoritative `0x00E0` Day/Night when latched; before first `0x00E0` falls back to
-    /// `headlights && !dimmer_cancel`. When `dimmer_cancel` is active in Day mode, uses full
-    /// daytime brightness (`100%` -> `DP5 = 9_800`).
     pub fn on_hec_illumination(&mut self, payload: &[u8]) -> Option<u16> {
         if payload.len() < 11 || (payload[0] & 0x01) == 0 {
             return None;
@@ -194,14 +146,10 @@ impl VipIlluminationState {
     }
 }
 
-/// Pure-safe Renesas VIP SPI stop-and-wait link + Commander-only input decoder.
+/// Pure-safe Renesas VIP SPI Commander-only input decoder wrapping canonical [`VipSpiLink`].
 #[derive(Debug, Default)]
 pub struct VipMenuLink {
-    tx_queue: VecDeque<[u8; VIP_FRAME_LEN]>,
-    in_flight: Option<[u8; VIP_FRAME_LEN]>,
-    awaiting_ack: bool,
-    send_count: u8,
-    tx_ctrl_kind: u8,
+    pub link: VipSpiLink,
     pressed_msg_ids: Vec<u16>,
     logged_unknown_sw: Vec<u16>,
     last_rx_bad_checksum: bool,
@@ -211,11 +159,6 @@ pub struct VipMenuLink {
     pub desired_lvds_brightness: Option<u16>,
     /// Latest calibrated 12 V automotive battery rail reading (`mV`) decoded from VIP `0x0081`.
     pub last_battery_mv: Option<u16>,
-    pub rx_acks: u64,
-    pub rx_valid: u64,
-    pub transfers: u64,
-    pub cs_change: u8,
-    cs_fallback_done: bool,
 }
 
 impl VipMenuLink {
@@ -232,22 +175,15 @@ impl VipMenuLink {
 
     #[cfg(test)]
     pub(super) fn tx_ctrl_kind(&self) -> u8 {
-        self.tx_ctrl_kind
+        self.link.tx_ctrl_kind()
     }
 
     pub fn enqueue(&mut self, frame: [u8; VIP_FRAME_LEN]) {
-        if self.tx_queue.len() < 32 {
-            self.tx_queue.push_back(frame);
-        }
+        self.link.enqueue_frame(frame);
     }
 
     pub fn enqueue_startup_handshake(&mut self) {
-        self.enqueue_heartbeat();
-        self.enqueue(encode_vip_frame(VIP_MSG_POWER_HOLD, b"1"));
-        self.enqueue(encode_vip_frame(VIP_MSG_MAP_NORMAL_MODE, b"1"));
-        self.enqueue(encode_vip_frame(VIP_MSG_MAP_POWERDOWN_READY, b"0"));
-        self.enqueue(encode_vip_frame(VIP_MSG_SYS_HELLO, &[]));
-        self.enqueue(encode_vip_frame(VIP_MSG_SPI_COMM_READY, &[]));
+        self.link.enqueue_startup_handshake();
         self.enqueue_battery_poll();
     }
 
@@ -259,10 +195,7 @@ impl VipMenuLink {
         ));
     }
 
-    /// Minimal early-boot VIP SPI handshake (`0x0002` + `0x0160` `MSG_SPI_COMM_READY` + `0x0030`)
-    /// verified on live Mazda Gen-1 silicon: VIP switch MsgIDs (`0x00b3` Back, dev `0x009b`) are
-    /// RX edge-only and require `0x0160` before reporting presses. Adds `< 2 ms` with `probe_ms=0`
-    /// and never touches DRM.
+    /// Minimal early-boot VIP SPI handshake (`0x0002` + `0x0160` `MSG_SPI_COMM_READY` + `0x0030`).
     pub fn enqueue_early_probe_handshake(&mut self) {
         self.enqueue(encode_vip_frame(VIP_MSG_SYS_HELLO, &[]));
         self.enqueue(encode_vip_frame(VIP_MSG_SPI_COMM_READY, &[]));
@@ -270,106 +203,42 @@ impl VipMenuLink {
     }
 
     pub fn enqueue_heartbeat(&mut self) {
-        self.enqueue(encode_vip_frame(VIP_MSG_HB_RESP, &[]));
+        self.link.enqueue_heartbeat();
     }
 
     pub fn next_tx_frame(&mut self) -> ([u8; VIP_FRAME_LEN], bool) {
-        if self.tx_ctrl_kind == 1 {
-            return (VIP_FRAME_ACK, false);
-        }
-        if self.tx_ctrl_kind == 2 {
-            return (VIP_FRAME_NACK, false);
-        }
-        if !self.awaiting_ack {
-            if self.in_flight.is_none() {
-                if let Some(frame) = self.tx_queue.pop_front() {
-                    self.in_flight = Some(frame);
-                    self.send_count = 0;
-                }
-            }
-            if let Some(frame) = self.in_flight {
-                return (frame, true);
-            }
-        }
-        (VIP_FRAME_IDLE, false)
+        self.link.next_tx_frame()
     }
 
-    /// True iff the stop-and-wait VIP link needs another immediate SPI transfer (to send a
-    /// pending `ACK`/`NACK`, transmit a queued command, or clock out VIP's `ACK` for an in-flight
-    /// command).
     pub fn has_pending_tx(&self) -> bool {
-        self.tx_ctrl_kind != 0
-            || self.awaiting_ack
-            || self.in_flight.is_some()
-            || !self.tx_queue.is_empty()
+        self.link.has_pending_tx()
     }
 
     /// Process one 20-byte RX frame, updating heartbeat/ACK state and emitting any decoded
     /// Commander-only [`MenuInput`] events (strictly zero touch events).
     ///
-    /// Returns `true` iff the received frame was non-idle (`!is_idle`).
+    /// Returns `true` iff the received frame was non-idle.
     pub fn on_rx_frame(
         &mut self,
         raw: &[u8; VIP_FRAME_LEN],
         sent_data: bool,
         out: &mut Vec<MenuInput>,
     ) -> bool {
-        self.transfers = self.transfers.saturating_add(1);
-        let is_idle = raw[0] == 0x00 && raw[1] == 0x00;
-        let is_ack = raw[0] == 0xc1 && raw[1] == 0x03;
-        let is_nack = raw[0] == 0xc2 && raw[1] == 0x03;
-        self.last_rx_bad_checksum = false;
-
-        let pop_in_flight =
-            self.awaiting_ack && self.in_flight.is_some() && (is_ack || self.send_count > 1);
-
-        if is_idle {
-            self.tx_ctrl_kind = 0;
-        } else if is_ack {
-            self.rx_acks = self.rx_acks.saturating_add(1);
-            self.tx_ctrl_kind = 0;
-        } else if is_nack {
-            self.tx_ctrl_kind = 0;
-        } else if raw[19] != vip_checksum(&raw[..19]) {
-            self.tx_ctrl_kind = 2;
-            self.last_rx_bad_checksum = true;
-        } else {
-            self.rx_valid = self.rx_valid.saturating_add(1);
-            self.tx_ctrl_kind = 1;
-            let msg_id = u16::from_le_bytes([raw[0], raw[1]]) & 0x03ff;
-            let len = (raw[2] as usize).min(16);
-            let payload = &raw[3..3 + len];
+        let prev_cs = self.link.cs_change;
+        let decoded = self.link.on_rx_frame(raw, sent_data);
+        self.last_rx_bad_checksum = matches!(decoded, VipRxFrame::BadChecksum);
+        if let VipRxFrame::Data { msg_id, len } = decoded {
+            let payload = &raw[3..3 + usize::from(len)];
             self.dispatch_vip_msg(msg_id, payload, out);
         }
-
-        if sent_data {
-            self.awaiting_ack = true;
-            self.send_count = self.send_count.saturating_add(1);
-        } else {
-            self.awaiting_ack = false;
+        if prev_cs == 0 && self.link.cs_change == 1 {
+            self.enqueue_battery_poll();
         }
-        if pop_in_flight {
-            self.in_flight = None;
-            self.send_count = 0;
-        }
-
-        if !self.cs_fallback_done && self.transfers >= 12 && self.rx_acks == 0 && self.rx_valid == 0
-        {
-            self.cs_fallback_done = true;
-            self.cs_change = 1;
-            self.in_flight = None;
-            self.awaiting_ack = false;
-            self.send_count = 0;
-            self.tx_queue.clear();
-            self.enqueue_startup_handshake();
-        }
-        !is_idle
+        !matches!(decoded, VipRxFrame::Idle)
     }
 
     fn dispatch_vip_msg(&mut self, msg_id: u16, payload: &[u8], out: &mut Vec<MenuInput>) {
         match msg_id {
-            VIP_MSG_HB_REQ => self.enqueue_heartbeat(),
-            VIP_MSG_SYS_HELLO => self.enqueue(encode_vip_frame(VIP_MSG_SPI_COMM_READY, &[])),
             VIP_MSG_ATOD_RESPONSE_1 => {
                 if let Some(mv) = decode_vip_atod_battery_mv(payload) {
                     self.last_battery_mv = Some(mv);
@@ -399,7 +268,7 @@ impl VipMenuLink {
                 self.pressed_msg_ids.clear();
                 out.push(MenuInput::OkRelease);
             }
-            // Verified-on-car Commander switches + ★ Favorites (`0x00a9`, legacy `0x00b6`) (1 = pressed, 0 = released)
+            // Verified-on-car Commander switches + ★ Favorites (`0x00a9`, legacy `0x00b6`)
             0x009b
             | 0x00b3
             | 0x009d
@@ -414,8 +283,6 @@ impl VipMenuLink {
             | 0x00ae
             | VIP_MSG_FAVORITES_BTN
             | VIP_MSG_FAVORITES_BTN_LEGACY => self.dispatch_commander_switch(msg_id, payload, out),
-            // Log unrecognized VIP switch MsgIDs (`0x0088..=0x00bf`) once per ID on UART2
-            // to aid live-car diagnostics (e.g., trim-specific Favorites/switch IDs).
             0x0088..=0x00bf => {
                 let b0 = payload.first().copied().unwrap_or(0);
                 if b0 != 0
@@ -474,8 +341,6 @@ pub struct VipPumpStats {
 }
 
 impl VipPumpStats {
-    /// True iff VIP had active RX traffic or hit the burst cap (caller should skip idle sleep
-    /// and loop immediately to keep draining live-car CAN traffic with zero added latency).
     #[inline]
     pub const fn is_busy(self) -> bool {
         self.hit_burst_cap || self.non_idle_rx > 0
@@ -483,11 +348,7 @@ impl VipPumpStats {
 }
 
 /// Drain pending Renesas VIP SPI frames in a single bounded burst, immediately transmitting
-/// `VIP_FRAME_ACK`/`VIP_FRAME_NACK` in the same burst. Under Stock `3.0.35` blind polling
-/// (`has_hw_irq == false`), probes once after any `ACK`/`NACK` so a stop-and-wait VIP slave
-/// (which returns `IDLE` while clocking in our `ACK` and only advances its TX FIFO afterward)
-/// empties its live-car CAN backlog without 16 ms/frame stalls. When hardware `VIP_IRQ` is live
-/// (`has_hw_irq == true`), `is_irq_asserted()` paces draining directly with zero blind-poll sleeps.
+/// `VIP_FRAME_ACK`/`VIP_FRAME_NACK` in the same burst.
 pub fn pump_vip_burst<X, I, S>(
     link: &mut VipMenuLink,
     out_events: &mut Vec<MenuInput>,
@@ -512,7 +373,7 @@ where
     loop {
         let (tx, sd) = link.next_tx_frame();
         let sent_ctrl = tx == VIP_FRAME_ACK || tx == VIP_FRAME_NACK;
-        let rx_was_non_idle = if xfer(&tx, &mut rx, link.cs_change) {
+        let rx_was_non_idle = if xfer(&tx, &mut rx, link.link.cs_change) {
             let non_idle = link.on_rx_frame(&rx, sd, out_events);
             if non_idle {
                 non_idle_rx += 1;
@@ -534,9 +395,7 @@ where
         if bad_csum_streak >= 4 {
             break;
         }
-        // Never exit with an un-ACKed valid RX frame pending (`tx_ctrl_kind != 0`): allow at most
-        // one extra transfer (`cap + 1`) to flush the final `VIP_FRAME_ACK`/`VIP_FRAME_NACK`.
-        if transfers >= cap && (link.tx_ctrl_kind == 0 || transfers > cap) {
+        if transfers >= cap && (link.link.tx_ctrl_kind() == 0 || transfers > cap) {
             hit_burst_cap = keep_draining;
             break;
         }

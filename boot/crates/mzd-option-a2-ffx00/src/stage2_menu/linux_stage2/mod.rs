@@ -33,7 +33,7 @@ use mzd_boot_layout::two_stage_mbr::{
 };
 use mzd_boot_menu::fbdev::Fb0Display;
 use mzd_boot_menu::hw_linux::{
-    LVDS_BRIGHTNESS_WAKE_SAFE, MenuDisplayBackend, StandaloneMenuConfig, VipIlluminationState,
+    LVDS_BRIGHTNESS_WAKE_SAFE, StandaloneMenuConfig, VipIlluminationState,
     block_disk_name_from_dev_path, is_removable_disk_absent_or_empty, run_standalone_menu_with_fb0,
 };
 use mzd_boot_menu::state::{InitialScreen, MenuAction, MenuState, UsbBundleInfo};
@@ -382,7 +382,6 @@ impl Stage2HardwareOps for LinuxStage2Hardware {
         // Release any prior step's RO USB mount before scanning fresh hotplug devices.
         self.active_usb = None;
         let menu_cfg = StandaloneMenuConfig {
-            drm_device: None,
             probe_ms: 0,
             skip_hw_probe: false,
             initial_screen,
@@ -391,7 +390,6 @@ impl Stage2HardwareOps for LinuxStage2Hardware {
             bench_stdin: self.cfg.bench_stdin,
             watch_removed_dev: watch_removed_dev.map(Path::to_path_buf),
             skip_initial_screen_override,
-            display_backend: MenuDisplayBackend::Fb0,
             lvds_already_awake: self.lvds_awake,
             initial_illumination: self.illumination,
             initial_lvds_brightness: self.lvds_awake.then_some(self.last_lvds_brightness),

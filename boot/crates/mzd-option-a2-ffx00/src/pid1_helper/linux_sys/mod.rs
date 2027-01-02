@@ -46,11 +46,6 @@ const EINVAL_ERRNO: i32 = 22;
 pub(super) const POLLPRI: i16 = 0x0002;
 pub(super) const POLLERR: i16 = 0x0008;
 
-pub(super) const SPI_IOC_WR_MODE: usize = 0x4001_6b01;
-pub(super) const SPI_IOC_WR_BITS_PER_WORD: usize = 0x4001_6b03;
-pub(super) const SPI_IOC_WR_MAX_SPEED_HZ: usize = 0x4004_6b04;
-pub(super) const SPI_IOC_MESSAGE_1: usize = 0x4020_6b00;
-
 // Linux kernel UAPI termios ioctls & flags (verified via arm-linux-gnueabihf-gcc
 // <asm/termbits.h> & <asm/ioctls.h> — identical across glibc and musl!).
 pub(super) const TCGETS: usize = 0x5401;
@@ -95,20 +90,6 @@ pub(super) struct PollFd {
     pub(super) events: i16,
     pub(super) revents: i16,
 }
-
-#[repr(C)]
-pub(super) struct SpiIocTransfer {
-    pub(super) tx_buf: u64,
-    pub(super) rx_buf: u64,
-    pub(super) len: u32,
-    pub(super) speed_hz: u32,
-    pub(super) delay_usecs: u16,
-    pub(super) bits_per_word: u8,
-    pub(super) cs_change: u8,
-    pub(super) pad: [u8; 4],
-}
-
-const _: () = assert!(std::mem::size_of::<SpiIocTransfer>() == 32);
 
 unsafe extern "C" {
     pub(super) fn getpid() -> c_int;

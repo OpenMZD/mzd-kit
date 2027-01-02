@@ -11,30 +11,23 @@
 //!   100% compatible with stock Mazda Connect Linux 3.0.35!).
 //! - On macOS/non-Linux hosts, [`HostStubPlatform`] supports `dry-run` inspection while
 //!   failing closed on missing explicit `--reverse-gpio` paths and live kexec.
-//! - [`MockPlatform`] provides a deterministic, inspectable mock (including multi-step
-//!   Reverse sequences for TOCTOU testing).
 
 mod devmem;
 mod gpio;
 #[cfg(target_os = "linux")]
 mod linux;
-mod mock;
 mod quiesce;
 mod system_quiesce;
 mod wdog;
 
-pub use devmem::{read_vault_handoff_mem, write_vault_handoff_mem};
 pub use gpio::{parse_gpio_value, resolve_gpio_active_low};
 #[cfg(target_os = "linux")]
 pub use linux::LinuxPlatform;
-pub use mock::{MockPlatform, PlatformEvent};
 pub use quiesce::{
     MountState, QuiesceOps, QuiesceRollbackState, QuiesceTarget, find_containing_mount,
     normalize_mount_path, parse_proc_mounts_state, plan_quiesce_targets, quiesce_mounts_with_ops,
     restore_mounts_with_ops,
 };
-#[cfg(target_os = "linux")]
-pub(crate) use system_quiesce::LinuxProcessQuiesceOps;
 pub use system_quiesce::{
     ProcessQuiesceOps, PuClientQuiesceGuard, SecondaryCpuOfflineGuard, discover_pu_client_pids,
     discover_secondary_cpu_online_paths, is_pid_fully_stopped_or_gone, is_pu_device_path,
@@ -49,7 +42,6 @@ use crate::manifest::EscapeHatch;
 use crate::stager::{
     IbcEmuMode, PHYS_TRAMP, PreparedCachedPayload, StagedPayloadPlan, StagedSummary,
 };
-use crate::vault::PHYS_VAULT;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -138,19 +130,6 @@ pub trait ChainloadPlatform {
     /// magic remains in DDR3 on a late Reverse abort or failed `SYS_init_module`.
     fn clear_staged_kernel(&mut self) -> Result<(), PlatformError>;
 
-    /// Best-effort stage `<8 KiB` `GLV1` RAM vault at `0x37ff2000` (or zero-scrub the slot
-    /// if no valid vault cache is present). Non-fatal by design (Linux 7 falls back to `/dev/sda4`).
-    /// Returns number of validated `GLV1` bytes staged (`0` if empty/scrubbed).
-    fn stage_vault_for_boot(&mut self, _boot_dir: &Path) -> Result<usize, PlatformError> {
-        Ok(0)
-    }
-
-    /// Best-effort rollback: zero-scrub the 8 KiB `GLV1` RAM vault slot (`0x37ff2000..0x37ff3fff`)
-    /// so secret pairing keys never remain in DDR3 when falling through to stock Mazda Connect.
-    fn clear_staged_vault(&mut self) -> Result<(), PlatformError> {
-        Ok(())
-    }
-
     /// Load and execute the verified kexec module via `SYS_init_module`.
     /// On real silicon, a successful jump does not return.
     fn kexec_load_module(&mut self, req: &KexecRequest<'_>) -> Result<(), PlatformError>;
@@ -165,14 +144,6 @@ pub trait ChainloadPlatform {
     /// Flash-Helper handoff, without mutating the verified DTB file on USB).
     fn extra_cmdline(&self) -> Option<&str> {
         None
-    }
-
-    /// When `true` (`--no-bootloop-track`), bypass reading, checking, and mutating
-    /// `cmu-boot.state` so explicit interactive user launches (`Try` / `Install` clicks from
-    /// Stock OEM prompt) never trigger or burn anti-bootloop attempts. Unattended cold-boot
-    /// chainloading MUST leave this `false`.
-    fn skip_bootloop_tracking(&self) -> bool {
-        false
     }
 }
 
@@ -261,22 +232,10 @@ pub struct PlatformConfig {
     /// (`/dev/galcore`, `/dev/graphics/galcore`, `/dev/mxc_vpu`) userspace clients so GC2000/VPU
     /// AXI bursts drain idle before `oc_kexec_jump.ko` asserts PU reset & GPC power-gate.
     pub proc_dir: PathBuf,
-    /// Optional explicit pre-packed `<8 KiB` `GLV1` vault cache file (`mzd-vault.bin`).
-    /// When `None`, `stage_vault_for_boot` auto-checks `<boot_dir>/mzd-vault.bin`
-    /// (falling back read-only to legacy `<boot_dir>/greenlight-vault.bin`).
-    pub vault_file: Option<PathBuf>,
-    /// Optional `GL_DATA` directory to pack into `<8 KiB` `GLV1` RAM vault if no pre-packed
-    /// `vault_file` is present.
-    pub vault_dir: Option<PathBuf>,
-    /// Physical offset for the 8 KiB `GLV1` vault slot (default `PHYS_VAULT = 0x37ff2000`).
-    pub vault_phys_offset: u64,
     /// Opt-in Gate 2A RAM-only IBC 1.68.21 emulation mode (`Disabled` in normal boots).
     pub ibc_emu_mode: IbcEmuMode,
     /// Optional extra kernel cmdline tokens appended into staged DTB `/chosen/bootargs` in RAM.
     pub extra_cmdline: Option<String>,
-    /// Bypass `cmu-boot.state` anti-bootloop checks and writes (opt-in `--no-bootloop-track` for
-    /// explicit interactive user clicks; always `false` for unattended cold-boot hooks).
-    pub skip_bootloop_tracking: bool,
 }
 
 impl Default for PlatformConfig {
@@ -305,12 +264,8 @@ impl Default for PlatformConfig {
             dev_mem_phys_offset: PHYS_TRAMP,
             cpu_sysfs_dir: PathBuf::from("/sys/devices/system/cpu"),
             proc_dir: PathBuf::from("/proc"),
-            vault_file: None,
-            vault_dir: None,
-            vault_phys_offset: PHYS_VAULT,
             ibc_emu_mode: IbcEmuMode::Disabled,
             extra_cmdline: None,
-            skip_bootloop_tracking: false,
         }
     }
 }
@@ -413,9 +368,5 @@ impl ChainloadPlatform for HostStubPlatform {
 
     fn extra_cmdline(&self) -> Option<&str> {
         self.cfg.extra_cmdline.as_deref()
-    }
-
-    fn skip_bootloop_tracking(&self) -> bool {
-        self.cfg.skip_bootloop_tracking
     }
 }

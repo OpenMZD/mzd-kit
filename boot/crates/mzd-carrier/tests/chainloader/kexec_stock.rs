@@ -2,10 +2,11 @@
 //! `kexec_stock` integration tests for `mzd-carrier`.
 
 use crate::common::{
-    TempDir, synthetic_glk2_jump_module_bytes, synthetic_initramfs_bytes, synthetic_zimage_bytes,
-    synthetic_zimage_with_end_header, write_stored_zip,
+    MockKexecTransport, MockPlatform, PlatformEvent, TempDir, synthetic_glk2_jump_module_bytes,
+    synthetic_initramfs_bytes, synthetic_zimage_bytes, synthetic_zimage_with_end_header,
+    write_stored_zip,
 };
-use mzd_carrier::platform::{MockPlatform, PlatformError, PlatformEvent};
+use mzd_carrier::platform::PlatformError;
 use mzd_carrier::sha256::Sha256;
 use mzd_carrier::verify::FDT_MAGIC;
 use std::fs;
@@ -222,10 +223,9 @@ fn assert_kexec_stock_cli_dry_run_and_reverse(
 fn kexec_stock_arm_shim_atags_segments_toob_extract_and_transport() {
     use mzd_carrier::{
         DEFAULT_STOCK_ATAG_REVISION, DEFAULT_STOCK_MACH_TYPE, DEFAULT_STOCK_MEM_SIZE_BYTES,
-        KEXEC_ARCH_ARM, KexecSegmentSpec, KexecStockError, MockKexecTransport, PHYS_ATAGS_PAGE,
-        PHYS_SHIM_PAGE, PHYS_STOCK_INITRD, PHYS_STOCK_ZIMAGE, StockKexecInputs,
-        execute_stock_kexec, extract_stock_from_toob_bytes, plan_stock_kexec,
-        validate_kexec_segments,
+        KEXEC_ARCH_ARM, KexecError, KexecSegmentSpec, PHYS_ATAGS_PAGE, PHYS_SHIM_PAGE,
+        PHYS_STOCK_INITRD, PHYS_STOCK_ZIMAGE, StockKexecInputs, execute_stock_kexec,
+        extract_stock_from_toob_bytes, plan_stock_kexec, validate_kexec_segments,
     };
 
     // 1-2. ARMv7 quiesce shim + IBC 1.68.21 ATAGS page contracts.
@@ -309,7 +309,7 @@ fn kexec_stock_arm_shim_atags_segments_toob_extract_and_transport() {
             expected_zimage_sha256: Some(wrong_sha),
             expected_initrd_sha256: None,
         }),
-        Err(KexecStockError::IntegrityMismatch(_))
+        Err(KexecError::IntegrityMismatch(_))
     ));
     assert!(
         validate_kexec_segments(&[KexecSegmentSpec {
@@ -346,8 +346,8 @@ fn kexec_stock_arm_shim_atags_segments_toob_extract_and_transport() {
 fn phase2b_kexec_stock_emmc_user_area_switch_and_missing_dev_fallback() {
     use mzd_carrier::{
         DEFAULT_STOCK_ATAG_REVISION, DEFAULT_STOCK_MACH_TYPE, DEFAULT_STOCK_MEM_SIZE_BYTES,
-        KexecStockError, MockKexecTransport, StockKexecInputs, execute_stock_kexec,
-        plan_stock_kexec, switch_emmc_to_user_area,
+        KexecError, StockKexecInputs, execute_stock_kexec, plan_stock_kexec,
+        switch_emmc_to_user_area,
     };
 
     let work = TempDir::new("kexec-stock-emmc-switch");
@@ -365,7 +365,7 @@ fn phase2b_kexec_stock_emmc_user_area_switch_and_missing_dev_fallback() {
     fs::write(&short_emmc, vec![0u8; 128]).unwrap();
     assert!(matches!(
         switch_emmc_to_user_area(&short_emmc),
-        Err(KexecStockError::Io(_))
+        Err(KexecError::Io(_))
     ));
 
     // 4. Symlink fails closed.
@@ -373,7 +373,7 @@ fn phase2b_kexec_stock_emmc_user_area_switch_and_missing_dev_fallback() {
     std::os::unix::fs::symlink(&good_emmc, &sym_emmc).unwrap();
     assert!(matches!(
         switch_emmc_to_user_area(&sym_emmc),
-        Err(KexecStockError::InvalidInput(_))
+        Err(KexecError::InvalidInput(_))
     ));
 
     // 5. execute_stock_kexec invokes prepare_emmc_user_area right after final sync and before reboot!
@@ -508,7 +508,7 @@ fn assert_sp1h_via_module_cli_e2e(zimg: &[u8], initrd: &[u8], new_ko: &[u8], leg
 }
 
 fn assert_sp1h_via_module_mock_handoff_and_rollback(
-    plan: &mzd_carrier::KexecStockPlan,
+    plan: &mzd_carrier::KexecPlan,
     sp_plan: &mzd_carrier::StagedPayloadPlan,
     sp_prep: &mzd_carrier::PreparedCachedPayload,
     legacy_ko: &[u8],
@@ -895,7 +895,7 @@ fn kexec_stock_stage2_overlay_builds_direct_entry_and_rejects_invalid_inputs() {
         Stage2OverlayAction, Stage2OverlayBuildInputs, build_stage2_overlay_initrd,
         patch_cmdline_for_stage2_menu,
     };
-    use mzd_carrier::{KexecStockError, extract_stock_from_toob_bytes};
+    use mzd_carrier::{KexecError, extract_stock_from_toob_bytes};
 
     // 1. Build synthetic Stock 3.0.35 TOOB image (sector 0 + zImage + cmdline + gzip initrd)
     let stock_zimg = synthetic_zimage_bytes(b"STOCK-3.0.35-ZIMAGE-S2");
@@ -969,7 +969,7 @@ fn kexec_stock_stage2_overlay_builds_direct_entry_and_rejects_invalid_inputs() {
             },
             expected_stock_sha256: None,
         }),
-        Err(KexecStockError::InvalidInput(_))
+        Err(KexecError::InvalidInput(_))
     ));
     assert!(matches!(
         build_stage2_overlay_initrd(&Stage2OverlayBuildInputs {
@@ -982,7 +982,7 @@ fn kexec_stock_stage2_overlay_builds_direct_entry_and_rejects_invalid_inputs() {
             },
             expected_stock_sha256: None,
         }),
-        Err(KexecStockError::InvalidInput(_))
+        Err(KexecError::InvalidInput(_))
     ));
     assert!(matches!(
         build_stage2_overlay_initrd(&Stage2OverlayBuildInputs {
@@ -995,13 +995,13 @@ fn kexec_stock_stage2_overlay_builds_direct_entry_and_rejects_invalid_inputs() {
             },
             expected_stock_sha256: None,
         }),
-        Err(KexecStockError::InvalidInput(_))
+        Err(KexecError::InvalidInput(_))
     ));
     let mut bad_s0 = extracted.factory_sector0;
     bad_s0[0x40 + 12..0x40 + 16].copy_from_slice(&8208u32.to_le_bytes());
     assert!(matches!(
         mzd_carrier::validate_factory_sector0_for_helper(&bad_s0),
-        Err(KexecStockError::InvalidInput(_))
+        Err(KexecError::InvalidInput(_))
     ));
 
     // 6. Real CLI E2E
@@ -1009,15 +1009,12 @@ fn kexec_stock_stage2_overlay_builds_direct_entry_and_rejects_invalid_inputs() {
 }
 
 #[test]
-fn pre_kexec_lvds_disarm_sequence_and_lvds_service_pause_guard() {
+fn pre_kexec_lvds_disarm_sequence_and_lvds_service_pid_discovery() {
     use mzd_carrier::kexec_stock::{
         LVDS_BACKLIGHT_BLANK_CMD, LVDS_DESER_HDCP_OFF_CMD, LVDS_PRE_KEXEC_FRAME_GAP_MS,
-        LVDS_PRE_KEXEC_HDCP_OFF_PASSES, LVDS_SER_HDCP_OFF_CMD, LvdsServicePauseGuard,
-        STOCK_LVDS_SERVICE_COMM, discover_pids_by_comm, run_lvds_pre_kexec_disarm,
+        LVDS_PRE_KEXEC_HDCP_OFF_PASSES, LVDS_SER_HDCP_OFF_CMD, STOCK_LVDS_SERVICE_COMM,
+        discover_pids_by_comm, run_lvds_pre_kexec_disarm,
     };
-    use mzd_carrier::platform::ProcessQuiesceOps;
-    use std::cell::RefCell;
-    use std::rc::Rc;
 
     // 1. Exact silicon-proven pre-kexec disarm bytes & 15 ms inter-frame timing (75 ms total):
     //    PWM=0 -> (SER_HDCP_OFF -> DESER_HDCP_OFF) x 2
@@ -1056,8 +1053,7 @@ fn pre_kexec_lvds_disarm_sequence_and_lvds_service_pause_guard() {
     ));
     assert_eq!(err_frames, 2);
 
-    // 2. Fake /proc discovery & RAII SIGSTOP/SIGCONT guard (skips PID 1, self PID, other comms,
-    //    symlinks, and guards against PID reuse on Drop).
+    // 2. Fake /proc discovery skips PID 1, self PID, other comms, and symlinked comm files.
     let tmp = TempDir::new("lvds-service-pause");
     let fake_proc = tmp.path();
     for (pid, comm, stat) in [
@@ -1072,7 +1068,6 @@ fn pre_kexec_lvds_disarm_sequence_and_lvds_service_pause_guard() {
         fs::write(p.join("comm"), comm).unwrap();
         fs::write(p.join("stat"), stat).unwrap();
     }
-    // Symlinked /proc/999/comm must be ignored fail-closed
     #[cfg(unix)]
     {
         let p = fake_proc.join("999");
@@ -1084,36 +1079,4 @@ fn pre_kexec_lvds_disarm_sequence_and_lvds_service_pause_guard() {
         discover_pids_by_comm(fake_proc, STOCK_LVDS_SERVICE_COMM, 42),
         vec![123, 456]
     );
-
-    #[derive(Clone, Default)]
-    struct MockOps {
-        stops: Rc<RefCell<Vec<u32>>>,
-        conts: Rc<RefCell<Vec<u32>>>,
-    }
-    impl ProcessQuiesceOps for MockOps {
-        fn sigstop(&mut self, pid: u32) -> Result<bool, std::io::Error> {
-            self.stops.borrow_mut().push(pid);
-            Ok(true)
-        }
-        fn sigcont(&mut self, pid: u32) {
-            self.conts.borrow_mut().push(pid);
-        }
-        fn sleep_ms(&mut self, _ms: u64) {}
-    }
-
-    let ops = MockOps::default();
-    let stops = Rc::clone(&ops.stops);
-    let conts = Rc::clone(&ops.conts);
-    {
-        let guard =
-            LvdsServicePauseGuard::pause_matching(fake_proc, STOCK_LVDS_SERVICE_COMM, 42, ops);
-        assert_eq!(guard.stopped_pids(), &[123, 456]);
-        assert_eq!(*stops.borrow(), vec![123, 456]);
-        assert!(conts.borrow().is_empty());
-
-        // Simulate PID 456 exiting & being reused by another process before Drop!
-        fs::write(fake_proc.join("456/comm"), "unrelated_proc\n").unwrap();
-    }
-    // Drop MUST resume only PID 123 (still lvds_service) and NEVER signal reused PID 456!
-    assert_eq!(*conts.borrow(), vec![123]);
 }

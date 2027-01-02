@@ -240,7 +240,6 @@ fn stock_linux_3_0_35_128kib_stack_safety() {
     {
         let bin = env!("CARGO_BIN_EXE_option-a2-ffx00");
         let s_t = target_path.to_str().unwrap();
-        let s_s1 = stage1_path.to_str().unwrap();
         let s_f = factory_s0_path.to_str().unwrap();
         let s_stk = factory_stock_sha.to_string();
 
@@ -265,21 +264,21 @@ fn stock_linux_3_0_35_128kib_stack_safety() {
         };
 
         assert!(run_ulimit_128(&["inspect", "--target", s_t]).contains("INSPECT_OK:"));
-        assert!(
-            run_ulimit_128(&[
-                "install-stage1",
-                "--target",
-                s_t,
-                "--stage1-bin",
-                s_s1,
-                "--factory-sector0",
-                s_f,
-                "--expected-stock-sha256",
-                &s_stk,
-                "--allow-regular-file",
-            ])
-            .contains("STAGE1_INSTALL_OK:")
-        );
+        install_stage1_toob(
+            &target_path,
+            &stage1_path,
+            &factory_s0,
+            &Stage1InstallOptions {
+                expected_stock_sha256: Some(factory_stock_sha),
+                dry_run: false,
+                auth: WriteSafetyAuth {
+                    allow_regular_file: true,
+                    ..WriteSafetyAuth::default()
+                },
+                ..Stage1InstallOptions::default()
+            },
+        )
+        .expect("install Stage 1 before ulimit-128 revert CLI");
         assert!(
             run_ulimit_128(&[
                 "revert",
@@ -298,168 +297,71 @@ fn stock_linux_3_0_35_128kib_stack_safety() {
 }
 
 #[test]
-fn phase2b_bootloader_allowlist_and_boot1_canvas_checks() {
-    use option_a2_ffx00::preflight::{
-        Boot1CanvasState, DEFAULT_GREENLIGHT_BOOT1_MAGICS, verify_boot1_clean_canvas,
-        verify_bootloader_allowlist,
-    };
+fn phase2b_boot1_clean_canvas_checks() {
+    use option_a2_ffx00::preflight::{Boot1CanvasState, verify_boot1_clean_canvas};
 
-    let dir = TempDir::new("phase2b-preflight-l1");
-    let mtd0 = dir.path().join("ro-mtd0.bin");
-    let mtd1_ok = dir.path().join("ro-mtd1-ff.bin");
-    let mtd1_bad = dir.path().join("ro-mtd1-00.bin");
-    let mtd2 = dir.path().join("ro-mtd2.bin");
+    let dir = TempDir::new("phase2b-preflight-l2");
     let boot1_zero = dir.path().join("boot1-zero.bin");
     let boot1_ff = dir.path().join("boot1-ff.bin");
-    let boot1_gl = dir.path().join("boot1-glb1.bin");
+    let boot1_mzb1 = dir.path().join("boot1-mzb1.bin");
     let boot1_dirty = dir.path().join("boot1-dirty.bin");
     let boot1_small = dir.path().join("boot1-small.bin");
 
-    let m0_bytes = vec![0x11u8; 65_536];
-    let m2_bytes = vec![0x22u8; 131_072];
-    let m0_sha = Sha256::hash_bytes(&m0_bytes);
-    let m2_sha = Sha256::hash_bytes(&m2_bytes);
-    let wrong_sha = Sha256::hash_bytes(b"unknown-bootloader");
-    fs::write(&mtd0, &m0_bytes).unwrap();
-    fs::write(&mtd1_ok, vec![0xffu8; 65_536]).unwrap();
-    fs::write(&mtd1_bad, vec![0x00u8; 65_536]).unwrap();
-    fs::write(&mtd2, &m2_bytes).unwrap();
-
-    // Layer 1 PASS with exact allowlists + mtd1[0] == 0xff
-    let bl = verify_bootloader_allowlist(&mtd0, &mtd1_ok, &mtd2, &[m0_sha], &[m2_sha])
-        .expect("Layer 1 PASS");
-    assert_eq!(bl.mtd0_sha256, m0_sha);
-    assert_eq!(bl.mtd1_first_byte, 0xff);
-    assert_eq!(bl.mtd2_sha256, m2_sha);
-
-    // Layer 1 FAIL-CLOSED cases
-    assert!(matches!(
-        verify_bootloader_allowlist(&mtd0, &mtd1_bad, &mtd2, &[m0_sha], &[m2_sha]),
-        Err(OptionA2Error::SafetyInterlock(_))
-    ));
-    assert!(matches!(
-        verify_bootloader_allowlist(&mtd0, &mtd1_ok, &mtd2, &[wrong_sha], &[m2_sha]),
-        Err(OptionA2Error::SafetyInterlock(_))
-    ));
-    assert!(matches!(
-        verify_bootloader_allowlist(&mtd0, &mtd1_ok, &mtd2, &[m0_sha], &[wrong_sha]),
-        Err(OptionA2Error::SafetyInterlock(_))
-    ));
-    assert!(matches!(
-        verify_bootloader_allowlist(&mtd0, &mtd1_ok, &mtd2, &[], &[m2_sha]),
-        Err(OptionA2Error::SafetyInterlock(_))
-    ));
-
-    // Layer 2 boot1 clean-canvas tests
     fs::write(&boot1_zero, vec![0x00u8; 1_048_576]).unwrap();
     fs::write(&boot1_ff, vec![0xffu8; 524_288]).unwrap();
-    let mut gl_b1 = vec![0x00u8; 1_048_576];
-    gl_b1[..4].copy_from_slice(b"GLC1");
-    fs::write(&boot1_gl, &gl_b1).unwrap();
+    fs::write(&boot1_mzb1, vec![0x00u8; 1_048_576]).unwrap();
+    mzd_boot_layout::mzb1_io::write_mzb1_atomic_to_boot1(
+        &boot1_mzb1,
+        &mzd_boot_layout::mzb1::Mzb1ControlBlock::default(),
+        true,
+    )
+    .unwrap();
     let mut dirty_b1 = vec![0x00u8; 1_048_576];
     dirty_b1[..4].copy_from_slice(b"NOPE");
     fs::write(&boot1_dirty, &dirty_b1).unwrap();
     fs::write(&boot1_small, vec![0x00u8; 262_144]).unwrap();
 
     assert_eq!(
-        verify_boot1_clean_canvas(&boot1_zero, false, DEFAULT_GREENLIGHT_BOOT1_MAGICS).unwrap(),
+        verify_boot1_clean_canvas(&boot1_zero, false).unwrap(),
         (1_048_576, Boot1CanvasState::BlankZero)
     );
     assert_eq!(
-        verify_boot1_clean_canvas(&boot1_ff, false, DEFAULT_GREENLIGHT_BOOT1_MAGICS).unwrap(),
+        verify_boot1_clean_canvas(&boot1_ff, false).unwrap(),
         (524_288, Boot1CanvasState::BlankFf)
     );
-    // Existing Greenlight magic refused on fresh install, allowed on --allow-upgrade
-    assert!(verify_boot1_clean_canvas(&boot1_gl, false, DEFAULT_GREENLIGHT_BOOT1_MAGICS).is_err());
+    // Existing MZB1 v2 refused on fresh install, allowed on upgrade
+    assert!(verify_boot1_clean_canvas(&boot1_mzb1, false).is_err());
     assert_eq!(
-        verify_boot1_clean_canvas(&boot1_gl, true, DEFAULT_GREENLIGHT_BOOT1_MAGICS).unwrap(),
-        (1_048_576, Boot1CanvasState::ExistingGreenlight(*b"GLC1"))
+        verify_boot1_clean_canvas(&boot1_mzb1, true).unwrap(),
+        (1_048_576, Boot1CanvasState::ExistingMzdBoot(*b"MZB1"))
     );
     // Unknown non-blank data & <512 KiB boot1 always fail closed
-    assert!(
-        verify_boot1_clean_canvas(&boot1_dirty, true, DEFAULT_GREENLIGHT_BOOT1_MAGICS).is_err()
-    );
-    assert!(
-        verify_boot1_clean_canvas(&boot1_small, false, DEFAULT_GREENLIGHT_BOOT1_MAGICS).is_err()
-    );
+    assert!(verify_boot1_clean_canvas(&boot1_dirty, true).is_err());
+    assert!(verify_boot1_clean_canvas(&boot1_small, false).is_err());
 }
 
 #[test]
-fn phase2b_clean_canvas_and_preflight_cli_end_to_end() {
-    use option_a2_ffx00::preflight::{
-        Boot1CanvasState, DEFAULT_GREENLIGHT_BOOT1_MAGICS, verify_clean_canvas,
-    };
+fn phase2b_clean_canvas_checks() {
+    use option_a2_ffx00::preflight::{Boot1CanvasState, verify_clean_canvas};
 
-    let dir = TempDir::new("phase2b-preflight-cli");
-    let mtd0 = dir.path().join("ro-mtd0.bin");
-    let mtd1_ok = dir.path().join("ro-mtd1-ff.bin");
-    let mtd2 = dir.path().join("ro-mtd2.bin");
+    let dir = TempDir::new("phase2b-clean-canvas");
     let ffx = dir.path().join("mock-ffx00.bin");
     let boot1_zero = dir.path().join("boot1-zero.bin");
-
-    let m0_bytes = vec![0x11u8; 65_536];
-    let m2_bytes = vec![0x22u8; 131_072];
-    let m0_sha = Sha256::hash_bytes(&m0_bytes);
-    let m2_sha = Sha256::hash_bytes(&m2_bytes);
-    fs::write(&mtd0, &m0_bytes).unwrap();
-    fs::write(&mtd1_ok, vec![0xffu8; 65_536]).unwrap();
-    fs::write(&mtd2, &m2_bytes).unwrap();
 
     let (mut factory_img, _) = make_synthetic_factory_ffx00();
     fs::write(&ffx, &factory_img).unwrap();
     fs::write(&boot1_zero, vec![0x00u8; 1_048_576]).unwrap();
 
     // Clean factory ffx00 + blank boot1 passes Layer 2
-    let cc = verify_clean_canvas(
-        &ffx,
-        Some(&boot1_zero),
-        false,
-        DEFAULT_GREENLIGHT_BOOT1_MAGICS,
-    )
-    .expect("clean canvas");
+    let cc = verify_clean_canvas(&ffx, Some(&boot1_zero), false).expect("clean canvas");
     assert!(cc.ffx00_tail_erased_fe);
     assert_eq!(cc.boot1_state, Some(Boot1CanvasState::BlankZero));
-
-    // CLI preflight E2E PASS
-    let bin = env!("CARGO_BIN_EXE_option-a2-ffx00");
-    let out = Command::new(bin)
-        .args([
-            "preflight",
-            "--target",
-            ffx.to_str().unwrap(),
-            "--boot1",
-            boot1_zero.to_str().unwrap(),
-            "--mtd0",
-            mtd0.to_str().unwrap(),
-            "--mtd1",
-            mtd1_ok.to_str().unwrap(),
-            "--mtd2",
-            mtd2.to_str().unwrap(),
-            "--allow-mtd0-sha256",
-            &m0_sha.to_string(),
-            "--allow-mtd2-sha256",
-            &m2_sha.to_string(),
-        ])
-        .output()
-        .expect("run preflight CLI");
-    assert!(
-        out.status.success(),
-        "preflight CLI failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("PREFLIGHT_OK:") && stdout.contains("bootloader_checked=1"));
 
     // Dirtying a single byte in ffx00 tail fails Layer 2 on non-Option-A2 device!
     factory_img[10_000 * SECTOR_SIZE] = 0x42;
     fs::write(&ffx, &factory_img).unwrap();
     assert!(matches!(
-        verify_clean_canvas(
-            &ffx,
-            Some(&boot1_zero),
-            false,
-            DEFAULT_GREENLIGHT_BOOT1_MAGICS
-        ),
+        verify_clean_canvas(&ffx, Some(&boot1_zero), false),
         Err(OptionA2Error::SafetyInterlock(_))
     ));
 }
@@ -492,6 +394,7 @@ fn assert_pid1_action_env_and_uninstall_round_trip() {
 
 fn assert_backup_stock_symlink_guard_and_flashfx_module_resolvers() {
     use option_a2_ffx00::pid1_helper::{FLASHFX_MODULE_REL_PATHS, resolve_flashfx_module_paths};
+    use option_a2_ffx00::{extract_stock_toob_image, write_atomic_regular_backup};
 
     let dir = TempDir::new("pid1-backup-flashfx");
     let ffx = dir.path().join("mock-ffx00.bin");
@@ -500,50 +403,25 @@ fn assert_backup_stock_symlink_guard_and_flashfx_module_resolvers() {
     fs::write(&ffx, &factory_img).unwrap();
     fs::write(&factory_s0_path, factory_s0).unwrap();
 
-    let bin = env!("CARGO_BIN_EXE_option-a2-ffx00");
-    // [P1-2] Verify `backup-stock --out <SYMLINK>` fails closed and does NOT clobber target!
+    let (stock_bytes, _stock_1_7788_sha) =
+        extract_stock_toob_image(&ffx, &factory_s0_path).expect("extract stock TOOB");
+    assert_eq!(stock_bytes.len(), 3_985_408);
+
+    // [P1-2] Verify `write_atomic_regular_backup` onto symlink fails closed without clobbering target!
     let sentinel = dir.path().join("sentinel.bin");
     fs::write(&sentinel, b"DO-NOT-CLOBBER").unwrap();
     let sym_out = dir.path().join("symlink-backup.bin");
     std::os::unix::fs::symlink(&sentinel, &sym_out).unwrap();
-    let bkp_sym = Command::new(bin)
-        .args([
-            "backup-stock",
-            "--target",
-            ffx.to_str().unwrap(),
-            "--factory-sector0",
-            factory_s0_path.to_str().unwrap(),
-            "--out",
-            sym_out.to_str().unwrap(),
-        ])
-        .output()
-        .expect("run backup-stock onto symlink");
     assert!(
-        !bkp_sym.status.success(),
-        "backup-stock must refuse symlink --out!"
+        write_atomic_regular_backup(&sym_out, &stock_bytes).is_err(),
+        "write_atomic_regular_backup must refuse symlink target!"
     );
     assert_eq!(fs::read(&sentinel).unwrap(), b"DO-NOT-CLOBBER");
 
-    // Valid atomic backup-stock succeeds and verifies SHA-256 readback!
+    // Valid atomic backup succeeds and verifies SHA-256 readback!
     let real_bkp = dir.path().join("stock-0-7783.bin");
-    let bkp_ok = Command::new(bin)
-        .args([
-            "backup-stock",
-            "--target",
-            ffx.to_str().unwrap(),
-            "--factory-sector0",
-            factory_s0_path.to_str().unwrap(),
-            "--out",
-            real_bkp.to_str().unwrap(),
-        ])
-        .output()
-        .expect("run backup-stock atomic");
-    assert!(
-        bkp_ok.status.success(),
-        "backup-stock failed: {}",
-        String::from_utf8_lossy(&bkp_ok.stderr)
-    );
-    assert!(String::from_utf8_lossy(&bkp_ok.stdout).contains("BACKUP_STOCK_OK: bytes=3985408"));
+    let bkp_sha = write_atomic_regular_backup(&real_bkp, &stock_bytes).expect("atomic backup");
+    assert_eq!(bkp_sha, Sha256::hash_bytes(&stock_bytes));
 
     // [P2-1] Verify resolve_flashfx_module_paths fallback for -localversion & directory scan!
     let mods_root = dir.path().join("lib-modules");
@@ -659,8 +537,8 @@ fn phase2b_vip_link_handshake_reactive_hb_and_cs_change_fallback() {
         assert!(!sd_wait);
         assert_eq!(link.on_rx_frame(&VIP_FRAME_ACK, sd_wait), VipRxFrame::Ack);
     }
-    assert_eq!(link.rx_acks, 6);
-    assert_eq!(link.cs_change, 0);
+    assert_eq!(link.link.rx_acks, 6);
+    assert_eq!(link.link.cs_change, 0);
 
     // VIP sends MSG_HB_REQ (0x0031) -> we reply FRAME_ACK then MSG_HB_RESP (0x0030)!
     let hb_req = encode_vip_frame(VIP_MSG_HB_REQ, &[]);
@@ -687,7 +565,7 @@ fn phase2b_vip_link_handshake_reactive_hb_and_cs_change_fallback() {
     let mut corrupt = hb_req;
     corrupt[19] ^= 0xff;
     assert_eq!(link.on_rx_frame(&corrupt, false), VipRxFrame::BadChecksum);
-    assert_eq!(link.rx_bad_csum, 1);
+    assert_eq!(link.link.rx_bad_csum, 1);
     let (tx_nack, sd_nack) = link.next_tx_frame();
     assert_eq!(tx_nack, VIP_FRAME_NACK);
     assert!(!sd_nack);
@@ -695,12 +573,12 @@ fn phase2b_vip_link_handshake_reactive_hb_and_cs_change_fallback() {
     // Adaptive Stock 3.0.35 cs_change 0 -> 1 fallback after 12 unanswered transfers
     let mut dead_link = VipLinkMini::new();
     dead_link.enqueue_startup_handshake();
-    assert_eq!(dead_link.cs_change, 0);
+    assert_eq!(dead_link.link.cs_change, 0);
     for _ in 0..12 {
         let (_tx, sd) = dead_link.next_tx_frame();
         dead_link.on_rx_frame(&VIP_FRAME_IDLE, sd);
     }
-    assert_eq!(dead_link.cs_change, 1);
+    assert_eq!(dead_link.link.cs_change, 1);
     let (tx_rehandshake, sd_re) = dead_link.next_tx_frame();
     assert_eq!(tx_rehandshake, hb);
     assert!(sd_re);
@@ -831,9 +709,7 @@ struct Mzf1RoundtripFixture {
 fn seed_and_upgrade_mzf1_fixture(dir: &Path, fill_byte: u8) -> Mzf1RoundtripFixture {
     use option_a2_ffx00::extract_stock_toob_image;
     use option_a2_ffx00::mzf1::{MZF1_SLOT_A_OFFSET, Mzf1AnchorOutcome, read_mzf1_anchor};
-    use option_a2_ffx00::preflight::{
-        Boot1CanvasState, DEFAULT_GREENLIGHT_BOOT1_MAGICS, verify_boot1_clean_canvas,
-    };
+    use option_a2_ffx00::preflight::{Boot1CanvasState, verify_boot1_clean_canvas};
 
     let ffx_path = dir.join("mock-ffx00.bin");
     let boot1_path = dir.join("mock-boot1.bin");
@@ -890,9 +766,8 @@ fn seed_and_upgrade_mzf1_fixture(dir: &Path, fill_byte: u8) -> Mzf1RoundtripFixt
     assert_eq!(loaded.anchor.factory_sector0, factory_s0);
     assert_eq!(loaded.anchor.stock_protected_sha256, factory_stock_sha);
 
-    let (_sz, st) =
-        verify_boot1_clean_canvas(&boot1_path, true, DEFAULT_GREENLIGHT_BOOT1_MAGICS).unwrap();
-    assert_eq!(st, Boot1CanvasState::ExistingGreenlight(*b"MZF1"));
+    let (_sz, st) = verify_boot1_clean_canvas(&boot1_path, true).unwrap();
+    assert_eq!(st, Boot1CanvasState::ExistingMzdBoot(*b"MZF1"));
 
     // Write MZB1 at sectors 1/5 and corrupt MZF1 Slot A -> upgrade self-heals Slot A!
     mzd_boot_layout::mzb1_io::write_mzb1_atomic_to_boot1(
@@ -1491,6 +1366,11 @@ fn relfs_fastpath_uses_4k_blocks_trans_5020_and_forbids_ignoresync_or_trans_zero
     let pid1_src = read_rs_tree("pid1_helper");
     let mut cli_src = read_rs_tree("main");
     cli_src.push_str(&read_rs_tree("cli"));
+    assert!(
+        pid1_src.contains("RELFS_BULK_RESTORE_MOUNT_OPTS")
+            && pid1_src.contains("validate_relfs_mount_opts"),
+        "pid1_helper must mount RelFS bulk restore via validated RELFS_BULK_RESTORE_MOUNT_OPTS"
+    );
     for (name, src) in [("pid1_helper", pid1_src), ("main+cli", cli_src)] {
         assert!(
             !src.to_ascii_lowercase().contains("ignoresync"),
@@ -1499,11 +1379,6 @@ fn relfs_fastpath_uses_4k_blocks_trans_5020_and_forbids_ignoresync_or_trans_zero
         assert!(
             !src.to_ascii_lowercase().contains("trans=0"),
             "{name} must never reference forbidden relfs `trans=0` option"
-        );
-        assert!(
-            src.contains("RELFS_BULK_RESTORE_MOUNT_OPTS")
-                && src.contains("validate_relfs_mount_opts"),
-            "{name} must mount RelFS bulk restore via validated RELFS_BULK_RESTORE_MOUNT_OPTS"
         );
     }
 }

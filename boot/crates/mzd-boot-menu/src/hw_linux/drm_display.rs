@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Pure-libc Linux DRM KMS dumb-buffer scanout (`800×480 XRGB8888`) and standalone
-//! DRM/`/dev/fb0` display lifecycle management.
+//! Pure-libc Linux DRM KMS dumb-buffer scanout (`800×480 XRGB8888`, used by hosted
+//! `mzd-boot usb-prompt`) and standalone Stock `3.0.35` `/dev/fb0` display lifecycle management.
 
 use super::gpio_lvds::{
     release_lvds_pwrdwn_gpio_best_effort, wake_lvds_backlight_write_only, LVDS_GMSL_SETTLE_MS,
@@ -19,7 +19,7 @@ use super::linux_ffi::{
     MAP_FAILED, MAP_SHARED, O_CLOEXEC, O_NOFOLLOW, PROT_READ, PROT_WRITE,
 };
 use super::rcu_umount::umount2_detach_best_effort;
-use super::{MenuDisplayBackend, StandaloneMenuConfig};
+use super::StandaloneMenuConfig;
 use crate::render::{Canvas, SCREEN_H, SCREEN_W};
 use std::ffi::c_void;
 use std::fs::{self, File, OpenOptions};
@@ -57,7 +57,6 @@ pub(super) struct DrmDumbDisplay {
     size: usize,
     map_ptr: *mut u8,
     modeset_done: bool,
-    modeset_at: Option<Instant>,
 }
 
 impl DrmDumbDisplay {
@@ -100,7 +99,6 @@ impl DrmDumbDisplay {
             size: dumb.size,
             map_ptr,
             modeset_done: false,
-            modeset_at: None,
         })
     }
 
@@ -231,10 +229,6 @@ impl DrmDumbDisplay {
         Self::destroy_dumb(fd, handle);
     }
 
-    pub(super) fn modeset_at(&self) -> Option<Instant> {
-        self.modeset_at
-    }
-
     fn resolve_connector_crtc(
         fd: RawFd,
         c: &DrmModeGetConnector,
@@ -341,11 +335,7 @@ impl DrmDumbDisplay {
         })
     }
 
-    pub(super) fn present(
-        &mut self,
-        canvas: &Canvas,
-        wake_lvds_brightness: Option<u16>,
-    ) -> Result<(), String> {
+    pub(super) fn present(&mut self, canvas: &Canvas) -> Result<(), String> {
         let row_bytes = SCREEN_W * 4;
         for y in 0..SCREEN_H {
             let src = &canvas.pixels[y * SCREEN_W..(y + 1) * SCREEN_W];
@@ -373,13 +363,6 @@ impl DrmDumbDisplay {
                 return Err("DRM_IOCTL_MODE_SETCRTC failed".to_string());
             }
             self.modeset_done = true;
-            self.modeset_at = Some(Instant::now());
-            if let Some(brightness) = wake_lvds_brightness {
-                // Wait 100 ms for MAX9259 GMSL pixel-clock lock after IPU/LDB modeset reset
-                // before firing HDCP-off + wake (prevents warm-kexec RGB HDCP confetti snow).
-                thread::sleep(Duration::from_millis(LVDS_GMSL_SETTLE_MS));
-                wake_lvds_backlight_write_only(brightness);
-            }
         }
         Ok(())
     }
@@ -404,7 +387,6 @@ impl Drop for DrmDumbDisplay {
 
 pub(super) struct StandaloneMenuGuard {
     pub(super) usb_mount_dir: Option<PathBuf>,
-    pub(super) _drm_display: Option<DrmDumbDisplay>,
     pub(super) fb0_display: Option<crate::fbdev::Fb0Display>,
 }
 
@@ -416,12 +398,10 @@ impl Drop for StandaloneMenuGuard {
     }
 }
 
-pub(super) enum StandaloneDisplay {
-    Drm(DrmDumbDisplay),
-    Fb0 {
-        display: crate::fbdev::Fb0Display,
-        modeset_at: Option<Instant>,
-    },
+/// Standalone Stock `3.0.35` `/dev/fb0` display wrapper for Stage 2 Boot Menu.
+pub(super) struct StandaloneDisplay {
+    pub(super) display: crate::fbdev::Fb0Display,
+    modeset_at: Option<Instant>,
 }
 
 impl StandaloneDisplay {
@@ -429,37 +409,25 @@ impl StandaloneDisplay {
         cfg: &StandaloneMenuConfig,
         existing_fb0: Option<crate::fbdev::Fb0Display>,
     ) -> Result<Self, String> {
-        match cfg.display_backend {
-            MenuDisplayBackend::Drm => {
-                Ok(Self::Drm(DrmDumbDisplay::open(cfg.drm_device.as_deref())?))
-            }
-            MenuDisplayBackend::Fb0 => {
-                let disp = match existing_fb0 {
-                    Some(d) if d.is_active() => d,
-                    _ if cfg.lvds_already_awake => {
-                        crate::fbdev::Fb0Display::attach_active_best_effort()
-                    }
-                    _ => crate::fbdev::Fb0Display::open_best_effort(),
-                };
-                if !disp.is_active() {
-                    return Err(
-                        "failed to open /dev/fb0 for Stage 2 menu (device absent or unsupported geometry)"
-                            .to_string(),
-                    );
-                }
-                Ok(Self::Fb0 {
-                    display: disp,
-                    modeset_at: None,
-                })
-            }
+        let disp = match existing_fb0 {
+            Some(d) if d.is_active() => d,
+            _ if cfg.lvds_already_awake => crate::fbdev::Fb0Display::attach_active_best_effort(),
+            _ => crate::fbdev::Fb0Display::open_best_effort(),
+        };
+        if !disp.is_active() {
+            return Err(
+                "failed to open /dev/fb0 for Stage 2 menu (device absent or unsupported geometry)"
+                    .to_string(),
+            );
         }
+        Ok(Self {
+            display: disp,
+            modeset_at: None,
+        })
     }
 
     pub(super) fn modeset_at(&self) -> Option<Instant> {
-        match self {
-            Self::Drm(d) => d.modeset_at(),
-            Self::Fb0 { modeset_at, .. } => *modeset_at,
-        }
+        self.modeset_at
     }
 
     pub(super) fn present(
@@ -467,27 +435,19 @@ impl StandaloneDisplay {
         canvas: &Canvas,
         wake_lvds_brightness: Option<u16>,
     ) -> Result<(), String> {
-        match self {
-            Self::Drm(d) => d.present(canvas, wake_lvds_brightness),
-            Self::Fb0 {
-                display,
-                modeset_at,
-            } => {
-                display.present_canvas(canvas);
-                if let Some(brightness) = wake_lvds_brightness {
-                    if modeset_at.is_none() {
-                        // Match silicon-proven Stock 3.0.35 IPU1/LDB clock settle + MAX9259
-                        // `LVDS Powerdown` (`gpio148`) HIGH release + 100 ms GMSL lock before
-                        // Pass 1 37 B wake.
-                        thread::sleep(Duration::from_millis(120));
-                        release_lvds_pwrdwn_gpio_best_effort();
-                        thread::sleep(Duration::from_millis(LVDS_GMSL_SETTLE_MS));
-                        wake_lvds_backlight_write_only(brightness);
-                        *modeset_at = Some(Instant::now());
-                    }
-                }
-                Ok(())
+        self.display.present_canvas(canvas);
+        if let Some(brightness) = wake_lvds_brightness {
+            if self.modeset_at.is_none() {
+                // Match silicon-proven Stock 3.0.35 IPU1/LDB clock settle + MAX9259
+                // `LVDS Powerdown` (`gpio148`) HIGH release + 100 ms GMSL lock before
+                // Pass 1 37 B wake.
+                thread::sleep(Duration::from_millis(120));
+                release_lvds_pwrdwn_gpio_best_effort();
+                thread::sleep(Duration::from_millis(LVDS_GMSL_SETTLE_MS));
+                wake_lvds_backlight_write_only(brightness);
+                self.modeset_at = Some(Instant::now());
             }
         }
+        Ok(())
     }
 }

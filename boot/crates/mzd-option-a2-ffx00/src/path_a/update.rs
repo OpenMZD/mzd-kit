@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Power-cut-safe single-slot OS update (`p4:/mzd-boot/os.next -> os`) directly from a single-file
-//! `.mzd` OS bundle, plus Bootloader / `p3` Boot Menu / Recovery refresh and `MZB1 v1 -> v2` upgrades.
+//! `.mzd` OS bundle, plus Bootloader / `p3` Boot Menu / Recovery refresh.
 
 use super::payloads::{
     MAX_RECOVERY_OVERLAY_BYTES, classify_stage2_overlay_filename, ensure_persist_dirs,
@@ -18,11 +18,8 @@ use crate::{
     inspect_installed_stage1_mzd1, install_stage1_toob_bytes, validate_factory_sector0,
     write_atomic_regular_backup,
 };
-use mzd_boot_layout::mzb1::{MZB1_STAGE1_ABI_V2, Mzb1ControlBlock, Mzb1NextAction};
-use mzd_boot_layout::mzb1_io::{
-    read_legacy_v1_mzb1_from_boot1, read_mzb1_from_boot1, update_mzb1_atomic_on_boot1,
-    write_mzb1_atomic_to_boot1,
-};
+use mzd_boot_layout::mzb1::{MZB1_STAGE1_ABI_V2, Mzb1NextAction};
+use mzd_boot_layout::mzb1_io::{read_mzb1_from_boot1, update_mzb1_atomic_on_boot1};
 use mzd_boot_layout::mzd1::MZD1_MAX_BYTES;
 use mzd_boot_layout::os_meta::{
     DefaultOs, FACTORY_SECTOR0_REL_PATH, OS_DIR_REL_PATH, OS_NEXT_DIR_REL_PATH,
@@ -151,29 +148,14 @@ pub fn update_stage1_bootloader(
     })
 }
 
-fn resolve_mzb1_update_mode(
-    opts: &SingleSlotUpdateOptions,
-    has_bundled_loader: bool,
-) -> Result<(bool, Option<Mzb1ControlBlock>), OptionA2Error> {
+fn require_mzb1_v2(opts: &SingleSlotUpdateOptions) -> Result<(), OptionA2Error> {
     let existing_v2 = read_mzb1_from_boot1(&opts.boot1_path, opts.auth.allow_regular_file)
         .map_err(OptionA2Error::Io)?;
     if existing_v2.is_some() {
-        return Ok((false, None));
-    }
-    if let Some(v1_blk) =
-        read_legacy_v1_mzb1_from_boot1(&opts.boot1_path, opts.auth.allow_regular_file)
-            .map_err(OptionA2Error::Io)?
-    {
-        if !has_bundled_loader {
-            return Err(OptionA2Error::SafetyInterlock(
-                "upgrading legacy MZB1 v1 install to MZB1 v2 requires an OS bundle with boot/loader.bin"
-                    .to_string(),
-            ));
-        }
-        return Ok((true, Some(v1_blk)));
+        return Ok(());
     }
     Err(OptionA2Error::SafetyInterlock(format!(
-        "OS update requires a valid MZB1 v2 (or legacy v1) control block on {}",
+        "OS update requires a valid MZB1 v2 control block on {}",
         opts.boot1_path.display()
     )))
 }
@@ -282,37 +264,23 @@ fn atomic_rotate_os_dirs(
     Ok(())
 }
 
-fn commit_mzb1_v2_after_update(
-    opts: &SingleSlotUpdateOptions,
-    v1_template: Option<Mzb1ControlBlock>,
-) -> Result<(), OptionA2Error> {
-    if let Some(mut v2_from_v1) = v1_template {
-        v2_from_v1.trial_pending = true;
-        v2_from_v1.boot_attempts = 0;
-        v2_from_v1.default_os = DefaultOs::Custom;
-        v2_from_v1.next_action = Mzb1NextAction::InstallComplete;
-        v2_from_v1.min_stage1_abi = MZB1_STAGE1_ABI_V2;
-        v2_from_v1.last_stage1_rc = 0;
-        write_mzb1_atomic_to_boot1(&opts.boot1_path, &v2_from_v1, opts.auth.allow_regular_file)
-            .map_err(OptionA2Error::Io)?;
-    } else {
-        update_mzb1_atomic_on_boot1(&opts.boot1_path, opts.auth.allow_regular_file, |cur| {
-            let mut next = cur.clone();
-            next.trial_pending = true;
-            next.boot_attempts = 0;
-            next.default_os = DefaultOs::Custom;
-            next.next_action = Mzb1NextAction::InstallComplete;
-            next.min_stage1_abi = MZB1_STAGE1_ABI_V2;
-            next.last_stage1_rc = 0;
-            Ok(next)
-        })
-        .map_err(OptionA2Error::Io)?;
-    }
+fn commit_mzb1_v2_after_update(opts: &SingleSlotUpdateOptions) -> Result<(), OptionA2Error> {
+    update_mzb1_atomic_on_boot1(&opts.boot1_path, opts.auth.allow_regular_file, |cur| {
+        let mut next = cur.clone();
+        next.trial_pending = true;
+        next.boot_attempts = 0;
+        next.default_os = DefaultOs::Custom;
+        next.next_action = Mzb1NextAction::InstallComplete;
+        next.min_stage1_abi = MZB1_STAGE1_ABI_V2;
+        next.last_stage1_rc = 0;
+        Ok(next)
+    })
+    .map_err(OptionA2Error::Io)?;
     Ok(())
 }
 
 /// Power-cut-safe single-slot OS update on `mmcblk0p4:/mzd-boot/os/` directly from a single-file
-/// `.mzd` OS bundle (with zero temp files and seamless `MZB1 v1 -> v2` upgrades).
+/// `.mzd` OS bundle (with zero temp files).
 pub fn execute_single_slot_update(
     opts: &SingleSlotUpdateOptions,
 ) -> Result<SingleSlotUpdateReport, OptionA2Error> {
@@ -330,8 +298,7 @@ where
     on_progress(PathAProgressPhase::Preparing, 0);
     on_progress(PathAProgressPhase::Verifying, 1);
     let mut reader = open_mzd_bundle(&opts.bundle_path)?;
-    let has_bundled_loader = reader.manifest().stage1_bin.is_some();
-    let (upgraded_from_v1, v1_template) = resolve_mzb1_update_mode(opts, has_bundled_loader)?;
+    require_mzb1_v2(opts)?;
     let boot_payloads = validate_optional_boot_payloads_from_mzd(&mut reader, opts)?;
 
     on_progress(PathAProgressPhase::Preparing, 2);
@@ -396,14 +363,10 @@ where
     }
 
     on_progress(PathAProgressPhase::Finalizing, 97);
-    commit_mzb1_v2_after_update(opts, v1_template)?;
+    commit_mzb1_v2_after_update(opts)?;
 
-    // Strictly AFTER `os/` + Bootloader + `MZB1 v2` are durably committed: remove `os.prev/` and
-    // reclaim retired legacy A/B `slots/` + `boot-state.toml` if present!
+    // Strictly AFTER `os/` + Bootloader + `MZB1 v2` are durably committed: remove `os.prev/`.
     let _ = remove_dir_or_file_nofollow(&os_prev)?;
-    let mut cleaned_legacy_slots = false;
-    cleaned_legacy_slots |= remove_dir_or_file_nofollow(&mzd_boot_dir.join("slots"))?;
-    cleaned_legacy_slots |= remove_dir_or_file_nofollow(&mzd_boot_dir.join("boot-state.toml"))?;
     sync_os_partition_durable(&mzd_boot_dir);
 
     on_progress(PathAProgressPhase::Done, 100);
@@ -412,7 +375,5 @@ where
         rootfs_sha256: rootfs_tree_sha.to_string(),
         mzd_boot_flash,
         default_os: DefaultOs::Custom,
-        upgraded_from_v1,
-        cleaned_legacy_slots,
     })
 }

@@ -6,8 +6,7 @@
 use super::{MAX_NEXT_ACTION_BYTES, NEXT_ACTION_REL_PATH, Stage2BootIntent, choice_to_default_os};
 use mzd_boot_layout::mzb1::{Mzb1Arbitration, Mzb1ControlBlock, Mzb1NextAction};
 use mzd_boot_layout::mzb1_io::{
-    read_legacy_v1_mzb1_from_boot1, read_mzb1_from_boot1, update_mzb1_atomic_on_boot1,
-    write_mzb1_atomic_to_boot1,
+    read_mzb1_from_boot1, update_mzb1_atomic_on_boot1, write_mzb1_atomic_to_boot1,
 };
 use mzd_boot_layout::os_meta::{DefaultOs, OS_META_REL_PATH, OsMeta, load_os_meta};
 use mzd_boot_menu::state::DefaultOsChoice;
@@ -24,16 +23,12 @@ pub struct Stage2BootSnapshot {
     pub boot_attempts: u8,
     pub max_attempts: u8,
     pub mzd_boot_sha256: Option<String>,
-    /// True when `/dev/mmcblk0boot1` holds a valid retired legacy `MZB1 v1` block (`schema_ver=1`)
-    /// awaiting a seamless single-slot `v1 -> v2` in-place upgrade in Stage 2.
-    pub has_legacy_v1_mzb1: bool,
 }
 
 impl Stage2BootSnapshot {
-    /// True when this vehicle already has a Two-Stage installation (either current single-slot
-    /// `os/meta.toml` or a legacy `MZB1 v1` installation ready for in-place `v1 -> v2` upgrade).
+    /// True when this vehicle already has a Two-Stage installation (`os/meta.toml` present).
     pub const fn is_installed_two_stage(&self) -> bool {
-        self.os_meta.is_some() || self.has_legacy_v1_mzb1
+        self.os_meta.is_some()
     }
 
     /// True when a 3-strike trial exhausted `max_attempts` and should open Recovery.
@@ -70,12 +65,6 @@ pub trait BootControlStore {
     /// Return `true` when a valid Stage 1 `MZB1 v2` control block is present in `mmcblk0boot1`.
     fn has_valid_mzb1(&self) -> bool {
         false
-    }
-
-    /// Return `true` when either valid `MZB1 v2` OR a valid legacy `MZB1 v1` block (upgradeable
-    /// in-place to `v2`) is present in `mmcblk0boot1`.
-    fn has_valid_or_legacy_v1_mzb1(&self) -> bool {
-        self.has_valid_mzb1()
     }
 
     /// Arm Stage 1 `MZB1 v2` to cold-boot the installed single-slot OS once (clearing
@@ -190,16 +179,6 @@ impl Mzb1BootControlStore {
         read_mzb1_from_boot1(boot1, self.allow_regular_boot1).map_err(|e| e.to_string())
     }
 
-    pub fn read_legacy_v1_mzb1(&self) -> Result<Option<Mzb1ControlBlock>, String> {
-        let Some(ref boot1) = self.boot1_path else {
-            return Ok(None);
-        };
-        if !boot1.exists() {
-            return Ok(None);
-        }
-        read_legacy_v1_mzb1_from_boot1(boot1, self.allow_regular_boot1)
-    }
-
     pub fn write_mzb1_block(
         &mut self,
         block: &Mzb1ControlBlock,
@@ -250,18 +229,7 @@ impl BootControlStore for Mzb1BootControlStore {
                 None
             }
         };
-        let legacy_v1 = if mzb_v2.is_none() {
-            match self.read_legacy_v1_mzb1() {
-                Ok(opt) => opt,
-                Err(e) => {
-                    eprintln!("STAGE2_MZB1_V1_READ_WARN: {e}");
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        if os_meta.is_none() && mzb_v2.is_none() && legacy_v1.is_none() {
+        if os_meta.is_none() && mzb_v2.is_none() {
             return Ok(None);
         }
         let mzd_boot_sha256 = self
@@ -275,17 +243,6 @@ impl BootControlStore for Mzb1BootControlStore {
                 boot_attempts: arb.block.boot_attempts,
                 max_attempts: arb.block.max_attempts.max(1),
                 mzd_boot_sha256,
-                has_legacy_v1_mzb1: false,
-            }))
-        } else if let Some(v1_blk) = legacy_v1 {
-            Ok(Some(Stage2BootSnapshot {
-                os_meta,
-                default_os: v1_blk.default_os,
-                trial_pending: false,
-                boot_attempts: 0,
-                max_attempts: v1_blk.max_attempts.max(1),
-                mzd_boot_sha256,
-                has_legacy_v1_mzb1: true,
             }))
         } else {
             Ok(Some(Stage2BootSnapshot {
@@ -295,7 +252,6 @@ impl BootControlStore for Mzb1BootControlStore {
                 boot_attempts: 0,
                 max_attempts: mzd_boot_layout::mzb1::MZB1_DEFAULT_MAX_ATTEMPTS,
                 mzd_boot_sha256,
-                has_legacy_v1_mzb1: false,
             }))
         }
     }
@@ -359,10 +315,6 @@ impl BootControlStore for Mzb1BootControlStore {
 
     fn has_valid_mzb1(&self) -> bool {
         matches!(self.read_mzb1(), Ok(Some(_)))
-    }
-
-    fn has_valid_or_legacy_v1_mzb1(&self) -> bool {
-        matches!(self.read_mzb1(), Ok(Some(_))) || matches!(self.read_legacy_v1_mzb1(), Ok(Some(_)))
     }
 
     fn prepare_stage1_boot_custom(&mut self) -> Result<bool, String> {

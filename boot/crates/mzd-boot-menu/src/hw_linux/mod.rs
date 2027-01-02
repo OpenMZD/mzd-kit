@@ -220,20 +220,9 @@ pub fn run_hosted_usb_prompt(
     Ok(code)
 }
 
-/// Hardware display scanout backend for [`run_standalone_menu_with_fb0`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum MenuDisplayBackend {
-    /// Mainline Linux 7 `imx-drm` dumb-buffer KMS scanout (default).
-    #[default]
-    Drm,
-    /// Stock `3.0.35` `/dev/fb0` (`mxc_ipuv3_fb`) scanout via [`crate::fbdev::Fb0Display`].
-    Fb0,
-}
-
-/// Standalone early-boot menu configuration (`mzd-boot menu` & Stage 2 Stock `3.0.35` menu).
+/// Standalone early-boot menu configuration (Stage 2 Stock `3.0.35` `/dev/fb0` menu).
 #[derive(Debug, Clone)]
 pub struct StandaloneMenuConfig {
-    pub drm_device: Option<PathBuf>,
     pub probe_ms: u64,
     pub skip_hw_probe: bool,
     pub initial_screen: InitialScreen,
@@ -251,8 +240,6 @@ pub struct StandaloneMenuConfig {
     /// When `true`, preserve the caller-supplied `state.screen` (e.g. `ActionComplete` or `Error`)
     /// instead of running `apply_initial_screen()` on entry.
     pub skip_initial_screen_override: bool,
-    /// Hardware scanout backend (`Drm` on Linux 7; `Fb0` on Pure-Stock-3.0.35 Stage 2).
-    pub display_backend: MenuDisplayBackend,
     /// When `true`, skip initial LVDS cold-wake & Pass 2 retry (used when re-entering Stage 2
     /// menu on an already-awake continuous `/dev/fb0` session with zero flicker).
     pub lvds_already_awake: bool,
@@ -267,7 +254,6 @@ pub struct StandaloneMenuConfig {
 impl Default for StandaloneMenuConfig {
     fn default() -> Self {
         Self {
-            drm_device: None,
             probe_ms: 0,
             skip_hw_probe: false,
             initial_screen: InitialScreen::Menu,
@@ -276,7 +262,6 @@ impl Default for StandaloneMenuConfig {
             bench_stdin: false,
             watch_removed_dev: None,
             skip_initial_screen_override: false,
-            display_backend: MenuDisplayBackend::Drm,
             lvds_already_awake: false,
             initial_illumination: VipIlluminationState::default(),
             initial_lvds_brightness: None,
@@ -312,9 +297,9 @@ pub struct StandaloneMenuOutcome {
 }
 
 impl StandaloneMenuOutcome {
-    /// Take ownership of the live `/dev/fb0` display handle (if running on
-    /// [`MenuDisplayBackend::Fb0`]) so Stage 2 can seamlessly drive Progress / ActionComplete /
-    /// Error screens on the exact same framebuffer with zero reopen or flicker.
+    /// Take ownership of the live `/dev/fb0` display handle so Stage 2 can seamlessly drive
+    /// Progress / ActionComplete / Error screens on the exact same framebuffer with zero reopen
+    /// or flicker.
     pub fn take_fb0_display(&mut self) -> Option<crate::fbdev::Fb0Display> {
         #[cfg(target_os = "linux")]
         {

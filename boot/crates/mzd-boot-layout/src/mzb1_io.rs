@@ -11,13 +11,13 @@
 //! - Unlocks `/sys/block/mmcblk0boot1/force_ro` ONLY for live block writes and unconditionally
 //!   re-locks via RAII `Drop` guard.
 //! - Alternating single-sector (`512 B`) writes (`1 <-> 5`) + `File::sync_all()` + exact
-//!   readback verification. Never touches `GLC1` (`0`/`4`) or `MZF1` (`2..=3`/`6..=7`).
+//!   readback verification. Never touches reserved sectors (`0`/`4`) or `MZF1` (`2..=3`/`6..=7`).
 
 #![forbid(unsafe_code)]
 
 use crate::mzb1::{
-    max_legacy_v1_seq, Mzb1Arbitration, Mzb1ControlBlock, MZB1_OFFSET_A, MZB1_OFFSET_B,
-    MZB1_SECTOR_A, MZB1_SECTOR_B, MZB1_SIZE,
+    Mzb1Arbitration, Mzb1ControlBlock, MZB1_OFFSET_A, MZB1_OFFSET_B, MZB1_SECTOR_A, MZB1_SECTOR_B,
+    MZB1_SIZE,
 };
 use std::fs::{self, File, OpenOptions};
 use std::io::{Seek, SeekFrom};
@@ -237,49 +237,12 @@ pub fn read_mzb1_from_boot1(
     }
 }
 
-/// Read-only detector for retired legacy `MZB1` `schema_ver == 1` on `boot1` sectors `1`/`5`
-/// (returns `true` iff no valid `MZB1 v2` copy exists and at least one copy passes
-/// `is_legacy_v1_sector`, matching C11 `mzb1.h::mzb1_is_legacy_v1()` 1:1).
-pub fn has_legacy_v1_mzb1_on_boot1(
-    boot1_path: &Path,
-    allow_regular_file: bool,
-) -> Result<bool, String> {
-    let (file, _) = open_mzb1_target(boot1_path, false, allow_regular_file)?;
-    let (a, b) = read_both_sectors(&file)?;
-    if Mzb1ControlBlock::arbitrate(&a, &b).is_ok() {
-        return Ok(false);
-    }
-    Ok(crate::mzb1::is_legacy_v1_sector(&a) || crate::mzb1::is_legacy_v1_sector(&b))
-}
-
-/// Strictly read-only reader that recovers preserved geometry (`p3`/`p4` LBAs, `default_os`,
-/// `max_attempts`, `seq`) from the highest-`seq` valid-CRC legacy `MZB1 v1` copy on `boot1`
-/// when no `MZB1 v2` copy exists yet (enabling seamless in-place `v1 -> v2` upgrade in Stage 2).
-pub fn read_legacy_v1_mzb1_from_boot1(
-    boot1_path: &Path,
-    allow_regular_file: bool,
-) -> Result<Option<Mzb1ControlBlock>, String> {
-    let (file, _) = open_mzb1_target(boot1_path, false, allow_regular_file)?;
-    let (a, b) = read_both_sectors(&file)?;
-    if Mzb1ControlBlock::arbitrate(&a, &b).is_ok() {
-        return Ok(None);
-    }
-    let pa = crate::mzb1::parse_legacy_v1_sector_for_upgrade(&a);
-    let pb = crate::mzb1::parse_legacy_v1_sector_for_upgrade(&b);
-    Ok(match (pa, pb) {
-        (Some(va), Some(vb)) => Some(if vb.seq > va.seq { vb } else { va }),
-        (Some(va), None) => Some(va),
-        (None, Some(vb)) => Some(vb),
-        (None, None) => None,
-    })
-}
-
 /// Atomically write a validated `Mzb1ControlBlock` to `/dev/mmcblk0boot1`:
 /// - If a valid `MZB1 v2` already exists, increments `seq = active.seq + 1` and writes strictly to
 ///   the opposite sector (`1 <-> 5`) + `sync_all` + readback verify.
-/// - If neither sector holds a valid `MZB1 v2` yet (initial Two-Stage install or clean `v1 -> v2`
-///   upgrade), picks `seq = max(block.seq, legacy_v1_seq + 1, 1)` and writes to BOTH Copy A
-///   (sector `1`) and Copy B (sector `5`) with readback verify so both mirrored copies start valid.
+/// - If neither sector holds a valid `MZB1 v2` yet (initial Two-Stage install), picks
+///   `seq = max(block.seq, 1)` and writes to BOTH Copy A (sector `1`) and Copy B (sector `5`)
+///   with readback verify so both mirrored copies start valid.
 pub fn write_mzb1_atomic_to_boot1(
     boot1_path: &Path,
     block: &Mzb1ControlBlock,
@@ -302,11 +265,8 @@ pub fn write_mzb1_atomic_to_boot1(
         }
         Err(crate::mzb1::Mzb1Error::NoValidCopy) => {
             let mut init_blk = block.clone();
-            let min_seq = max_legacy_v1_seq(&cur_a, &cur_b)
-                .map(|s| s.saturating_add(1))
-                .unwrap_or(1);
-            if init_blk.seq < min_seq {
-                init_blk.seq = min_seq;
+            if init_blk.seq < 1 {
+                init_blk.seq = 1;
             }
             let encoded = init_blk.encode().map_err(|e| e.to_string())?;
             write_and_verify_sector(&file, MZB1_SECTOR_A, &encoded)?;
@@ -343,9 +303,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mzb1::{
-        crc32_ieee, Mzb1NextAction, MZB1_CRC_OFFSET, MZB1_MAGIC, MZB1_SCHEMA_VER_LEGACY_V1,
-    };
+    use crate::mzb1::Mzb1NextAction;
     use crate::os_meta::DefaultOs;
     use std::path::PathBuf;
 
@@ -440,7 +398,7 @@ mod tests {
         assert!(!arb4.block.trial_pending);
         assert_eq!(arb4.block.boot_attempts, 0);
 
-        // Verify sibling GLC1/MZF1 sectors are 100% bit-exact untouched!
+        // Verify sibling reserved/MZF1 sectors are 100% bit-exact untouched!
         let bytes = fs::read(&img.0).unwrap();
         assert!(bytes[0..512].iter().all(|&b| b == 0x11));
         assert!(bytes[2 * 512..4 * 512].iter().all(|&b| b == 0x22));
@@ -449,42 +407,7 @@ mod tests {
     }
 
     #[test]
-    fn mzb1_boot1_io_legacy_v1_upgrade_and_hardware_allowlist() {
-        // Legacy v1 -> v2 upgrade recovers geometry and keeps seq strictly monotonic across both sectors.
-        let v1_img = TempBoot1::new("v1-upgrade");
-        let mut v1 = [0u8; MZB1_SIZE];
-        v1[0..4].copy_from_slice(&MZB1_MAGIC);
-        v1[4..6].copy_from_slice(&MZB1_SCHEMA_VER_LEGACY_V1.to_le_bytes());
-        v1[8..16].copy_from_slice(&42u64.to_le_bytes());
-        v1[0x011] = 0xFF;
-        v1[0x014] = 3;
-        v1[0x016] = 3;
-        v1[0x017] = 4;
-        v1[0x020..0x028].copy_from_slice(&3_620_864u64.to_le_bytes());
-        v1[0x028..0x030].copy_from_slice(&32_768u64.to_le_bytes());
-        v1[0x030..0x038].copy_from_slice(&3_653_632u64.to_le_bytes());
-        v1[0x038..0x040].copy_from_slice(&4_030_464u64.to_le_bytes());
-        let v1_crc = crc32_ieee(&v1[..MZB1_CRC_OFFSET]);
-        v1[MZB1_CRC_OFFSET..MZB1_SIZE].copy_from_slice(&v1_crc.to_le_bytes());
-        OpenOptions::new()
-            .write(true)
-            .open(&v1_img.0)
-            .unwrap()
-            .write_all_at(&v1, MZB1_OFFSET_A)
-            .unwrap();
-        assert!(read_mzb1_from_boot1(&v1_img.0, true).unwrap().is_none());
-        assert!(has_legacy_v1_mzb1_on_boot1(&v1_img.0, true).unwrap());
-        let recovered = read_legacy_v1_mzb1_from_boot1(&v1_img.0, true)
-            .unwrap()
-            .expect("v1 geometry recovered");
-        assert_eq!(recovered.seq, 42);
-        assert_eq!(recovered.p3_start_lba, 3_620_864);
-        assert_eq!(recovered.p4_start_lba, 3_653_632);
-        let upg = write_mzb1_atomic_to_boot1(&v1_img.0, &sample_v2_block(), true).unwrap();
-        assert_eq!(upg.block.seq, 43);
-        assert!(upg.copy_a_valid && upg.copy_b_valid);
-        assert!(!has_legacy_v1_mzb1_on_boot1(&v1_img.0, true).unwrap());
-
+    fn mzb1_boot1_io_hardware_allowlist() {
         // Hardware allowlist rejects non-boot1 paths fail-closed!
         assert!(validate_mzb1_boot1_path(Path::new("/dev/mmcblk0"), false).is_err());
         assert!(validate_mzb1_boot1_path(Path::new("/dev/mmcblk0p1"), false).is_err());

@@ -17,7 +17,7 @@ use super::vip_keepalive::VipKeepalive;
 use super::vip_protocol::VIP_MENU_IDLE_SLEEP_MS;
 use super::{
     is_reverse_gpio_engaged, should_poll_scratch_scanner, should_reset_scratch_on_transition,
-    MenuDisplayBackend, StandaloneMenuConfig, StandaloneMenuOutcome,
+    StandaloneMenuConfig, StandaloneMenuOutcome,
 };
 use crate::render::{render_menu, Canvas};
 use crate::state::{DefaultOsChoice, InitialScreen, MenuAction, MenuInput, MenuState};
@@ -78,10 +78,8 @@ impl StandaloneMenuSession {
         let mut vip = VipKeepalive::open();
         vip.link.seed_illumination(cfg.initial_illumination);
         ensure_gpio_input(REVERSE_GPIO, &["Reverse"]);
-        if cfg.display_backend == MenuDisplayBackend::Fb0 {
-            ensure_stock_wdi_disable_high_best_effort();
-            authorize_usb_devices_best_effort();
-        }
+        ensure_stock_wdi_disable_high_best_effort();
+        authorize_usb_devices_best_effort();
 
         let mut scanner = LiveUsbScanner::new();
         let scratch_scanner = LiveScratchScanner::new();
@@ -187,14 +185,10 @@ impl StandaloneMenuSession {
         let settle_budget = Duration::from_millis(cfg.usb_settle_ms.min(5_000));
         let settle_start = Instant::now();
         let mut last_usb_auth = Instant::now();
-        if cfg.display_backend == MenuDisplayBackend::Fb0 {
-            authorize_usb_devices_best_effort();
-        }
+        authorize_usb_devices_best_effort();
         loop {
             let now = Instant::now();
-            if cfg.display_backend == MenuDisplayBackend::Fb0
-                && now.saturating_duration_since(last_usb_auth) >= Duration::from_millis(200)
-            {
+            if now.saturating_duration_since(last_usb_auth) >= Duration::from_millis(200) {
                 authorize_usb_devices_best_effort();
                 last_usb_auth = now;
             }
@@ -306,7 +300,7 @@ impl StandaloneMenuSession {
                 crate::state::Screen::ConfirmInstall { .. }
                     | crate::state::Screen::UsbPicker { .. }
             ) && state.usb().is_some();
-            if cfg.display_backend == MenuDisplayBackend::Fb0 && !skip_usb_auth {
+            if !skip_usb_auth {
                 authorize_usb_devices_best_effort();
             }
             if !self.watched_media_removed {
@@ -471,7 +465,7 @@ impl StandaloneMenuSession {
         let keep_usb = matches!(act, MenuAction::TryUsb(_) | MenuAction::InstallUsb(_));
         let keep_progress_display =
             matches!(act, MenuAction::InstallUsb(_) | MenuAction::UninstallStock);
-        let mut lvds_blanked = apply_exit_display_state(
+        let lvds_blanked = apply_exit_display_state(
             &mut self.disp,
             &mut self.canvas,
             state,
@@ -497,8 +491,7 @@ impl StandaloneMenuSession {
             self.scanner.unmount_current();
             (None, None)
         };
-        let (drm_guard, fb0_guard) =
-            finalize_display_handoff(self.disp, &act, keep_progress_display, &mut lvds_blanked);
+        let fb0_guard = finalize_display_handoff(self.disp, lvds_blanked);
         let scratch_dev = self.scratch_scanner.active_dev().map(PathBuf::from);
         StandaloneMenuOutcome {
             action: act,
@@ -511,7 +504,6 @@ impl StandaloneMenuSession {
             last_lvds_brightness: self.last_sent_brightness,
             _guard: StandaloneMenuGuard {
                 usb_mount_dir,
-                _drm_display: drm_guard,
                 fb0_display: fb0_guard,
             },
         }

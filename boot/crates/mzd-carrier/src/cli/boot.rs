@@ -1,22 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Core `.mzd` chainload & watchdog CLI commands (`verify`, `dry-run`, `boot`, `settle`,
-//! `skip-once`, `wdog-reset`).
+//! Core `.mzd` chainload & watchdog CLI commands (`verify`, `dry-run`, `boot`, `wdog-reset`).
 
 use super::next_val;
-use mzd_boot_kexec::kexec::read_mzd_bundle_manifest;
 use mzd_carrier::platform::{
     PlatformConfig, ReversePolarity, native_platform, trigger_imx6q_wdog1_warm_reset,
 };
 use mzd_carrier::stager::{GLKX_FLAG_IBC_COLD_GPIO, GLKX_FLAG_IBC_EMU, IbcEmuMode};
 use mzd_carrier::{
-    BootOutcome, DryRunOutcome, VerifyError, dry_run, execute_boot, load_state, request_skip_once,
-    settle_boot, verify_mzd_streaming,
+    BootOutcome, DryRunOutcome, VerifyError, dry_run, execute_boot, verify_mzd_streaming,
 };
 use std::path::{Path, PathBuf};
 
 struct CommonBootArgs {
     bundle_path: PathBuf,
-    boot_dir: PathBuf,
     platform_cfg: PlatformConfig,
     module_params: String,
 }
@@ -72,14 +68,6 @@ fn parse_common_boot_args(
                 let p = PathBuf::from(next_val(args, &mut i, "--quiesce-mount")?);
                 platform_cfg.quiesce_mount_path = p;
             }
-            "--vault-file" if allow_platform => {
-                let p = PathBuf::from(next_val(args, &mut i, "--vault-file")?);
-                platform_cfg.vault_file = Some(p);
-            }
-            "--vault-dir" if allow_platform => {
-                let p = PathBuf::from(next_val(args, &mut i, "--vault-dir")?);
-                platform_cfg.vault_dir = Some(p);
-            }
             "--ibc-emu" if allow_platform => {
                 ibc_emu = true;
             }
@@ -97,9 +85,6 @@ fn parse_common_boot_args(
                     );
                 }
                 platform_cfg.extra_cmdline = Some(extra);
-            }
-            "--no-bootloop-track" if allow_platform => {
-                platform_cfg.skip_bootloop_tracking = true;
             }
             "--module-params" if allow_params => {
                 module_params = next_val(args, &mut i, "--module-params")?;
@@ -127,11 +112,10 @@ fn parse_common_boot_args(
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
     if allow_platform {
-        platform_cfg.boot_mount_path = Some(boot_dir.clone());
+        platform_cfg.boot_mount_path = Some(boot_dir);
     }
     Ok(CommonBootArgs {
         bundle_path,
-        boot_dir,
         platform_cfg,
         module_params,
     })
@@ -177,14 +161,6 @@ pub(crate) fn cmd_verify(args: &[String]) -> i32 {
         manifest.safety.defer_on_reverse,
         manifest.safety.escape_hatch
     );
-    match load_state(&parsed.boot_dir) {
-        Ok(Some(st)) => println!(
-            "  state: status={} remaining={}/{} boot_count={} skip_next_boot={}",
-            st.status, st.remaining_attempts, st.max_attempts, st.boot_count, st.skip_next_boot
-        ),
-        Ok(None) => println!("  state: fresh (no cmu-boot.state yet)"),
-        Err(e) => println!("  state: WARNING ({e})"),
-    }
     0
 }
 
@@ -199,13 +175,7 @@ pub(crate) fn cmd_dry_run(args: &[String]) -> i32 {
 
     let mut platform = native_platform(parsed.platform_cfg);
     match dry_run(&parsed.bundle_path, platform.as_mut()) {
-        DryRunOutcome::WouldChainload {
-            manifest,
-            report,
-            existing_state,
-            planned_state,
-            reset_for_new_manifest,
-        } => {
+        DryRunOutcome::WouldChainload { manifest, report } => {
             println!(
                 "DRY_RUN: WOULD_CHAINLOAD name={:?} board={:?} kexec_mode={} total_bytes={}",
                 manifest.name, manifest.board, manifest.kexec_mode, report.total_bytes
@@ -219,15 +189,6 @@ pub(crate) fn cmd_dry_run(args: &[String]) -> i32 {
                     p.sha256
                 );
             }
-            println!(
-                "  attempt_plan: next_status={} next_remaining={}/{} next_boot_count={} reset_for_new_manifest={} had_prior_state={}",
-                planned_state.status,
-                planned_state.remaining_attempts,
-                planned_state.max_attempts,
-                planned_state.boot_count,
-                reset_for_new_manifest,
-                existing_state.is_some()
-            );
             0
         }
         DryRunOutcome::WouldFallthrough { reason, .. } => {
@@ -257,13 +218,12 @@ pub(crate) fn cmd_boot(args: &[String]) -> i32 {
     ) {
         BootOutcome::Chainloaded {
             manifest,
-            persisted_state,
             staged_summary,
             ..
         } => {
             if let Some(st) = staged_summary {
                 println!(
-                    "BOOT_HANDOFF_COMPLETE: name={:?} kexec_mode={} staged_phys=0x{:08x} staged_bytes={} fnv1a=0x{:08x} cached_v2={} inplace={} ibc_emu={} ibc_cold_gpio={} remaining={}/{} boot_count={}",
+                    "BOOT_HANDOFF_COMPLETE: name={:?} kexec_mode={} staged_phys=0x{:08x} staged_bytes={} fnv1a=0x{:08x} cached_v2={} inplace={} ibc_emu={} ibc_cold_gpio={}",
                     manifest.name,
                     manifest.kexec_mode,
                     st.phys_addr,
@@ -273,18 +233,11 @@ pub(crate) fn cmd_boot(args: &[String]) -> i32 {
                     usize::from(st.in_place_boot),
                     usize::from((st.flags & GLKX_FLAG_IBC_EMU) != 0),
                     usize::from((st.flags & GLKX_FLAG_IBC_COLD_GPIO) != 0),
-                    persisted_state.remaining_attempts,
-                    persisted_state.max_attempts,
-                    persisted_state.boot_count
                 );
             } else {
                 println!(
-                    "BOOT_HANDOFF_COMPLETE: name={:?} kexec_mode={} remaining={}/{} boot_count={}",
-                    manifest.name,
-                    manifest.kexec_mode,
-                    persisted_state.remaining_attempts,
-                    persisted_state.max_attempts,
-                    persisted_state.boot_count
+                    "BOOT_HANDOFF_COMPLETE: name={:?} kexec_mode={}",
+                    manifest.name, manifest.kexec_mode,
                 );
             }
             0
@@ -292,70 +245,6 @@ pub(crate) fn cmd_boot(args: &[String]) -> i32 {
         BootOutcome::FallthroughToStock { reason } => {
             eprintln!("FALLTHROUGH_TO_STOCK [{}]: {reason}", reason.code_label());
             reason.exit_code()
-        }
-    }
-}
-
-pub(crate) fn cmd_settle(args: &[String]) -> i32 {
-    let parsed = match parse_common_boot_args(args, false, false) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("error: {e}");
-            return 1;
-        }
-    };
-
-    let manifest = match read_mzd_bundle_manifest(&parsed.bundle_path) {
-        Ok(m) => m,
-        Err(e) => {
-            eprintln!("SETTLE_FAIL [MANIFEST_INVALID]: {e}");
-            return 10;
-        }
-    };
-
-    match settle_boot(&parsed.boot_dir, &manifest) {
-        Ok(st) => {
-            println!(
-                "SETTLE_OK: status={} remaining={}/{} boot_count={}",
-                st.status, st.remaining_attempts, st.max_attempts, st.boot_count
-            );
-            0
-        }
-        Err(e) => {
-            eprintln!("SETTLE_FAIL: {e}");
-            15
-        }
-    }
-}
-
-pub(crate) fn cmd_skip_once(args: &[String]) -> i32 {
-    let parsed = match parse_common_boot_args(args, false, false) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("error: {e}");
-            return 1;
-        }
-    };
-
-    let manifest = match read_mzd_bundle_manifest(&parsed.bundle_path) {
-        Ok(m) => m,
-        Err(e) => {
-            eprintln!("SKIP_ONCE_FAIL [MANIFEST_INVALID]: {e}");
-            return 10;
-        }
-    };
-
-    match request_skip_once(&parsed.boot_dir, &manifest) {
-        Ok(st) => {
-            println!(
-                "SKIP_ONCE_OK: skip_next_boot={} status={} remaining={}/{} boot_count={}",
-                st.skip_next_boot, st.status, st.remaining_attempts, st.max_attempts, st.boot_count
-            );
-            0
-        }
-        Err(e) => {
-            eprintln!("SKIP_ONCE_FAIL: {e}");
-            15
         }
     }
 }

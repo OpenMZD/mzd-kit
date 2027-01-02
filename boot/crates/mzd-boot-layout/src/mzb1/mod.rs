@@ -27,16 +27,12 @@ mod codec;
 #[cfg(test)]
 mod tests;
 
-pub use codec::{
-    crc32_ieee, is_legacy_v1_sector, max_legacy_v1_seq, parse_legacy_v1_sector_for_upgrade,
-};
+pub use codec::crc32_ieee;
 
 use crate::os_meta::DefaultOs;
 
 /// 4-byte ASCII magic (`"MZB1"`, `0x31425A4D` little-endian).
 pub const MZB1_MAGIC: [u8; 4] = *b"MZB1";
-/// Retired legacy `MZB1` A/B schema version (recognized fail-closed for safe upgrade routing).
-pub const MZB1_SCHEMA_VER_LEGACY_V1: u16 = 1;
 /// Current single-slot `MZB1` binary schema version.
 pub const MZB1_SCHEMA_VER: u16 = 2;
 /// Exact on-disk sector size in bytes (`512 B`).

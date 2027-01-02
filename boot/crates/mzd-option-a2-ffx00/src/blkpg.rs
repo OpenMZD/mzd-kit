@@ -143,9 +143,3 @@ pub fn sync_p1_p3_p4_from_mbr(
     }
     Ok((p1_count, p3_count, p4_count))
 }
-
-/// Backwards-compatible wrapper over [`sync_p1_p3_p4_from_mbr`] returning `(p1_sectors, p3_sectors)`.
-pub fn sync_p1_p3_from_mbr(file: &File, mbr: &[u8; 512]) -> Result<(u64, u64), OptionA2Error> {
-    let (p1, p3, _p4) = sync_p1_p3_p4_from_mbr(file, mbr)?;
-    Ok((p1, p3))
-}

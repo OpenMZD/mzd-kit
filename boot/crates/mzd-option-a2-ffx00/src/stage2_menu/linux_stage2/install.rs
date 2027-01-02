@@ -55,12 +55,7 @@ fn verify_upfront_p1_and_boot1_guards(
     p1_str: &str,
 ) -> Result<(), String> {
     if let Some(ref b1) = paths.boot1_path {
-        crate::preflight::verify_boot1_clean_canvas(
-            b1,
-            true,
-            crate::preflight::DEFAULT_GREENLIGHT_BOOT1_MAGICS,
-        )
-        .map_err(|e| e.to_string())?;
+        crate::preflight::verify_boot1_clean_canvas(b1, true).map_err(|e| e.to_string())?;
     }
     if !wait_block_dev(
         Path::new("/dev/mmcblk0p1"),

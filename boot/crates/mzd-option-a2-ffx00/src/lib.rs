@@ -119,12 +119,6 @@ pub const LINUX7_MAX_KERNEL_BYTES: usize = (LINUX7_MAX_KERNEL_SECTORS as usize) 
 /// Minimum plausible ARM `zImage-dtb` payload size (`4 KiB`).
 pub const LINUX7_MIN_KERNEL_BYTES: usize = 4096;
 
-/// Maximum `type=0` kernel size in Phase 2B **Split-TOOB** layout (`0x10800000 - 0x10008000`
-/// = `7.96875 MiB`), guaranteeing `type=0` NEVER collides with IBC's hardcoded `type=1` initrd
-/// load address at `0x10800000`.
-pub const SPLIT_KERNEL_MAX_BYTES: usize = 0x007f_8000;
-/// 16-sector (`8 KiB`) alignment for Split-TOOB `type=1` initrd start sector.
-pub const SPLIT_INITRD_ALIGN_SECTORS: u32 = 16;
 /// Exact number of factory Stock 3.0.35 sectors embedded in `/lib/stock/ffx00-stock.bin`
 /// (`0..=7,783` = `7,784` sectors = `3,985,408` bytes: factory sector 0 + Stock kernel/cmdline/initrd).
 pub const STOCK_EMBED_SECTOR_COUNT: u32 = 7_784;

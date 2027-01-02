@@ -5,6 +5,18 @@
 
 use super::*;
 
+const GZIP_ID1: u8 = 0x1f;
+const GZIP_ID2: u8 = 0x8b;
+const GZIP_CM_DEFLATE: u8 = 8;
+const F_HCRC: u8 = 0x02;
+const F_EXTRA: u8 = 0x04;
+const F_NAME: u8 = 0x08;
+const F_COMMENT: u8 = 0x10;
+
+fn crc32_ieee(data: &[u8]) -> u32 {
+    crc32fast::hash(data)
+}
+
 /// Build a valid single-member RFC 1952 gzip wrapping stored (`btype=0`) DEFLATE blocks,
 /// optionally including FEXTRA, FNAME, FCOMMENT, and FHCRC.
 fn wrap_gzip_stored(payload: &[u8], with_optional_headers: bool) -> Vec<u8> {
@@ -140,13 +152,7 @@ fn decompresses_stored_fixed_dynamic_and_real_gzip_streams_with_fail_closed_chec
 }
 
 #[test]
-fn checked_slice_and_fextra_bounds_fail_closed_without_overflow() {
-    // Direct checked_add overflow guard: pos + len wraps usize::MAX -> IntegrityMismatch.
-    assert!(matches!(
-        checked_slice(&[0u8; 32], usize::MAX - 1, 4, "overflow"),
-        Err(OptionA2Error::IntegrityMismatch(msg)) if msg == "overflow"
-    ));
-
+fn truncated_fextra_and_second_member_header_fail_closed() {
     // Truncated FEXTRA with huge u16::MAX xlen MUST fail closed cleanly.
     let mut trunc_fextra = vec![
         GZIP_ID1,
@@ -164,7 +170,7 @@ fn checked_slice_and_fextra_bounds_fail_closed_without_overflow() {
     trunc_fextra.extend_from_slice(&[0u8; 16]);
     assert!(matches!(
         decompress_gzip_bounded(&trunc_fextra, 1024),
-        Err(OptionA2Error::IntegrityMismatch(msg)) if msg.contains("FEXTRA payload")
+        Err(OptionA2Error::IntegrityMismatch(_))
     ));
 
     // Truncated second member header (< 10 bytes after valid first member) MUST fail closed.
@@ -172,6 +178,6 @@ fn checked_slice_and_fextra_bounds_fail_closed_without_overflow() {
     trunc_member2.extend_from_slice(&[GZIP_ID1, GZIP_ID2, GZIP_CM_DEFLATE]);
     assert!(matches!(
         decompress_gzip_bounded(&trunc_member2, 1024),
-        Err(OptionA2Error::IntegrityMismatch(msg)) if msg.contains("member header")
+        Err(OptionA2Error::IntegrityMismatch(_))
     ));
 }

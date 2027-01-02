@@ -3,16 +3,90 @@
 
 use mzd_carrier::bt_mgmt::{
     BdAddr, BtMgmtError, ControllerProbe, ControllerSettingsUpdate, MGMT_EV_CMD_COMPLETE,
-    MGMT_EV_INDEX_ADDED, MGMT_EV_UNCONF_INDEX_ADDED, MGMT_OP_READ_CONFIG_INFO, MGMT_OP_READ_INFO,
-    MGMT_OP_SET_CONNECTABLE, MGMT_OP_SET_FAST_CONNECTABLE, MGMT_OP_SET_POWERED,
+    MGMT_EV_CMD_STATUS, MGMT_EV_INDEX_ADDED, MGMT_EV_UNCONF_INDEX_ADDED, MGMT_OP_READ_CONFIG_INFO,
+    MGMT_OP_READ_INFO, MGMT_OP_SET_CONNECTABLE, MGMT_OP_SET_FAST_CONNECTABLE, MGMT_OP_SET_POWERED,
     MGMT_OP_SET_PUBLIC_ADDRESS, MGMT_OPTION_PUBLIC_ADDRESS, MGMT_SETTING_CONNECTABLE,
     MGMT_SETTING_FAST_CONNECTABLE, MGMT_SETTING_POWERED, MGMT_STATUS_INVALID_INDEX,
-    MGMT_STATUS_REJECTED, MGMT_STATUS_SUCCESS, MockMgmtTransport, apply_controller_settings,
+    MGMT_STATUS_REJECTED, MGMT_STATUS_SUCCESS, MgmtFrame, MgmtTransport, apply_controller_settings,
     decode_mgmt_frame, encode_mgmt_cmd, ensure_public_address, validate_mgmt_write_len,
     wait_for_controller,
 };
+use std::collections::VecDeque;
 use std::process::Command;
 use std::time::Duration;
+
+#[derive(Debug, Default)]
+struct MockMgmtTransport {
+    sent: Vec<(u16, u16, Vec<u8>)>,
+    rx: VecDeque<Option<MgmtFrame>>,
+}
+
+impl MockMgmtTransport {
+    fn push_cmd_complete(&mut self, index: u16, opcode: u16, status: u8, data: &[u8]) {
+        let mut params = Vec::with_capacity(3 + data.len());
+        params.extend_from_slice(&opcode.to_le_bytes());
+        params.push(status);
+        params.extend_from_slice(data);
+        self.rx.push_back(Some(MgmtFrame {
+            event: MGMT_EV_CMD_COMPLETE,
+            index,
+            params,
+        }));
+    }
+
+    fn push_cmd_status(&mut self, index: u16, opcode: u16, status: u8) {
+        let mut params = Vec::with_capacity(3);
+        params.extend_from_slice(&opcode.to_le_bytes());
+        params.push(status);
+        self.rx.push_back(Some(MgmtFrame {
+            event: MGMT_EV_CMD_STATUS,
+            index,
+            params,
+        }));
+    }
+
+    fn push_event(&mut self, event: u16, index: u16, params: &[u8]) {
+        self.rx.push_back(Some(MgmtFrame {
+            event,
+            index,
+            params: params.to_vec(),
+        }));
+    }
+
+    fn push_timeout(&mut self) {
+        self.rx.push_back(None);
+    }
+
+    fn read_info_payload(addr: BdAddr, supported: u32, current: u32) -> Vec<u8> {
+        let mut out = Vec::with_capacity(17);
+        out.extend_from_slice(&addr.to_wire_le());
+        out.push(0x06);
+        out.extend_from_slice(&0x000du16.to_le_bytes());
+        out.extend_from_slice(&supported.to_le_bytes());
+        out.extend_from_slice(&current.to_le_bytes());
+        out
+    }
+
+    fn read_config_info_payload(supported_opts: u32, missing_opts: u32) -> Vec<u8> {
+        let mut out = Vec::with_capacity(10);
+        out.extend_from_slice(&0x000du16.to_le_bytes());
+        out.extend_from_slice(&supported_opts.to_le_bytes());
+        out.extend_from_slice(&missing_opts.to_le_bytes());
+        out
+    }
+}
+
+impl MgmtTransport for MockMgmtTransport {
+    fn send_cmd(&mut self, opcode: u16, index: u16, params: &[u8]) -> Result<(), BtMgmtError> {
+        let _ = encode_mgmt_cmd(opcode, index, params)?;
+        self.sent.push((opcode, index, params.to_vec()));
+        Ok(())
+    }
+
+    fn recv_frame(&mut self, _timeout: Duration) -> Result<Option<MgmtFrame>, BtMgmtError> {
+        Ok(self.rx.pop_front().flatten())
+    }
+}
 
 fn assert_bt_addr_cli_validation_errors() {
     let bin = env!("CARGO_BIN_EXE_mzd-carrier");

@@ -53,12 +53,9 @@ pub enum Boot1ProbeState {
     Blank,
     /// Contains a valid CRC-32 `MZB1 v2` Two-Stage control block.
     HasMzb1,
-    /// Contains a valid CRC-32 retired legacy `MZB1 v1` A/B control block (routes safely to Stage 2
-    /// upgrade/recovery, never misclassified as unknown third-party data).
-    HasLegacyMzb1V1,
-    /// Contains a recognized legacy Greenlight/mzd-boot signature (`MZF1` or `GLC1`, without `MZB1`).
-    HasLegacyGreenlight,
-    /// Non-blank unknown bytes (neither blank nor recognized `MZB1`/`MZF1`/`GLC1`).
+    /// Contains a valid `MZF1` factory anchor without `MZB1` (e.g. restored CMU or mid-install).
+    HasFactoryAnchor,
+    /// Non-blank unknown bytes (neither blank nor recognized `MZB1`/`MZF1`).
     UnknownNonZero { first4: [u8; 4] },
     /// Partition is smaller than the minimum `512 KiB` safety floor.
     TooSmall { bytes: u64 },
@@ -73,8 +70,6 @@ pub enum Ffx00ToobKind {
     /// Two-Stage `#38` Stage 1 / Option A2 2-entry `TOOB` (`type=0` @ `cmdline + 16`, `type=2`
     /// 1-sector cmdline aligned to 512 sectors past Stock).
     Stage1TwoEntry,
-    /// Legacy 3-entry Split-TOOB (`type=0` + `type=2` + `type=1`, `cmdline` aligned to 512 sectors).
-    LegacySplitThreeEntry,
 }
 
 /// Read-only storage snapshot collected upfront on Stage 2 entry (or synthesized in unit tests).
@@ -196,9 +191,6 @@ pub enum CmuStorageState {
     /// Interrupted Install or Restore Factory (active recovery journal or mid-transition
     /// partition/`TOOB`/`MZB1` state). Safe for Resume / Recovery.
     IncompleteRecovery { detail: String },
-    /// Valid legacy 3-partition Split-TOOB installation (`p1`+`p2`+`p3`, no `p4`, Option A2 or
-    /// Split-TOOB on `/dev/ffx00`).
-    LegacyThreePartInstalled,
     /// Unrecognized, incompatible, or unsafe storage layout. Stage 2 MUST refuse cleanly without
     /// making any modifications!
     UnsupportedStorage(UnsupportedReason),
@@ -210,7 +202,6 @@ impl CmuStorageState {
             Self::BoneStockClean => "BoneStockClean",
             Self::TwoStageInstalled => "TwoStageInstalled",
             Self::IncompleteRecovery { .. } => "IncompleteRecovery",
-            Self::LegacyThreePartInstalled => "LegacyThreePartInstalled",
             Self::UnsupportedStorage(_) => "UnsupportedStorage",
         }
     }
@@ -306,21 +297,7 @@ pub fn classify_ffx00_toob(
         }
     }
 
-    // 2. Legacy 3-entry Split-TOOB: type=0 @ (cmdline + 16), type=2 aligned to 512, type=1 after kernel
-    if let (3, Some(k), Some(c), Some(i)) = (entries.len(), k, c, i) {
-        if c.num_sectors == 1
-            && c.start_sector >= FFX00_SLOT_ALIGN_SECTORS
-            && (c.start_sector % FFX00_SLOT_ALIGN_SECTORS) == 0
-            && k.start_sector == c.start_sector.saturating_add(16)
-            && k.end_excl().is_some_and(|ke| i.start_sector >= ke)
-            && (i.start_sector % 16) == 0
-            && i.end_excl().is_some_and(|ie| ie <= max_end_excl)
-        {
-            return Ok(Ffx00ToobKind::LegacySplitThreeEntry);
-        }
-    }
-
-    // 3. Factory Mazda Connect Stock TOOB: kernel starts at low Stock sector (< 512) and all
+    // 2. Factory Mazda Connect Stock TOOB: kernel starts at low Stock sector (< 512) and all
     //    entries stay strictly below the IBC tail headroom ceiling.
     if let Some(k) = k {
         if k.start_sector < FFX00_SLOT_ALIGN_SECTORS
@@ -414,10 +391,9 @@ fn validate_boot1_state(boot1: Boot1ProbeState) -> Result<(), UnsupportedReason>
             Err(UnsupportedReason::Boot1UnknownData { first4 })
         }
         Boot1ProbeState::TooSmall { bytes } => Err(UnsupportedReason::Boot1TooSmall { bytes }),
-        Boot1ProbeState::Blank
-        | Boot1ProbeState::HasMzb1
-        | Boot1ProbeState::HasLegacyMzb1V1
-        | Boot1ProbeState::HasLegacyGreenlight => Ok(()),
+        Boot1ProbeState::Blank | Boot1ProbeState::HasMzb1 | Boot1ProbeState::HasFactoryAnchor => {
+            Ok(())
+        }
     }
 }
 
@@ -461,15 +437,9 @@ fn classify_two_stage_four_part(
         (Ffx00ToobKind::Stage1TwoEntry, Boot1ProbeState::HasMzb1) => {
             CmuStorageState::TwoStageInstalled
         }
-        (Ffx00ToobKind::Stage1TwoEntry, Boot1ProbeState::HasLegacyMzb1V1) => {
-            CmuStorageState::IncompleteRecovery {
-                detail: "4-partition eMMC uses legacy MZB1 v1; upgrade or reinstall to migrate to MZB1 v2"
-                    .to_string(),
-            }
-        }
         (Ffx00ToobKind::FactoryStock, _)
         | (Ffx00ToobKind::Stage1TwoEntry, Boot1ProbeState::Blank)
-        | (Ffx00ToobKind::Stage1TwoEntry, Boot1ProbeState::HasLegacyGreenlight) => {
+        | (Ffx00ToobKind::Stage1TwoEntry, Boot1ProbeState::HasFactoryAnchor) => {
             CmuStorageState::IncompleteRecovery {
                 detail: "4-partition eMMC without finalized Stage 1 + MZB1 commit".to_string(),
             }
@@ -477,40 +447,6 @@ fn classify_two_stage_four_part(
         _ => CmuStorageState::UnsupportedStorage(UnsupportedReason::LayoutMismatch {
             detail: "4-partition eMMC paired with unexpected /dev/ffx00 or boot1 state".to_string(),
         }),
-    }
-}
-
-fn classify_legacy_three_part(
-    p1: MbrPartition,
-    p2: MbrPartition,
-    p3: MbrPartition,
-    toob_kind: Ffx00ToobKind,
-) -> CmuStorageState {
-    let p2_end = p2.end_sector().unwrap_or(0);
-    let p1_end = p1.end_sector().unwrap_or(0);
-    if p1.partition_type != MBR_TYPE_LINUX
-        || p2.partition_type != MBR_TYPE_LINUX
-        || p3.partition_type != MBR_TYPE_LINUX
-    {
-        return CmuStorageState::UnsupportedStorage(UnsupportedReason::UnexpectedPartitions {
-            detail: format!(
-                "partition types p1=0x{:02x} p2=0x{:02x} p3=0x{:02x} (expected Linux 0x83)",
-                p1.partition_type, p2.partition_type, p3.partition_type
-            ),
-        });
-    }
-    if p2_end > p1.start_sector || p1_end > p3.start_sector {
-        return CmuStorageState::UnsupportedStorage(UnsupportedReason::UnexpectedPartitions {
-            detail: "3-partition eMMC order does not match Mazda p2 -> p1 -> p3".to_string(),
-        });
-    }
-    match toob_kind {
-        Ffx00ToobKind::LegacySplitThreeEntry | Ffx00ToobKind::Stage1TwoEntry => {
-            CmuStorageState::LegacyThreePartInstalled
-        }
-        Ffx00ToobKind::FactoryStock => CmuStorageState::IncompleteRecovery {
-            detail: "3-partition eMMC with Stock /dev/ffx00 TOOB".to_string(),
-        },
     }
 }
 
@@ -561,25 +497,26 @@ pub fn classify_cmu_storage(snap: &CmuStorageSnapshot) -> CmuStorageState {
                 );
             }
             match (toob_kind, snap.boot1) {
-                (
-                    Ffx00ToobKind::FactoryStock,
-                    Boot1ProbeState::HasMzb1 | Boot1ProbeState::HasLegacyMzb1V1,
-                ) => CmuStorageState::IncompleteRecovery {
-                    detail: "2-partition MBR with Stock TOOB but residual MZB1 on boot1"
-                        .to_string(),
-                },
-                (Ffx00ToobKind::FactoryStock, _) => CmuStorageState::BoneStockClean,
-                (Ffx00ToobKind::Stage1TwoEntry | Ffx00ToobKind::LegacySplitThreeEntry, _) => {
+                (Ffx00ToobKind::FactoryStock, Boot1ProbeState::HasMzb1) => {
                     CmuStorageState::IncompleteRecovery {
-                        detail: "2-partition MBR with non-Stock /dev/ffx00 TOOB".to_string(),
+                        detail: "2-partition MBR with Stock TOOB but residual MZB1 on boot1"
+                            .to_string(),
                     }
                 }
+                (Ffx00ToobKind::FactoryStock, _) => CmuStorageState::BoneStockClean,
+                (Ffx00ToobKind::Stage1TwoEntry, _) => CmuStorageState::IncompleteRecovery {
+                    detail: "2-partition MBR with non-Stock /dev/ffx00 TOOB".to_string(),
+                },
             }
         }
         (Some(p3), Some(p4)) => {
             classify_two_stage_four_part(parts.p1, parts.p2, p3, p4, toob_kind, snap.boot1)
         }
-        (Some(p3), None) => classify_legacy_three_part(parts.p1, parts.p2, p3, toob_kind),
+        (Some(_), None) => {
+            CmuStorageState::UnsupportedStorage(UnsupportedReason::UnexpectedPartitions {
+                detail: "unexpected 3-partition eMMC MBR (expected 2-partition factory or 4-partition Two-Stage)".to_string(),
+            })
+        }
         (None, Some(_)) => {
             CmuStorageState::UnsupportedStorage(UnsupportedReason::UnexpectedPartitions {
                 detail: "eMMC MBR has p4 populated without p3".to_string(),
