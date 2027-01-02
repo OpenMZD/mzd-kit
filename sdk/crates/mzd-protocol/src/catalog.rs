@@ -452,8 +452,8 @@ const EV_PERSIST_STORAGE: VerificationEvidence = VerificationEvidence {
 };
 
 const EV_LIFECYCLE_REVERT: VerificationEvidence = VerificationEvidence {
-    file: "boot/crates/mzd-option-a2-ffx00/tests/option_a2_tests.rs",
-    symbol: "fn phase2b_pid1_flash_helper_uninstall_and_backup_stock_round_trip",
+    file: "boot/crates/mzd-option-a2-ffx00/src/path_a/tests/lifecycle.rs",
+    symbol: "fn real_relfs_end_to_end_shrink_install_swap_and_zero_usb_grow_restore",
 };
 
 const EV_CPRXD_LAYER: VerificationEvidence = VerificationEvidence {
@@ -480,11 +480,6 @@ const EV_VIP_GEAR_RX: VerificationEvidence = VerificationEvidence {
 const EV_VIP_POWERTRAIN_RX: VerificationEvidence = VerificationEvidence {
     file: "mzdd/crates/mzd-hal-mazda-gen1/src/vip/tests/core_and_traces.rs",
     symbol: "fn decode_real_car_tier1_powertrain_telemetry_frames",
-};
-
-const EV_CAM_TEST_PATTERN: VerificationEvidence = VerificationEvidence {
-    file: "mzdd/crates/mzdd-core/src/engine/commands.rs",
-    symbol: "fn handle_camera_test_pattern",
 };
 
 /// Return the canonical [`CapabilityEntry`] for any [`CapabilityId`] (exhaustive match).
@@ -771,15 +766,15 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
             domain: CapabilityDomain::ScreenAndCamera,
             title: "Camera test pattern",
             direction: CapabilityDirection::OsToCarWrite,
-            status: VerificationStatus::VerifiedOnBench,
-            notes: "Turn on a built-in diagnostic test card on the workbench when no physical camera is plugged in. Automatically blocked while driving or in Reverse.",
-            tech_note: "`CmdCameraTestPattern` (`0x0170`); rejected with `InhibitedByReverse` or `BlockedByInterlock` in Reverse or while moving.",
+            status: VerificationStatus::KnownInStockNotDecoded,
+            notes: "Wire opcode reserved for an ADV7182 diagnostic test card on the workbench when no physical camera is plugged in; currently unimplemented and returns Unsupported while parked (and blocked while driving or in Reverse).",
+            tech_note: "`CmdCameraTestPattern` (`0x0170`); rejected with `InhibitedByReverse` in Reverse, `BlockedByInterlock` while moving, and `Unsupported` while parked until ADV7182 test-bar control is wired.",
             wire_ref: WireRef::Protocol {
                 label: "PROTOCOL_V1 §6.3 (0x0170)",
                 protocol_anchor: "63-commands-guest--mzdd-0x01000x0170--0x0f00",
                 site_anchor: "hal-sock",
             },
-            evidence: Some(EV_CAM_TEST_PATTERN),
+            evidence: None,
             conformance_scenario: None,
         },
 
@@ -2875,8 +2870,8 @@ pub const fn hal_opcode_meta(op: HalOpcode) -> HalOpcodeMeta {
             wire_name: "CmdCameraTestPattern",
             is_command: true,
             payload_spec: "`4 B`: `[enabled:u8]`",
-            wire_details: "Bench diagnostic only; rejected while moving or in Reverse",
-            site_brief: "bench diagnostic camera test pattern",
+            wire_details: "Reserved opcode; rejected in Reverse/motion and returns `Unsupported` while parked",
+            site_brief: "reserved camera test pattern opcode (returns Unsupported)",
             capability: CapabilityId::CameraBenchTestPattern,
         },
         HalOpcode::CmdSimInject => HalOpcodeMeta {

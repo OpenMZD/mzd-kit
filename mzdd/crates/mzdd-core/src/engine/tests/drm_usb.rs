@@ -1734,3 +1734,36 @@ fn apply_staged_interlock_matrix_passes_without_usb_and_fails_closed() {
     assert_eq!(bone_ack.status, AckStatus::Unsupported);
     assert!(bone_out.lifecycle_request.is_none());
 }
+
+#[test]
+fn camera_test_pattern_fails_closed_honestly_and_never_lies_ok() {
+    for allow_sim_inject in [false, true] {
+        let cfg = EngineConfig {
+            allow_sim_inject,
+            ..EngineConfig::default()
+        };
+        let dual_rev = Arc::new(DualSourceReverse::new());
+        let mut eng = MzdCoreEngine::new(cfg, dual_rev);
+
+        // Stationary + not in Reverse -> honest Unsupported (never a lying AckStatus::Ok!).
+        let (ack, _) = eng.handle_command(HalCommand::CameraTestPattern { enabled: true }, 100);
+        assert_eq!(ack.status, AckStatus::Unsupported);
+
+        // Moving -> BlockedByInterlock.
+        let _ = eng.on_bus_events(
+            &[HwBusEvent::WheelSpeed {
+                speed_kph_x10: 150,
+                gear: VehicleGear::Drive,
+            }],
+            150,
+        );
+        let (ack_move, _) =
+            eng.handle_command(HalCommand::CameraTestPattern { enabled: true }, 160);
+        assert_eq!(ack_move.status, AckStatus::BlockedByInterlock);
+
+        // Reverse -> InhibitedByReverse takes precedence.
+        let _ = eng.on_gpio43_edge(true, 170);
+        let (ack_rev, _) = eng.handle_command(HalCommand::CameraTestPattern { enabled: true }, 180);
+        assert_eq!(ack_rev.status, AckStatus::InhibitedByReverse);
+    }
+}

@@ -2585,9 +2585,9 @@ cargo run --release --bin mzd-bootstrap -- stage-usb \
         <div class="cap-filters" role="group" aria-label="Filter by verification status">
           <button class="cap-filter-btn active" type="button" data-cap-filter="all" aria-pressed="true">All <span class="cap-count">48</span></button>
           <button class="cap-filter-btn" type="button" data-cap-filter="car" aria-pressed="false"><span class="cap-dot dot-car" aria-hidden="true"></span>Verified on car <span class="cap-count">22</span></button>
-          <button class="cap-filter-btn" type="button" data-cap-filter="bench" aria-pressed="false"><span class="cap-dot dot-bench" aria-hidden="true"></span>Verified on bench <span class="cap-count">6</span></button>
+          <button class="cap-filter-btn" type="button" data-cap-filter="bench" aria-pressed="false"><span class="cap-dot dot-bench" aria-hidden="true"></span>Verified on bench <span class="cap-count">5</span></button>
           <button class="cap-filter-btn" type="button" data-cap-filter="sim" aria-pressed="false"><span class="cap-dot dot-sim" aria-hidden="true"></span>Simulator only <span class="cap-count">17</span></button>
-          <button class="cap-filter-btn" type="button" data-cap-filter="stock-gap" aria-pressed="false"><span class="cap-dot dot-gap" aria-hidden="true"></span>Still decoding <span class="cap-count">1</span></button>
+          <button class="cap-filter-btn" type="button" data-cap-filter="stock-gap" aria-pressed="false"><span class="cap-dot dot-gap" aria-hidden="true"></span>Still decoding <span class="cap-count">2</span></button>
           <button class="cap-filter-btn" type="button" data-cap-filter="not-possible" aria-pressed="false"><span class="cap-dot dot-no" aria-hidden="true"></span>Gen-1 limit <span class="cap-count">2</span></button>
         </div>
         <label class="cap-search-wrap">
@@ -2682,21 +2682,6 @@ cargo run --release --bin mzd-bootstrap -- stage-usb \
                 <a class="cap-spec-link" href="#dmabuf" data-api-anchor="#dmabuf" data-from-cap="screen-and-camera" title="Open PROTOCOL_V1 §7.1 &amp; §7.2 in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
-            <article class="cap-card" data-status="bench" data-search="screen &amp; camera camera test pattern verified on bench verified on bench turn on a built-in diagnostic test card on the workbench when no physical camera is plugged in. automatically blocked while driving or in reverse. `cmdcameratestpattern` (`0x0170`); rejected with `inhibitedbyreverse` or `blockedbyinterlock` in reverse or while moving. os → car">
-              <div class="cap-card-meta">
-                <span class="cap-badge dot-bench" title="Verified on bench"><span class="cap-dot" aria-hidden="true"></span>Verified on bench</span>
-                <span class="cap-dir-chip" title="Control or output sent from your OS to the car">OS → Car</span>
-              </div>
-              <h3 class="cap-card-title">Camera test pattern</h3>
-              <p class="cap-card-desc">Turn on a built-in diagnostic test card on the workbench when no physical camera is plugged in. Automatically blocked while driving or in Reverse.</p>
-              <div class="cap-card-foot">
-                <details class="cap-tech">
-                  <summary>Technical details</summary>
-                  <p class="cap-tech-body"><code>CmdCameraTestPattern</code> (<code>0x0170</code>); rejected with <code>InhibitedByReverse</code> or <code>BlockedByInterlock</code> in Reverse or while moving.</p>
-                </details>
-                <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" data-from-cap="screen-and-camera" title="Open PROTOCOL_V1 §6.3 (0x0170) in API Reference">Wire spec &rarr;</a>
-              </div>
-            </article>
             <article class="cap-card" data-status="sim" data-search="screen &amp; camera laptop simulator screen simulator only simulator only render your os directly into the laptop simulator window and capture pixel-exact screenshots without spare dashboard hardware. exists only in the simulator. simulator-only `$mzd_sim_display_shm` (`800x480` 2-slot `xrgb8888`/`rgba8888` seqlock ring); never created on real car hardware. os → car">
               <div class="cap-card-meta">
                 <span class="cap-badge dot-sim" title="Simulator only"><span class="cap-dot" aria-hidden="true"></span>Simulator only</span>
@@ -2710,6 +2695,21 @@ cargo run --release --bin mzd-bootstrap -- stage-usb \
                   <p class="cap-tech-body">Simulator-only <code>$MZD_SIM_DISPLAY_SHM</code> (<code>800x480</code> 2-slot <code>XRGB8888</code>/<code>RGBA8888</code> seqlock ring); never created on real car hardware.</p>
                 </details>
                 <a class="cap-spec-link" href="#endpoints" data-api-anchor="#endpoints" data-from-cap="screen-and-camera" title="Open PROTOCOL_V1 §7.4 in API Reference">Wire spec &rarr;</a>
+              </div>
+            </article>
+            <article class="cap-card" data-status="stock-gap" data-search="screen &amp; camera camera test pattern known in stock, not yet decoded still decoding wire opcode reserved for an adv7182 diagnostic test card on the workbench when no physical camera is plugged in; currently unimplemented and returns unsupported while parked (and blocked while driving or in reverse). `cmdcameratestpattern` (`0x0170`); rejected with `inhibitedbyreverse` in reverse, `blockedbyinterlock` while moving, and `unsupported` while parked until adv7182 test-bar control is wired. os → car">
+              <div class="cap-card-meta">
+                <span class="cap-badge dot-gap" title="Known in stock, not yet decoded"><span class="cap-dot" aria-hidden="true"></span>Still decoding</span>
+                <span class="cap-dir-chip" title="Control or output sent from your OS to the car">OS → Car</span>
+              </div>
+              <h3 class="cap-card-title">Camera test pattern</h3>
+              <p class="cap-card-desc">Wire opcode reserved for an ADV7182 diagnostic test card on the workbench when no physical camera is plugged in; currently unimplemented and returns Unsupported while parked (and blocked while driving or in Reverse).</p>
+              <div class="cap-card-foot">
+                <details class="cap-tech">
+                  <summary>Technical details</summary>
+                  <p class="cap-tech-body"><code>CmdCameraTestPattern</code> (<code>0x0170</code>); rejected with <code>InhibitedByReverse</code> in Reverse, <code>BlockedByInterlock</code> while moving, and <code>Unsupported</code> while parked until ADV7182 test-bar control is wired.</p>
+                </details>
+                <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" data-from-cap="screen-and-camera" title="Open PROTOCOL_V1 §6.3 (0x0170) in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
         </div>
@@ -4367,7 +4367,7 @@ cargo run --release --bin mzd-bootstrap -- stage-usb \
                 <tr><td class="num">0x0168</td><td><code>CmdDumpFlightRecorder</code>: stream 64 KiB flight-recorder ring (0x0013)</td></tr>
                 <tr><td class="num">0x0169</td><td><code>CmdEnterBootMenu</code>: interlock-guarded entry into standalone mzd-boot menu</td></tr>
                 <tr><td class="num">0x016A</td><td><code>CmdPing</code>: zero-side-effect read-only utility peer handshake</td></tr>
-                <tr><td class="num">0x0170</td><td><code>CmdCameraTestPattern</code>: bench diagnostic camera test pattern</td></tr>
+                <tr><td class="num">0x0170</td><td><code>CmdCameraTestPattern</code>: reserved camera test pattern opcode (returns Unsupported)</td></tr>
                 <tr><td class="num">0x0F00</td><td><code>CmdSimInject</code>: simulator-only inject (real mzdd -&gt; Unsupported)</td></tr>
                 <!-- generated:site-hal-commands:end -->
               </tbody>
