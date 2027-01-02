@@ -1193,3 +1193,130 @@ fn cli_menu_dump_png_supports_upgrading_and_sha_transition_flags() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_stage_preflight_contract() {
+    let dir = mktemp("p4-preflight-cli");
+    let p4 = dir.join("p4");
+    fs::create_dir_all(p4.join("mzd-boot/os")).unwrap();
+    fs::create_dir_all(p4.join("mzd-boot/persist/mzd")).unwrap();
+    fs::write(p4.join("mzd-boot/os/meta.toml"), "name = \"DemoOS\"\n").unwrap();
+    fs::write(
+        p4.join("mzd-boot/persist/mzd/staged-update.mzd"),
+        vec![0u8; 8192],
+    )
+    .unwrap();
+    let cmdline = dir.join("cmdline");
+    fs::write(&cmdline, "console=ttymxc1,115200\n").unwrap();
+    let live_flag = dir.join("live-usb-zero-write");
+    let pm = dir.join("proc_mounts");
+    fs::write(
+        &pm,
+        format!("/dev/mmcblk0p4 {} ext4 rw,noatime 0 0\n", p4.display()),
+    )
+    .unwrap();
+
+    let call = |bytes: &str| {
+        run(&s(&[
+            "mzd-boot",
+            "stage-preflight",
+            "--bytes",
+            bytes,
+            "--p4-mount",
+            p4.to_str().unwrap(),
+            "--proc-mounts",
+            pm.to_str().unwrap(),
+            "--cmdline-file",
+            cmdline.to_str().unwrap(),
+            "--live-usb-flag",
+            live_flag.to_str().unwrap(),
+            "--json",
+        ]))
+        .expect("stage-preflight returns CmdResult")
+    };
+
+    // 1. Happy path: ok=true, 4x+32MiB required_bytes, and reclaimable credit.
+    let ok_res = call("1048576");
+    assert_eq!(ok_res.code, ExitCode::SUCCESS);
+    assert!(ok_res.output.contains("\"ok\": true"));
+    assert!(ok_res.output.contains("\"required_bytes\": 37748736"));
+    assert!(ok_res.output.contains("\"reclaimable_staged_bytes\": 8192"));
+    assert!(ok_res.output.contains("\"shortfall_bytes\": 0"));
+    assert!(ok_res.output.contains("\"reason\": null"));
+
+    // 2. Oversized >64 MiB bundle returns exit FAILURE with structured JSON on stdout.
+    let big_res = call("70000000");
+    assert_eq!(big_res.code, ExitCode::FAILURE);
+    assert!(big_res.output.contains("\"ok\": false"));
+    assert!(big_res.output.contains("64 MiB"));
+
+    // 3. Live-USB flag returns exit FAILURE with structured JSON reason.
+    fs::write(&live_flag, "1\n").unwrap();
+    let live_res = call("1048576");
+    assert_eq!(live_res.code, ExitCode::FAILURE);
+    assert!(live_res.output.contains("\"ok\": false"));
+    assert!(live_res.output.contains("Live-USB"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_last_boot_error_contract() {
+    let dir = mktemp("p4-booterr-cli");
+    let p4 = dir.join("p4");
+    fs::create_dir_all(p4.join("mzd-boot/persist/mzd")).unwrap();
+    let p4_s = p4.to_str().unwrap();
+
+    let absent = run(&s(&[
+        "mzd-boot",
+        "last-boot-error",
+        "read",
+        "--p4-mount",
+        p4_s,
+        "--json",
+    ]))
+    .expect("absent read ok");
+    assert!(absent.output.contains("\"present\": false"));
+    assert!(absent.output.contains("\"message\": null"));
+
+    fs::write(
+        p4.join("mzd-boot/persist/mzd/last-boot-error.txt"),
+        "error_code=E-UPD-VERIFY\nerror_detail=bad \"sha\"\n",
+    )
+    .unwrap();
+    let present = run(&s(&[
+        "mzd-boot",
+        "last-boot-error",
+        "read",
+        "--p4-mount",
+        p4_s,
+        "--json",
+    ]))
+    .expect("present read ok");
+    assert!(present.output.contains("\"present\": true"));
+    assert!(present.output.contains("E-UPD-VERIFY"));
+    assert!(present.output.contains("\\\"sha\\\""));
+
+    let cleared = run(&s(&[
+        "mzd-boot",
+        "last-boot-error",
+        "clear",
+        "--p4-mount",
+        p4_s,
+        "--json",
+    ]))
+    .expect("clear ok");
+    assert!(cleared.output.contains("\"cleared\": true"));
+
+    let cleared_again = run(&s(&[
+        "mzd-boot",
+        "last-boot-error",
+        "clear",
+        "--p4-mount",
+        p4_s,
+        "--json",
+    ]))
+    .expect("second clear ok");
+    assert!(cleared_again.output.contains("\"cleared\": false"));
+
+    let _ = fs::remove_dir_all(&dir);
+}

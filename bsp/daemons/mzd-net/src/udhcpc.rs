@@ -25,6 +25,8 @@ pub struct UdhcpcEnv<'a> {
     pub router: Option<&'a str>,
     pub dns: Option<&'a str>,
     pub resolv_conf_path: &'a Path,
+    pub route_metric: Option<&'a str>,
+    pub preserve_resolv: bool,
 }
 
 /// Pure, validated DHCPv4 `bound` / `renew` network plan derived from `udhcpc` environment vars.
@@ -34,6 +36,54 @@ pub struct UdhcpcBoundPlan {
     pub cidr: String,
     pub broadcast: Option<Ipv4Addr>,
     pub routers: Vec<Ipv4Addr>,
+    pub route_metric: Option<u32>,
+}
+
+/// Parse optional `MZD_UDHCPC_METRIC` strictly as an unsigned decimal `u32`.
+/// Unset or empty string returns `Ok(None)`; any non-digit, sign, whitespace, or overflow fails.
+pub fn parse_route_metric(raw: Option<&str>) -> Result<Option<u32>, String> {
+    let Some(s) = raw else {
+        return Ok(None);
+    };
+    if s.is_empty() {
+        return Ok(None);
+    }
+    if !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid MZD_UDHCPC_METRIC `{s}`"));
+    }
+    s.parse::<u32>()
+        .map(Some)
+        .map_err(|_| format!("invalid MZD_UDHCPC_METRIC `{s}`"))
+}
+
+/// Parse optional `MZD_UDHCPC_PRESERVE_RESOLV` (`"1"` enables preserve mode; unset/`""`/`"0"` disables).
+pub fn parse_preserve_resolv(raw: Option<&str>) -> Result<bool, String> {
+    match raw {
+        None | Some("") | Some("0") => Ok(false),
+        Some("1") => Ok(true),
+        Some(other) => Err(format!(
+            "invalid MZD_UDHCPC_PRESERVE_RESOLV `{other}` (expected 0 or 1)"
+        )),
+    }
+}
+
+/// Build the `ip` argv for installing a default IPv4 route on `iface` with an optional metric.
+pub fn build_default_route_args(gw: Ipv4Addr, iface: &str, metric: Option<u32>) -> Vec<String> {
+    let mut args = vec![
+        "-4".to_owned(),
+        "route".to_owned(),
+        if metric.is_some() { "replace" } else { "add" }.to_owned(),
+        "default".to_owned(),
+        "via".to_owned(),
+        gw.to_string(),
+        "dev".to_owned(),
+        iface.to_owned(),
+    ];
+    if let Some(m) = metric {
+        args.push("metric".to_owned());
+        args.push(m.to_string());
+    }
+    args
 }
 
 /// Convert a dotted-quad IPv4 netmask (e.g. `255.255.255.0`) to a CIDR prefix (`0..=32`).
@@ -66,9 +116,36 @@ pub fn clear_resolv_conf(rc_path: &Path) {
 /// Atomically write IPv4 `nameserver` lines into `rc_path` (mode `0644`), refusing symlink
 /// targets or symlink parent directories. Clears `rc_path` when no valid servers remain.
 pub fn write_resolv_conf(rc_path: &Path, dns_raw: Option<&str>) -> Result<(), String> {
+    write_resolv_conf_with_policy(rc_path, dns_raw, false)
+}
+
+/// Atomically write IPv4 `nameserver` lines into `rc_path` (mode `0644`), refusing symlink
+/// targets or symlink parent directories.
+///
+/// When `preserve_existing` is `true` (`MZD_UDHCPC_PRESERVE_RESOLV=1`), an existing non-empty
+/// regular `rc_path` is left untouched (and empty `dns_raw` never removes `rc_path`), while an
+/// absent or empty `rc_path` is populated if valid DNS servers are provided.
+pub fn write_resolv_conf_with_policy(
+    rc_path: &Path,
+    dns_raw: Option<&str>,
+    preserve_existing: bool,
+) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(rc_path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing symlink resolv.conf: {}",
+                rc_path.display()
+            ));
+        }
+        if preserve_existing && meta.is_file() && meta.len() > 0 {
+            return Ok(());
+        }
+    }
     let servers = dns_raw.map(parse_dns_servers).unwrap_or_default();
     if servers.is_empty() {
-        clear_resolv_conf(rc_path);
+        if !preserve_existing {
+            clear_resolv_conf(rc_path);
+        }
         return Ok(());
     }
     let Some(parent) = rc_path.parent() else {
@@ -87,14 +164,6 @@ pub fn write_resolv_conf(rc_path: &Path, dns_raw: Option<&str>) -> Result<(), St
                 parent.display()
             ));
         }
-    }
-    if let Ok(meta) = fs::symlink_metadata(rc_path)
-        && meta.file_type().is_symlink()
-    {
-        return Err(format!(
-            "refusing symlink resolv.conf: {}",
-            rc_path.display()
-        ));
     }
     let mut body = String::new();
     for ns in servers {
@@ -122,6 +191,7 @@ pub fn plan_udhcpc_bound(env: &UdhcpcEnv<'_>) -> Result<UdhcpcBoundPlan, String>
     if !validate_iface_name(env.interface) {
         return Err(format!("invalid interface name `{}`", env.interface));
     }
+    let route_metric = parse_route_metric(env.route_metric)?;
     let ip_raw = env
         .ip
         .map(str::trim)
@@ -150,6 +220,7 @@ pub fn plan_udhcpc_bound(env: &UdhcpcEnv<'_>) -> Result<UdhcpcBoundPlan, String>
         cidr: format!("{ip_addr}/{prefix}"),
         broadcast,
         routers,
+        route_metric,
     })
 }
 
@@ -170,13 +241,16 @@ pub fn run_udhcpc_hook(action: &str, env: &UdhcpcEnv<'_>) -> Result<(), String> 
     if !validate_iface_name(env.interface) {
         return Err(format!("invalid interface name `{}`", env.interface));
     }
+    let _ = parse_route_metric(env.route_metric)?;
     let ip_bin = Path::new("ip");
     match action {
         "deconfig" => {
             clear_default_routes(env.interface);
             let _ = run_quiet(ip_bin, &["-4", "addr", "flush", "dev", env.interface]);
             let _ = run_quiet(ip_bin, &["link", "set", "dev", env.interface, "up"]);
-            clear_resolv_conf(env.resolv_conf_path);
+            if !env.preserve_resolv {
+                clear_resolv_conf(env.resolv_conf_path);
+            }
             Ok(())
         }
         "bound" | "renew" => {
@@ -214,25 +288,15 @@ pub fn run_udhcpc_hook(action: &str, env: &UdhcpcEnv<'_>) -> Result<(), String> 
             if !plan.routers.is_empty() {
                 clear_default_routes(&plan.interface);
                 for gw in &plan.routers {
-                    let gw_s = gw.to_string();
-                    if run_quiet(
-                        ip_bin,
-                        &[
-                            "-4",
-                            "route",
-                            "add",
-                            "default",
-                            "via",
-                            &gw_s,
-                            "dev",
-                            &plan.interface,
-                        ],
-                    ) {
+                    let route_args =
+                        build_default_route_args(*gw, &plan.interface, plan.route_metric);
+                    let refs: Vec<&str> = route_args.iter().map(String::as_str).collect();
+                    if run_quiet(ip_bin, &refs) {
                         break;
                     }
                 }
             }
-            write_resolv_conf(env.resolv_conf_path, env.dns)
+            write_resolv_conf_with_policy(env.resolv_conf_path, env.dns, env.preserve_resolv)
         }
         _ => Ok(()),
     }
@@ -252,6 +316,9 @@ pub fn run_udhcpc_hook_from_env(action: Option<&str>) -> Result<(), String> {
         .ok()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| DEFAULT_UDHCPC_RESOLV_CONF.to_owned());
+    let route_metric = std::env::var("MZD_UDHCPC_METRIC").ok();
+    let preserve_raw = std::env::var("MZD_UDHCPC_PRESERVE_RESOLV").ok();
+    let preserve_resolv = parse_preserve_resolv(preserve_raw.as_deref())?;
     let env = UdhcpcEnv {
         interface: &iface,
         ip: ip.as_deref(),
@@ -261,6 +328,8 @@ pub fn run_udhcpc_hook_from_env(action: Option<&str>) -> Result<(), String> {
         router: router.as_deref(),
         dns: dns.as_deref(),
         resolv_conf_path: Path::new(&rc_path),
+        route_metric: route_metric.as_deref(),
+        preserve_resolv,
     };
     run_udhcpc_hook(action, &env)
 }

@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Strictly opt-in declarative mzd-init manifest for plain-Linux dev SSH.
+# OFF by default; NEVER include in mzd-kit-base or consumer OS bundles.
+
+[service]
+name = "sshd"
+exec = "/usr/sbin/sshd"
+args = ["-D", "-e", "-f", "/etc/ssh/sshd_config"]
+log_file = "/tmp/sshd.log"
+restart = "always"

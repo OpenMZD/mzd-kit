@@ -14,8 +14,9 @@ use mzd_net::identity::{
     validate_ap_dhcp_ip, validate_wifi_psk,
 };
 use mzd_net::udhcpc::{
-    UdhcpcEnv, clear_resolv_conf, parse_dns_servers, parse_subnet_prefix, plan_udhcpc_bound,
-    write_resolv_conf,
+    UdhcpcEnv, build_default_route_args, clear_resolv_conf, parse_dns_servers,
+    parse_preserve_resolv, parse_route_metric, parse_subnet_prefix, plan_udhcpc_bound,
+    write_resolv_conf, write_resolv_conf_with_policy,
 };
 use std::ffi::OsString;
 use std::fs;
@@ -235,6 +236,8 @@ fn udhcpc_planning_and_resolv_conf_symlink_guards() {
         router: Some("bad 192.0.2.1 192.0.2.2"),
         dns: Some("1.1.1.1 8.8.8.8 9.9.9.9 4.2.2.2"),
         resolv_conf_path: &rc,
+        route_metric: None,
+        preserve_resolv: false,
     };
     let plan = plan_udhcpc_bound(&env).unwrap();
     assert_eq!(plan.interface, "eth0");
@@ -244,6 +247,7 @@ fn udhcpc_planning_and_resolv_conf_symlink_guards() {
         plan.routers,
         vec![Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::new(192, 0, 2, 2)]
     );
+    assert_eq!(plan.route_metric, None);
 
     // Reject invalid interface (including leading dash) and missing/bad IP.
     assert!(
@@ -281,6 +285,96 @@ fn udhcpc_planning_and_resolv_conf_symlink_guards() {
     fs::write(&target, "keep").unwrap();
     symlink(&target, &rc).unwrap();
     assert!(write_resolv_conf(&rc, Some("1.1.1.1")).is_err());
+    assert!(write_resolv_conf_with_policy(&rc, Some("1.1.1.1"), true).is_err());
     assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn udhcpc_metric_and_preserve_resolv_policy() {
+    assert_eq!(parse_route_metric(None).unwrap(), None);
+    assert_eq!(parse_route_metric(Some("")).unwrap(), None);
+    assert_eq!(parse_route_metric(Some("0")).unwrap(), Some(0));
+    assert_eq!(parse_route_metric(Some("200")).unwrap(), Some(200));
+    for bad in ["-1", "+200", "200 ", " 200", "200a", "4294967296"] {
+        assert!(
+            parse_route_metric(Some(bad)).is_err(),
+            "expected metric `{bad}` to be rejected"
+        );
+    }
+
+    assert!(!parse_preserve_resolv(None).unwrap());
+    assert!(!parse_preserve_resolv(Some("")).unwrap());
+    assert!(!parse_preserve_resolv(Some("0")).unwrap());
+    assert!(parse_preserve_resolv(Some("1")).unwrap());
+    assert!(parse_preserve_resolv(Some("yes")).is_err());
+
+    let gw = Ipv4Addr::new(192, 0, 2, 1);
+    assert_eq!(
+        build_default_route_args(gw, "wlan0", None),
+        vec![
+            "-4",
+            "route",
+            "add",
+            "default",
+            "via",
+            "192.0.2.1",
+            "dev",
+            "wlan0"
+        ]
+    );
+    assert_eq!(
+        build_default_route_args(gw, "eth0", Some(200)),
+        vec![
+            "-4",
+            "route",
+            "replace",
+            "default",
+            "via",
+            "192.0.2.1",
+            "dev",
+            "eth0",
+            "metric",
+            "200"
+        ]
+    );
+
+    let d = tmp_dir("udhcpc-preserve");
+    let rc = d.join("resolv.conf");
+    let env = UdhcpcEnv {
+        interface: "eth0",
+        ip: Some("192.0.2.12"),
+        mask: Some("24"),
+        subnet: None,
+        broadcast: None,
+        router: Some("192.0.2.1"),
+        dns: Some("1.1.1.1"),
+        resolv_conf_path: &rc,
+        route_metric: Some("200"),
+        preserve_resolv: true,
+    };
+    assert_eq!(plan_udhcpc_bound(&env).unwrap().route_metric, Some(200));
+    assert!(
+        plan_udhcpc_bound(&UdhcpcEnv {
+            route_metric: Some("-5"),
+            ..env.clone()
+        })
+        .is_err()
+    );
+
+    // Absent or empty resolv.conf is populated (e.g. cold-boot eth0-only SNTP).
+    write_resolv_conf_with_policy(&rc, Some("1.1.1.1"), true).unwrap();
+    assert_eq!(fs::read_to_string(&rc).unwrap(), "nameserver 1.1.1.1\n");
+
+    // Existing non-empty resolv.conf is preserved (both with new DNS and empty DNS).
+    write_resolv_conf_with_policy(&rc, Some("9.9.9.9"), true).unwrap();
+    assert_eq!(fs::read_to_string(&rc).unwrap(), "nameserver 1.1.1.1\n");
+    write_resolv_conf_with_policy(&rc, None, true).unwrap();
+    assert_eq!(fs::read_to_string(&rc).unwrap(), "nameserver 1.1.1.1\n");
+
+    // 0-byte resolv.conf is populated cleanly.
+    fs::write(&rc, "").unwrap();
+    write_resolv_conf_with_policy(&rc, Some("8.8.8.8"), true).unwrap();
+    assert_eq!(fs::read_to_string(&rc).unwrap(), "nameserver 8.8.8.8\n");
     let _ = fs::remove_dir_all(&d);
 }

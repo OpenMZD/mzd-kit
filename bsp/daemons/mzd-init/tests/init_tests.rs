@@ -243,6 +243,35 @@ fn sidecar_toml_wait_for_and_quarantine() {
 }
 
 #[test]
+fn dev_ssh_reference_layer_manifest_and_pubkey_only_config() {
+    let layer = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../mazda-gen1/layers/dev-ssh");
+    let svc = ServiceManifest::load_file(&layer.join("etc/mzd/services.d/sshd.toml"))
+        .expect("parse dev-ssh sshd.toml");
+    assert_eq!(svc.service.name, "sshd");
+    assert_eq!(svc.service.exec, "/usr/sbin/sshd");
+    assert_eq!(svc.service.log_file.as_deref(), Some("/tmp/sshd.log"));
+    assert!(svc.service.args.iter().any(|a| a == "/etc/ssh/sshd_config"));
+
+    let cfg = fs::read_to_string(layer.join("etc/ssh/sshd_config")).expect("read sshd_config");
+    for required in [
+        "PermitRootLogin prohibit-password",
+        "PubkeyAuthentication yes",
+        "PasswordAuthentication no",
+        "KbdInteractiveAuthentication no",
+        "AuthorizedKeysFile /root/.ssh/authorized_keys",
+    ] {
+        assert!(
+            cfg.lines().any(|l| l.trim() == required),
+            "dev-ssh sshd_config missing `{required}`"
+        );
+    }
+    assert!(
+        !cfg.lines().any(|l| l.trim().starts_with("UsePAM")),
+        "dev-ssh sshd_config must omit UsePAM for --without-pam OpenSSH builds"
+    );
+}
+
+#[test]
 fn supervisor_backoff_and_log_rotation() {
     assert_eq!(next_backoff_secs(1, Duration::from_secs(2)), 2);
     assert_eq!(next_backoff_secs(8, Duration::from_secs(2)), 15);

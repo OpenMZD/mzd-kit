@@ -23,6 +23,7 @@ pub mod mzb1;
 pub mod mzb1_io;
 pub mod mzd1;
 pub mod os_meta;
+pub mod ota_preflight;
 pub mod sha256;
 pub mod toob;
 pub mod two_stage_mbr;

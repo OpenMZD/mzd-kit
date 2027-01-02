@@ -311,7 +311,23 @@ Drop an empty `MZD_DRIVE_DIAG` file on your FAT32 USB drive or writable dash SD 
 - **Automatic Guest & allowlisted system logs:** Your Guest's supervised stdout/stderr is flushed as `mzd-guest.log` alongside allowlisted daemon and kernel captures (`mzdd.log`, `v4l2_cam.log`, `vpu-daemon.log`, `init.log`, `mzd-net.log`, `dmesg.txt`, `telemetry.jsonl`, `wifi-1hz.jsonl`, and any `/tmp/crash-*.txt`).
 - **Declarative sidecar logs:** Any `/tmp/<name>` path declared via `[service] log_file` in `/etc/mzd/services.d/*.toml` (such as `cprxd.log`) is discovered and flushed flat alongside the allowlisted logs (`mzd-diag` does not sweep `$MZD_GUEST_LOG_DIR`).
 - **Hardware / Reverse / VIP trace:** Heavy diagnostic snapshots capture `mzdctl diag` into `drive-diag-mzdctl.txt` (alongside sanitized `drive-diag-hw-prefs.cfg` and `drive-diag-heavy-*.txt`), and `mzd-diag` mirrors `/tmp/mzdd-flight-recorder.txt` as `mzdd-flight-recorder.txt`.
+- **On-demand raw platform log archive:** Run `mzd-diag --bundle-raw /tmp/platform-logs.tar` to capture a zero-credential raw `.tar` archive of allowlisted `/tmp/*.log` (including declarative `services.d` sidecar logs), kernel `dmesg`, reachable `mzdctl` snapshots, and `/mnt/p3-persist/diag-tail/last-shutdown` so Guest OSes can layer their own privacy scrubbing, summary metadata, and upload without duplicating BSP log harvesting.
+- **Two-Stage `p4` OTA preflight & boot-error helpers:** Use `mzd-boot stage-preflight --bytes <N> --json` to enforce `p4` mount/Live-USB guards and `4x + 32 MiB` EU `512 MiB` headroom (crediting reclaimable staged files) before accepting a `.mzd` upload, and `mzd-boot last-boot-error <read|clear> [--json]` to read or dismiss Stage 2's `last-boot-error.txt`.
 - **Pull-USB-and-debug:** Unplug the thumb drive after any drive and hand `mzd-drive-logs/latest/` (or `mzd-drive-logs/boot-<NNN>/`) straight to an AI coding agent, with zero SSH or serial cable required.
+
+### Opt-In Plain-Linux Dev SSH (No Custom Code)
+
+`mzd-kit-base` already ships standard OpenSSH (`/usr/sbin/sshd`, `/usr/bin/ssh-keygen`, `/usr/bin/scp`, `/run/sshd`), kept **OFF by default** in consumer images. For bench or custom OS development in Rust, C, or any language, overlay the strictly opt-in reference layer at [`bsp/mazda-gen1/layers/dev-ssh/`](../bsp/mazda-gen1/layers/dev-ssh/README.md) ([`sshd_config`](../bsp/mazda-gen1/layers/dev-ssh/etc/ssh/sshd_config) + 5-line [`sshd.toml`](../bsp/mazda-gen1/layers/dev-ssh/etc/mzd/services.d/sshd.toml)) into your `[guest] rootfs`:
+
+```bash
+mkdir -p rootfs/etc/ssh rootfs/etc/mzd/services.d rootfs/root/.ssh
+cp bsp/mazda-gen1/layers/dev-ssh/etc/ssh/sshd_config rootfs/etc/ssh/sshd_config
+cp bsp/mazda-gen1/layers/dev-ssh/etc/mzd/services.d/sshd.toml rootfs/etc/mzd/services.d/sshd.toml
+ssh-keygen -t ed25519 -N "" -f rootfs/etc/ssh/ssh_host_ed25519_key && chmod 0600 rootfs/etc/ssh/ssh_host_ed25519_key
+cp ~/.ssh/id_ed25519.pub rootfs/root/.ssh/authorized_keys && chmod 0700 rootfs/root/.ssh && chmod 0600 rootfs/root/.ssh/authorized_keys
+```
+
+Pack with `[guest] rootfs = "rootfs"` in `mzd-guest.toml` and connect via `ssh root@192.168.100.1` (CarPlay SoftAP) or USB Ethernet `eth0` (pubkey-only; `PermitRootLogin prohibit-password`, `PasswordAuthentication no`). Never ship `dev-ssh`, private host keys, or personal `authorized_keys` in public or consumer `.mzd` bundles.
 
 ### Distinguishing a monitor request from shifting into Reverse
 
