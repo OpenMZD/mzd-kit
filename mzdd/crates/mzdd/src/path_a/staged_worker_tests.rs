@@ -80,10 +80,7 @@ fn staged_update_worker_cancels_slow_verify_promptly_and_restores_quarantine() {
         "slow child must be reaped"
     );
     assert!(!p4.join(STAGED_UPDATE_VERIFYING_REL).exists());
-    assert_eq!(
-        std::fs::read_to_string(src.join("marker.txt")).unwrap(),
-        "async-v1"
-    );
+    assert_eq!(std::fs::read(&src).unwrap(), b"PK\x03\x04async-v1");
 
     let _ = std::fs::remove_dir_all(&base);
 }
@@ -123,8 +120,8 @@ fn staged_update_worker_handles_timeout_and_happy_path_verification() {
     let err_to = timeout_out.result.unwrap_err();
     assert_eq!(err_to.status, AckStatus::BadRequest);
     assert!(err_to.detail.contains("timed out"));
-    restore_staged_update_dir_to_src(&timeout_out.p4_root, &timeout_out.verifying_dir);
-    assert!(src.join("marker.txt").is_file());
+    restore_staged_update_file_to_src(&timeout_out.p4_root, &timeout_out.verifying_file);
+    assert!(src.is_file());
 
     let mock_ok = base.join("mock-ok");
     write_mock_ok_helper(&mock_ok);
@@ -142,7 +139,7 @@ fn staged_update_worker_handles_timeout_and_happy_path_verification() {
     };
     let verified = ok_out.result.expect("worker verification succeeds");
     assert_eq!(verified.info.name, "DemoOS");
-    assert_eq!(ok_out.verifying_dir, p4.join(STAGED_UPDATE_VERIFYING_REL));
+    assert_eq!(ok_out.verifying_file, p4.join(STAGED_UPDATE_VERIFYING_REL));
     assert!(!src.exists(), "quarantine stays isolated until commit");
 
     let _ = std::fs::remove_dir_all(&base);
@@ -210,7 +207,7 @@ fn staged_update_same_tick_reverse_preempts_before_worker_launch() {
         }
     }
     assert!(got_blocked, "client must receive BlockedByInterlock");
-    assert!(src.join("marker.txt").is_file(), "src untouched");
+    assert!(src.is_file(), "src untouched");
     assert!(!p4.join("mzd-boot/next-action").exists());
 
     drop(srv);
@@ -270,7 +267,7 @@ fn staged_update_motion_after_verify_blocks_commit_and_restores_src() {
         srv.engine.flash_interlock_block(srv.monotonic_ms()),
         InterlockBlock::None
     );
-    restore_staged_update_dir_to_src(&outcome.p4_root, &outcome.verifying_dir);
+    restore_staged_update_file_to_src(&outcome.p4_root, &outcome.verifying_file);
     srv.complete_apply_staged_ack(
         StagedUpdateError::blocked("staged update preempted by safety interlock").into_ack(),
     );
@@ -285,10 +282,7 @@ fn staged_update_motion_after_verify_blocks_commit_and_restores_src() {
     assert!(got_blocked, "client must receive BlockedByInterlock");
     assert!(!p4.join("mzd-boot/next-action").exists());
     assert!(!p4.join(STAGED_UPDATE_DST_REL).exists());
-    assert_eq!(
-        std::fs::read_to_string(src.join("marker.txt")).unwrap(),
-        "preempt-v2"
-    );
+    assert_eq!(std::fs::read(&src).unwrap(), b"PK\x03\x04preempt-v2");
 
     drop(srv);
     let _ = std::fs::remove_dir_all(&base);

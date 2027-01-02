@@ -36,7 +36,7 @@ pub fn build_usb_prompt_args(
         "usb-prompt".to_owned(),
         "--stdin-keys".to_owned(),
         "--no-hw-io".to_owned(),
-        "--bundle-dir".to_owned(),
+        "--bundle".to_owned(),
         bundle.bundle_dir.clone(),
     ];
     if !bundle.name.is_empty() {
@@ -169,7 +169,7 @@ impl BootPromptHost {
         self.active.is_some()
     }
 
-    /// Spawn `/bin/mzd-boot usb-prompt --stdin-keys --no-hw-io --bundle-dir <DIR> ...`.
+    /// Spawn `/bin/mzd-boot usb-prompt --stdin-keys --no-hw-io --bundle <FILE.mzd> ...`.
     pub fn start(&mut self, bundle: &UsbBundleInfo, allow_install: bool) -> Result<(), String> {
         if let Some(ref cur) = self.active {
             if cur.bundle_dir == bundle.bundle_dir {
@@ -286,7 +286,7 @@ mod tests {
             present: true,
             can_install: true,
             has_initramfs: true,
-            schema: 1,
+            schema: 2,
             kernel_bytes: 1024,
             initramfs_bytes: 2048,
             total_bytes: 3072,
@@ -294,7 +294,7 @@ mod tests {
             version: "0.5.0".to_owned(),
             board: "mazda-gen1-imx6q".to_owned(),
             sha256: "a".repeat(64),
-            bundle_dir: "/tmp/bundle".to_owned(),
+            bundle_dir: "/tmp/greenlight.mzd".to_owned(),
         }
     }
 
@@ -327,8 +327,8 @@ mod tests {
                 "usb-prompt",
                 "--stdin-keys",
                 "--no-hw-io",
-                "--bundle-dir",
-                "/tmp/bundle",
+                "--bundle",
+                "/tmp/greenlight.mzd",
                 "--os-name",
                 "Greenlight",
                 "--os-version",

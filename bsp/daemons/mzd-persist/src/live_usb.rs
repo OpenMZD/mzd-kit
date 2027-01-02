@@ -7,13 +7,12 @@
 //!
 //! 1. **Zero-Brick Hardware Guards:**
 //!    - Under [`LiveUsbPolicy::HardwareLiveUsbOnly`], ONLY verified removable `/dev/sd*` USB
-//!      block devices (`classify_device(..., "vfat", &sys) == SafeRemovable`) containing BOTH
-//!      regular non-symlink boot markers (`cmu-boot.toml` AND `mzd-carrier`, or legacy
-//!      `greenlight-boot`) are accepted.
+//!      block devices (`classify_device(..., "vfat", &sys) == SafeRemovable`) containing a
+//!      regular non-symlink non-dot `*.mzd` OS bundle (`PK\x03\x04` magic) are accepted.
 //!    - Internal NOR (`ecspi1`), NAND (`gpmi`/`mtd*`/`ubi*`/`ffx*`), eMMC (`usdhc3`/`mmcblk*`/
 //!      `boot0`/`boot1`/`rpmb`), and eFuses (`ocotp`) are strictly rejected fail-closed.
 //!    - Writes are strictly confined to `<usb>/greenlight-data/` and `<usb>/mzd-vault.bin`;
-//!      `zImage`, `boot/`, `mzd-carrier`, `cmu-boot.toml`, and user media files are NEVER touched.
+//!      `*.mzd` bundles, `mzd-bootstrap/`, trigger files, and user media files are NEVER touched.
 //! 2. **99.99% Unmounted (ACC-OFF `+0.41 s` Power-Cut Safe):**
 //!    - Every read or coalesced write burst executes under a shared cross-process kernel
 //!      `flock(2)` lock (`/run/mzd-init/usb-fat32.lock`) coordinated across `/init`,
@@ -65,12 +64,6 @@ pub const DEFAULT_LIVE_USB_MOUNT: &str = "/mnt/liveusb";
 /// Shared cross-process `flock(2)` file serializing ALL mounts/unmounts of the FAT32 Live-USB.
 pub const DEFAULT_USB_FAT32_LOCK_FILE: &str = "/run/mzd-init/usb-fat32.lock";
 
-/// Secondary Live-USB boot marker required alongside `cmu-boot.toml` (fail-closed against user media).
-pub const LIVE_USB_BOOT_BIN_MARKER: &str = "mzd-carrier";
-
-/// Legacy secondary Live-USB boot marker accepted read-only for pre-migration media.
-pub const LEGACY_LIVE_USB_BOOT_BIN_MARKER: &str = "greenlight-boot";
-
 /// Filename of the pre-packed `<8 KiB` `GLV1` Stage-1 RAM vault cache at the FAT32 root.
 pub const LIVE_USB_VAULT_CACHE_FILENAME: &str = "mzd-vault.bin";
 
@@ -113,11 +106,11 @@ pub const GLV1_MAX_PATH_LEN: usize = 192;
 pub enum LiveUsbPolicy {
     /// Production CMU mode: strictly validates removable `/dev/sd*` via `StoragePlatform`
     /// (`SafeRemovable`), mounts transient RO/RW at `mount_point`, verifies mount boundary and
-    /// Live-USB markers (`cmu-boot.toml` + `mzd-carrier`), and unconditionally unmounts.
+    /// Try-Once `*.mzd` OS bundle marker (`PK\x03\x04`), and unconditionally unmounts.
     HardwareLiveUsbOnly,
     /// Unit / integration test mode: operates directly on an explicitly supplied mock FAT32 root
-    /// directory while STILL acquiring `UsbFat32Lock`, verifying Live-USB markers (`cmu-boot.toml`
-    /// + `mzd-carrier`), and preserving all zero-clobber & atomic write invariants.
+    /// directory while STILL acquiring `UsbFat32Lock`, verifying the `*.mzd` OS bundle marker,
+    /// and preserving all zero-clobber & atomic write invariants.
     ExplicitRootDir,
 }
 

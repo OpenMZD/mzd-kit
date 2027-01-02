@@ -1,37 +1,46 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Prompt choice execution: Live-USB Try, Direct Stage 2 `kexec-stock`, canonical `MZF1`
-//! factory Sector-0 recovery, and scratch uninstall resume (zero Stock rootfs writes).
+//! Prompt choice execution: in-process `mzd_carrier` Live-USB Try Once and Direct Boot Menu /
+//! Recovery `kexec-stock`, dynamic `/dev/ffx00` Stock TOOB snapshotting (supporting 74.00.324A
+//! `7,784` sectors, 4A ADR 74.00.333A `7,786` sectors, etc.), and canonical `MZF1` factory
+//! Sector-0 recovery (zero Stock rootfs writes, zero external carrier binary).
 
-use super::{
-    BundleInfo, OemPromptArgs, PromptState, SessionLifecycle, TwoStagePayloads, report_error,
-};
-use crate::exit_err;
+use super::{BundleInfo, OemPromptArgs, PromptState, RecoveryPayloads, report_error};
 use crate::sys::{
-    UsbLog, check_battery_voltage, copy_file_mode_0700, do_cmu_reboot, is_regular_non_symlink,
-    is_reverse_engaged, remount_usb_rw_if_ro, sha256_file, sync_fs,
+    UsbLog, check_battery_voltage, is_regular_non_symlink, is_reverse_engaged, sync_fs,
 };
+use crate::{ExitError, exit_err};
 use anyhow::{Context, Result, bail};
+use mzd_boot_kexec::kexec::MzdBundleReader;
+use mzd_boot_kexec::sha256::Sha256;
 use mzd_boot_kexec::toob::{
-    TOOB_SECTOR_SIZE, extract_stock_from_toob_bytes, read_regular_bounded, read_ro_prefix_exact,
+    ExtractedToobStock, TOOB_SECTOR_SIZE, extract_stock_from_toob_bytes, read_regular_bounded,
+    read_ro_prefix_exact,
 };
 use mzd_boot_layout::recovery::{RECOVERY_DIR_NAME, RECOVERY_SECTOR0_FILE, RecoveryOperation};
+use mzd_carrier::flash_helper::{
+    MAX_STAGE2_OVERLAY_BYTES, Stage2OverlayAction, Stage2OverlayBuildInputs,
+    build_stage2_overlay_initrd, patch_cmdline_for_stage2_menu,
+};
+use mzd_carrier::kexec_stock::{
+    DEFAULT_EMMC_USER_DEV, DEFAULT_STOCK_ATAG_REVISION, DEFAULT_STOCK_MACH_TYPE,
+    DEFAULT_STOCK_MEM_SIZE_BYTES, StockKexecInputs, execute_stock_pid1_via_module,
+    plan_stock_kexec, switch_emmc_to_user_area,
+};
+use mzd_carrier::platform::{PlatformConfig, native_platform};
+use mzd_carrier::stager::{
+    MAX_STAGED_JUMP_MODULE_BYTES, module_supports_glk2_cached, module_supports_stock_pid1,
+};
+use mzd_carrier::vip_keepalive::VipHeartbeatGuard;
+use mzd_carrier::{BootOutcome, FallthroughReason, execute_boot};
 use option_a2_ffx00::mzf1::read_mzf1_anchor;
-use option_a2_ffx00::validate_factory_sector0;
-use std::fs;
+use option_a2_ffx00::{probe_ffx00_size_bytes, validate_factory_sector0_for_total};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
-use std::thread;
-use std::time::Duration;
-
-const STOCK_SNAPSHOT_BYTES: usize = 7_784 * TOOB_SECTOR_SIZE;
-const MAX_OPTION_A2_BYTES: u64 = 16 * 1024 * 1024;
-const DEFAULT_FFX_CONFIRM_BYTES: u64 = 22_908_928;
 
 pub(super) fn execute_choice(
     args: &OemPromptArgs,
     live_cmu: bool,
-    work_dir: &Path,
     bundle: &BundleInfo,
     choice: &str,
     state: &Arc<Mutex<PromptState>>,
@@ -44,9 +53,9 @@ pub(super) fn execute_choice(
             ));
             Ok(())
         }
-        "try" => execute_try(args, live_cmu, work_dir, bundle, state, log),
-        "install" | "resume" => {
-            execute_install_or_resume(args, live_cmu, work_dir, bundle, choice, state, log)
+        "try" => execute_try(args, live_cmu, bundle, state, log),
+        "install" | "resume" | "menu" => {
+            execute_install_or_menu(args, live_cmu, bundle, choice, state, log)
         }
         other => bail!("OEM_PROMPT_ABORT: unexpected_choice={other}"),
     }
@@ -55,7 +64,6 @@ pub(super) fn execute_choice(
 fn execute_try(
     args: &OemPromptArgs,
     live_cmu: bool,
-    work_dir: &Path,
     bundle: &BundleInfo,
     state: &Arc<Mutex<PromptState>>,
     log: &mut UsbLog,
@@ -70,40 +78,48 @@ fn execute_try(
         );
         return Err(exit_err(13, "OEM_TRY_REFUSED: reverse_engaged"));
     }
+    let mzd_path = bundle
+        .bundle_path
+        .as_deref()
+        .context("OEM_TRY_ABORT: missing_mzd_bundle_path")?;
+
+    log.log(format!(
+        "OEM_TRY_EXEC: in_process_carrier bundle={}",
+        mzd_path.display()
+    ));
     log.flush();
-    let _usb_ro = remount_usb_rw_if_ro(&args.usb_dir, live_cmu, args.no_remount)?;
-    reset_stale_bootloop_state(&args.usb_dir, work_dir);
-    let status = Command::new(work_dir.join("mzd-carrier"))
-        .args([
-            "boot",
-            "--no-bootloop-track",
-            "--extra-cmdline",
-            "mzd_boot.live_usb=1",
-            "--boot-dir",
-        ])
-        .arg(&args.usb_dir)
-        .arg("--quiesce-mount")
-        .arg(&args.usb_dir)
-        .status()
-        .context("exec mzd-carrier boot")?;
-    if status.success() {
-        return Ok(());
+
+    let cfg = PlatformConfig {
+        boot_mount_path: Some(args.usb_dir.clone()),
+        quiesce_mount_path: args.usb_dir.clone(),
+        extra_cmdline: Some("mzd_boot.live_usb=1".to_string()),
+        skip_bootloop_tracking: true,
+        ..PlatformConfig::default()
+    };
+    let mut plat = native_platform(cfg);
+
+    match execute_boot(mzd_path, "", plat.as_mut()) {
+        BootOutcome::Chainloaded { .. } => Ok(()),
+        BootOutcome::FallthroughToStock { reason } => {
+            let rc = reason.exit_code();
+            report_error(
+                state,
+                live_cmu,
+                rc,
+                &format!("Could not start {}", bundle.os_label),
+                fallthrough_user_msg(&reason),
+            );
+            Err(exit_err(
+                rc as u8,
+                format!("OEM_TRY_FAILED [{}]: {reason}", reason.code_label()),
+            ))
+        }
     }
-    let rc = status.code().unwrap_or(15);
-    report_error(
-        state,
-        live_cmu,
-        rc,
-        &format!("Could not start {}", bundle.os_label),
-        carrier_error_msg(rc),
-    );
-    Err(exit_err(rc as u8, format!("OEM_TRY_FAILED rc={rc}")))
 }
 
-fn execute_install_or_resume(
+fn execute_install_or_menu(
     args: &OemPromptArgs,
     live_cmu: bool,
-    work_dir: &Path,
     bundle: &BundleInfo,
     choice: &str,
     state: &Arc<Mutex<PromptState>>,
@@ -129,107 +145,268 @@ fn execute_install_or_resume(
         );
         bail!("OEM_INSTALL_REFUSED: low_battery_voltage");
     }
-    let s2_mode = if choice == "resume" && bundle.resume_op == Some(RecoveryOperation::Uninstall) {
-        "path-a-uninstall"
-    } else {
-        "confirm-install"
+
+    let Some(rec) = &bundle.recovery else {
+        report_error(
+            state,
+            live_cmu,
+            1,
+            "Installer unavailable",
+            "This OS bundle does not include Boot Menu / Recovery files.",
+        );
+        bail!("OEM_INSTALL_ABORT: recovery_payloads_required");
     };
-    if let Some(ts) = &bundle.two_stage {
-        if let Err(err) =
-            stage_direct_stage2_and_kexec(args, live_cmu, work_dir, bundle, ts, s2_mode, log)
+
+    let action = if choice == "resume" && bundle.resume_op == Some(RecoveryOperation::Uninstall) {
+        Stage2OverlayAction::PathAUninstall {
+            os_name: (bundle.clean_name != "<unnamed>").then(|| bundle.clean_name.clone()),
+            scratch_dev: None,
+        }
+    } else if choice == "menu" {
+        Stage2OverlayAction::Menu {
+            initial_screen: "menu".to_string(),
+            bench_stdin: false,
+        }
+    } else {
+        Stage2OverlayAction::Menu {
+            initial_screen: "confirm-install".to_string(),
+            bench_stdin: false,
+        }
+    };
+
+    if let Err(err) = launch_recovery_in_process(args, live_cmu, rec, action, choice, log) {
+        if err
+            .downcast_ref::<ExitError>()
+            .is_some_and(|e| e.code == 13)
         {
             report_error(
                 state,
                 live_cmu,
+                13,
+                "Cannot continue",
+                "Shift out of Reverse and into Park before continuing.",
+            );
+        } else {
+            report_error(
+                state,
+                live_cmu,
                 1,
-                "Could not start installer",
+                "Could not start Boot Menu",
                 &err.to_string(),
             );
-            return Err(err);
         }
-        return Ok(());
+        return Err(err);
     }
-    if choice == "resume"
-        && bundle.resume_op == Some(RecoveryOperation::Uninstall)
-        && let Some(a2_src) = &bundle.option_a2_src
-    {
-        return run_scratch_uninstall_resume(args, live_cmu, work_dir, bundle, a2_src, state, log);
-    }
-
-    report_error(
-        state,
-        live_cmu,
-        1,
-        "Installer unavailable",
-        "This USB drive does not contain Two-Stage installer payloads.",
-    );
-    bail!("OEM_INSTALL_ABORT: two_stage_payloads_required")
+    Ok(())
 }
 
-fn stage_direct_stage2_and_kexec(
+fn launch_recovery_in_process(
     args: &OemPromptArgs,
     live_cmu: bool,
-    work_dir: &Path,
-    bundle: &BundleInfo,
-    ts: &TwoStagePayloads,
-    s2_mode: &str,
+    rec: &RecoveryPayloads,
+    action: Stage2OverlayAction,
+    choice: &str,
     log: &mut UsbLog,
 ) -> Result<()> {
-    let mut stock_img = read_ro_prefix_exact(Path::new("/dev/ffx00"), STOCK_SNAPSHOT_BYTES)
-        .map_err(|e| anyhow::anyhow!("read /dev/ffx00 snapshot: {e}"))?;
+    // Keep Renesas VIP MCU active-mode ~7 s watchdog alive across /dev/ffx00 snapshot,
+    // .mzd extraction, SHA-256 verification, and Boot Menu initrd packing.
+    let vip_guard = live_cmu
+        .then(VipHeartbeatGuard::start_best_effort)
+        .flatten();
 
-    if extract_stock_from_toob_bytes(&stock_img).is_err() {
-        let s0 = recover_factory_sector0(&args.usb_dir, Path::new("/dev/mmcblk0boot1"))
-            .context("missing_factory_sector0_for_non_stock_ffx00")?;
-        stock_img[..TOOB_SECTOR_SIZE].copy_from_slice(&s0);
-        extract_stock_from_toob_bytes(&stock_img)
-            .map_err(|e| anyhow::anyhow!("invalid spliced TOOB snapshot: {e}"))?;
-        log.log("OEM_FACTORY_BACKUP: spliced_verified_sector0");
-    }
+    let emmc_user_dev = live_cmu.then_some(Path::new(DEFAULT_EMMC_USER_DEV));
+    let extracted = read_dynamic_stock_toob_snapshot(
+        Path::new("/dev/ffx00"),
+        &args.usb_dir,
+        Path::new("/dev/mmcblk0boot1"),
+        emmc_user_dev,
+        log,
+    )?;
+    let stock_initrd = extracted
+        .initrd
+        .as_deref()
+        .context("Stock TOOB image has no type=1 initrd for Boot Menu overlay")?;
 
-    let (stock_ram, ko_ram, ov_ram) = (
-        work_dir.join("stage2-stock-ffx00.ram.bin"),
-        work_dir.join("stage2-oc_kexec_jump.ko"),
-        work_dir.join("stage2-overlay.bin"),
-    );
-    fs::write(&stock_ram, &stock_img)?;
-    fs::copy(args.usb_dir.join(&ts.kexec_module_rel), &ko_ram)?;
-    fs::copy(args.usb_dir.join(&ts.stage2_overlay_rel), &ov_ram)?;
-    if sha256_file(&ko_ram)?.to_hex() != ts.kexec_module_sha256 {
-        bail!("kexec_module_sha256_mismatch");
-    }
-
-    let mut cmd = Command::new(work_dir.join("mzd-carrier"));
-    cmd.args(["kexec-stock", "--ffx00-image"])
-        .arg(&stock_ram)
-        .arg("--via-kexec-module")
-        .arg(&ko_ram)
-        .arg("--stage2-overlay")
-        .arg(&ov_ram)
-        .args([
-            "--expected-stage2-overlay-sha256",
-            &ts.stage2_overlay_sha256,
-        ])
-        .arg("--quiesce-mount")
-        .arg(&args.usb_dir);
-    if s2_mode == "path-a-uninstall" {
-        cmd.args(["--stage2-action", "path-a-uninstall"]);
-        if bundle.clean_name != "<unnamed>" {
-            cmd.args(["--os-name", &bundle.clean_name]);
+    // Extract & SHA-256-verify boot/kexec.ko and boot/recovery.cpio.* directly from the `.mzd`,
+    // then drop the open `.mzd` file descriptor BEFORE quiescing storage!
+    let (ko_bytes, ov_bytes) = {
+        let cancel = AtomicBool::new(false);
+        let mut reader = MzdBundleReader::open(&rec.bundle_path)
+            .map_err(|e| anyhow::anyhow!("open {}: {e}", rec.bundle_path.display()))?;
+        let ko = reader
+            .read_entry_bounded(
+                rec.kexec_module_rel.as_str(),
+                MAX_STAGED_JUMP_MODULE_BYTES,
+                &cancel,
+            )
+            .map_err(|e| anyhow::anyhow!("read {}: {e}", rec.kexec_module_rel))?;
+        if Sha256::hash_bytes(&ko) != rec.kexec_module_sha256 {
+            bail!("kexec_module_sha256_mismatch");
         }
-    } else {
-        cmd.args(["--initial-screen", s2_mode]);
-    }
-    log.log(format!("OEM_STAGE2_DIRECT_EXEC: mode={s2_mode}"));
+        if !module_supports_glk2_cached(&ko) || !module_supports_stock_pid1(&ko) {
+            bail!(
+                "{} lacks required glkx_abi=v2_cached / glkx_stock_pid1=1 ABI markers",
+                rec.kexec_module_rel
+            );
+        }
+        let ov = reader
+            .read_entry_bounded(rec.recovery_rel.as_str(), MAX_STAGE2_OVERLAY_BYTES, &cancel)
+            .map_err(|e| anyhow::anyhow!("read {}: {e}", rec.recovery_rel))?;
+        if Sha256::hash_bytes(&ov) != rec.recovery_sha256 {
+            bail!("recovery_overlay_sha256_mismatch");
+        }
+        (ko, ov)
+    };
+
+    let s2_res = build_stage2_overlay_initrd(&Stage2OverlayBuildInputs {
+        stock_initrd,
+        factory_sector0: &extracted.factory_sector0,
+        stage2_overlay: &ov_bytes,
+        action,
+        expected_stock_sha256: None,
+    })
+    .map_err(|e| anyhow::anyhow!("build Boot Menu initrd: {e}"))?;
+
+    let patched_cmdline = patch_cmdline_for_stage2_menu(&extracted.cmdline, false);
+    let plan = plan_stock_kexec(StockKexecInputs {
+        zimage: extracted.zimage,
+        initrd: Some(s2_res.initrd),
+        cmdline: patched_cmdline,
+        mach_type: DEFAULT_STOCK_MACH_TYPE,
+        revision: DEFAULT_STOCK_ATAG_REVISION,
+        mem_size_bytes: DEFAULT_STOCK_MEM_SIZE_BYTES,
+        expected_zimage_sha256: None,
+        expected_initrd_sha256: Some(s2_res.initrd_sha256),
+    })
+    .map_err(|e| anyhow::anyhow!("plan kexec-stock: {e}"))?;
+
+    log.log(format!("OEM_RECOVERY_DIRECT_EXEC: choice={choice}"));
     log.flush();
     if live_cmu {
         sync_fs();
     }
-    let st = cmd.status().context("exec mzd-carrier kexec-stock")?;
-    if !st.success() {
-        bail!("mzd-carrier kexec-stock exited with {st}");
+
+    // Strictly stop and join VIP keepalive (closing /dev/spidev1.0) before SYS_init_module!
+    if let Some(guard) = vip_guard {
+        let _ = guard.stop_and_join();
     }
+
+    // Zero-Brick Invariant #6: unconditionally restore eMMC EXT_CSD[179] PARTITION_ACCESS = 0
+    // (user area) before jumping back into Stock 3.0.35.
+    if live_cmu {
+        let switched = switch_emmc_to_user_area(Path::new(DEFAULT_EMMC_USER_DEV))
+            .map_err(|e| anyhow::anyhow!("restore eMMC PARTITION_ACCESS=0 before kexec: {e}"))?;
+        if !switched {
+            bail!(
+                "cannot restore eMMC PARTITION_ACCESS=0 before kexec: {} not found",
+                DEFAULT_EMMC_USER_DEV
+            );
+        }
+    }
+
+    // FMVSS 111: re-check Reverse gear immediately before SYS_init_module (closing TOCTOU window
+    // across /dev/ffx00 snapshot, .mzd extraction, initrd build, and sync_fs).
+    if is_reverse_engaged(None, &args.root, live_cmu) {
+        return Err(exit_err(13, "OEM_INSTALL_REFUSED: reverse_engaged"));
+    }
+
+    let cfg = PlatformConfig {
+        quiesce_mount_path: args.usb_dir.clone(),
+        ..PlatformConfig::default()
+    };
+    let mut plat = native_platform(cfg);
+
+    execute_stock_pid1_via_module(
+        &plan,
+        Path::new(rec.kexec_module_rel.as_str()),
+        &ko_bytes,
+        plat.as_mut(),
+    )
+    .map_err(|err| anyhow::anyhow!("in-process kexec-stock failed: {err}"))?;
     Ok(())
+}
+
+/// Dynamically size and read the factory Stock TOOB snapshot from `ffx_dev` by probing live
+/// device capacity and parsing Sector 0 `Ffx00Layout` (supporting 74.00.324A's `7,784` sectors,
+/// 4A ADR 74.00.333A's `7,786` sectors, and any other valid Mazda Gen-1 geometry without
+/// hardcoded sector counts).
+pub(crate) fn read_dynamic_stock_toob_snapshot(
+    ffx_dev: &Path,
+    usb_dir: &Path,
+    boot1_dev: &Path,
+    emmc_user_dev: Option<&Path>,
+    log: &mut UsbLog,
+) -> Result<ExtractedToobStock> {
+    let total_bytes = probe_ffx00_size_bytes(ffx_dev)
+        .map_err(|e| anyhow::anyhow!("probe {} size: {e}", ffx_dev.display()))?;
+    let total_sectors = u32::try_from(total_bytes / TOOB_SECTOR_SIZE as u64)
+        .context("ffx00 sector count overflow")?;
+
+    let live_s0 = read_ro_prefix_exact(ffx_dev, TOOB_SECTOR_SIZE)
+        .map_err(|e| anyhow::anyhow!("read {} sector 0: {e}", ffx_dev.display()))?;
+
+    let (layout, spliced_s0) = match validate_factory_sector0_for_total(&live_s0, total_sectors) {
+        Ok((_, layout)) => (layout, None),
+        Err(_) => {
+            let s0 = recover_factory_sector0(usb_dir, boot1_dev, emmc_user_dev, total_sectors)?
+                .context("missing_factory_sector0_for_non_stock_ffx00")?;
+            let (_, layout) = validate_factory_sector0_for_total(&s0, total_sectors)
+                .map_err(|e| anyhow::anyhow!("invalid recovered factory sector 0: {e}"))?;
+            (layout, Some(s0))
+        }
+    };
+
+    let mut stock_img = read_ro_prefix_exact(ffx_dev, layout.stock_embed_bytes())
+        .map_err(|e| anyhow::anyhow!("read {} snapshot: {e}", ffx_dev.display()))?;
+    if let Some(s0) = spliced_s0 {
+        stock_img[..TOOB_SECTOR_SIZE].copy_from_slice(&s0);
+        log.log("OEM_FACTORY_BACKUP: spliced_verified_sector0");
+    }
+    extract_stock_from_toob_bytes(&stock_img)
+        .map_err(|e| anyhow::anyhow!("extract Stock TOOB snapshot: {e}"))
+}
+
+/// RAII unwind fallback restoring eMMC `EXT_CSD[179] PARTITION_ACCESS = 0` (user area) after
+/// any `/dev/mmcblk0boot1` read (Zero-Brick Invariant #6). Call [`Self::restore_now`] on the
+/// normal return path to propagate restore failures loudly; `Drop` handles unwinds only.
+struct EmmcUserAreaGuard<'a>(Option<&'a Path>);
+
+impl EmmcUserAreaGuard<'_> {
+    fn restore_now(mut self) -> Result<()> {
+        if let Some(dev) = self.0.take() {
+            let switched = switch_emmc_to_user_area(dev).map_err(|e| {
+                anyhow::anyhow!(
+                    "restore eMMC user area ({}) after boot1 read: {e}",
+                    dev.display()
+                )
+            })?;
+            if !switched {
+                bail!(
+                    "restore eMMC user area ({}) after boot1 read: device missing",
+                    dev.display()
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for EmmcUserAreaGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(dev) = self.0.take() {
+            match switch_emmc_to_user_area(dev) {
+                Ok(true) => {}
+                Ok(false) => eprintln!(
+                    "mzd-bootstrap: WARN: restore eMMC user area ({}) on unwind: device missing",
+                    dev.display()
+                ),
+                Err(e) => eprintln!(
+                    "mzd-bootstrap: WARN: restore eMMC user area ({}) on unwind failed: {e}",
+                    dev.display()
+                ),
+            }
+        }
+    }
 }
 
 /// Recover a canonically validated 512 B factory Stock Sector 0 from USB recovery backup
@@ -237,7 +414,9 @@ fn stage_direct_stage2_and_kexec(
 pub(crate) fn recover_factory_sector0(
     usb_dir: &Path,
     boot1_dev: &Path,
-) -> Option<[u8; TOOB_SECTOR_SIZE]> {
+    emmc_user_dev: Option<&Path>,
+    total_sectors: u32,
+) -> Result<Option<[u8; TOOB_SECTOR_SIZE]>> {
     for cand in [
         usb_dir.join(RECOVERY_DIR_NAME).join(RECOVERY_SECTOR0_FILE),
         usb_dir.join("factory-sector0.bin"),
@@ -245,139 +424,38 @@ pub(crate) fn recover_factory_sector0(
         if is_regular_non_symlink(&cand)
             && let Ok(bytes) = read_regular_bounded(&cand, TOOB_SECTOR_SIZE as u64)
             && let Ok(arr) = <[u8; TOOB_SECTOR_SIZE]>::try_from(bytes.as_slice())
-            && validate_factory_sector0(&arr).is_ok()
+            && validate_factory_sector0_for_total(&arr, total_sectors).is_ok()
         {
-            return Some(arr);
+            return Ok(Some(arr));
         }
     }
-    read_mzf1_anchor(boot1_dev)
+    let emmc_restore = EmmcUserAreaGuard(emmc_user_dev);
+    let recovered = read_mzf1_anchor(boot1_dev)
         .ok()
         .flatten()
         .map(|load| load.anchor.factory_sector0)
+        .filter(|s0| validate_factory_sector0_for_total(s0, total_sectors).is_ok());
+    emmc_restore.restore_now()?;
+    Ok(recovered)
 }
 
-fn run_scratch_uninstall_resume(
-    args: &OemPromptArgs,
-    live_cmu: bool,
-    work_dir: &Path,
-    bundle: &BundleInfo,
-    a2_src: &Path,
-    state: &Arc<Mutex<PromptState>>,
-    log: &mut UsbLog,
-) -> Result<()> {
-    let len = fs::symlink_metadata(a2_src)?.len();
-    if len == 0 || len > MAX_OPTION_A2_BYTES {
-        bail!("invalid_option_a2_size={len}");
-    }
-    let staged = work_dir.join("option-a2-ffx00");
-    copy_file_mode_0700(a2_src, &staged)?;
-    let _usb_ro = remount_usb_rw_if_ro(&args.usb_dir, live_cmu, args.no_remount)?;
-
-    let confirm_bytes = fs::read_to_string("/sys/block/ffx00/size")
-        .ok()
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .filter(|&secs| (16_384..=262_144).contains(&secs))
-        .map_or(DEFAULT_FFX_CONFIRM_BYTES, |secs| secs * 512);
-
-    let mut cmd = Command::new(&staged);
-    cmd.args([
-        "path-a-uninstall",
-        "--target",
-        "/dev/ffx00",
-        "--mbr-dev",
-        "/dev/mmcblk0",
-        "--p1-dev",
-        "/dev/mmcblk0p1",
-        "--p1-dir",
-        "/tmp/mnt/resources",
-        "--p3-dir",
-        "/tmp/mzd-p3",
-        "--os-name",
-        &bundle.os_label,
-        "--min-scratch-bytes",
-        "3221225472",
-    ])
-    .arg("--scratch-dir")
-    .arg(&args.usb_dir)
-    .arg("--progress-file")
-    .arg(work_dir.join("progress.json"));
-    if Path::new("/dev/mmcblk0boot1").exists() {
-        cmd.args(["--boot1", "/dev/mmcblk0boot1"]);
-    }
-    if live_cmu {
-        cmd.args([
-            "--i-have-human-signoff-and-backup",
-            "--confirm-device-size",
-            &confirm_bytes.to_string(),
-        ]);
-    } else {
-        cmd.arg("--allow-regular-file");
-    }
-    let st = cmd.status().context("exec option-a2-ffx00")?;
-    if !st.success() {
-        report_error(
-            state,
-            live_cmu,
-            st.code().unwrap_or(1),
-            "Action did not finish",
-            "No changes were applied. Check the USB log and try again.",
-        );
-        bail!("option-a2-ffx00 exited with {st}");
-    }
-    reboot_with_overlay(state, live_cmu, args.no_reboot, log);
-    Ok(())
-}
-
-fn reset_stale_bootloop_state(usb_dir: &Path, work_dir: &Path) {
-    let st_path = usb_dir.join("cmu-boot.state");
-    if !is_regular_non_symlink(&st_path) {
-        return;
-    }
-    let text = fs::read_to_string(&st_path).unwrap_or_default();
-    if text.lines().any(|l| l == "status=settled")
-        && !text
-            .lines()
-            .any(|l| l == "remaining_attempts=0" || l == "skip_next_boot=true")
-    {
-        return;
-    }
-    let settled = Command::new(work_dir.join("mzd-carrier"))
-        .args(["settle", "--boot-dir"])
-        .arg(usb_dir)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
-    if !settled {
-        let _ = fs::remove_file(&st_path);
-    }
-}
-
-fn reboot_with_overlay(
-    state: &Arc<Mutex<PromptState>>,
-    live_cmu: bool,
-    no_reboot: bool,
-    log: &mut UsbLog,
-) {
-    if let Ok(mut st) = state.lock() {
-        st.lifecycle = SessionLifecycle::Rebooting;
-    }
-    log.flush();
-    do_cmu_reboot(live_cmu, no_reboot);
-    if live_cmu && !no_reboot {
-        thread::sleep(Duration::from_secs(15));
-    }
-}
-
-fn carrier_error_msg(rc: i32) -> &'static str {
-    match rc {
-        10 => "USB manifest is missing or invalid.",
-        11 => "USB files failed integrity verification.",
-        12 => "Boot attempts limit reached on USB stick.",
-        13 => "Shift out of Reverse and try again.",
-        14 => "Boot was canceled.",
-        15 => "USB drive could not be prepared.",
-        _ => "No changes were applied. Check the USB log and try again.",
+fn fallthrough_user_msg(reason: &FallthroughReason) -> &'static str {
+    match reason {
+        FallthroughReason::BundleOpen(_) => "OS bundle on USB is missing or invalid.",
+        FallthroughReason::Integrity(_) => "OS bundle failed integrity verification.",
+        FallthroughReason::AttemptsExhausted { .. } | FallthroughReason::CorruptState(_) => {
+            "Boot attempts limit reached on USB drive."
+        }
+        FallthroughReason::ReverseEngaged | FallthroughReason::ReverseProbeFailed(_) => {
+            "Shift out of Reverse and try again."
+        }
+        FallthroughReason::EscapeHatchTriggered(_)
+        | FallthroughReason::EscapeProbeFailed(_)
+        | FallthroughReason::SkipOnceRequested => "Boot was canceled.",
+        FallthroughReason::StatePersistFailed(_)
+        | FallthroughReason::StorageQuiesceFailed(_)
+        | FallthroughReason::KernelStagingFailed(_)
+        | FallthroughReason::KexecFailed(_) => "USB drive could not be prepared for boot.",
     }
 }
 
@@ -385,20 +463,85 @@ fn carrier_error_msg(rc: i32) -> &'static str {
 mod tests {
     use super::*;
     use mzd_boot_kexec::toob::TOOB_MAGIC;
+    use option_a2_ffx00::FFX00_TOTAL_SECTORS;
     use option_a2_ffx00::mzf1::{MZF1_SLOT_A_OFFSET, MZF1_SLOT_B_OFFSET, Mzf1Anchor};
     use option_a2_ffx00::preflight::MIN_BOOT1_BYTES;
     use option_a2_ffx00::sha256::Digest;
+    use std::fs;
 
-    fn sample_factory_sector0() -> [u8; TOOB_SECTOR_SIZE] {
+    fn sample_factory_sector0_with_end(end_sector_excl: u32) -> [u8; TOOB_SECTOR_SIZE] {
+        // Entry 0: type=0 kernel [1..end-2)
+        // Entry 1: type=1 initrd [end-2..end-1)
+        // Entry 2: type=2 cmdline [end-1..end)
         let mut s0 = [0u8; TOOB_SECTOR_SIZE];
         s0[0..4].copy_from_slice(&TOOB_MAGIC.to_le_bytes());
-        s0[4..8].copy_from_slice(&1u32.to_le_bytes());
-        s0[64..68].copy_from_slice(&0u32.to_le_bytes());
-        s0[68..72].copy_from_slice(&20u32.to_le_bytes());
-        s0[72..76].copy_from_slice(&4096u32.to_le_bytes());
-        s0[76..80].copy_from_slice(&1u32.to_le_bytes());
-        s0[80..84].copy_from_slice(&8u32.to_le_bytes());
+        s0[4..8].copy_from_slice(&3u32.to_le_bytes());
+        let k_secs = end_sector_excl - 3;
+        // Entry 0 (kernel)
+        let e0 = 64;
+        s0[e0..e0 + 4].copy_from_slice(&0u32.to_le_bytes());
+        s0[e0 + 4..e0 + 8].copy_from_slice(&20u32.to_le_bytes());
+        s0[e0 + 8..e0 + 12].copy_from_slice(&(k_secs * 512).to_le_bytes());
+        s0[e0 + 12..e0 + 16].copy_from_slice(&1u32.to_le_bytes());
+        s0[e0 + 16..e0 + 20].copy_from_slice(&k_secs.to_le_bytes());
+        // Entry 1 (initrd)
+        let e1 = 84;
+        s0[e1..e1 + 4].copy_from_slice(&1u32.to_le_bytes());
+        s0[e1 + 4..e1 + 8].copy_from_slice(&20u32.to_le_bytes());
+        s0[e1 + 8..e1 + 12].copy_from_slice(&512u32.to_le_bytes());
+        s0[e1 + 12..e1 + 16].copy_from_slice(&(end_sector_excl - 2).to_le_bytes());
+        s0[e1 + 16..e1 + 20].copy_from_slice(&1u32.to_le_bytes());
+        // Entry 2 (cmdline)
+        let e2 = 104;
+        s0[e2..e2 + 4].copy_from_slice(&2u32.to_le_bytes());
+        s0[e2 + 4..e2 + 8].copy_from_slice(&20u32.to_le_bytes());
+        s0[e2 + 8..e2 + 12].copy_from_slice(&64u32.to_le_bytes());
+        s0[e2 + 12..e2 + 16].copy_from_slice(&(end_sector_excl - 1).to_le_bytes());
+        s0[e2 + 16..e2 + 20].copy_from_slice(&1u32.to_le_bytes());
         s0
+    }
+
+    fn write_synthetic_ffx00(path: &Path, end_sector_excl: u32) -> Result<[u8; TOOB_SECTOR_SIZE]> {
+        let s0 = sample_factory_sector0_with_end(end_sector_excl);
+        let mut img = vec![0xfeu8; (FFX00_TOTAL_SECTORS as usize) * TOOB_SECTOR_SIZE];
+        img[..TOOB_SECTOR_SIZE].copy_from_slice(&s0);
+        // Valid ARM32 zImage magic at sector 1 + 0x24
+        let k_off = TOOB_SECTOR_SIZE;
+        img[k_off + 0x24..k_off + 0x28].copy_from_slice(&0x016f_2818u32.to_le_bytes());
+        // Valid gzip initrd magic at sector (end-2)
+        let ir_off = ((end_sector_excl - 2) as usize) * TOOB_SECTOR_SIZE;
+        img[ir_off..ir_off + 4].copy_from_slice(&[0x1f, 0x8b, 0x08, 0x00]);
+        // NUL-terminated cmdline at sector (end-1)
+        let cmd_off = ((end_sector_excl - 1) as usize) * TOOB_SECTOR_SIZE;
+        let cmd = b"console=ttymxc1,115200 root=/dev/mmcblk0\0";
+        img[cmd_off..cmd_off + cmd.len()].copy_from_slice(cmd);
+        fs::write(path, &img)?;
+        Ok(s0)
+    }
+
+    #[test]
+    fn dynamic_stock_toob_snapshot_handles_74_324a_and_4a_adr_74_333a() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("mzd-bs-dyn-toob-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+        let mut log = UsbLog::new(dir.clone(), false, true, None);
+        let missing_boot1 = dir.join("no-boot1.img");
+
+        // 74.00.324A (7,784 sectors) AND 4A ADR 74.00.333A (7,786 sectors) both extract cleanly!
+        for end_sectors in [7_784u32, 7_786u32] {
+            let ffx = dir.join(format!("ffx00-{end_sectors}.bin"));
+            let s0 = write_synthetic_ffx00(&ffx, end_sectors)?;
+            let ext = read_dynamic_stock_toob_snapshot(&ffx, &dir, &missing_boot1, None, &mut log)?;
+            assert_eq!(ext.factory_sector0, s0);
+            assert_eq!(
+                ext.zimage.len(),
+                ((end_sectors - 3) as usize) * TOOB_SECTOR_SIZE
+            );
+            assert_eq!(ext.cmdline, "console=ttymxc1,115200 root=/dev/mmcblk0");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     #[test]
@@ -407,38 +550,95 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir)?;
 
-        let s0 = sample_factory_sector0();
+        let s0 = sample_factory_sector0_with_end(7_786);
         let anchor = Mzf1Anchor::new(s0, Digest([0xaa; 32]), 0x00)
             .map_err(|e| anyhow::anyhow!("build Mzf1Anchor: {e}"))?;
         let encoded = anchor.encode();
 
         let boot1_path = dir.join("boot1.img");
+        let emmc_user_path = dir.join("mmcblk0.img");
+        fs::write(&emmc_user_path, vec![0u8; TOOB_SECTOR_SIZE])?;
         let (off_a, off_b) = (MZF1_SLOT_A_OFFSET as usize, MZF1_SLOT_B_OFFSET as usize);
         let mut boot1 = vec![0u8; MIN_BOOT1_BYTES as usize];
         boot1[off_a..off_a + encoded.len()].copy_from_slice(&encoded);
         boot1[off_b..off_b + encoded.len()].copy_from_slice(&encoded);
         fs::write(&boot1_path, &boot1)?;
-        assert_eq!(recover_factory_sector0(&dir, &boot1_path), Some(s0));
+        assert_eq!(
+            recover_factory_sector0(
+                &dir,
+                &boot1_path,
+                Some(&emmc_user_path),
+                FFX00_TOTAL_SECTORS
+            )?,
+            Some(s0)
+        );
+
+        // Missing or short eMMC user-area device must fail loudly after touching boot1.
+        let missing_emmc = dir.join("missing-mmcblk0.img");
+        assert!(
+            recover_factory_sector0(&dir, &boot1_path, Some(&missing_emmc), FFX00_TOTAL_SECTORS)
+                .is_err(),
+            "missing emmc_user_dev must fail loudly"
+        );
+        let short_emmc = dir.join("short-mmcblk0.img");
+        fs::write(&short_emmc, [0u8; 16])?;
+        assert!(
+            recover_factory_sector0(&dir, &boot1_path, Some(&short_emmc), FFX00_TOTAL_SECTORS)
+                .is_err(),
+            "short/unreadable emmc_user_dev must fail loudly"
+        );
 
         // Torn Slot A (bad version=0) must fall back cleanly to valid Slot B.
         boot1[off_a + 4..off_a + 8].copy_from_slice(&0u32.to_le_bytes());
         fs::write(&boot1_path, &boot1)?;
-        assert_eq!(recover_factory_sector0(&dir, &boot1_path), Some(s0));
+        assert_eq!(
+            recover_factory_sector0(
+                &dir,
+                &boot1_path,
+                Some(&emmc_user_path),
+                FFX00_TOTAL_SECTORS
+            )?,
+            Some(s0)
+        );
 
         // Corrupt Slot B's CRC-32 as well -> must fail closed (None).
         let crc_pos = off_b + encoded.len() - 1;
         boot1[crc_pos] ^= 0xff;
         fs::write(&boot1_path, &boot1)?;
-        assert_eq!(recover_factory_sector0(&dir, &boot1_path), None);
+        assert_eq!(
+            recover_factory_sector0(
+                &dir,
+                &boot1_path,
+                Some(&emmc_user_path),
+                FFX00_TOTAL_SECTORS
+            )?,
+            None
+        );
 
         // Invalid USB factory-sector0.bin rejected; valid accepted.
         let mut bad_s0 = s0;
         bad_s0[76..80].copy_from_slice(&8192u32.to_le_bytes());
         fs::write(dir.join("factory-sector0.bin"), bad_s0)?;
-        assert_eq!(recover_factory_sector0(&dir, &boot1_path), None);
+        assert_eq!(
+            recover_factory_sector0(
+                &dir,
+                &boot1_path,
+                Some(&emmc_user_path),
+                FFX00_TOTAL_SECTORS
+            )?,
+            None
+        );
 
         fs::write(dir.join("factory-sector0.bin"), s0)?;
-        assert_eq!(recover_factory_sector0(&dir, &boot1_path), Some(s0));
+        assert_eq!(
+            recover_factory_sector0(
+                &dir,
+                &boot1_path,
+                Some(&emmc_user_path),
+                FFX00_TOTAL_SECTORS
+            )?,
+            Some(s0)
+        );
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())

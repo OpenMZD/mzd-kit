@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Domain value types and structured error enum for `cmu-boot.toml` (schema v1).
+//! Domain value types and structured error enum for `.mzd` bundle `manifest.toml` (schema v2).
 
 #![forbid(unsafe_code)]
 
@@ -59,7 +59,7 @@ pub fn validate_safe_rel_path(raw: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Chainload and optional standalone bootloader payload slots defined by schema v1.
+/// Payload slots declared under `[files]` in a `.mzd` bundle `manifest.toml` (schema v2).
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub enum PayloadKind {
     KexecModule,
@@ -98,7 +98,7 @@ impl fmt::Display for PayloadKind {
 pub struct SafeRelPath(String);
 
 impl SafeRelPath {
-    /// Validate a relative path from `cmu-boot.toml`.
+    /// Validate a relative path from `manifest.toml`.
     pub fn parse(raw: &str) -> Result<Self, ManifestError> {
         validate_safe_rel_path(raw).map_err(|reason| ManifestError::InvalidPath {
             path: raw.to_string(),
@@ -140,7 +140,7 @@ impl fmt::Display for SafeRelPath {
     }
 }
 
-/// Chainload handoff mode for `kexec_module` in `cmu-boot.toml`.
+/// Chainload handoff mode for `boot/kexec.ko`.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum KexecMode {
@@ -206,7 +206,7 @@ impl fmt::Display for EscapeHatch {
     }
 }
 
-/// Errors produced while loading, parsing, or validating `cmu-boot.toml`.
+/// Errors produced while parsing or validating a `.mzd` bundle `manifest.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ManifestError {
     #[error("failed to read manifest {}: {detail}", path.display())]

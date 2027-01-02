@@ -10,33 +10,33 @@
 
 - `mzd-boot-layout`, `mzd-boot-kexec`, `mzd-boot-menu`, and `mzd-boot-cli` (`mzd-boot`) carry **zero external crate dependencies** and enforce `#![forbid(unsafe_code)]` across all planning, `MZB1 v2`, `os/meta.toml`, storage classification (`classify_cmu_storage`), SHA-256, manifest, FDT, TOOB, zImage, proportional Inter UI renderer, and PNG validation modules.
 - `mzd-carrier` (Stock Linux 3.0.35 static musl carrier) and `mzd-option-a2-ffx00` (atomic `/dev/ffx00` Stage 1 + Pure-Stock-`3.0.35` Stage 2 orchestrator) depend only on `libc` and never touch `/run/mzd/*` or any Layer-1/Layer-2 daemon.
-- `boot/usb-bootstrapper/` (`mzd-bootstrap.sh`, `mzd-bootstrap-hook.sh`, `build-usb-bootstrapper.sh`, `serial-install.sh`) is pure POSIX `/bin/sh` (BusyBox 1.20 safe) and knows only the `cmu-boot.toml` + `mzd-carrier` bundle boundary.
+- `mzd-bootstrap` + `boot/usb-bootstrapper/tweaks.sh` (6-line POSIX `/bin/sh` trampoline) know only the single-file `.mzd` OS bundle boundary and invoke `mzd_carrier` in-process (zero Stock rootfs writes).
 
 This boundary is mechanically enforced by `scripts/check-safety-invariants.sh` (`[12/20]`).
 
 ---
 
-## 2. USB Bundle Contract (`cmu-boot.toml`, Schema v1)
+## 2. Single-File `.mzd` OS Bundle Contract (`manifest.toml`, Schema v2)
 
-Any OS image can boot in **Mode A (Live-USB Try, zero internal flash writes)** or install into **Mode B (Two-Stage Single-Slot `p4:/mzd-boot/os/`)** by placing a standard FAT32 root containing `cmu-boot.toml`, `mzd-carrier`, the verified kernel/DTB, a unified zero-gap multi-frame `initramfs.cpio.zst` (serving both Live-USB boot and Two-Stage `p4` rootfs extraction without duplicating payload bytes; standalone `rootfs.tar` remains supported as an optional legacy fallback), Two-Stage Stage 1 (`MZD1 abi_ver >= 2`) + Stage 2 overlay, and (for Stock 3.0.35 chainloading) `oc_kexec_jump.ko`:
+Any OS image can boot in **Mode A (Try Once from USB, zero internal flash writes)** or install into **Mode B (Permanent Single-Slot `p4:/mzd-boot/os/`)** by placing a single standard ZIP `.mzd` OS bundle archive at the root of a FAT32 USB drive (or uploading it via Companion OTA). Every `.mzd` contains `README.txt`, `manifest.toml` (`schema = 2` with `[files]` SHA-256 map and optional inline `install_tips`), `os/{zImage,board.dtb,initramfs.cpio.*}`, and optional `boot/{loader.bin,recovery.cpio.*,early-init.cpio.*,kexec.ko}`:
 
 ```toml
-schema = 1
+schema = 2
 id = "my-custom-os"                      # optional stable machine id ([a-z0-9][a-z0-9_-]{0,47})
 name = "My Custom CMU Linux"             # optional (falls back to "<unnamed>" when omitted/blank)
 version = "0.5.0"                        # optional short ASCII <= 24 chars (formats as "<Name> <Version>")
 board = "mazda-gen1-imx6q"
-kexec_module = "boot/oc_kexec_jump.ko"   # required for Stock 3.0.35 carrier; optional for Linux-to-Linux kexec
-kernel = "boot/zImage"
-dtb = "boot/imx6q-mazda-cmu.dtb"
-initramfs = "boot/initramfs.cpio.zst"    # unified zero-gap multi-frame zstd CPIO (optional; retired `mzd_boot_initramfs` key fails closed!)
 # cmdline = "console=ttymxc1,115200 ..." # optional extra kernel bootargs
+# install_tips = ["Hold Back on startup for Boot Menu."]  # optional 0..=8 printable-ASCII lines (<= 72 B each)
 
-[sha256]
-kexec_module = "<64-hex>"                # required if kexec_module is set
-kernel = "<64-hex>"
-dtb = "<64-hex>"
-initramfs = "<64-hex>"                   # required if initramfs is set
+[files]
+"os/zImage" = "<64-hex>"
+"os/board.dtb" = "<64-hex>"
+"os/initramfs.cpio.zst" = "<64-hex>"     # unified zero-gap multi-frame zstd CPIO (optional for live-only)
+"boot/loader.bin" = "<64-hex>"           # optional bare-metal Bootloader (MZD1 abi_ver >= 2; paired with recovery)
+"boot/recovery.cpio.gz" = "<64-hex>"     # optional Pure-Stock-3.0.35 Boot Menu / Recovery (paired with loader.bin)
+"boot/early-init.cpio.lz4" = "<64-hex>"  # optional Stage 1 early-init initramfs
+"boot/kexec.ko" = "<64-hex>"             # optional Stock 3.0.35 kexec jump module
 
 [safety]
 max_unsettled_boots = 2                  # bounded 1..=10; decremented atomically before kexec
@@ -44,25 +44,25 @@ defer_on_reverse = true                  # FMVSS 111: exit 13 without kexec whil
 escape_hatch = "hold-back"               # "hold-back" (Commander Back key / escape flag) or "none"
 ```
 
-### Optional OS-Sourced First-Time Install Tips (`boot/install-tips.txt`)
+### Optional OS-Sourced First-Time Install Tips (`install_tips`)
 
-To keep `mzd-boot` strictly OS-agnostic, an OS packager (`mzd-pack` via `install_tips = [...]` in `mzd-guest.toml`) may optionally include a plain-text `boot/install-tips.txt` (covered by `SHA256SUMS`, `<= 4,096 B`, non-symlink, up to `8` lines of `<= 72`-byte printable ASCII):
+To keep `mzd-boot` strictly OS-agnostic, an OS packager (`mzd-pack` via `install_tips = [...]` in `mzd-guest.toml`) may optionally embed up to `8` short printable-ASCII lines (`<= 72` bytes each) directly in `manifest.toml`:
 
-- Displayed **strictly during full first-time installs** (omitted on quick updates and Restore Factory).
-- Missing or empty `boot/install-tips.txt` cleanly displays zero tips (OS-agnostic default).
+- Displayed **strictly during full first-time installs** (omitted on quick updates and Restore to Stock).
+- Omitted or empty `install_tips` cleanly displays zero tips (OS-agnostic default).
 
 ### Offline & On-Device Validation
 
-Any bundle directory can be validated read-only (zero flash writes, rejects symlinks and retired `mzd_boot_initramfs` keys, verifies SHA-256, `MZD1 abi_ver >= 2`, ARMv7 `zImage` header, and FDT v17 structure) with:
+Any `.mzd` OS bundle can be validated read-only (zero flash writes, rejects symlinks, unlisted ZIP entries, and retired keys, verifies SHA-256, `MZD1 abi_ver >= 2`, ARMv7 `zImage` header, and FDT v17 structure) with:
 
 ```bash
-mzd-boot verify-bundle --boot-dir /path/to/cmuboot [--json]
+mzd-boot verify-bundle --bundle /path/to/my-os.mzd [--json]
 ```
 
-And checked against all release-readiness gates (including static musl ELF ABI and zero bench/telnet tokens in both TOML and raw DTB) via:
+And checked against all release-readiness gates (including static musl ELF ABI and zero bench/telnet tokens in both `manifest.toml` and raw DTB) via:
 
 ```bash
-./scripts/verify-consumer-stick.sh /path/to/cmuboot --mzd-pack <BIN> --mzd-boot <BIN>
+mzd-pack verify --strict-consumer --bundle /path/to/my-os.mzd
 ```
 
 ### Runtime Live-USB Boot, Settle & Escape Semantics

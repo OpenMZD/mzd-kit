@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! `/proc/mounts` parsing, mountpoint lookup, and zero-brick internal-flash vs removable classification.
 
-use super::{CMUBOOT_MARKER_FILE, DeviceSafety, MountEntry, StorageError, SysBlockInfo};
-use std::fs;
-use std::os::unix::fs::MetadataExt;
+use super::{DeviceSafety, MountEntry, StorageError, SysBlockInfo};
+use std::fs::{self, OpenOptions};
+use std::io::Read;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+
+/// Standard ZIP local file header magic (`PK\x03\x04`) identifying a `.mzd` OS bundle.
+pub const MZD_BUNDLE_ZIP_MAGIC: [u8; 4] = [0x50, 0x4B, 0x03, 0x04];
 
 /// Parse `/proc/mounts` contents into structured entries (unescaping `\040`, `\011`, `\012`, `\134`).
 pub fn parse_proc_mounts(content: &str) -> Vec<MountEntry> {
@@ -260,9 +264,46 @@ pub fn classify_device(device: &str, fstype: &str, sys: &SysBlockInfo) -> Device
     DeviceSafety::Unverified(format!("unrecognized device `{device}` ({fstype})"))
 }
 
-/// Returns `true` if `mount_point` appears to be a `CMUBOOT` boot partition (contains `cmu-boot.toml`).
+/// Returns `true` if `mount_point` appears to be an OS-bundle boot partition (contains a
+/// regular non-symlink non-dot `*.mzd` archive starting with ZIP magic `PK\x03\x04`).
 pub fn is_cmu_boot_partition(mount_point: &Path) -> bool {
-    fs::symlink_metadata(mount_point.join(CMUBOOT_MARKER_FILE)).is_ok()
+    let Ok(entries) = fs::read_dir(mount_point) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let Some(name_str) = fname.to_str() else {
+            continue;
+        };
+        if name_str.starts_with('.') {
+            continue;
+        }
+        let is_mzd = Path::new(name_str)
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("mzd"));
+        if !is_mzd {
+            continue;
+        }
+        let Ok(mut f) = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(entry.path())
+        else {
+            continue;
+        };
+        let Ok(meta) = f.metadata() else {
+            continue;
+        };
+        if !meta.file_type().is_file() || meta.len() < 4 {
+            continue;
+        }
+        let mut magic = [0u8; 4];
+        if f.read_exact(&mut magic).is_ok() && magic == MZD_BUNDLE_ZIP_MAGIC {
+            return true;
+        }
+    }
+    false
 }
 
 /// Verify on-disk mountpoint boundary via `stat(mp).st_dev != stat(mp/..).st_dev` (rejecting symlinks and `/`).

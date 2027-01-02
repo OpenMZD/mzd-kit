@@ -12,7 +12,7 @@ use super::{
     LIVE_USB_CMDLINE_GUARD, MAX_LINUX_DTB_BYTES, MAX_LINUX_INITRD_BYTES, PHYS_LINUX_INITRD,
 };
 use crate::fdt::patch_fdt_chosen;
-use crate::manifest::LiveUsbManifest;
+use crate::manifest::BootManifest;
 use crate::sha256::Sha256;
 use crate::toob::read_virtual_file_bounded;
 use crate::zimage::{splice_zimage_with_dtb, MAX_ZIMAGE_BYTES};
@@ -234,7 +234,7 @@ pub(super) enum InspectedUsb {
 }
 
 pub(super) struct VerifiedUsbPayload {
-    pub(super) manifest: LiveUsbManifest,
+    pub(super) manifest: BootManifest,
     pub(super) kernel: Vec<u8>,
     pub(super) dtb: Vec<u8>,
     pub(super) initramfs: Option<Vec<u8>>,
@@ -246,41 +246,32 @@ pub(super) fn inspect_and_verify_mzd_file(
 ) -> Result<VerifiedUsbPayload, KexecError> {
     let cancel = AtomicBool::new(false);
     let mut reader = MzdBundleReader::open(mzd_path)?;
-    let manifest = LiveUsbManifest::from(reader.manifest().clone());
+    let manifest = reader.manifest().clone();
 
-    let kernel = reader.read_entry_bounded(
-        &manifest.kernel.to_string_lossy(),
-        MAX_ZIMAGE_BYTES as u64,
-        &cancel,
-    )?;
+    let kernel =
+        reader.read_entry_bounded(manifest.kernel.as_str(), MAX_ZIMAGE_BYTES as u64, &cancel)?;
     let actual_k = Sha256::hash_bytes(&kernel);
-    if actual_k != manifest.kernel_sha256 {
+    if actual_k != manifest.sha256.kernel {
         return Err(KexecError::IntegrityMismatch(format!(
             "Live-USB kernel SHA-256 mismatch: got {actual_k}, expected {}",
-            manifest.kernel_sha256
+            manifest.sha256.kernel
         )));
     }
 
-    let dtb = reader.read_entry_bounded(
-        &manifest.dtb.to_string_lossy(),
-        MAX_LINUX_DTB_BYTES as u64,
-        &cancel,
-    )?;
+    let dtb =
+        reader.read_entry_bounded(manifest.dtb.as_str(), MAX_LINUX_DTB_BYTES as u64, &cancel)?;
     let actual_d = Sha256::hash_bytes(&dtb);
-    if actual_d != manifest.dtb_sha256 {
+    if actual_d != manifest.sha256.dtb {
         return Err(KexecError::IntegrityMismatch(format!(
             "Live-USB dtb SHA-256 mismatch: got {actual_d}, expected {}",
-            manifest.dtb_sha256
+            manifest.sha256.dtb
         )));
     }
 
-    let initramfs = match (&manifest.initramfs, &manifest.initramfs_sha256) {
+    let initramfs = match (&manifest.initramfs, &manifest.sha256.initramfs) {
         (Some(rel), Some(expected)) => {
-            let buf = reader.read_entry_bounded(
-                &rel.to_string_lossy(),
-                MAX_LINUX_INITRD_BYTES as u64,
-                &cancel,
-            )?;
+            let buf =
+                reader.read_entry_bounded(rel.as_str(), MAX_LINUX_INITRD_BYTES as u64, &cancel)?;
             let actual_i = Sha256::hash_bytes(&buf);
             if actual_i != *expected {
                 return Err(KexecError::IntegrityMismatch(format!(

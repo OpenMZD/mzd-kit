@@ -49,7 +49,7 @@ pub use planner::{
 };
 pub use shim::{build_arm_kexec_shim, build_ibc_atags_page, ARM_SHIM_BYTES};
 
-use crate::manifest::LiveUsbManifest;
+use crate::manifest::BootManifest;
 use crate::sha256::Digest;
 use std::path::PathBuf;
 
@@ -253,7 +253,7 @@ pub enum LiveUsbOutcome {
     /// Validated Live-USB kexec plan ready (returned on `dry_run`, `load_only`, or mock transport).
     LiveUsbReady {
         source: String,
-        manifest: Box<LiveUsbManifest>,
+        manifest: Box<BootManifest>,
         plan: Box<KexecPlan>,
     },
 }

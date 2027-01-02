@@ -40,13 +40,12 @@ pub use live_usb::{
     ACC_OFF_USB_LOCK_TIMEOUT, DEFAULT_LIVE_USB_DEV_FILE, DEFAULT_LIVE_USB_MOUNT,
     DEFAULT_USB_FAT32_LOCK_FILE, DEFAULT_USB_LOCK_TIMEOUT, GLV1_HEADER_LEN, GLV1_MAGIC,
     GLV1_MAX_ENTRIES, GLV1_MAX_HANDOFF_BYTES, GLV1_MAX_PATH_LEN, GLV1_MAX_PAYLOAD_BYTES,
-    GLV1_VERSION, LEGACY_LIVE_USB_BOOT_BIN_MARKER, LEGACY_LIVE_USB_VAULT_CACHE_FILENAME,
-    LIVE_USB_BOOT_BIN_MARKER, LIVE_USB_LAST_BT_MAC_FILENAME, LIVE_USB_SHADER_CACHE_FILENAME,
-    LIVE_USB_SHADER_CACHE_MAX_FILE_BYTES, LIVE_USB_TIMEZONE_FILENAME,
-    LIVE_USB_VAULT_CACHE_FILENAME, LIVE_USB_WIFI_PSK_FILENAME, LiveUsbBurstOutcome,
-    LiveUsbBurstRequest, LiveUsbError, LiveUsbLoadedState, LiveUsbPolicy, LiveUsbRestoreSummary,
-    LiveUsbStore, LiveUsbVaultCacheOutcome, UsbFat32Lock, read_live_usb_device_file,
-    validate_live_usb_device_path, verify_live_usb_markers,
+    GLV1_VERSION, LEGACY_LIVE_USB_VAULT_CACHE_FILENAME, LIVE_USB_LAST_BT_MAC_FILENAME,
+    LIVE_USB_SHADER_CACHE_FILENAME, LIVE_USB_SHADER_CACHE_MAX_FILE_BYTES,
+    LIVE_USB_TIMEZONE_FILENAME, LIVE_USB_VAULT_CACHE_FILENAME, LIVE_USB_WIFI_PSK_FILENAME,
+    LiveUsbBurstOutcome, LiveUsbBurstRequest, LiveUsbError, LiveUsbLoadedState, LiveUsbPolicy,
+    LiveUsbRestoreSummary, LiveUsbStore, LiveUsbVaultCacheOutcome, UsbFat32Lock,
+    read_live_usb_device_file, validate_live_usb_device_path, verify_live_usb_markers,
 };
 pub use manager::{
     ACC_OFF_USB_POWER_CUT_WINDOW, CARPLAY_PAIRINGS_FILENAME, DEFAULT_ACC_OFF_QUIESCE_BUDGET,
@@ -65,8 +64,8 @@ pub use schema::{
     sanitize_timezone, validate_wpa2_passphrase,
 };
 pub use storage::{
-    AccessMode, CMUBOOT_MARKER_FILE, DATA_SUBDIR_NAME, DEFAULT_DATA_MOUNT, DeviceSafety,
-    DiscoveryConfig, MockStoragePlatform, MountEntry, PreservedMountFlags, StorageError,
+    AccessMode, DATA_SUBDIR_NAME, DEFAULT_DATA_MOUNT, DeviceSafety, DiscoveryConfig,
+    MZD_BUNDLE_ZIP_MAGIC, MockStoragePlatform, MountEntry, PreservedMountFlags, StorageError,
     StorageMode, StorageOp, StoragePlatform, StoragePolicy, SysBlockInfo,
     VFAT_SECRET_MOUNT_OPTIONS, base_block_device, classify_device, discover_storage,
     find_mount_for_path, is_cmu_boot_partition, mount_options_for_fstype, native_storage_platform,

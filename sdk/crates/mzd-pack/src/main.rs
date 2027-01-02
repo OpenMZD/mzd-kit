@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! `mzd-pack` CLI: single-pass guest, BSP, and sidecar packer/verifier powered by `clap`.
+//! `mzd-pack` CLI: single-pass `.mzd` OS bundle, BSP, and sidecar packer/verifier powered by `clap`.
 
 #![forbid(unsafe_code)]
 
@@ -7,11 +7,11 @@ use clap::{Args, Parser, Subcommand};
 use mzd_boot_layout::mzd1::{MZD1_CAPS_DEFAULT, MZD1_STAGE1_BUDGET_BYTES};
 use mzd_pack::manifest::parse_kit_lock;
 use mzd_pack::{
-    BaseBundleOptions, OutputFormat, PackExtras, PackOptions, SlotInitramfsOptions,
-    Stage1PackOptions, check_lock_bundle_compatibility, pack_base_bundle, pack_guest_with_extras,
-    pack_layer_tarball, pack_slot_initramfs, pack_stage1_bin, pack_stage2_overlay,
-    verify_live_usb_dir_with_required_files, verify_mzd_bundle_file_with_required_files,
-    verify_stage1_bin, write_lock_for_bundle_and_layers,
+    BaseBundleOptions, PackExtras, PackOptions, SlotInitramfsOptions, Stage1PackOptions,
+    check_lock_bundle_compatibility, pack_base_bundle, pack_guest_with_extras, pack_layer_tarball,
+    pack_slot_initramfs, pack_stage1_bin, pack_stage2_overlay,
+    verify_mzd_bundle_file_with_required_files, verify_stage1_bin,
+    write_lock_for_bundle_and_layers,
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -23,7 +23,7 @@ use std::process::ExitCode;
 #[command(
     name = "mzd-pack",
     version,
-    about = "Zero-kernel-compile guest, sidecar, and BSP packer/verifier for Mazda Connect Gen-1"
+    about = "Zero-kernel-compile .mzd OS bundle, sidecar, and BSP packer/verifier for Mazda Connect Gen-1"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -32,15 +32,15 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Pack a guest OS + optional sidecar layers onto mzd-kit-base into a Live-USB bundle
+    /// Pack a guest OS + optional sidecar layers onto mzd-kit-base into a single-file .mzd OS bundle
     Pack(Box<PackArgs>),
     /// Generate a pinned mzd-kit.lock file for a base bundle and optional layers
     Lock(LockArgs),
     /// Inspect mzd-kit.lock and print JSON metadata (or a single field value)
     LockInfo(LockInfoArgs),
-    /// Verify a Live-USB directory using Stage 2 mzd-boot-kexec & mzd-boot-layout directly
+    /// Verify a single-file .mzd OS bundle using mzd-boot-kexec & mzd-boot-layout directly
     Verify(VerifyArgs),
-    /// Pack or verify a Stage 1 bare-metal MZD1 image (mzd-stage1.bin)
+    /// Pack or verify a Stage 1 bare-metal MZD1 bootloader image (mzd-stage1.bin)
     Stage1(Stage1Args),
     /// Pack deterministic Pure-Stock-3.0.35 stage2-overlay.cpio.gz
     Stage2Overlay(Stage2OverlayArgs),
@@ -68,6 +68,7 @@ struct PackArgs {
     guest: PathBuf,
     #[arg(long, default_value = "mzd-kit.lock")]
     lock: PathBuf,
+    /// Destination .mzd OS bundle file path (e.g. dist/my-os-1.0.0.mzd)
     #[arg(long)]
     out: PathBuf,
     #[arg(long)]
@@ -76,28 +77,14 @@ struct PackArgs {
     base: Option<PathBuf>,
     #[arg(long = "layer", value_parser = parse_kv_path)]
     layers: Vec<(String, PathBuf)>,
-    #[arg(long, default_value = "live-usb")]
-    format: String,
-    #[arg(long)]
-    rootfs_dir: Option<PathBuf>,
-    #[arg(long)]
-    rootfs_tar: Option<PathBuf>,
     #[arg(long)]
     stage1_bin: Option<PathBuf>,
     #[arg(long)]
     stage2_overlay: Option<PathBuf>,
     #[arg(long)]
     slot_initramfs: Option<PathBuf>,
-    #[arg(long, hide = true)]
-    mzd_boot_initramfs: Option<PathBuf>,
-    #[arg(long)]
-    out_zip: Option<PathBuf>,
-    #[arg(long)]
-    out_tar_zst: Option<PathBuf>,
     #[arg(long)]
     version: Option<String>,
-    #[arg(long)]
-    diag: bool,
     #[arg(long)]
     fast: bool,
     #[arg(long = "override-layer1-bin", value_parser = parse_kv_path)]
@@ -136,17 +123,10 @@ struct LockInfoArgs {
 }
 
 #[derive(Args)]
-#[command(group(
-    clap::ArgGroup::new("verify_target")
-        .required(true)
-        .args(["dir", "bundle"])
-))]
 struct VerifyArgs {
+    /// Path to the single-file .mzd OS bundle archive to verify
     #[arg(long)]
-    dir: Option<PathBuf>,
-    /// Verify a single-file .mzd OS bundle archive instead of a loose USB directory
-    #[arg(long)]
-    bundle: Option<PathBuf>,
+    bundle: PathBuf,
     #[arg(long)]
     allow_no_rootfs: bool,
     #[arg(long)]
@@ -266,27 +246,6 @@ fn parse_u32_radix(raw: &str) -> Result<u32, String> {
 }
 
 fn run_pack(a: PackArgs) -> i32 {
-    if a.mzd_boot_initramfs.is_some() {
-        eprintln!(
-            "error: --mzd-boot-initramfs was retired in Two-Stage (#37/#38); pass --slot-initramfs instead"
-        );
-        return 2;
-    }
-    let format = match a.format.as_str() {
-        "live-usb" => OutputFormat::LiveUsb,
-        "mzd" => OutputFormat::Mzd,
-        "split-toob" | "both" => {
-            eprintln!(
-                "error: --format `{}` was retired; use `--format mzd` or `--format live-usb`",
-                a.format
-            );
-            return 2;
-        }
-        other => {
-            eprintln!("error: invalid --format `{other}` (expected `mzd` or `live-usb`)");
-            return 2;
-        }
-    };
     let guest_dir = a
         .guest
         .parent()
@@ -300,10 +259,7 @@ fn run_pack(a: PackArgs) -> i32 {
         binary_override: a.binary,
         base_bundle_override: a.base,
         layer_overrides: a.layers.into_iter().collect::<BTreeMap<_, _>>(),
-        out_dir: a.out,
-        format,
-        rootfs_dir: a.rootfs_dir,
-        rootfs_tar: a.rootfs_tar,
+        out_bundle: a.out,
         stage1_bin: a.stage1_bin,
         stage2_overlay: a.stage2_overlay,
         slot_initramfs: a.slot_initramfs,
@@ -313,10 +269,7 @@ fn run_pack(a: PackArgs) -> i32 {
     };
     let extras = PackExtras {
         version_override: a.version,
-        diag: a.diag,
         fast: a.fast,
-        out_zip: a.out_zip,
-        out_tar_zst: a.out_tar_zst,
         override_layer1_bins: a.override_layer1_bin.into_iter().collect(),
         override_init_dir: a.override_init_dir,
         override_kernel: a.override_kernel,
@@ -328,12 +281,13 @@ fn run_pack(a: PackArgs) -> i32 {
                 eprintln!("MZD_COMPAT_WARN: {w}");
             }
             println!(
-                "MZD_PACK_OK: guest={} kit={} profile={} layers={} initramfs={}B elapsed_ms={}",
+                "MZD_PACK_OK: guest={} kit={} profile={} layers={} initramfs={}B bundle={} elapsed_ms={}",
                 rep.guest_id,
                 rep.kit_version,
                 rep.profile,
                 rep.layers_applied.len(),
                 rep.final_initramfs_bytes,
+                rep.mzd_bundle.display(),
                 rep.elapsed.as_millis()
             );
             0
@@ -513,35 +467,20 @@ fn run_lock(a: LockArgs) -> i32 {
 }
 
 fn run_verify(a: VerifyArgs) -> i32 {
-    let res = if let Some(ref bundle) = a.bundle {
-        verify_mzd_bundle_file_with_required_files(
-            bundle,
-            a.allow_no_rootfs,
-            a.strict_consumer,
-            &a.require_initramfs_files,
-        )
-    } else if let Some(ref dir) = a.dir {
-        verify_live_usb_dir_with_required_files(
-            dir,
-            a.allow_no_rootfs,
-            a.strict_consumer,
-            &a.require_initramfs_files,
-        )
-    } else {
-        unreachable!("clap ArgGroup enforces --dir or --bundle");
-    };
-    match res {
+    match verify_mzd_bundle_file_with_required_files(
+        &a.bundle,
+        a.allow_no_rootfs,
+        a.strict_consumer,
+        &a.require_initramfs_files,
+    ) {
         Ok(m) => {
             println!(
                 "MZD_VERIFY_OK: name={} board={} kernel={} dtb={} initramfs={}",
                 m.name,
                 m.board,
-                m.kernel.display(),
-                m.dtb.display(),
-                m.initramfs
-                    .as_ref()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| "<none>".to_string())
+                m.kernel,
+                m.dtb,
+                m.initramfs.as_ref().map(|p| p.as_str()).unwrap_or("<none>")
             );
             0
         }

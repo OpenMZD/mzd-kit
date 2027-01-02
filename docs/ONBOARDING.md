@@ -68,7 +68,7 @@ cargo run --release --bin mzd-vm -- run -- /bin/sh -c \
 ```
 
 - Browse [`docs/CAPABILITIES.md`](CAPABILITIES.md) for everything the car exposes in plain English.
-- See [`docs/BUILD_AN_OS.md`](BUILD_AN_OS.md) for ARMv7 cross-compiling, regional `mmcblk0p4` size budgets, optional `boot/install-tips.txt`, and `mzd-display` (plain Linux DRM/KMS + GBM/EGL/GLES2 works directly; `mzd-display` is a tiny optional helper).
+- See [`docs/BUILD_AN_OS.md`](BUILD_AN_OS.md) for ARMv7 cross-compiling, regional `mmcblk0p4` size budgets, optional `install_tips`, and `mzd-display` (plain Linux DRM/KMS + GBM/EGL/GLES2 works directly; `mzd-display` is a tiny optional helper).
 
 ### Boot in Your Car from a Regular FAT32 USB Stick
 Zero writes to Mazda's permanent factory bootloader chip, factory **Mazda Connect**, or internal eMMC:
@@ -86,10 +86,10 @@ Zero writes to Mazda's permanent factory bootloader chip, factory **Mazda Connec
 
    cargo run --release --bin mzd-pack -- pack \
      --guest mzd-guest.toml --lock mzd-kit.lock --base mzd-kit-base-<VERSION>.tar.zst \
-     --format live-usb --out /path/to/FAT32_LIVE_USB
+     --out dist/my-os.mzd
 
-   cargo run --release --bin mzd-pack -- verify --dir /path/to/FAT32_LIVE_USB
-   cargo run --release --bin mzd-boot -- verify-bundle --boot-dir /path/to/FAT32_LIVE_USB
+   cargo run --release --bin mzd-pack -- verify --bundle dist/my-os.mzd
+   cargo run --release --bin mzd-boot -- verify-bundle --bundle dist/my-os.mzd
    ```
 3. **Plug into your Mazda and drive:**
    - **On a bone-stock car with the USB bootstrap hook:** Boots straight from the USB stick into RAM in `~12 s` with zero internal writes.
@@ -104,12 +104,12 @@ Zero writes to Mazda's permanent factory bootloader chip, factory **Mazda Connec
 **Try** from USB is for kicking the tires. **Install** is the real daily-driver setup: tiny bare-metal Stage 1 **`mzd-boot`** (`~77 KiB`, `MZB1 v2`) lives alone in unused boot flash (`/dev/ffx00`), Stage 2 rescue + Stock backups live on kernel-RO `16 MiB` `mmcblk0p3`, and your system lives in `p4:/mzd-boot/os/`; cold-booting in **`~3.15 seconds`** (live-proven with zero `boot1` writes `mzb_w = 0` and Mesa `24.0.9` tmpfs shader cache) with **no USB stick permanently occupying your console**.
 
 ### How to Install (Zero Serial Cables)
-1. **Put a verified bundle on a single FAT32 USB stick** (downloaded from a release or packed with `mzd-pack`). Make sure the USB stick (or a writable dash SD card) has at least `3 GB` free for the first-time temporary backup. In `cmu-boot.toml`, `name` and short `version` (`<= 24` ASCII chars) are both optional (`mzd-boot` formats `<Name> <Version>`, or falls back cleanly to `<unnamed>`).
+1. **Put a verified `.mzd` OS bundle on a single FAT32 USB stick** (downloaded from a release or packed with `mzd-pack`, or unzipped from a universal `-usb.zip` built with `mzd-bootstrap stage-usb --bundle`). Make sure the USB stick (or a writable dash SD card) has at least `3 GB` free for the first-time temporary backup. In `manifest.toml`, `name` and short `version` (`<= 24` ASCII chars) are both optional (`mzd-boot` formats `<Name> <Version>`, or falls back cleanly to `<unnamed>`).
 2. **Plug the USB stick into your Mazda while parked (`>= 11.0 V`):**
    - **From Mazda Connect or a running custom system (safe default `GUEST_CAP_BOOT_UI = 0`):** A calm 1-screen popup appears (**`<Name> on USB`** → `Cancel` · `Try` · **`Install`**). Choosing **`Install`** reboots cleanly straight into standalone Stage 2 `mzd-boot`'s confirmation screen (OS title + optional muted `Current → New` line + **`Exit`/`Cancel`** · **`Install`**; pressing **`Exit`** triggers an instant `WDOG1` reset straight back to your default system).
    - **Or directly from the `Hold Back` `mzd-boot` menu:** Plug the USB stick in live, choose **`Install <Name>`**, and confirm **`Install`**.
 3. **Wait for the calm progress screen to complete:**
-   - **First-time Install** runs all 4 upfront read-only Storage Guards (`>= 11.0 V`) and creates `p3` + `p4` once alongside Mazda Connect: measured **`5m 44s`** (`343.70 s`) on NA `877 MiB` `p1` with a single FAT32 USB stick (EU `~2.4 GiB` proportionally **`~15–18 min`**, comfortably inside Mazda's ~25-min ACC shutoff; live `%`, smooth ETA, and optional OS-sourced `boot/install-tips.txt` shown on screen). Still, while **`Do not turn off the car or remove USB/SD.`** is shown, **keep the engine running, or press the brake pedal / open the driver door every 5 minutes** so ACC shutoff never trips.
+   - **First-time Install** runs all 4 upfront read-only Storage Guards (`>= 11.0 V`) and creates `p3` + `p4` once alongside Mazda Connect: measured **`5m 44s`** (`343.70 s`) on NA `877 MiB` `p1` with a single FAT32 USB stick (EU `~2.4 GiB` proportionally **`~15–18 min`**, comfortably inside Mazda's ~25-min ACC shutoff; live `%`, smooth ETA, and optional OS-sourced `install_tips` shown on screen). Still, while **`Do not turn off the car or remove USB/SD.`** is shown, **keep the engine running, or press the brake pedal / open the driver door every 5 minutes** so ACC shutoff never trips.
    - **All future updates & switches** take only **`~10–25 seconds`** via power-cut-safe atomic `os.next → os` swap on `mmcblk0p4` with **0 Mazda `p1` / NAND writes** (plus only **`~2 s`** when updating Stage 1 itself via the 3-step Stock-first overwrite)!
    - Installing or updating automatically sets the **`★` default** to your newly installed system. When **`Install Complete`** appears, **unplug the USB stick first** (which unlocks **`Restart`**) and press **`OK`** to boot straight into your new system!
 
@@ -199,9 +199,9 @@ Both Try-hook removal and Two-Stage `Restore Factory` (including `MZD_RECOVERY/`
 
 - [`docs/SAFETY_AND_RELIABILITY.md`](SAFETY_AND_RELIABILITY.md): Deep engineering reference covering atomic cutover, 4 Storage Guards, Patch `0010` / Stage 1 locks, verified hardware matrix, and DPS-150 bench proofs
 - [`docs/MZD_BOOT_GUIDE.md`](MZD_BOOT_GUIDE.md): Standalone, system-agnostic user guide for `Hold Back`, `★` default, live USB hotplug, `Restore Factory`, and `MZD_RECOVERY/` power-cut safety
-- [`docs/BUILD_AN_OS.md`](BUILD_AN_OS.md): Developer quickstart, `mzd-vm` simulator & scripting DSL, regional `mmcblk0p4` budgets, optional `boot/install-tips.txt`, `GUEST_CAP_BOOT_UI` opt-out, optional `mzd-display`, ARMv7 cross-compile, and `mzd-pack` reference
+- [`docs/BUILD_AN_OS.md`](BUILD_AN_OS.md): Developer quickstart, `mzd-vm` simulator & scripting DSL, regional `mmcblk0p4` budgets, optional `install_tips`, `GUEST_CAP_BOOT_UI` opt-out, optional `mzd-display`, ARMv7 cross-compile, and `mzd-pack` reference
 - [`docs/CAPABILITIES.md`](CAPABILITIES.md): Plain-English capability catalog with honest verification tiers
 - [`docs/HARDWARE_GUIDANCE.md`](HARDWARE_GUIDANCE.md): Protecting the soldered eMMC, Mesa `24.0.9` tmpfs shader cache, regional `mmcblk0p4` space budgets, `410 ms` ACC-OFF rail drop, `1970` clock/TLS traps, and safety opt-outs
-- [`boot/docs/os-bundle-contract.md`](../boot/docs/os-bundle-contract.md): Lean, strictly OS-agnostic `mzd-boot` bundle, `cmu-boot.toml`, and revert contract
+- [`boot/docs/os-bundle-contract.md`](../boot/docs/os-bundle-contract.md): Lean, strictly OS-agnostic `.mzd` OS bundle, `manifest.toml`, and revert contract
 - [`boot/docs/architecture.md`](../boot/docs/architecture.md) & [`boot/docs/safety-invariants.md`](../boot/docs/safety-invariants.md): Low-level hardware invariants (`INV-01`..`INV-08`) and factory bootloader allowlist hashes
 - [`AGENTS.md`](../AGENTS.md): Non-negotiable zero-brick hardware invariants and the 7 Design Principles

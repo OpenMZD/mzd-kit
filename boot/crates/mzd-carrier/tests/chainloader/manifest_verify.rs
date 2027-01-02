@@ -2,13 +2,12 @@
 //! `manifest_verify` integration tests for `mzd-carrier`.
 
 use crate::common::{
-    Fixture, MzdFixtureSpec, TempDir, build_synthetic_fdt_v17,
-    minimal_valid_fdt_with_chosen_bootargs, synthetic_dtb_bytes, synthetic_glk2_jump_module_bytes,
-    synthetic_initramfs_bytes, synthetic_kexec_bytes, synthetic_zimage_bytes,
-    write_test_mzd_bundle,
+    Fixture, MzdFixtureSpec, TempDir, build_synthetic_fdt_v17, synthetic_dtb_bytes,
+    synthetic_glk2_jump_module_bytes, synthetic_initramfs_bytes, synthetic_kexec_bytes,
+    synthetic_zimage_bytes, write_test_mzd_bundle,
 };
 use mzd_carrier::manifest::{
-    BootManifest, DEFAULT_MANIFEST_FILENAME, EscapeHatch, ManifestError, PayloadKind, SafeRelPath,
+    BootManifest, EscapeHatch, MANIFEST_SCHEMA_V2, ManifestError, PayloadKind, SafeRelPath,
     SafetyPolicy,
 };
 use mzd_carrier::platform::{MockPlatform, PlatformEvent};
@@ -97,30 +96,24 @@ fn digest_hex_validation() {
 }
 
 #[test]
-fn manifest_parses_boot_spec_example_and_round_trips() {
+fn manifest_parses_schema_v2_example_and_round_trips() {
     let h1 = "1".repeat(64);
     let h2 = "2".repeat(64);
     let h3 = "3".repeat(64);
     let h4 = "4".repeat(64);
     let doc = format!(
         "\
-schema = 1 # schema v1
-name = \"Greenlight OS 0.1.0\"
+schema = 2 # schema v2
+name = \"Greenlight OS 2.0.0\"
 board = 'mazda-gen1-imx6q'
-
-# Files relative to the boot partition root
-kexec_module = \"boot/oc_kexec.ko\"
-kernel = \"boot/zImage-7.3.7-greenlight\"
-dtb = \"boot/imx6q-mazda-cmu.dtb\"
-initramfs = \"boot/initramfs.cpio.gz\"
 
 cmdline = \"console=ttymxc1,115200 quiet loglevel=4 root=/dev/sda2 ro # not a comment\"
 
-[sha256]
-kexec_module = \"{h1}\"
-kernel = \"{h2}\"
-dtb = \"{h3}\"
-initramfs = \"{h4}\"
+[files]
+\"boot/kexec.ko\" = \"{h1}\"
+\"os/zImage\" = \"{h2}\"
+\"os/board.dtb\" = \"{h3}\"
+\"os/initramfs.cpio.gz\" = \"{h4}\"
 
 [safety]
 max_unsettled_boots = 2
@@ -129,11 +122,11 @@ escape_hatch = \"hold-back\"
 "
     );
 
-    // Also test CRLF line endings + UTF-8 BOM (Windows-edited FAT32 SD card!)
+    // Also test CRLF line endings + UTF-8 BOM
     let crlf_bom = format!("\u{feff}{}", doc.replace('\n', "\r\n"));
-    let parsed = BootManifest::parse(&crlf_bom).expect("parse spec example");
-    assert_eq!(parsed.schema, 1);
-    assert_eq!(parsed.name, "Greenlight OS 0.1.0");
+    let parsed = BootManifest::parse_bundle(&crlf_bom).expect("parse schema v2 example");
+    assert_eq!(parsed.schema, MANIFEST_SCHEMA_V2);
+    assert_eq!(parsed.name, "Greenlight OS 2.0.0");
     assert_eq!(parsed.board, "mazda-gen1-imx6q");
     assert_eq!(
         parsed.cmdline.as_deref(),
@@ -143,8 +136,8 @@ escape_hatch = \"hold-back\"
     assert!(parsed.safety.defer_on_reverse);
     assert_eq!(parsed.safety.escape_hatch, EscapeHatch::HoldBack);
 
-    let serialized = parsed.to_toml_string();
-    let reparsed = BootManifest::parse(&serialized).expect("round-trip parse");
+    let serialized = parsed.to_bundle_toml_string();
+    let reparsed = BootManifest::parse_bundle(&serialized).expect("round-trip parse");
     assert_eq!(parsed, reparsed);
 }
 
@@ -185,85 +178,81 @@ fn manifest_rejects_bad_schema_missing_sha256_unknown_keys_and_invalid_safety() 
     let h = "a".repeat(64);
     let base = format!(
         "\
-schema = 1
+schema = 2
 name = \"Greenlight\"
 board = \"mazda-gen1-imx6q\"
-kexec_module = \"boot/oc_kexec.ko\"
-kernel = \"boot/zImage\"
-dtb = \"boot/cmu.dtb\"
-initramfs = \"boot/initramfs.cpio.gz\"
-[sha256]
-kexec_module = \"{h}\"
-kernel = \"{h}\"
-dtb = \"{h}\"
-initramfs = \"{h}\"
+[files]
+\"boot/kexec.ko\" = \"{h}\"
+\"os/zImage\" = \"{h}\"
+\"os/board.dtb\" = \"{h}\"
+\"os/initramfs.cpio.gz\" = \"{h}\"
 "
     );
-    assert!(BootManifest::parse(&base).is_ok());
+    assert!(BootManifest::parse_bundle(&base).is_ok());
 
-    // Wrong schema version
-    let bad_schema = base.replace("schema = 1", "schema = 2");
+    // Wrong schema version (v1 rejected fail-closed)
+    let bad_schema = base.replace("schema = 2", "schema = 1");
     assert!(matches!(
-        BootManifest::parse(&bad_schema),
+        BootManifest::parse_bundle(&bad_schema),
         Err(ManifestError::UnsupportedSchema {
-            got: 2,
-            expected: 1
+            got: 1,
+            expected: 2
         })
     ));
 
-    // Missing one of the 4 required SHA-256 entries
-    let missing_dtb_sha = base.replace(&format!("dtb = \"{h}\"\n"), "");
+    // Missing required DTB entry
+    let missing_dtb = base.replace(&format!("\"os/board.dtb\" = \"{h}\"\n"), "");
     assert!(matches!(
-        BootManifest::parse(&missing_dtb_sha),
-        Err(ManifestError::MissingField("sha256.dtb"))
+        BootManifest::parse_bundle(&missing_dtb),
+        Err(ManifestError::MissingField("os/board.dtb"))
     ));
 
     // Unknown table
     let unknown_table = format!("{base}\n[extra]\nfoo = \"bar\"\n");
     assert!(matches!(
-        BootManifest::parse(&unknown_table),
+        BootManifest::parse_bundle(&unknown_table),
         Err(ManifestError::Toml(ref msg)) if msg.contains("extra")
     ));
 
     // Unknown key
-    let unknown_key = format!("{base}\nextra_key = \"nope\"\n");
+    let unknown_key = format!("extra_key = \"nope\"\n{base}");
     assert!(matches!(
-        BootManifest::parse(&unknown_key),
+        BootManifest::parse_bundle(&unknown_key),
         Err(ManifestError::Toml(ref msg)) if msg.contains("extra_key")
     ));
 
     // Duplicate key
-    let dup_key = format!("schema = 1\n{base}");
+    let dup_key = format!("schema = 2\n{base}");
     assert!(matches!(
-        BootManifest::parse(&dup_key),
+        BootManifest::parse_bundle(&dup_key),
         Err(ManifestError::Toml(ref msg)) if msg.contains("duplicate")
     ));
 
     // Duplicate table
-    let dup_table = format!("{base}\n[sha256]\nextra = \"{h}\"\n");
+    let dup_table = format!("{base}\n[files]\n\"os/extra\" = \"{h}\"\n");
     assert!(matches!(
-        BootManifest::parse(&dup_table),
+        BootManifest::parse_bundle(&dup_table),
         Err(ManifestError::Toml(ref msg)) if msg.contains("duplicate")
     ));
 
     // Path traversal inside manifest
-    let trav = base.replace("boot/oc_kexec.ko", "boot/../../tmp/evil.ko");
+    let trav = base.replace("boot/kexec.ko", "boot/../../tmp/evil.ko");
     assert!(matches!(
-        BootManifest::parse(&trav),
+        BootManifest::parse_bundle(&trav),
         Err(ManifestError::InvalidPath { .. })
     ));
 
     // Zero max_unsettled_boots rejected
     let zero_attempts = format!("{base}\n[safety]\nmax_unsettled_boots = 0\n");
     assert!(matches!(
-        BootManifest::parse(&zero_attempts),
+        BootManifest::parse_bundle(&zero_attempts),
         Err(ManifestError::InvalidValue { .. })
     ));
 
     // Unknown escape_hatch rejected
     let bad_hatch = format!("{base}\n[safety]\nescape_hatch = \"magic-button\"\n");
     assert!(matches!(
-        BootManifest::parse(&bad_hatch),
+        BootManifest::parse_bundle(&bad_hatch),
         Err(ManifestError::Toml(ref msg)) if msg.contains("magic-button")
     ));
 }
@@ -481,15 +470,24 @@ fn cli_verify_exits_10_on_bundle_open_and_11_on_integrity_failure() {
 }
 
 #[test]
-fn manifest_symlink_is_rejected() {
+fn bundle_symlink_is_rejected() {
     #[cfg(unix)]
     {
-        let dir = TempDir::new("manifest-symlink");
-        let real = dir.path().join("real.toml");
-        fs::write(&real, "schema = 1\n").unwrap();
-        let link = dir.path().join(DEFAULT_MANIFEST_FILENAME);
+        let dir = TempDir::new("bundle-symlink");
+        let ko = synthetic_kexec_bytes(b"KO");
+        let kern = synthetic_zimage_bytes(b"KERN");
+        let dtb = synthetic_dtb_bytes(b"DTB");
+        let real = dir.path().join("real.mzd");
+        write_test_mzd_bundle(
+            &real,
+            &MzdFixtureSpec::new("Sym", Some(&ko), &kern, &dtb, None),
+        );
+        let link = dir.path().join("link.mzd");
         std::os::unix::fs::symlink(&real, &link).unwrap();
-        assert!(BootManifest::from_file(&link).is_err());
+        assert!(matches!(
+            verify_mzd_streaming(&link),
+            Err(VerifyError::BundleOpen { .. })
+        ));
     }
 }
 
@@ -605,29 +603,25 @@ fn manifest_rejects_control_chars_in_cmdline() {
     let h = "b".repeat(64);
     let bad_cmdline_esc = format!(
         "\
-schema = 1
+schema = 2
 name = \"Greenlight\"
 board = \"mazda-gen1-imx6q\"
-kexec_module = \"oc_kexec.ko\"
-kernel = \"zImage\"
-dtb = \"cmu.dtb\"
-initramfs = \"initramfs.cpio.gz\"
 cmdline = \"console=ttymxc1\\u0007quiet\"
-[sha256]
-kexec_module = \"{h}\"
-kernel = \"{h}\"
-dtb = \"{h}\"
-initramfs = \"{h}\"
+[files]
+\"boot/kexec.ko\" = \"{h}\"
+\"os/zImage\" = \"{h}\"
+\"os/board.dtb\" = \"{h}\"
+\"os/initramfs.cpio.gz\" = \"{h}\"
 "
     );
     assert!(matches!(
-        BootManifest::parse(&bad_cmdline_esc),
+        BootManifest::parse_bundle(&bad_cmdline_esc),
         Err(ManifestError::InvalidValue { .. })
     ));
 
     let bad_cmdline_raw = bad_cmdline_esc.replace("\\u0007", "\x07");
     assert!(matches!(
-        BootManifest::parse(&bad_cmdline_raw),
+        BootManifest::parse_bundle(&bad_cmdline_raw),
         Err(ManifestError::Toml(_))
     ));
 }
@@ -650,36 +644,25 @@ fn sha256_unrolled_matches_fips_180_4_million_a_and_arbitrary_chunks() {
     }
 }
 
-fn assert_partial_initramfs_and_embedded_manifest_rejections() {
+fn assert_retired_v1_keys_and_duplicate_slots_fail_closed() {
     let dummy_hex = "a".repeat(64);
-    let partial_path_only = format!(
-        "schema = 1\nname = \"x\"\nboard = \"b\"\nkexec_mode = \"staged\"\n\
-         kexec_module = \"boot/k.ko\"\nkernel = \"boot/z\"\ndtb = \"boot/d.dtb\"\ninitramfs = \"boot/i.cpio\"\n\
-         [sha256]\nkexec_module = \"{dummy_hex}\"\nkernel = \"{dummy_hex}\"\ndtb = \"{dummy_hex}\"\n"
+    let legacy_kexec_mode = format!(
+        "schema = 2\nname = \"x\"\nboard = \"b\"\nkexec_mode = \"embedded\"\n\
+         [files]\n\"boot/kexec.ko\" = \"{dummy_hex}\"\n\"os/zImage\" = \"{dummy_hex}\"\n\"os/board.dtb\" = \"{dummy_hex}\"\n"
     );
     assert!(matches!(
-        BootManifest::parse(&partial_path_only),
-        Err(ManifestError::MissingField("sha256.initramfs"))
+        BootManifest::parse_bundle(&legacy_kexec_mode),
+        Err(ManifestError::Toml(ref msg)) if msg.contains("kexec_mode")
     ));
 
-    let partial_sha_only = format!(
-        "schema = 1\nname = \"x\"\nboard = \"b\"\nkexec_mode = \"staged\"\n\
-         kexec_module = \"boot/k.ko\"\nkernel = \"boot/z\"\ndtb = \"boot/d.dtb\"\n\
-         [sha256]\nkexec_module = \"{dummy_hex}\"\nkernel = \"{dummy_hex}\"\ndtb = \"{dummy_hex}\"\ninitramfs = \"{dummy_hex}\"\n"
+    let dup_initramfs = format!(
+        "schema = 2\nname = \"x\"\nboard = \"b\"\n\
+         [files]\n\"os/zImage\" = \"{dummy_hex}\"\n\"os/board.dtb\" = \"{dummy_hex}\"\n\
+         \"os/initramfs.cpio.zst\" = \"{dummy_hex}\"\n\"os/initramfs.cpio.gz\" = \"{dummy_hex}\"\n"
     );
     assert!(matches!(
-        BootManifest::parse(&partial_sha_only),
-        Err(ManifestError::MissingField("initramfs"))
-    ));
-
-    let embedded_rejected = format!(
-        "schema = 1\nname = \"x\"\nboard = \"b\"\nkexec_mode = \"embedded\"\n\
-         kexec_module = \"boot/k.ko\"\nkernel = \"boot/z\"\ndtb = \"boot/d.dtb\"\n\
-         [sha256]\nkexec_module = \"{dummy_hex}\"\nkernel = \"{dummy_hex}\"\ndtb = \"{dummy_hex}\"\n"
-    );
-    assert!(matches!(
-        BootManifest::parse(&embedded_rejected),
-        Err(ManifestError::Toml(ref msg)) if msg.contains("embedded")
+        BootManifest::parse_bundle(&dup_initramfs),
+        Err(ManifestError::InvalidPath { .. })
     ));
 }
 
@@ -714,173 +697,54 @@ fn p1_2_staged_mode_allows_omitted_initramfs_while_embedded_and_partial_fail_clo
     assert!(summary.cached_v2);
     assert!(summary.in_place_boot);
 
-    assert_partial_initramfs_and_embedded_manifest_rejections();
+    assert_retired_v1_keys_and_duplicate_slots_fail_closed();
 }
 
 #[test]
-fn manifest_rejects_retired_mzd_boot_initramfs_key_fail_closed() {
-    let ko = [0x7f, b'E', b'L', b'F', 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-    let kern = vec![0x55u8; 64];
-    let dtb = minimal_valid_fdt_with_chosen_bootargs("console=ttymxc1,115200");
-    let live_ir = b"070701-live-usb-guest-initramfs";
-    let slim_mb_ir = b"070701-retired-mzd-boot-initramfs";
-
-    let manifest_txt = format!(
-        "schema = 1\n\
-         name = \"Greenlight\"\n\
-         version = \"0.5.0\"\n\
-         mzd_boot_version = \"0.4.0\"\n\
-         board = \"mazda-gen1-imx6q\"\n\
-         kexec_mode = \"staged\"\n\
-         kexec_module = \"oc_kexec_jump.ko\"\n\
-         kernel = \"zImage\"\n\
-         dtb = \"board.dtb\"\n\
-         initramfs = \"guest-initramfs.cpio.zst\"\n\
-         mzd_boot_initramfs = \"mzd-boot-initramfs.cpio.zst\"\n\
-         \n\
-         [sha256]\n\
-         kexec_module = \"{}\"\n\
-         kernel = \"{}\"\n\
-         dtb = \"{}\"\n\
-         initramfs = \"{}\"\n\
-         mzd_boot_initramfs = \"{}\"\n",
-        Sha256::hash_bytes(&ko),
-        Sha256::hash_bytes(&kern),
-        Sha256::hash_bytes(&dtb),
-        Sha256::hash_bytes(live_ir),
-        Sha256::hash_bytes(slim_mb_ir),
-    );
-
-    assert!(matches!(
-        BootManifest::parse(&manifest_txt),
-        Err(ManifestError::Toml(ref msg)) if msg.contains("mzd_boot_initramfs")
-    ));
-
-    let sha_only =
-        manifest_txt.replace("mzd_boot_initramfs = \"mzd-boot-initramfs.cpio.zst\"\n", "");
-    assert!(matches!(
-        BootManifest::parse(&sha_only),
-        Err(ManifestError::Toml(ref msg)) if msg.contains("mzd_boot_initramfs")
-    ));
-}
-
-#[test]
-fn p0_1_carrier_and_kexec_both_parse_mzd_pack_id_and_rootfs_tar_sha256() {
-    let rf_sha = "5555555555555555555555555555555555555555555555555555555555555555";
-    let k_sha = "1111111111111111111111111111111111111111111111111111111111111111";
-    let d_sha = "2222222222222222222222222222222222222222222222222222222222222222";
-    let ir_sha = "3333333333333333333333333333333333333333333333333333333333333333";
-    let ko_sha = "4444444444444444444444444444444444444444444444444444444444444444";
-
-    let toml = format!(
-        "schema = 1\n\
+fn manifest_rejects_retired_v1_keys_and_enforces_bootloader_recovery_pairing() {
+    let h = "1".repeat(64);
+    let base = format!(
+        "schema = 2\n\
          id = \"greenlight\"\n\
          name = \"Greenlight\"\n\
-         version = \"0.5.0\"\n\
+         version = \"2.0.0\"\n\
          board = \"mazda-gen1-imx6q\"\n\
-         kexec_module = \"oc_kexec_jump.ko\"\n\
-         kernel = \"zImage\"\n\
-         dtb = \"imx6q-mazda-cmu.dtb\"\n\
-         initramfs = \"guest-initramfs.cpio.zst\"\n\
          \n\
-         [sha256]\n\
-         kexec_module = \"{ko_sha}\"\n\
-         kernel = \"{k_sha}\"\n\
-         dtb = \"{d_sha}\"\n\
-         initramfs = \"{ir_sha}\"\n\
-         rootfs_tar = \"{rf_sha}\"\n\
-         \n\
-         [safety]\n\
-         max_unsettled_boots = 2\n\
-         defer_on_reverse = true\n\
-         escape_hatch = \"hold-back\"\n"
+         [files]\n\
+         \"boot/kexec.ko\" = \"{h}\"\n\
+         \"os/zImage\" = \"{h}\"\n\
+         \"os/board.dtb\" = \"{h}\"\n\
+         \"os/initramfs.cpio.zst\" = \"{h}\"\n"
     );
 
-    // 1. Both mzd-carrier AND mzd-boot-kexec MUST accept the exact mzd-pack manifest schema!
-    let c_manifest = BootManifest::parse(&toml).expect("mzd-carrier parses mzd-pack manifest");
-    assert_eq!(c_manifest.id.as_deref(), Some("greenlight"));
-    assert_eq!(
-        c_manifest.sha256.rootfs_tar.map(|d| d.to_hex()),
-        Some(rf_sha.to_string())
-    );
-    let k_manifest =
-        mzd_boot_kexec::manifest::parse_manifest(&toml).expect("mzd-boot-kexec parses manifest");
-    assert_eq!(k_manifest.id, c_manifest.id);
-    assert_eq!(
-        k_manifest.rootfs_tar_sha256.map(|d| d.to_hex()),
-        c_manifest.sha256.rootfs_tar.map(|d| d.to_hex())
-    );
-
-    // Round-trip via BootManifest::to_toml_string() preserves both fields cleanly!
-    let rt = BootManifest::parse(&c_manifest.to_toml_string()).expect("roundtrip to_toml_string");
-    assert_eq!(rt, c_manifest);
-
-    // Alias `rootfs_tar_sha256` also accepted; duplicate fails closed; invalid id fails closed!
-    let alias_toml = toml.replace("rootfs_tar =", "rootfs_tar_sha256 =");
-    assert_eq!(
-        BootManifest::parse(&alias_toml)
-            .expect("alias")
-            .sha256
-            .rootfs_tar
-            .map(|d| d.to_hex()),
-        Some(rf_sha.to_string())
-    );
-    let dup_toml = toml.replace(
-        &format!("rootfs_tar = \"{rf_sha}\""),
-        &format!("rootfs_tar = \"{rf_sha}\"\nrootfs_tar_sha256 = \"{rf_sha}\""),
-    );
-    assert!(BootManifest::parse(&dup_toml).is_err());
-    assert!(BootManifest::parse(&toml.replace("id = \"greenlight\"", "id = \"Bad ID\"")).is_err());
-}
-
-#[test]
-fn manifest_two_stage_stage1_bin_and_stage2_overlay_must_be_paired() {
-    let base = concat!(
-        "schema = 1\n",
-        "name = \"Greenlight\"\n",
-        "board = \"mazda-cmu-gen1\"\n",
-        "kexec_mode = \"staged\"\n",
-        "kexec_module = \"boot/oc_kexec_jump.ko\"\n",
-        "kernel = \"boot/zImage\"\n",
-        "dtb = \"boot/board.dtb\"\n",
-    );
-    let sha_base = concat!(
-        "\n[sha256]\n",
-        "kexec_module = \"1111111111111111111111111111111111111111111111111111111111111111\"\n",
-        "kernel = \"2222222222222222222222222222222222222222222222222222222222222222\"\n",
-        "dtb = \"3333333333333333333333333333333333333333333333333333333333333333\"\n",
-    );
-    let s1_sha = "4444444444444444444444444444444444444444444444444444444444444444";
-    let ov_sha = "5555555555555555555555555555555555555555555555555555555555555555";
-
-    let paired = format!(
-        "{base}stage1_bin = \"mzd-stage1.bin\"\nstage2_overlay = \"stage2-overlay.cpio.gz\"\n{sha_base}stage1_bin = \"{s1_sha}\"\nstage2_overlay = \"{ov_sha}\"\n"
-    );
-    let parsed = BootManifest::parse(&paired).expect("paired two-stage manifest parses");
+    let paired =
+        format!("{base}\"boot/loader.bin\" = \"{h}\"\n\"boot/recovery.cpio.gz\" = \"{h}\"\n");
+    let parsed = BootManifest::parse_bundle(&paired).expect("paired bootloader/recovery parses");
     assert_eq!(
         parsed.stage1_bin.as_ref().map(|p| p.as_str()),
-        Some("mzd-stage1.bin")
+        Some("boot/loader.bin")
     );
     assert_eq!(
         parsed.stage2_overlay.as_ref().map(|p| p.as_str()),
-        Some("stage2-overlay.cpio.gz")
+        Some("boot/recovery.cpio.gz")
+    );
+    assert_eq!(
+        BootManifest::parse_bundle(&parsed.to_bundle_toml_string()).unwrap(),
+        parsed
     );
 
-    let only_s1 =
-        format!("{base}stage1_bin = \"mzd-stage1.bin\"\n{sha_base}stage1_bin = \"{s1_sha}\"\n");
-    let err1 = BootManifest::parse(&only_s1).expect_err("stage1_bin without stage2_overlay");
-    assert!(
-        err1.to_string().contains("stage1_bin and stage2_overlay"),
-        "{err1}"
-    );
+    let only_loader = format!("{base}\"boot/loader.bin\" = \"{h}\"\n");
+    assert!(BootManifest::parse_bundle(&only_loader).is_err());
 
-    let only_ov = format!(
-        "{base}stage2_overlay = \"stage2-overlay.cpio.gz\"\n{sha_base}stage2_overlay = \"{ov_sha}\"\n"
-    );
-    let err2 = BootManifest::parse(&only_ov).expect_err("stage2_overlay without stage1_bin");
+    let only_recovery = format!("{base}\"boot/recovery.cpio.gz\" = \"{h}\"\n");
+    assert!(BootManifest::parse_bundle(&only_recovery).is_err());
+
+    let retired_entry = format!("{base}\"boot/mzd-boot-initramfs.cpio.zst\" = \"{h}\"\n");
+    assert!(BootManifest::parse_bundle(&retired_entry).is_err());
+
     assert!(
-        err2.to_string().contains("stage1_bin and stage2_overlay"),
-        "{err2}"
+        BootManifest::parse_bundle(&base.replace("id = \"greenlight\"", "id = \"Bad ID\""))
+            .is_err()
     );
 }
 

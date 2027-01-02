@@ -6,7 +6,7 @@ use crate::lvds_sync::{compute_lvds_sleep_dark, pre_dispatch_lvds_blank};
 use crate::path_a::{
     commit_verified_staged_update, invoke_boot_menu, invoke_reboot_stock, invoke_uninstall,
     invoke_usb_update, is_p3_persist_rw_ready, prepare_and_hardware_reboot,
-    prepare_and_quarantine_staged_update, restore_staged_update_dir_to_src,
+    prepare_and_quarantine_staged_update, restore_staged_update_file_to_src,
     rollback_committed_staged_update, StagedUpdateError, PATH_A_P4_RW_READY_MARKER,
 };
 use crate::reactor::ReactorCtx;
@@ -397,7 +397,7 @@ impl ReactorCtx {
         };
         let done_ms = self.server.monotonic_ms();
         if !self.is_staged_update_interlock_clear(done_ms) {
-            restore_staged_update_dir_to_src(&outcome.p4_root, &outcome.verifying_dir);
+            restore_staged_update_file_to_src(&outcome.p4_root, &outcome.verifying_file);
             self.server.engine.flight.record(
                 done_ms,
                 "lifecycle",
@@ -413,13 +413,13 @@ impl ReactorCtx {
             Ok(verified) => {
                 self.finish_verified_staged_update(
                     &outcome.p4_root,
-                    &outcome.verifying_dir,
+                    &outcome.verifying_file,
                     &verified,
                     shutdown_flag,
                 );
             }
             Err(err) => {
-                restore_staged_update_dir_to_src(&outcome.p4_root, &outcome.verifying_dir);
+                restore_staged_update_file_to_src(&outcome.p4_root, &outcome.verifying_file);
                 eprintln!("mzdd: ApplyStaged rejected before reboot: {err}");
                 self.server.engine.flight.record(
                     done_ms,
@@ -480,14 +480,14 @@ impl ReactorCtx {
     fn finish_verified_staged_update(
         &mut self,
         p4_root: &Path,
-        verifying_dir: &Path,
+        verifying_file: &Path,
         verified: &VerifiedUsbBundle,
         shutdown_flag: &AtomicBool,
     ) {
         let ts_ms = self.server.monotonic_ms();
         let promoted = match commit_verified_staged_update(
             p4_root,
-            verifying_dir,
+            verifying_file,
             verified,
             &mut self.server.engine.flight,
             ts_ms,

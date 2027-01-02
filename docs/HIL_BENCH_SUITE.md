@@ -77,6 +77,6 @@ cargo test --locked --workspace
 # 2. Verify live PROTOCOL_V1 conformance & SimInject interlocks on bench or simulator
 mzd-check live --require-healthy --test-sim-interlocks
 
-# 3. Verify a packed release-candidate FAT32 Live-USB stick strictly before flashing
-mzd-pack verify --dir ./dist/live-usb --strict-consumer
+# 3. Verify a packed release-candidate `.mzd` OS bundle strictly before flashing
+mzd-pack verify --bundle ./dist/my-os.mzd --strict-consumer
 ```

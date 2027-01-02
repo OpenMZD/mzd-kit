@@ -3,8 +3,8 @@
 
 use super::json::{parse_json, JsonVal};
 use super::{
-    is_safe_bundle_rel_path, is_valid_sha256_hex, read_regular_bounded, DEFAULT_GUEST_TOML_FILE,
-    DEFAULT_P3_BOOTED_FILE,
+    has_zip_local_header_magic, is_safe_bundle_rel_path, is_valid_sha256_hex, read_regular_bounded,
+    DEFAULT_GUEST_TOML_FILE, DEFAULT_P3_BOOTED_FILE,
 };
 use mzd_protocol::UsbBundleInfo;
 use std::path::Path;
@@ -29,6 +29,9 @@ pub struct VerifiedUsbBundle {
     pub dtb_sha256: String,
     pub initramfs_rel_path: Option<String>,
     pub initramfs_sha256: Option<String>,
+    /// Non-`None` when `mzd-boot verify-bundle --json` reports that the initramfs is live-only
+    /// (e.g. gzip/lz4) and cannot be extracted into permanent eMMC OS storage.
+    pub initramfs_install_error: Option<String>,
     #[cfg_attr(not(test), allow(dead_code))]
     pub cmdline: Option<String>,
 }
@@ -203,18 +206,18 @@ fn parse_guest_toml_id_and_version(raw: &str) -> (Option<String>, Option<String>
     (id, version)
 }
 
-/// Invoke `<mzd_boot_bin> verify-bundle --boot-dir <bundle_dir> --json` and parse its output.
-pub fn verify_bundle_dir(
+/// Invoke `<mzd_boot_bin> verify-bundle --bundle <bundle_path> --json` and parse its output.
+pub fn verify_bundle_file(
     mzd_boot_bin: &Path,
-    bundle_dir: &Path,
+    bundle_path: &Path,
     can_install: bool,
 ) -> Option<VerifiedUsbBundle> {
-    if !mzd_boot_bin.is_file() || !bundle_dir.join("cmu-boot.toml").is_file() {
+    if !mzd_boot_bin.is_file() || !has_zip_local_header_magic(bundle_path) {
         return None;
     }
     let output = Command::new(mzd_boot_bin)
-        .args(["verify-bundle", "--boot-dir"])
-        .arg(bundle_dir)
+        .args(["verify-bundle", "--bundle"])
+        .arg(bundle_path)
         .arg("--json")
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -224,7 +227,7 @@ pub fn verify_bundle_dir(
         return None;
     }
     let json_text = std::str::from_utf8(&output.stdout).ok()?;
-    parse_verify_bundle_json(json_text, bundle_dir, can_install)
+    parse_verify_bundle_json(json_text, bundle_path, can_install)
 }
 
 struct ParsedArtifact<B> {
@@ -280,10 +283,10 @@ fn parse_bundle_name(root: &JsonVal) -> String {
     }
 }
 
-/// Parse `mzd-boot verify-bundle --boot-dir <DIR> --json` output without `serde`.
+/// Parse `mzd-boot verify-bundle --bundle <FILE.mzd> --json` output without `serde`.
 pub fn parse_verify_bundle_json(
     json_text: &str,
-    bundle_dir: &Path,
+    bundle_path: &Path,
     can_install: bool,
 ) -> Option<VerifiedUsbBundle> {
     let root = parse_json(json_text)?;
@@ -331,7 +334,7 @@ pub fn parse_verify_bundle_json(
             .unwrap_or_default(),
         board,
         sha256: kernel.sha256,
-        bundle_dir: bundle_dir.to_string_lossy().into_owned(),
+        bundle_dir: bundle_path.to_string_lossy().into_owned(),
     };
     Some(VerifiedUsbBundle {
         info,
@@ -353,6 +356,11 @@ pub fn parse_verify_bundle_json(
         dtb_sha256: dtb.sha256,
         initramfs_rel_path: initramfs.as_ref().map(|a| a.rel_path.clone()),
         initramfs_sha256: initramfs.map(|a| a.sha256),
+        initramfs_install_error: root
+            .get_str("initramfs_install_error")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
         cmdline: root
             .get_str("cmdline")
             .map(str::trim)

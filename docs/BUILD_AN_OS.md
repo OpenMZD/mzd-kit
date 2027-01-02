@@ -219,7 +219,7 @@ If the binary is missing, both tools fail closed, list every exact path tried, a
 
 Zero Linux kernel compiles required: download the latest prebuilt `mzd-kit-base-*.tar.zst` from [GitHub Releases](https://github.com/OpenMZD/mzd-kit/releases/latest) (and optional `cprxd-layer-*.tar.zst` from [`OpenMZD/cprxd` Releases](https://github.com/OpenMZD/cprxd/releases/latest)) and pack in under a second.
 
-> **Versioning note ([`docs/VERSIONING.md`](VERSIONING.md)):** `mzd-kit.lock`'s `kit_version` always tracks the **`mzd-kit-base` GitHub Release** (currently `0.5.2`), independently of the crates.io `mzd-protocol` crate version (`0.5.x`). `mzd-kit-base-0.5.2.tar.zst` bundles Two-Stage Stage 1 (`mzd-stage1.bin`), `stage2-overlay`, and `slot-initramfs` so a single `mzd-pack pack --format live-usb` bundle automatically carries both USB **Try** and on-car **Two-Stage Install** without manual `--stage1-bin` / `--stage2-overlay` / `--slot-initramfs` overrides. Check [`docs/VERSIONING.md`](VERSIONING.md) for the exact `mzd-kit-base` ↔ SDK crate compatibility matrix (`mzd-pack` and `mzd-check` warn automatically on incompatible or drifted pairings).
+> **Versioning note ([`docs/VERSIONING.md`](VERSIONING.md)):** `mzd-kit.lock`'s `kit_version` always tracks the **`mzd-kit-base` GitHub Release** (currently `0.5.2`), independently of the crates.io `mzd-protocol` crate version (`0.5.x`). `mzd-kit-base-0.5.2.tar.zst` bundles the Bootloader (`boot/loader.bin`), Boot Menu / Recovery (`boot/recovery.cpio.gz`), and early-init (`boot/early-init.cpio.lz4`) so a single `mzd-pack pack --out dist/<your-guest>.mzd` bundle automatically carries both USB **Try Once** and on-car **Install** without manual overrides. Check [`docs/VERSIONING.md`](VERSIONING.md) for the exact `mzd-kit-base` ↔ SDK crate compatibility matrix (`mzd-pack` and `mzd-check` warn automatically on incompatible or drifted pairings).
 
 ```bash
 # 1. (First time or when updating base/sidecars) Pin mzd-kit-base & optional layers in mzd-kit.lock
@@ -233,16 +233,16 @@ mzd-pack lock \
 # mzd-pack lock --base mzd-kit-base-0.5.2.tar.zst --kit-version 0.5.2 \
 #   --layer cprxd=cprxd-layer-0.4.9.tar.zst --out mzd-kit.lock
 
-# 2. Pack your ARMv7 Guest binary onto a FAT32 Live-USB / Two-Stage Install folder (< 1 s; requires host `zstd`)
+# 2. Pack your ARMv7 Guest binary into a single-file `.mzd` OS bundle (< 1 s; requires host `zstd`)
 #    Omit --binary if `[guest] binary = "..."` is already set in mzd-guest.toml.
 #    Add `--layer cprxd=cprxd-layer-0.4.9.tar.zst` when `mzd-guest.toml` declares `[[layers]] id = "cprxd"`.
 mzd-pack pack \
   --guest mzd-guest.toml --lock mzd-kit.lock --base mzd-kit-base-0.5.2.tar.zst \
   --binary target/armv7-unknown-linux-gnueabihf/release/<your-guest> \
-  --format live-usb --out dist/live-usb
+  --out dist/<your-guest>.mzd
 
-# 3. Verify the packed output before copying to your FAT32 thumb drive
-mzd-pack verify --dir dist/live-usb
+# 3. Verify the packed `.mzd` OS bundle (or package a universal `-usb.zip` via `mzd-bootstrap stage-usb --bundle`)
+mzd-pack verify --bundle dist/<your-guest>.mzd
 ```
 
 > **Sidecar manifests (`etc/mzd/services.d/<sidecar>.toml`):** Head-unit-agnostic sidecar layers such as `cprxd-layer-*.tar.zst` ship only the daemon binary (zero board-specific init hooks). Guests own their declarative `etc/mzd/services.d/<sidecar>.toml` service manifests via `[guest] rootfs` (see [`bsp/mazda-gen1/layers/cprxd/etc/mzd/services.d/cprxd.toml`](../bsp/mazda-gen1/layers/cprxd/etc/mzd/services.d/cprxd.toml) for the Mazda Gen-1 `cprxd` reference), and `mzd-pack verify --strict-consumer` fails closed if a `cprxd` binary is packed without a valid `etc/mzd/services.d/cprxd.toml`.

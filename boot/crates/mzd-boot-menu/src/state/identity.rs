@@ -7,7 +7,7 @@
 pub const DEFAULT_UNNAMED_OS: &str = "<unnamed>";
 /// Default installed OS display name when none is configured.
 pub const DEFAULT_INSTALLED_NAME: &str = DEFAULT_UNNAMED_OS;
-/// Default USB OS display name when `cmu-boot.toml` omits `name`.
+/// Default USB OS display name when `.mzd` `manifest.toml` omits `name`.
 pub const DEFAULT_USB_NAME: &str = DEFAULT_UNNAMED_OS;
 /// Default Crash Recovery countdown before booting stock Mazda Connect (seconds).
 pub const DEFAULT_RECOVERY_COUNTDOWN_S: u8 = 12;

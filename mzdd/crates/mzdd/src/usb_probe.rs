@@ -4,9 +4,9 @@
 //! Safety & performance invariants:
 //! - Strictly scans ONLY `/sys/block/sd*` with `removable == "1"` and `size > 0` — NEVER touches
 //!   internal eMMC (`mmcblk*`), SPI-NOR (`mtd*`), `loop*`, `ram*`, or non-removable disks.
-//! - Fast `< 1 ms` pre-filter (`cmu-boot.toml` or `boot/cmu-boot.toml`) silently ignores music,
-//!   charging, and arbitrary FAT32/ext4 USB sticks with negative caching per device identity.
-//! - Delegates cryptographic SHA-256 verification to `/bin/mzd-boot verify-bundle --boot-dir <DIR> --json`
+//! - Fast `< 1 ms` pre-filter (`*.mzd` regular files with `PK\x03\x04` magic, skipping `.*` and
+//!   symlinks) silently ignores music, charging, and arbitrary USB sticks with negative caching.
+//! - Delegates cryptographic SHA-256 verification to `/bin/mzd-boot verify-bundle --bundle <FILE.mzd> --json`
 //!   (`< 30 ms` typical) and parses its JSON output with a bounded zero-`serde` RFC-8259 parser.
 //! - Rejects any relative path traversal (`..`, absolute paths, NUL) fail-closed.
 
@@ -16,7 +16,7 @@ mod manifest;
 mod tests;
 
 pub(crate) use manifest::parse_verify_bundle_json;
-pub use manifest::{verify_bundle_dir, BootedOsIdentity, VerifiedUsbBundle};
+pub use manifest::{verify_bundle_file, BootedOsIdentity, VerifiedUsbBundle};
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
@@ -160,17 +160,62 @@ pub fn list_removable_usb_partitions(sys_block_dir: &Path) -> Vec<UsbBlockCandid
     out
 }
 
-/// Fast `< 1 ms` pre-filter locating `cmu-boot.toml` at `<mount_dir>` or `<mount_dir>/boot`.
+/// Standard ZIP local file header magic (`PK\x03\x04`) used as a `< 1 ms` pre-filter for `.mzd`
+/// bundles without linking any ZIP parser into `mzdd`.
+pub const ZIP_LOCAL_FILE_HEADER_MAGIC: [u8; 4] = [0x50, 0x4B, 0x03, 0x04];
+const MAX_USB_MZD_CANDIDATES: usize = 16;
+
+/// Fast `< 1 ms` check that `path` is a regular non-symlink file starting with ZIP magic
+/// `PK\x03\x04` (opened with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`).
+pub fn has_zip_local_header_magic(path: &Path) -> bool {
+    let Ok(mut f) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+    else {
+        return false;
+    };
+    let Ok(meta) = f.metadata() else {
+        return false;
+    };
+    if !meta.file_type().is_file() || meta.len() < 4 {
+        return false;
+    }
+    let mut magic = [0u8; 4];
+    f.read_exact(&mut magic).is_ok() && magic == ZIP_LOCAL_FILE_HEADER_MAGIC
+}
+
+/// Fast `< 1 ms` pre-filter scanning `mount_dir` (non-recursively) for regular non-symlink
+/// `*.mzd` OS bundle files with `PK\x03\x04` magic, skipping dot-files (`._*.mzd`).
 /// Music and non-OS USB drives fail this check immediately without spawning `mzd-boot`.
-pub fn find_bundle_manifest_dir(mount_dir: &Path) -> Option<PathBuf> {
-    if mount_dir.join("cmu-boot.toml").is_file() {
-        return Some(mount_dir.to_path_buf());
+pub fn find_mzd_bundles_in_dir(mount_dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(mount_dir) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let Some(name_str) = fname.to_str() else {
+            continue;
+        };
+        if name_str.starts_with('.') {
+            continue;
+        }
+        let is_mzd = Path::new(name_str)
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("mzd"));
+        if !is_mzd {
+            continue;
+        }
+        let path = entry.path();
+        if has_zip_local_header_magic(&path) {
+            found.push(path);
+        }
     }
-    let boot_sub = mount_dir.join("boot");
-    if boot_sub.join("cmu-boot.toml").is_file() {
-        return Some(boot_sub);
-    }
-    None
+    found.sort();
+    found.truncate(MAX_USB_MZD_CANDIDATES);
+    found
 }
 
 pub(super) fn read_regular_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
@@ -336,9 +381,8 @@ impl UsbBundleProbe {
         // Check whether an already-active bundle was unplugged.
         if let Some(ref cur) = self.active {
             if live_keys.contains(cur.device_key.as_str())
-                && Path::new(&cur.verified.info.bundle_dir)
-                    .join("cmu-boot.toml")
-                    .is_file()
+                && fs::symlink_metadata(&cur.verified.info.bundle_dir)
+                    .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file())
             {
                 return None;
             }
@@ -402,8 +446,8 @@ impl UsbBundleProbe {
                 }
             };
 
-            let manifest_dir = find_bundle_manifest_dir(&mount_point);
-            if manifest_dir.is_none() {
+            let mzd_candidates = find_mzd_bundles_in_dir(&mount_point);
+            if mzd_candidates.is_empty() {
                 if owned_mount {
                     #[cfg(target_os = "linux")]
                     linux_umount_clean(&mount_point);
@@ -419,26 +463,19 @@ impl UsbBundleProbe {
             #[cfg(target_os = "linux")]
             drop(lock_guard);
 
-            let verified = manifest_dir
-                .and_then(|dir| verify_bundle_dir(&self.mzd_boot_bin, &dir, can_install));
-
-            if let Some(bundle) = verified {
+            for bundle_path in mzd_candidates {
+                let Some(bundle) =
+                    verify_bundle_file(&self.mzd_boot_bin, &bundle_path, can_install)
+                else {
+                    continue;
+                };
                 if self.booted_os.matches_bundle(&bundle) {
                     eprintln!(
-                        "mzdd: suppressing USB bundle prompt (matches booted OS id={} version={} rootfs_tar_sha256={})",
+                        "mzdd: suppressing USB bundle prompt (matches booted OS id={} version={} initramfs_sha256={})",
                         bundle.id.as_deref().unwrap_or(""),
                         bundle.info.version,
-                        bundle
-                            .rootfs_tar_sha256
-                            .as_deref()
-                            .or(bundle.initramfs_sha256.as_deref())
-                            .unwrap_or(""),
+                        bundle.initramfs_sha256.as_deref().unwrap_or(""),
                     );
-                    if owned_mount {
-                        #[cfg(target_os = "linux")]
-                        linux_umount_clean(&mount_point);
-                    }
-                    self.negative_cache.insert(cand.device_key);
                     continue;
                 }
                 self.active = Some(ActiveUsbMount {

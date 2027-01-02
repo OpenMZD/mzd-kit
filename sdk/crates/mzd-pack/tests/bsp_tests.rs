@@ -1,15 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Unit & CLI tests for `mzd-pack` BSP subcommands (`stage1`, `stage2-overlay`, `slot-initramfs`,
-//! `base-bundle`, `layer`, `lock-info`), single-pass `--out-zip`/`--diag`/`--fast`/`--override-*`,
-//! and `verify --strict-consumer`.
+//! `base-bundle`, `layer`, `lock-info`), single-pass `.mzd` packing, and `verify --strict-consumer`.
 
 use mzd_boot_layout::mzd1::MZD1_CAPS_DEFAULT;
 use mzd_pack::{
-    BaseBundleOptions, OutputFormat, PackExtras, PackOptions, SlotInitramfsOptions,
-    Stage1PackOptions, decode_initramfs_stream, pack_base_bundle, pack_guest_with_extras,
-    pack_layer_tarball, pack_slot_initramfs, pack_stage1_bin, pack_stage2_overlay,
-    parse_all_newc_entries, verify_live_usb_dir_strict, verify_stage1_bin,
-    write_lock_for_bundle_and_layers,
+    BaseBundleOptions, PackExtras, PackOptions, SlotInitramfsOptions, Stage1PackOptions,
+    decode_initramfs_stream, pack_base_bundle, pack_guest_with_extras, pack_layer_tarball,
+    pack_slot_initramfs, pack_stage1_bin, pack_stage2_overlay, parse_all_newc_entries,
+    verify_mzd_bundle_file_strict, verify_stage1_bin, write_lock_for_bundle_and_layers,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -135,6 +133,26 @@ fn make_cprxd_arm32_elf(with_dbus: bool, with_markers: bool) -> Vec<u8> {
     b
 }
 
+fn make_minimal_fdt(strings: &[u8]) -> Vec<u8> {
+    let total = (56 + strings.len() + 3) & !3;
+    let mut dtb = vec![0u8; total.max(64)];
+    let dtb_len = dtb.len() as u32;
+    dtb[0..4].copy_from_slice(&0xD00D_FEEDu32.to_be_bytes());
+    dtb[4..8].copy_from_slice(&dtb_len.to_be_bytes());
+    dtb[8..12].copy_from_slice(&40u32.to_be_bytes());
+    dtb[12..16].copy_from_slice(&56u32.to_be_bytes());
+    dtb[16..20].copy_from_slice(&40u32.to_be_bytes());
+    dtb[20..24].copy_from_slice(&17u32.to_be_bytes());
+    dtb[24..28].copy_from_slice(&16u32.to_be_bytes());
+    dtb[32..36].copy_from_slice(&(strings.len() as u32).to_be_bytes());
+    dtb[36..40].copy_from_slice(&16u32.to_be_bytes());
+    dtb[40..44].copy_from_slice(&1u32.to_be_bytes());
+    dtb[48..52].copy_from_slice(&2u32.to_be_bytes());
+    dtb[52..56].copy_from_slice(&9u32.to_be_bytes());
+    dtb[56..56 + strings.len()].copy_from_slice(strings);
+    dtb
+}
+
 fn build_synthetic_two_stage_base_bundle(root: &Path) -> PathBuf {
     let stub = root.join("stub.bin");
     let uboot = root.join("u-boot.bin");
@@ -214,8 +232,10 @@ fn build_synthetic_two_stage_base_bundle(root: &Path) -> PathBuf {
     let zimage = root.join("zImage");
     let dtb = root.join("imx6q-mazda-cmu-fastboot.dtb");
     let base_ir = root.join("initramfs-hw11-fastboot.cpio.zst");
-    fs::write(&zimage, vec![0xAA; 2048]).unwrap();
-    fs::write(&dtb, b"\xd0\x0d\xfe\xedclean-dtb").unwrap();
+    let mut zimage_bytes = vec![0xAA; 2048];
+    zimage_bytes[0x24..0x28].copy_from_slice(&0x016f_2818u32.to_le_bytes());
+    fs::write(&zimage, &zimage_bytes).unwrap();
+    fs::write(&dtb, make_minimal_fdt(b"")).unwrap();
     let base_cpio =
         option_a2_ffx00::cpio::build_newc_archive(&[option_a2_ffx00::cpio::CpioEntry {
             name: "init",
@@ -303,21 +323,16 @@ fn bsp_stage1_stage2_slot_base_bundle_and_guest_zip_strict_verify() {
     assert!(info_out.status.success());
     assert_eq!(String::from_utf8_lossy(&info_out.stdout).trim(), "0.4.9");
 
-    let usb_out = tmp.path().join("usb");
-    let zip_out = tmp.path().join("usb.zip");
-    let tar_out = tmp.path().join("usb.tar.zst");
+    let mzd_out = tmp.path().join("demo.mzd");
     pack_guest_with_extras(
         &PackOptions {
             guest_dir: guest_dir.clone(),
-            guest_manifest_path: guest_toml,
-            lock_path,
-            binary_override: Some(guest_bin),
-            base_bundle_override: Some(base_bundle),
-            layer_overrides: BTreeMap::from([("cprxd".to_string(), layer_tar)]),
-            out_dir: usb_out.clone(),
-            format: OutputFormat::LiveUsb,
-            rootfs_dir: None,
-            rootfs_tar: None,
+            guest_manifest_path: guest_toml.clone(),
+            lock_path: lock_path.clone(),
+            binary_override: Some(guest_bin.clone()),
+            base_bundle_override: Some(base_bundle.clone()),
+            layer_overrides: BTreeMap::from([("cprxd".to_string(), layer_tar.clone())]),
+            out_bundle: mzd_out.clone(),
             stage1_bin: None,
             stage2_overlay: None,
             slot_initramfs: None,
@@ -327,10 +342,7 @@ fn bsp_stage1_stage2_slot_base_bundle_and_guest_zip_strict_verify() {
         },
         &PackExtras {
             version_override: Some("v2.0.0-test".to_string()),
-            diag: true,
             fast: true,
-            out_zip: Some(zip_out.clone()),
-            out_tar_zst: Some(tar_out.clone()),
             override_layer1_bins: BTreeMap::new(),
             override_init_dir: None,
             override_kernel: None,
@@ -339,32 +351,53 @@ fn bsp_stage1_stage2_slot_base_bundle_and_guest_zip_strict_verify() {
     )
     .unwrap();
 
-    assert!(usb_out.join("MZD_DRIVE_DIAG").is_file());
-    assert!(zip_out.is_file() && fs::metadata(&zip_out).unwrap().len() > 0);
-    assert!(tar_out.is_file() && fs::metadata(&tar_out).unwrap().len() > 0);
+    assert!(mzd_out.is_file() && fs::metadata(&mzd_out).unwrap().len() > 0);
 
-    // Strict consumer verification MUST pass on clean stick
-    verify_live_usb_dir_strict(&usb_out, false, true).unwrap();
+    // Strict consumer verification MUST pass on clean `.mzd` bundle
+    verify_mzd_bundle_file_strict(&mzd_out, false, true).unwrap();
 
-    // Pre-compressed payloads inside zip must use Stored (no double-compression)
-    let zip_f = fs::File::open(&zip_out).unwrap();
+    // Pre-compressed payloads inside `.mzd` must use Stored (no double-compression)
+    let zip_f = fs::File::open(&mzd_out).unwrap();
     let mut za = zip::ZipArchive::new(zip_f).unwrap();
     for i in 0..za.len() {
         let entry = za.by_index(i).unwrap();
-        if entry.name() == "zImage"
+        if entry.name() == "os/zImage"
             || entry.name().ends_with(".zst")
             || entry.name().ends_with(".gz")
         {
             assert_eq!(entry.compression(), zip::CompressionMethod::Stored);
-        } else if entry.name() == "cmu-boot.toml" {
+        } else if entry.name() == "manifest.toml" || entry.name() == "README.txt" {
             assert_eq!(entry.compression(), zip::CompressionMethod::Deflated);
         }
     }
 
-    // Tampering with DTB to inject mzd.bench=1 MUST fail strict consumer verification
-    let dtb_file = usb_out.join("imx6q-mazda-cmu-fastboot.dtb");
-    fs::write(&dtb_file, b"\xd0\x0d\xfe\xedmzd.bench=1").unwrap();
-    assert!(verify_live_usb_dir_strict(&usb_out, false, true).is_err());
+    // Packing a DTB that contains mzd.bench=1 MUST fail strict consumer verification
+    let bad_dtb = tmp.path().join("bench.dtb");
+    fs::write(&bad_dtb, make_minimal_fdt(b"mzd.bench=1\0")).unwrap();
+    let bad_mzd = tmp.path().join("demo-bench.mzd");
+    pack_guest_with_extras(
+        &PackOptions {
+            guest_dir,
+            guest_manifest_path: guest_toml,
+            lock_path,
+            binary_override: Some(guest_bin),
+            base_bundle_override: Some(base_bundle),
+            layer_overrides: BTreeMap::from([("cprxd".to_string(), layer_tar)]),
+            out_bundle: bad_mzd.clone(),
+            stage1_bin: None,
+            stage2_overlay: None,
+            slot_initramfs: None,
+            allow_host_binary: false,
+            allow_bench_cmdline: false,
+            allow_live_only_no_rootfs: false,
+        },
+        &PackExtras {
+            override_dtb: Some(bad_dtb),
+            ..PackExtras::default()
+        },
+    )
+    .unwrap();
+    assert!(verify_mzd_bundle_file_strict(&bad_mzd, false, true).is_err());
 }
 
 #[test]
@@ -440,7 +473,7 @@ fn strict_consumer_rejects_lobotomized_cprxd_and_zip_symlink_dest() {
     )
     .unwrap();
 
-    let usb_out = tmp.path().join("usb");
+    let mzd_out = tmp.path().join("demo.mzd");
     pack_guest_with_extras(
         &PackOptions {
             guest_dir: guest_dir.clone(),
@@ -449,10 +482,7 @@ fn strict_consumer_rejects_lobotomized_cprxd_and_zip_symlink_dest() {
             binary_override: Some(guest_bin),
             base_bundle_override: Some(base_bundle),
             layer_overrides: BTreeMap::from([("cprxd".to_string(), layer_tar)]),
-            out_dir: usb_out.clone(),
-            format: OutputFormat::LiveUsb,
-            rootfs_dir: None,
-            rootfs_tar: None,
+            out_bundle: mzd_out.clone(),
             stage1_bin: None,
             stage2_overlay: None,
             slot_initramfs: None,
@@ -464,7 +494,7 @@ fn strict_consumer_rejects_lobotomized_cprxd_and_zip_symlink_dest() {
     )
     .unwrap();
 
-    let err = verify_live_usb_dir_strict(&usb_out, false, true).unwrap_err();
+    let err = verify_mzd_bundle_file_strict(&mzd_out, false, true).unwrap_err();
     assert!(
         err.to_string().contains("libdbus-1.so.3"),
         "expected libdbus-1.so.3 failure, got: {err}"
@@ -472,10 +502,12 @@ fn strict_consumer_rejects_lobotomized_cprxd_and_zip_symlink_dest() {
 
     #[cfg(unix)]
     {
-        let target_f = tmp.path().join("target.zip");
+        let target_f = tmp.path().join("target.mzd");
         fs::write(&target_f, b"existing").unwrap();
-        let sym_dest = tmp.path().join("link.zip");
+        let sym_dest = tmp.path().join("link.mzd");
         std::os::unix::fs::symlink(&target_f, &sym_dest).unwrap();
-        assert!(mzd_pack::archive::write_dir_to_zip(&usb_out, &sym_dest).is_err());
+        assert!(
+            mzd_pack::archive::write_entries_to_zip(&[("os/zImage", b"x")], &sym_dest).is_err()
+        );
     }
 }

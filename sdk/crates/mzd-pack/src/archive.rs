@@ -12,7 +12,6 @@ use std::fs::{self, File};
 use std::io::{Cursor, Read, Write};
 use std::path::Path;
 use tar::{Archive, Builder, EntryType, Header};
-use walkdir::WalkDir;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, DateTime, ZipWriter};
 
@@ -318,58 +317,6 @@ pub fn build_deterministic_tar(entries: &[(String, u32, &[u8])]) -> Result<Vec<u
         .map_err(|e| TarError(format!("finalize tar archive failed: {e}")))
 }
 
-fn collect_regular_files_sorted(
-    src_dir: &Path,
-) -> Result<Vec<(String, std::path::PathBuf, u32)>, PackError> {
-    let mut out = Vec::new();
-    for ent in WalkDir::new(src_dir)
-        .follow_links(false)
-        .sort_by_file_name()
-    {
-        let ent = ent.map_err(|e| PackError::Io(format!("walk {}: {e}", src_dir.display())))?;
-        if ent.path() == src_dir {
-            continue;
-        }
-        if ent.file_type().is_symlink() {
-            return Err(PackError::Safety(format!(
-                "refusing symlink while archiving directory: {}",
-                ent.path().display()
-            )));
-        }
-        if !ent.file_type().is_file() {
-            continue;
-        }
-        let rel = ent
-            .path()
-            .strip_prefix(src_dir)
-            .map_err(|e| PackError::Io(format!("strip_prefix: {e}")))?
-            .to_str()
-            .ok_or_else(|| PackError::Safety("non-UTF-8 archive path".to_string()))?
-            .replace('\\', "/");
-        #[cfg(unix)]
-        let mode = {
-            use std::os::unix::fs::PermissionsExt;
-            if (ent
-                .metadata()
-                .map_err(|e| PackError::Io(format!("stat {}: {e}", ent.path().display())))?
-                .permissions()
-                .mode()
-                & 0o111)
-                != 0
-            {
-                0o755
-            } else {
-                0o644
-            }
-        };
-        #[cfg(not(unix))]
-        let mode = 0o644u32;
-        out.push((rel, ent.into_path(), mode));
-    }
-    out.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(out)
-}
-
 fn is_precompressed_path(rel: &str) -> bool {
     let base = rel.rsplit('/').next().unwrap_or(rel);
     if base == "zImage" || base.starts_with("zImage-") {
@@ -451,7 +398,7 @@ fn write_zip_atomic(
     res
 }
 
-/// Write in-memory `(rel_path, bytes)` entries into a deterministic `.zip` / `.mzd` archive
+/// Write in-memory `(rel_path, bytes)` entries into a deterministic `.mzd` ZIP archive
 /// using `zip`. Pre-compressed payloads (`zImage*`, `.zst`, `.gz`, `.lz4`, `.xz`, etc.) are
 /// stored without double-compression; the output file is written atomically without following
 /// symlinks.
@@ -473,76 +420,4 @@ pub fn write_entries_to_zip(entries: &[(&str, &[u8])], out_zip: &Path) -> Result
         }
         Ok(())
     })
-}
-
-/// Write all regular files in `src_dir` into a deterministic flat `.zip` archive using `zip`.
-/// Pre-compressed payloads (`zImage*`, `.zst`, `.gz`, `.lz4`, `.xz`, etc.) are stored without
-/// double-compression; the output file is written atomically and never follows symlinks.
-pub fn write_dir_to_zip(src_dir: &Path, out_zip: &Path) -> Result<(), PackError> {
-    let files = collect_regular_files_sorted(src_dir)?;
-    write_zip_atomic(out_zip, |zw| {
-        for (rel, full, mode) in files {
-            zw.start_file(&rel, zip_entry_options(&rel, mode))
-                .map_err(|e| PackError::Io(format!("zip start `{rel}`: {e}")))?;
-            let mut src = File::open(&full)
-                .map_err(|e| PackError::Io(format!("open {}: {e}", full.display())))?;
-            std::io::copy(&mut src, zw)
-                .map_err(|e| PackError::Io(format!("zip copy `{rel}`: {e}")))?;
-        }
-        Ok(())
-    })
-}
-
-/// Write all regular files in `src_dir` into a deterministic `.tar.zst` archive using `tar` + `zstd`.
-pub fn write_dir_to_tar_zst(
-    src_dir: &Path,
-    out_tar_zst: &Path,
-    level: i32,
-) -> Result<(), PackError> {
-    let tmp = prepare_atomic_output(out_tar_zst)?;
-    let files = collect_regular_files_sorted(src_dir)?;
-    let res = (|| -> Result<(), PackError> {
-        let out_file = File::create(&tmp)
-            .map_err(|e| PackError::Io(format!("create {}: {e}", tmp.display())))?;
-        let enc = zstd::stream::write::Encoder::new(out_file, level)
-            .map_err(|e| PackError::Io(format!("zstd encoder init: {e}")))?;
-        let mut builder = Builder::new(enc);
-        for (rel, full, mode) in files {
-            let meta = fs::symlink_metadata(&full)
-                .map_err(|e| PackError::Io(format!("stat {}: {e}", full.display())))?;
-            let mut hdr = Header::new_gnu();
-            hdr.set_entry_type(EntryType::Regular);
-            hdr.set_size(meta.len());
-            hdr.set_mode(mode);
-            hdr.set_mtime(0);
-            hdr.set_uid(0);
-            hdr.set_gid(0);
-            hdr.set_username("root")
-                .map_err(|e| PackError::Io(format!("tar username: {e}")))?;
-            hdr.set_groupname("root")
-                .map_err(|e| PackError::Io(format!("tar groupname: {e}")))?;
-            hdr.set_cksum();
-            let mut f = File::open(&full)
-                .map_err(|e| PackError::Io(format!("open {}: {e}", full.display())))?;
-            builder
-                .append_data(&mut hdr, &rel, &mut f)
-                .map_err(|e| PackError::Io(format!("tar append `{rel}`: {e}")))?;
-        }
-        let enc = builder
-            .into_inner()
-            .map_err(|e| PackError::Io(format!("tar finalize: {e}")))?;
-        enc.finish()
-            .map_err(|e| PackError::Io(format!("zstd finish {}: {e}", out_tar_zst.display())))?;
-        fs::rename(&tmp, out_tar_zst).map_err(|e| {
-            PackError::Io(format!(
-                "rename {} -> {}: {e}",
-                tmp.display(),
-                out_tar_zst.display()
-            ))
-        })
-    })();
-    if res.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    res
 }

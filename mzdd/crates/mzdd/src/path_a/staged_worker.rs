@@ -2,21 +2,20 @@
 //! Single-flight cancellable background verification worker for `CmdUsbUpdate(ApplyStaged)`.
 //!
 //! Keeps single-threaded `mzdd-reactor` sub-millisecond responsive to FMVSS 111 Reverse,
-//! vehicle motion, and ACC-OFF edges while `mzd-boot verify-bundle` hashes 30-64 MiB on eMMC.
+//! vehicle motion, and ACC-OFF edges while `mzd-boot verify-bundle --bundle <FILE.mzd> --json`
+//! hashes 30-64 MiB on eMMC.
 
 use super::staged_update::{
-    require_non_symlink_dir, require_non_symlink_file, restore_staged_update_dir_to_src,
-    validate_extractable_initramfs_magic, QuarantinedStagedUpdate, StagedUpdateError,
+    require_non_symlink_file, require_non_symlink_mzd_file, restore_staged_update_file_to_src,
+    QuarantinedStagedUpdate, StagedUpdateError,
 };
 use super::MZD_BOOT_BIN;
-use crate::usb_probe::{is_safe_bundle_rel_path, parse_verify_bundle_json, VerifiedUsbBundle};
+use crate::usb_probe::{parse_verify_bundle_json, VerifiedUsbBundle};
 use mzd_protocol::AckStatus;
 use mzdd_core::server::WakeupHandle;
 use std::ffi::OsStr;
-use std::fs::OpenOptions;
 use std::io::Read;
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -68,20 +67,21 @@ impl StagedCancelControl {
 /// Completed outcome delivered from `mzd-staged-vfy` back to `mzdd-reactor`.
 pub(crate) struct StagedVerifyOutcome {
     pub p4_root: PathBuf,
-    pub verifying_dir: PathBuf,
+    pub verifying_file: PathBuf,
     pub result: Result<VerifiedUsbBundle, StagedUpdateError>,
 }
 
 struct ActiveStagedVerify {
     p4_root: PathBuf,
-    verifying_dir: PathBuf,
+    verifying_file: PathBuf,
     cancel: Arc<StagedCancelControl>,
     outcome: Arc<Mutex<Option<StagedVerifyOutcome>>>,
     handle: Option<JoinHandle<()>>,
 }
 
-/// Single-flight background worker executing `mzd-boot mzb1 read` + `verify-bundle --json`
-/// strictly inside root-only `p4:/mzd-boot/staged-update.verifying`.
+/// Single-flight background worker executing `mzd-boot mzb1 read` +
+/// `mzd-boot verify-bundle --bundle <FILE.mzd> --json` strictly on root-only
+/// `p4:/mzd-boot/staged-update.verifying.mzd`.
 #[derive(Default)]
 pub(crate) struct StagedUpdateWorker {
     active: Option<ActiveStagedVerify>,
@@ -115,7 +115,7 @@ impl StagedUpdateWorker {
         wake: WakeupHandle,
     ) -> Result<(), StagedUpdateError> {
         if self.active.is_some() {
-            restore_staged_update_dir_to_src(&quarantined.p4_root, &quarantined.verifying_dir);
+            restore_staged_update_file_to_src(&quarantined.p4_root, &quarantined.verifying_file);
             return Err(StagedUpdateError::blocked(
                 "staged update verification already in progress",
             ));
@@ -124,31 +124,30 @@ impl StagedUpdateWorker {
         let cancel = Arc::new(StagedCancelControl::new());
         let outcome: Arc<Mutex<Option<StagedVerifyOutcome>>> = Arc::new(Mutex::new(None));
         let p4_root = quarantined.p4_root;
-        let verifying_dir = quarantined.verifying_dir;
-        let bundle_dir = quarantined.bundle_dir;
+        let verifying_file = quarantined.verifying_file;
 
         let t_cancel = Arc::clone(&cancel);
         let t_outcome = Arc::clone(&outcome);
         let t_p4 = p4_root.clone();
-        let t_verifying = verifying_dir.clone();
+        let t_verifying = verifying_file.clone();
 
         let handle = std::thread::Builder::new()
             .name("mzd-staged-vfy".to_owned())
             .spawn(move || {
                 let res =
-                    run_worker_verify(&mzd_boot_bin, &bundle_dir, check_mzb1, &t_cancel, timeout);
+                    run_worker_verify(&mzd_boot_bin, &t_verifying, check_mzb1, &t_cancel, timeout);
                 {
                     let mut guard = t_outcome.lock().unwrap_or_else(|e| e.into_inner());
                     *guard = Some(StagedVerifyOutcome {
                         p4_root: t_p4,
-                        verifying_dir: t_verifying,
+                        verifying_file: t_verifying,
                         result: res,
                     });
                 }
                 wake.wake();
             })
             .map_err(|e| {
-                restore_staged_update_dir_to_src(&p4_root, &verifying_dir);
+                restore_staged_update_file_to_src(&p4_root, &verifying_file);
                 StagedUpdateError::unsupported(format!(
                     "failed to spawn staged verification worker: {e}"
                 ))
@@ -156,7 +155,7 @@ impl StagedUpdateWorker {
 
         self.active = Some(ActiveStagedVerify {
             p4_root,
-            verifying_dir,
+            verifying_file,
             cancel,
             outcome,
             handle: Some(handle),
@@ -186,7 +185,7 @@ impl StagedUpdateWorker {
     }
 
     /// Immediately `SIGKILL` any running verification child, reap and join the worker thread, and
-    /// atomically restore `p4:/mzd-boot/staged-update.verifying` back to `STAGED_UPDATE_SRC_REL`.
+    /// atomically restore `p4:/mzd-boot/staged-update.verifying.mzd` back to `STAGED_UPDATE_SRC_REL`.
     pub(crate) fn cancel_and_restore(&mut self) -> bool {
         let Some(mut active) = self.active.take() else {
             return false;
@@ -195,7 +194,7 @@ impl StagedUpdateWorker {
         if let Some(h) = active.handle.take() {
             let _ = h.join();
         }
-        restore_staged_update_dir_to_src(&active.p4_root, &active.verifying_dir);
+        restore_staged_update_file_to_src(&active.p4_root, &active.verifying_file);
         true
     }
 }
@@ -208,7 +207,7 @@ impl Drop for StagedUpdateWorker {
 
 fn run_worker_verify(
     mzd_boot_bin: &Path,
-    bundle_dir: &Path,
+    bundle_file: &Path,
     check_mzb1: bool,
     cancel: &StagedCancelControl,
     timeout: Duration,
@@ -226,7 +225,7 @@ fn run_worker_verify(
             ));
         }
     }
-    verify_staged_bundle_dir_cancellable(mzd_boot_bin, bundle_dir, cancel, timeout)
+    verify_staged_bundle_file_cancellable(mzd_boot_bin, bundle_file, cancel, timeout)
 }
 
 fn read_bounded(mut r: impl Read, max_bytes: usize) -> Result<(Vec<u8>, bool), std::io::Error> {
@@ -385,84 +384,22 @@ fn wait_child_cancellable(
     }
 }
 
-/// Verify that the reported `initramfs` artifact is a non-symlink regular file inside `bundle_dir`
-/// with extractable Stage 2 zstd or raw newc CPIO magic.
-pub(crate) fn validate_staged_initramfs_file(
-    bundle_dir: &Path,
-    verified: &VerifiedUsbBundle,
-) -> Result<&'static str, StagedUpdateError> {
-    let rel = verified.initramfs_rel_path.as_deref().ok_or_else(|| {
-        StagedUpdateError::bad_request("staged bundle is missing required initramfs artifact")
-    })?;
-    if !is_safe_bundle_rel_path(rel) {
-        return Err(StagedUpdateError::bad_request(format!(
-            "staged initramfs path '{rel}' escapes bundle directory"
-        )));
-    }
-    let rel_path = Path::new(rel);
-    let mut cur = bundle_dir.to_path_buf();
-    let comps: Vec<_> = rel_path.components().collect();
-    for comp in comps.iter().take(comps.len().saturating_sub(1)) {
-        if let Component::Normal(seg) = comp {
-            cur.push(seg);
-            require_non_symlink_dir(&cur, "staged initramfs parent")?;
-        }
-    }
-    let initramfs_path = bundle_dir.join(rel_path);
-    require_non_symlink_file(&initramfs_path, "staged initramfs", AckStatus::BadRequest)?;
-    let mut f = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(&initramfs_path)
-        .map_err(|e| {
-            StagedUpdateError::bad_request(format!(
-                "open staged initramfs {}: {e}",
-                initramfs_path.display()
-            ))
-        })?;
-    let meta = f.metadata().map_err(|e| {
-        StagedUpdateError::bad_request(format!(
-            "stat staged initramfs {}: {e}",
-            initramfs_path.display()
-        ))
-    })?;
-    if !meta.file_type().is_file() || meta.len() < 6 {
-        return Err(StagedUpdateError::bad_request(format!(
-            "staged initramfs {} is empty or not a regular file",
-            initramfs_path.display()
-        )));
-    }
-    let mut magic = [0u8; 6];
-    f.read_exact(&mut magic).map_err(|e| {
-        StagedUpdateError::bad_request(format!(
-            "read staged initramfs header {}: {e}",
-            initramfs_path.display()
-        ))
-    })?;
-    validate_extractable_initramfs_magic(&magic).map_err(StagedUpdateError::bad_request)
-}
-
-/// Run `<mzd_boot_bin> verify-bundle --boot-dir <bundle_dir> --json` (cancellable + bounded) and
-/// verify the reported `initramfs` is a non-symlink regular file with extractable zstd/newc magic.
-pub(crate) fn verify_staged_bundle_dir_cancellable(
+/// Run `<mzd_boot_bin> verify-bundle --bundle <bundle_file> --json` (cancellable + bounded) and
+/// require an extractable permanent-install initramfs (`initramfs_install_error == None`).
+pub(crate) fn verify_staged_bundle_file_cancellable(
     mzd_boot_bin: &Path,
-    bundle_dir: &Path,
+    bundle_file: &Path,
     cancel: &StagedCancelControl,
     timeout: Duration,
 ) -> Result<VerifiedUsbBundle, StagedUpdateError> {
-    require_non_symlink_dir(bundle_dir, "staged bundle")?;
-    require_non_symlink_file(
-        &bundle_dir.join("cmu-boot.toml"),
-        "staged manifest",
-        AckStatus::BadRequest,
-    )?;
+    require_non_symlink_mzd_file(bundle_file, "staged .mzd bundle", AckStatus::BadRequest)?;
 
     let out = run_cancellable_command(
         mzd_boot_bin,
         &[
             OsStr::new("verify-bundle"),
-            OsStr::new("--boot-dir"),
-            bundle_dir.as_os_str(),
+            OsStr::new("--bundle"),
+            bundle_file.as_os_str(),
             OsStr::new("--json"),
         ],
         cancel,
@@ -492,10 +429,19 @@ pub(crate) fn verify_staged_bundle_dir_cancellable(
     let json_text = std::str::from_utf8(&out.stdout).map_err(|_| {
         StagedUpdateError::bad_request("mzd-boot verify-bundle emitted non-UTF-8 JSON")
     })?;
-    let verified = parse_verify_bundle_json(json_text, bundle_dir, true).ok_or_else(|| {
+    let verified = parse_verify_bundle_json(json_text, bundle_file, true).ok_or_else(|| {
         StagedUpdateError::bad_request("mzd-boot verify-bundle returned invalid or non-OK report")
     })?;
-    let _fmt = validate_staged_initramfs_file(bundle_dir, &verified)?;
+    if verified.initramfs_rel_path.is_none() {
+        return Err(StagedUpdateError::bad_request(
+            "staged .mzd bundle is missing required initramfs artifact",
+        ));
+    }
+    if let Some(ref install_err) = verified.initramfs_install_error {
+        return Err(StagedUpdateError::bad_request(format!(
+            "staged .mzd bundle initramfs cannot be installed: {install_err}"
+        )));
+    }
     if cancel.is_cancelled() {
         return Err(StagedUpdateError::blocked(
             "staged update preempted by safety interlock",

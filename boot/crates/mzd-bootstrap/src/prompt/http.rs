@@ -5,7 +5,6 @@ use super::{PromptState, SessionLifecycle};
 use crate::sys::{
     check_battery_voltage, is_dir_non_symlink, is_regular_non_symlink, is_reverse_engaged,
 };
-use mzd_boot_layout::recovery::{RECOVERY_DIR_NAME, RECOVERY_JOURNAL_FILE};
 use std::fs;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -60,16 +59,9 @@ fn handle_request(req: Request, state: &Arc<Mutex<PromptState>>) {
         }
         "/ping" => {
             let usb_ok = is_dir_non_symlink(&st.usb_dir)
-                && (st.choice.is_some()
-                    || is_regular_non_symlink(&st.usb_dir.join("cmu-boot.toml"))
-                    || is_regular_non_symlink(
-                        &st.usb_dir
-                            .join(RECOVERY_DIR_NAME)
-                            .join(RECOVERY_JOURNAL_FILE),
-                    ));
-            let rebooting = st.lifecycle == SessionLifecycle::Rebooting;
-            let alive = st.lifecycle != SessionLifecycle::Closed && (rebooting || usb_ok);
-            let mut obj = serde_json::json!({ "ok": true, "alive": alive, "rebooting": rebooting });
+                && (st.choice.is_some() || is_regular_non_symlink(&st.watch_path));
+            let alive = st.lifecycle != SessionLifecycle::Closed && usb_ok;
+            let mut obj = serde_json::json!({ "ok": true, "alive": alive, "rebooting": false });
             let prog_path = st.work_dir.join("progress.json");
             if is_regular_non_symlink(&prog_path)
                 && let Ok(text) = fs::read_to_string(&prog_path)
@@ -97,10 +89,10 @@ fn handle_request(req: Request, state: &Arc<Mutex<PromptState>>) {
 }
 
 fn evaluate_choose(st: &mut PromptState, act: &str, moving: bool) -> (u16, String) {
-    if !matches!(act, "cancel" | "try" | "install" | "resume") {
+    if !matches!(act, "cancel" | "try" | "install" | "resume" | "menu") {
         return (400, r#"{"ok":false,"error":"bad_action"}"#.into());
     }
-    if matches!(act, "install" | "resume") && !st.allow_install {
+    if matches!(act, "install" | "resume" | "menu") && !st.allow_install {
         return (
             400,
             r#"{"ok":false,"error":"install_not_supported"}"#.into(),
@@ -196,7 +188,8 @@ mod tests {
         fs::write(rev_dir.join("active_low"), "1\n")?;
         fs::write(rev_dir.join("value"), "1\n")?;
         fs::write(ps_dir.join("voltage_now"), "10500000\n")?;
-        fs::write(dir.join("cmu-boot.toml"), "schema = 1\n")?;
+        let mzd_watch = dir.join("test-os.mzd");
+        fs::write(&mzd_watch, b"PK\x03\x04test")?;
 
         let server = Arc::new(
             Server::http(("127.0.0.1", 0)).map_err(|e| anyhow::anyhow!("bind tiny_http: {e}"))?,
@@ -207,6 +200,7 @@ mod tests {
             token: tok.clone(),
             cfg_json: format!(r#"{{"token":"{tok}","port":{port},"osName":"TestOS"}}"#),
             usb_dir: dir.clone(),
+            watch_path: mzd_watch,
             work_dir: dir.clone(),
             root: dir.clone(),
             allow_install: false,

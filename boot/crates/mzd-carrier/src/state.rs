@@ -28,7 +28,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-/// State file stored at the root of the boot partition alongside `cmu-boot.toml`.
+/// State file stored at the root of the boot partition alongside the `.mzd` OS bundle.
 pub const DEFAULT_STATE_FILENAME: &str = "cmu-boot.state";
 const TMP_STATE_FILENAME: &str = "cmu-boot.state.tmp";
 pub const STATE_SCHEMA_V1: u32 = 1;
