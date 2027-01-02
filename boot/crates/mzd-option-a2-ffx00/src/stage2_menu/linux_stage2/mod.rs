@@ -417,12 +417,13 @@ impl Stage2HardwareOps for LinuxStage2Hardware {
         let zimg = self.paths.p3_dir.join(STAGE2_STOCK_ZIMAGE_REL);
         let initrd = self.paths.p3_dir.join(STAGE2_STOCK_INITRD_REL);
         if !zimg.is_file() || !initrd.is_file() {
-            // On a Bone-Stock car (first-time ConfirmInstall Cancel before any partitions exist),
-            // `/dev/ffx00` still holds untouched factory Stock Mazda Connect -> clean reboot!
-            // Check live kernel sysfs (not `/dev/` tmpfs, which can hold stale nodes under
-            // Stock 3.0.35 `CONFIG_DEVTMPFS=n`).
-            if !Path::new("/sys/block/mmcblk0/mmcblk0p3/dev").exists()
-                && !Path::new("/sys/block/mmcblk0/mmcblk0p4/dev").exists()
+            // On a Bone-Stock car OR an interrupted pre-p3 install where `/dev/ffx00` Sector 0
+            // still holds untouched valid `FactoryStock` Mazda Connect, a clean reboot boots
+            // Stock directly without needing `p3:/mzd-boot/factory/stock-{zimage,initrd}`!
+            if (!Path::new("/sys/block/mmcblk0/mmcblk0p3/dev").exists()
+                && !Path::new("/sys/block/mmcblk0/mmcblk0p4/dev").exists())
+                || crate::probe_live_factory_stock_sector0(&self.paths.ffx00_path)
+                    .is_ok_and(|opt| opt.is_some())
             {
                 return self.reboot_system();
             }

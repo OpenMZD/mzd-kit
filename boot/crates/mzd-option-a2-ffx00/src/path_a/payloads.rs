@@ -3,7 +3,9 @@
 //! swap reconciliation, cmdline sanitization, and filesystem durability helpers.
 
 use super::{OsSwapRecovery, PathAInstallOptions, PathAOps, map_relrs_error};
-use crate::mzf1::{read_mzb1_guarded, read_mzf1_anchor, refresh_mzf1_anchor_from_live_stock};
+use crate::mzf1::{
+    ensure_mzf1_anchor, read_mzb1_guarded, read_mzf1_anchor, refresh_mzf1_anchor_from_live_stock,
+};
 use crate::sha256::{Digest, Sha256};
 use crate::tar_stream::{MAX_CPIO_ZST_COMPRESSED_BYTES, verify_cpio_zst_reader};
 use crate::{
@@ -540,23 +542,41 @@ pub(super) fn run_upfront_install_preflight<O: PathAOps>(
     ))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mzf1PreflightState {
+    Absent,
+    MatchesLive,
+    NeedsRefresh,
+}
+
 /// Strictly read-only preflight inspection of `MZF1` on `boot1` BEFORE any mutation to `p1`/MBR.
-/// Returns `Ok(true)` if an existing stale/torn pre-`.up` `MZF1` needs a fill-preserving refresh
-/// in Step 5, `Ok(false)` if `MZF1` is absent or already matches live Stock, and `Err` fail-closed
-/// if `MZF1` is corrupt/inconsistent.
+/// Always runs a dry-run (`ensure_mzf1_anchor` or `refresh_mzf1_anchor_from_live_stock`) so
+/// corrupt/torn non-blank `0x00400`/`0x00C00` bytes, disagreeing slots, or disallowed `boot1`
+/// targets fail closed upfront with zero writes instead of late inside Step 5.
 fn preflight_check_mzf1_state(
     boot1: &Path,
     factory_s0: &[u8; SECTOR_SIZE],
     live_stock_sha: Digest,
     allow_regular_file: bool,
-) -> Result<bool, OptionA2Error> {
+) -> Result<Mzf1PreflightState, OptionA2Error> {
     match read_mzf1_anchor(boot1) {
-        Ok(None) => Ok(false),
+        Ok(None) => {
+            let _ =
+                ensure_mzf1_anchor(boot1, factory_s0, live_stock_sha, allow_regular_file, true)?;
+            Ok(Mzf1PreflightState::Absent)
+        }
         Ok(Some(loaded)) => {
             if loaded.anchor.factory_sector0 == *factory_s0
                 && loaded.anchor.stock_protected_sha256 == live_stock_sha
             {
-                Ok(false)
+                let _ = ensure_mzf1_anchor(
+                    boot1,
+                    factory_s0,
+                    live_stock_sha,
+                    allow_regular_file,
+                    true,
+                )?;
+                Ok(Mzf1PreflightState::MatchesLive)
             } else {
                 // Stale pre-`.up` MZF1 (e.g. interrupted Restore followed by official `.up`):
                 // validate fill-preserving refresh dry-run upfront with zero writes!
@@ -567,7 +587,7 @@ fn preflight_check_mzf1_state(
                     allow_regular_file,
                     true,
                 )?;
-                Ok(true)
+                Ok(Mzf1PreflightState::NeedsRefresh)
             }
         }
         Err(OptionA2Error::IntegrityMismatch(_)) => {
@@ -580,7 +600,7 @@ fn preflight_check_mzf1_state(
                 allow_regular_file,
                 true,
             )?;
-            Ok(true)
+            Ok(Mzf1PreflightState::NeedsRefresh)
         }
         Err(e) => Err(e),
     }
@@ -604,7 +624,7 @@ fn preflight_factory_mbr_install<O: PathAOps>(
         &factory_s0,
         live_stock_sha,
         ops.write_auth().allow_regular_file,
-    )?;
+    )? == Mzf1PreflightState::NeedsRefresh;
     let (vol, _report, used_p1_bytes) = inspect_relfs_volume_ro(p1_dev)?;
     let block_size = u64::from(vol.master.block_size.bytes());
     let plan = plan_two_stage_install(&factory_mbr, used_p1_bytes.max(block_size), &opts.policy)
@@ -695,6 +715,7 @@ fn preflight_partial_two_stage_mbr_install<O: PathAOps>(
         Err(e) => return Err(e),
     };
     let mzf1_needs_refresh = if boot1_blank {
+        let _ = ensure_mzf1_anchor(boot1, &factory_s0, live_stock_sha, allow_regular, true)?;
         false
     } else {
         // Still enforce boot1 >= 512 KiB and no unrecognized non-MZB1/MZF1 garbage!
@@ -719,15 +740,14 @@ fn preflight_partial_two_stage_mbr_install<O: PathAOps>(
                 )));
             }
         }
-        let mzf1_refresh =
+        let mzf1_state =
             preflight_check_mzf1_state(boot1, &factory_s0, live_stock_sha, allow_regular)?;
-        let has_mzf1 = mzf1_refresh || read_mzf1_anchor(boot1)?.is_some();
-        if mzb1.is_none() && !has_mzf1 {
+        if mzb1.is_none() && mzf1_state == Mzf1PreflightState::Absent {
             return Err(OptionA2Error::SafetyInterlock(
                 "boot1 contains unexpected non-factory data on partial 4-partition MBR".to_string(),
             ));
         }
-        mzf1_refresh
+        mzf1_state == Mzf1PreflightState::NeedsRefresh
     };
 
     let (vol, _report, _used) = inspect_relfs_volume_ro(p1_dev)?;

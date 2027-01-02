@@ -1113,3 +1113,130 @@ fn preflight_factory_mbr_refreshes_stale_mzf1_and_rejects_disagreeing_slots() {
     assert_eq!(read_prefix_512(&mbr_file).unwrap(), factory_mbr);
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn preflight_rejects_mzb1_with_corrupt_or_disagreeing_mzf1_zero_writes() {
+    use crate::mzf1::{Mzf1Anchor, write_mzb1_guarded};
+    use mzd_boot_layout::mzb1::{MZB1_STAGE1_ABI_V2, Mzb1ControlBlock};
+
+    let root = make_temp_test_root("preflight-mzb1-bad-mzf1");
+    let factory_layout = compact_test_factory_layout();
+    let policy = compact_test_shrink_policy();
+    let factory_p1_bytes = factory_layout.p1.size_bytes(512).unwrap();
+    let factory_mbr = make_synthetic_factory_mbr(&factory_layout);
+    let plan = plan_two_stage_install(&factory_layout, 1024 * 1024, &policy).unwrap();
+    let shrunk_p1_bytes = plan.installed.p1.size_bytes(512).unwrap();
+    let patched_mbr = patch_two_stage_mbr_sector(&factory_mbr, &plan, &policy).unwrap();
+    let (bundle_install, _, _) = build_lifecycle_mzd_triplet(&root);
+
+    let mbr_file = root.join("mmcblk0.mbr");
+    let p1_img = root.join("mmcblk0p1.relfs");
+    let ffx00 = root.join("ffx00.img");
+    let boot1 = root.join("mmcblk0boot1.img");
+    let p3_dir = root.join("p3");
+    let p4_dir = root.join("p4");
+    fs::create_dir_all(&p3_dir).unwrap();
+    fs::create_dir_all(&p4_dir).unwrap();
+
+    fs::write(&mbr_file, patched_mbr).unwrap();
+    let _orig = build_real_relfs_p1_image(&p1_img, (factory_p1_bytes / 4096) as u32);
+    shrink_volume(
+        &p1_img,
+        shrunk_p1_bytes,
+        &ResizeOptions {
+            dry_run: false,
+            record_write_log: false,
+            no_truncate: false,
+        },
+    )
+    .unwrap();
+    let p1_shrunk_sha = Sha256::hash_bytes(&fs::read(&p1_img).unwrap());
+    let (live_s0, live_stock_sha) = make_synthetic_ffx00(&ffx00);
+
+    let matching_mzb1 = Mzb1ControlBlock {
+        seq: 1,
+        min_stage1_abi: MZB1_STAGE1_ABI_V2,
+        p3_start_lba: plan.installed.p3.start_sector,
+        p3_sectors: plan.installed.p3.sector_count,
+        p4_start_lba: plan.installed.p4.start_sector,
+        p4_sectors: plan.installed.p4.sector_count,
+        ..Mzb1ControlBlock::default()
+    };
+
+    // (a) Matching MZB1 + torn/corrupt non-blank bytes in MZF1 Slot A (0x00400) ->
+    //     `ensure_mzf1_anchor(..., dry_run = true)` catches it upfront in preflight with 0 writes!
+    fs::write(&boot1, vec![0x00u8; 512 * 1024]).unwrap();
+    write_mzb1_guarded(&boot1, &matching_mzb1, true).unwrap();
+    let mut b1_corrupt = fs::read(&boot1).unwrap();
+    let slot_a = crate::mzf1::MZF1_SLOT_A_OFFSET as usize;
+    b1_corrupt[slot_a..slot_a + 16].copy_from_slice(&[0xDE; 16]);
+    fs::write(&boot1, &b1_corrupt).unwrap();
+
+    let mut ops_a = LoopbackPathAOps::new(
+        factory_layout.disk,
+        mbr_file.clone(),
+        p1_img.clone(),
+        p3_dir.clone(),
+        Some(p4_dir.clone()),
+        ffx00.clone(),
+        boot1.clone(),
+    );
+    let err_a = execute_path_a_install(
+        &mut ops_a,
+        &PathAInstallOptions {
+            policy,
+            bundle_path: bundle_install.clone(),
+            expected_stock_sha256: Some(live_stock_sha),
+        },
+    )
+    .expect_err("matching MZB1 + corrupt non-blank MZF1 Slot A must fail closed in preflight");
+    assert!(matches!(err_a, OptionA2Error::SafetyInterlock(_)));
+    assert!(!ops_a.writes_started, "must fail before any write");
+    assert_eq!(
+        Sha256::hash_bytes(&fs::read(&p1_img).unwrap()),
+        p1_shrunk_sha
+    );
+    assert_eq!(read_prefix_512(&mbr_file).unwrap(), patched_mbr);
+
+    // (b) Matching MZB1 + disagreeing MZF1 Slot A / Slot B (neither matching live Stock) ->
+    //     passes clean-canvas via MZB1 and hits `preflight_check_mzf1_state`'s IntegrityMismatch!
+    fs::write(&boot1, vec![0x00u8; 512 * 1024]).unwrap();
+    write_mzb1_guarded(&boot1, &matching_mzb1, true).unwrap();
+    let mut b1_disagree = fs::read(&boot1).unwrap();
+    let anch_a = Mzf1Anchor::new(live_s0, Digest([0x11; 32]), 0x00).unwrap();
+    let anch_b = Mzf1Anchor::new(live_s0, Digest([0x22; 32]), 0x00).unwrap();
+    let slot_b = crate::mzf1::MZF1_SLOT_B_OFFSET as usize;
+    b1_disagree[slot_a..slot_a + crate::mzf1::MZF1_RECORD_LEN].copy_from_slice(&anch_a.encode());
+    b1_disagree[slot_b..slot_b + crate::mzf1::MZF1_RECORD_LEN].copy_from_slice(&anch_b.encode());
+    fs::write(&boot1, &b1_disagree).unwrap();
+
+    let mut ops_b = LoopbackPathAOps::new(
+        factory_layout.disk,
+        mbr_file.clone(),
+        p1_img.clone(),
+        p3_dir,
+        Some(p4_dir),
+        ffx00,
+        boot1,
+    );
+    let err_b = execute_path_a_install(
+        &mut ops_b,
+        &PathAInstallOptions {
+            policy,
+            bundle_path: bundle_install,
+            expected_stock_sha256: Some(live_stock_sha),
+        },
+    )
+    .expect_err("matching MZB1 + disagreeing MZF1 slots must fail closed with IntegrityMismatch");
+    assert!(
+        matches!(err_b, OptionA2Error::IntegrityMismatch(_)),
+        "expected IntegrityMismatch from preflight_check_mzf1_state, got {err_b:?}"
+    );
+    assert!(!ops_b.writes_started, "must fail before any write");
+    assert_eq!(
+        Sha256::hash_bytes(&fs::read(&p1_img).unwrap()),
+        p1_shrunk_sha
+    );
+    assert_eq!(read_prefix_512(&mbr_file).unwrap(), patched_mbr);
+    let _ = fs::remove_dir_all(&root);
+}
