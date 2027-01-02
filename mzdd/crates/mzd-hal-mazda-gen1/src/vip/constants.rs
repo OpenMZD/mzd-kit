@@ -7,7 +7,6 @@ pub const VIP_SPI_SPEED_HZ: u32 = 4_000_000;
 pub const VIP_SPI_MODE: u8 = 3;
 pub const VIP_IRQ_GPIO: u32 = 42;
 pub const HW_WDI_GPIO: u32 = 84;
-pub const HW_WDI_DISABLE_GPIO: u32 = 87;
 pub const HW_REVERSE_GPIO: u32 = 43;
 pub const HW_RS485_BUF_EN_GPIO: u32 = 102;
 pub const HW_ACC_SENSE_GPIO: u32 = 106;

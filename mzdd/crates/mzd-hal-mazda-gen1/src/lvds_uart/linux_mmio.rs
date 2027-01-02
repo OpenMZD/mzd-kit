@@ -58,8 +58,9 @@ pub(super) struct PollStats {
 ///   a caller-configured `VMIN=0`) never aborts the poll window prematurely; it sleeps briefly
 ///   (bounded by remaining `max_wait`) instead of spinning at 100% CPU.
 ///
-/// Returns `(decoded_batch, poll_calls)` so callers and unit tests can verify bounded syscall rate.
-pub fn read_touch_frame_polled(
+/// Returns `(decoded_batch, poll_calls)` so unit tests can verify bounded syscall rate.
+#[cfg(test)]
+pub(super) fn read_touch_frame_polled(
     fd: RawFd,
     ts_ms: u32,
     seq_counter: &mut u32,

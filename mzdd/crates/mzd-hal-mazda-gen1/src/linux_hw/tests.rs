@@ -3,6 +3,11 @@ use super::alsa::{
     clamp_alsa_integer, compute_alsa_ops, make_mixer_elem_id, SNDRV_CTL_ELEM_ID_NAME_MAXLEN,
     SNDRV_CTL_ELEM_IFACE_MIXER, TLV320_PCM_UNITY,
 };
+use super::wifi_coex::{
+    hostapd_deauth_sta, parse_iw_station_dump, select_idle_wifi_stas_to_evict_excluding,
+    write_bt_coex_to_path, write_wl12xx_bt_coex_cached, WifiStationInfo, ACTIVE_STA_CEILING_MS,
+    IDLE_STA_EVICT_THRESHOLD_MS,
+};
 use super::*;
 use crate::vip::HW_ACC_SENSE_GPIO;
 use mzd_protocol::{TimeObservation, TimeSource};
@@ -341,16 +346,23 @@ Station 00:00:00:00:00:00 (on wlan0)
     assert_eq!(stas[1].inactive_ms, Some(718_720));
 
     // Dual STA with active iPhone 17 (120 ms) + idle Bench SE (718 s) -> evicts ONLY Bench SE!
+    let none = std::collections::BTreeSet::new();
     assert_eq!(
-        select_idle_wifi_stas_to_evict(&stas, IDLE_STA_EVICT_THRESHOLD_MS, ACTIVE_STA_CEILING_MS),
+        select_idle_wifi_stas_to_evict_excluding(
+            &stas,
+            IDLE_STA_EVICT_THRESHOLD_MS,
+            ACTIVE_STA_CEILING_MS,
+            &none,
+        ),
         vec!["58:e2:8f:45:90:a8".to_string()]
     );
 
     // Solo STA is NEVER evicted even if idle for minutes.
-    assert!(select_idle_wifi_stas_to_evict(
+    assert!(select_idle_wifi_stas_to_evict_excluding(
         &stas[1..2],
         IDLE_STA_EVICT_THRESHOLD_MS,
-        ACTIVE_STA_CEILING_MS
+        ACTIVE_STA_CEILING_MS,
+        &none,
     )
     .is_empty());
 
@@ -369,10 +381,11 @@ Station 00:00:00:00:00:00 (on wlan0)
             tx_packets: 10,
         },
     ];
-    assert!(select_idle_wifi_stas_to_evict(
+    assert!(select_idle_wifi_stas_to_evict_excluding(
         &both_idle,
         IDLE_STA_EVICT_THRESHOLD_MS,
-        ACTIVE_STA_CEILING_MS
+        ACTIVE_STA_CEILING_MS,
+        &none,
     )
     .is_empty());
 
@@ -386,10 +399,11 @@ Station 00:00:00:00:00:00 (on wlan0)
             tx_packets: 0,
         },
     ];
-    assert!(select_idle_wifi_stas_to_evict(
+    assert!(select_idle_wifi_stas_to_evict_excluding(
         &missing_inactive,
         IDLE_STA_EVICT_THRESHOLD_MS,
-        ACTIVE_STA_CEILING_MS
+        ACTIVE_STA_CEILING_MS,
+        &none,
     )
     .is_empty());
 }
@@ -429,8 +443,8 @@ fn hostapd_deauth_sta_sends_reason4_over_unix_dgram_and_rejects_symlinks() {
 }
 
 #[test]
-fn bt_mgmt_audio_service_class_wire_layout_and_state_machine() {
-    use std::collections::VecDeque;
+fn bt_mgmt_audio_service_class_wire_layout() {
+    use super::bt_mgmt::*;
 
     // Verify exact 16-byte LE wire layout for PnP UUID 00001200-0000-1000-8000-00805f9b34fb.
     assert_eq!(BT_UUID_PNP_INFO_LE[0], 0xfb);
@@ -452,100 +466,51 @@ fn bt_mgmt_audio_service_class_wire_layout_and_state_machine() {
     assert_eq!(&cmd[4..6], &17u16.to_le_bytes());
     assert_eq!(&cmd[6..22], &BT_UUID_PNP_INFO_LE);
     assert_eq!(cmd[22], 0x20);
+}
 
-    struct MockMgmt {
-        sent: Vec<(u16, u16, Vec<u8>)>,
-        replies: VecDeque<BtMgmtEventFrame>,
-    }
-    impl BtMgmtTransport for MockMgmt {
-        fn send_cmd(&mut self, opcode: u16, hci_index: u16, params: &[u8]) -> Result<(), String> {
-            self.sent.push((opcode, hci_index, params.to_vec()));
-            Ok(())
-        }
-        fn recv_event(&mut self, _timeout: Duration) -> Result<Option<BtMgmtEventFrame>, String> {
-            Ok(self.replies.pop_front())
-        }
-    }
+#[test]
+fn bt_mgmt_reply_matching_and_cod_validation() {
+    use super::bt_mgmt::*;
 
-    // Case 1: Normal BlueZ boot (0x1200 already present) -> REMOVE returns 0x00, unrelated
-    // async event skipped cleanly, ADD returns dev_class [0x08, 0x04, 0x20] => 0x200408!
-    let mut mock = MockMgmt {
-        sent: Vec::new(),
-        replies: VecDeque::from([
-            BtMgmtEventFrame {
-                event: 0x0007, // unrelated MGMT_EV_CLASS_OF_DEV_CHANGED
-                index: 0,
-                params: vec![0x08, 0x04, 0x00],
-            },
-            BtMgmtEventFrame {
-                event: BT_MGMT_EV_CMD_COMPLETE,
-                index: 0,
-                params: vec![0x11, 0x00, BT_MGMT_STATUS_SUCCESS, 0x08, 0x04, 0x00],
-            },
-            BtMgmtEventFrame {
-                event: BT_MGMT_EV_CMD_COMPLETE,
-                index: 0,
-                params: vec![0x10, 0x00, BT_MGMT_STATUS_SUCCESS, 0x08, 0x04, 0x20],
-            },
-        ]),
-    };
-    let cod = ensure_bt_audio_service_class_with(&mut mock, 0).expect("CoD 0x200408");
-    assert_eq!(cod, 0x0020_0408);
-    assert_eq!(mock.sent.len(), 2);
-    assert_eq!(mock.sent[0].0, BT_MGMT_OP_REMOVE_UUID);
-    assert_eq!(mock.sent[0].2.as_slice(), &BT_UUID_PNP_INFO_LE);
-    assert_eq!(mock.sent[1].0, BT_MGMT_OP_ADD_UUID);
-    assert_eq!(mock.sent[1].2.len(), 17);
-    assert_eq!(mock.sent[1].2[16], BT_COD_SVC_HINT_AUDIO);
+    // Raw MGMT event frame decode + CMD_COMPLETE / CMD_STATUS matching (ignores unrelated events).
+    let raw_complete = [
+        0x01, 0x00, 0x00, 0x00, 0x06, 0x00, 0x10, 0x00, 0x00, 0x08, 0x04, 0x20,
+    ];
+    let frame = decode_bt_mgmt_event(&raw_complete).expect("decode CMD_COMPLETE");
+    assert_eq!(
+        match_mgmt_cmd_reply(&frame, 0, BT_MGMT_OP_ADD_UUID),
+        Some((BT_MGMT_STATUS_SUCCESS, &[0x08u8, 0x04, 0x20][..]))
+    );
+    assert_eq!(match_mgmt_cmd_reply(&frame, 1, BT_MGMT_OP_ADD_UUID), None);
+    assert_eq!(
+        match_mgmt_cmd_reply(&frame, 0, BT_MGMT_OP_REMOVE_UUID),
+        None
+    );
+    assert!(decode_bt_mgmt_event(&[0x01, 0x00, 0x00]).is_err());
 
-    // Case 2: 0x1200 absent -> REMOVE returns INVALID_PARAMS (0x0d, tolerated), ADD succeeds!
-    let mut mock2 = MockMgmt {
-        sent: Vec::new(),
-        replies: VecDeque::from([
-            BtMgmtEventFrame {
-                event: BT_MGMT_EV_CMD_STATUS,
-                index: 1,
-                params: vec![0x11, 0x00, BT_MGMT_STATUS_INVALID_PARAMS],
-            },
-            BtMgmtEventFrame {
-                event: BT_MGMT_EV_CMD_COMPLETE,
-                index: 1,
-                params: vec![0x10, 0x00, BT_MGMT_STATUS_SUCCESS, 0x08, 0x04, 0x20],
-            },
-        ]),
+    let unrelated = BtMgmtEventFrame {
+        event: 0x0007,
+        index: 0,
+        params: vec![0x08, 0x04, 0x00],
     };
     assert_eq!(
-        ensure_bt_audio_service_class_with(&mut mock2, 1).expect("CoD after absent remove"),
-        0x0020_0408
+        match_mgmt_cmd_reply(&unrelated, 0, BT_MGMT_OP_REMOVE_UUID),
+        None
     );
 
-    // Case 3: Unexpected REMOVE failure or ADD failure MUST return loud Err!
-    let mut mock_err = MockMgmt {
-        sent: Vec::new(),
-        replies: VecDeque::from([BtMgmtEventFrame {
-            event: BT_MGMT_EV_CMD_STATUS,
-            index: 0,
-            params: vec![0x11, 0x00, 0x14], // Permission Denied
-        }]),
-    };
-    assert!(ensure_bt_audio_service_class_with(&mut mock_err, 0).is_err());
+    // REMOVE_UUID tolerates SUCCESS and INVALID_PARAMS (absent UUID), fails loud on other errors.
+    assert!(check_remove_uuid_status(BT_MGMT_STATUS_SUCCESS).is_ok());
+    assert!(check_remove_uuid_status(BT_MGMT_STATUS_INVALID_PARAMS).is_ok());
+    assert!(check_remove_uuid_status(0x14).is_err());
 
-    let mut mock_no_audio = MockMgmt {
-        sent: Vec::new(),
-        replies: VecDeque::from([
-            BtMgmtEventFrame {
-                event: BT_MGMT_EV_CMD_COMPLETE,
-                index: 0,
-                params: vec![0x11, 0x00, BT_MGMT_STATUS_SUCCESS, 0x08, 0x04, 0x00],
-            },
-            BtMgmtEventFrame {
-                event: BT_MGMT_EV_CMD_COMPLETE,
-                index: 0,
-                params: vec![0x10, 0x00, BT_MGMT_STATUS_SUCCESS, 0x08, 0x04, 0x00],
-            },
-        ]),
-    };
-    assert!(ensure_bt_audio_service_class_with(&mut mock_no_audio, 0).is_err());
+    // ADD_UUID validates status=SUCCESS, >= 3-byte dev_class, and Audio Service Class bit 0x20.
+    assert_eq!(
+        parse_add_uuid_audio_cod(BT_MGMT_STATUS_SUCCESS, &[0x08, 0x04, 0x20]),
+        Ok(0x0020_0408)
+    );
+    assert!(parse_add_uuid_audio_cod(BT_MGMT_STATUS_SUCCESS, &[0x08, 0x04, 0x00]).is_err());
+    assert!(parse_add_uuid_audio_cod(BT_MGMT_STATUS_SUCCESS, &[0x08, 0x04]).is_err());
+    assert!(parse_add_uuid_audio_cod(0x14, &[0x08, 0x04, 0x20]).is_err());
 }
 
 #[test]

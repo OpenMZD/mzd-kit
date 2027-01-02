@@ -9,23 +9,36 @@ use super::wifi_coex::{
     WIFI_AP_IFACE,
 };
 use super::wifi_sta_net::{
-    format_ipv4, is_clear_all_non_service_ipv4, is_valid_ap_client_ipv4, read_arp_table,
-    read_proc_net_tcp_service_state, resolve_ap_client_mac_with_arp,
-    resolve_protected_sta_macs_with_arp, ProtectedStaResolution, PROC_NET_ARP_PATH,
-    PROC_NET_TCP_PATH, UDHCPD_CONF_PATH, UDHCPD_LEASES_PATH,
+    is_valid_ap_client_ipv4, read_proc_net_tcp_service_state, ApLeaseResolver,
+    ProcNetTcpServiceState, ProtectedStaResolution, PROC_NET_ARP_PATH, PROC_NET_TCP_PATH,
+    UDHCPD_CONF_PATH, UDHCPD_LEASES_PATH,
 };
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
-fn deauth_single_sta(ctrl_sock: &Path, mac: &str) -> bool {
-    // Evict strictly via hostapd's UNIX control socket so an 802.11 Deauthentication frame is
-    // transmitted and hostapd + mac80211 stay in sync. Fail closed on absent sockets or hostapd
-    // errors rather than mutating mac80211 directly behind hostapd.
-    if !is_live_hostapd_ctrl_sock(ctrl_sock) {
-        return false;
+#[derive(Clone, Copy)]
+pub(super) struct WifiStaPaths<'a> {
+    pub(super) proc_tcp: &'a Path,
+    pub(super) proc_arp: &'a Path,
+    pub(super) udhcpd_leases: &'a Path,
+    pub(super) udhcpd_conf: &'a Path,
+}
+
+impl WifiStaPaths<'static> {
+    fn system() -> Self {
+        Self {
+            proc_tcp: Path::new(PROC_NET_TCP_PATH),
+            proc_arp: Path::new(PROC_NET_ARP_PATH),
+            udhcpd_leases: Path::new(UDHCPD_LEASES_PATH),
+            udhcpd_conf: Path::new(UDHCPD_CONF_PATH),
+        }
     }
+}
+
+fn deauth_single_sta(ctrl_sock: &Path, mac: &str) -> bool {
     match hostapd_deauth_sta(ctrl_sock, mac) {
         Ok(()) => true,
         Err(e) => {
@@ -36,9 +49,6 @@ fn deauth_single_sta(ctrl_sock: &Path, mac: &str) -> bool {
 }
 
 fn deauth_targets(ctrl_sock: &Path, targets: Vec<String>) -> Vec<String> {
-    if !is_live_hostapd_ctrl_sock(ctrl_sock) {
-        return Vec::new();
-    }
     let mut evicted = Vec::new();
     for mac in targets {
         if deauth_single_sta(ctrl_sock, &mac) {
@@ -48,38 +58,42 @@ fn deauth_targets(ctrl_sock: &Path, targets: Vec<String>) -> Vec<String> {
     evicted
 }
 
-/// Injectable passive dual-STA eviction executor used by both live `evict_idle_wifi_stas` and
-/// deterministic unit tests. Skips cleanly when `hostapd` is inactive or a local HTTP portal is
-/// `LISTEN`ing on `192.168.100.1:80`, and exempts all protected `:80`/`:22` peers.
-pub fn evict_idle_wifi_stas_with(
+fn resolve_protected_macs(
+    iface: &str,
+    svc: &ProcNetTcpServiceState,
+    paths: WifiStaPaths<'_>,
+) -> Option<BTreeSet<String>> {
+    if svc.protected_ips.is_empty() {
+        return Some(BTreeSet::new());
+    }
+    let mut resolver = ApLeaseResolver::from_paths(
+        iface,
+        paths.proc_arp,
+        paths.udhcpd_leases,
+        paths.udhcpd_conf,
+    );
+    match resolver.resolve_protected(&svc.protected_ips) {
+        ProtectedStaResolution::Resolved(macs) => Some(macs),
+        ProtectedStaResolution::FailSafeSkip => None,
+    }
+}
+
+pub(super) fn evict_idle_wifi_stas_with(
     iface: &str,
     ctrl_sock: &Path,
     stations: &[WifiStationInfo],
-    proc_tcp_path: &Path,
-    proc_arp_path: &Path,
-    udhcpd_leases_path: &Path,
-    udhcpd_conf_path: &Path,
+    paths: WifiStaPaths<'_>,
 ) -> Vec<String> {
     if stations.len() < 2 || !is_live_hostapd_ctrl_sock(ctrl_sock) {
         return Vec::new();
     }
-    let Ok(svc) = read_proc_net_tcp_service_state(proc_tcp_path) else {
+    let Ok(svc) = read_proc_net_tcp_service_state(paths.proc_tcp) else {
         return Vec::new();
     };
     if svc.http_portal_listening {
         return Vec::new();
     }
-    let arp = if svc.protected_ips.is_empty() {
-        Default::default()
-    } else {
-        read_arp_table(proc_arp_path, iface)
-    };
-    let ProtectedStaResolution::Resolved(protected_macs) = resolve_protected_sta_macs_with_arp(
-        &svc.protected_ips,
-        &arp,
-        udhcpd_leases_path,
-        udhcpd_conf_path,
-    ) else {
+    let Some(protected_macs) = resolve_protected_macs(iface, &svc, paths) else {
         return Vec::new();
     };
     let targets = select_idle_wifi_stas_to_evict_excluding(
@@ -91,125 +105,54 @@ pub fn evict_idle_wifi_stas_with(
     deauth_targets(ctrl_sock, targets)
 }
 
-/// Inspect `wlan0` STAs and evict any displaced idle peer(s) while an active peer is streaming,
-/// pausing when the local HTTP portal (`192.168.100.1:80`) is listening and exempting protected
-/// `:80`/`:22` peers.
-pub fn evict_idle_wifi_stas(iface: &str, ctrl_sock: &Path) -> Vec<String> {
-    if !is_live_hostapd_ctrl_sock(ctrl_sock) {
-        return Vec::new();
-    }
-    let stations = dump_wifi_stations(iface);
-    evict_idle_wifi_stas_with(
-        iface,
-        ctrl_sock,
-        &stations,
-        Path::new(PROC_NET_TCP_PATH),
-        Path::new(PROC_NET_ARP_PATH),
-        Path::new(UDHCPD_LEASES_PATH),
-        Path::new(UDHCPD_CONF_PATH),
-    )
-}
-
-/// Injectable clear-all non-service STA eviction executor (`CmdEvictWifiSta { ipv4: [0,0,0,0] }`).
-/// Evicts every associated STA except peers protected by `:80` HTTP or `:22` SSH sockets.
-pub fn evict_all_non_service_wifi_stas_with(
+pub(super) fn evict_all_non_service_wifi_stas_with(
     iface: &str,
     ctrl_sock: &Path,
     stations: &[WifiStationInfo],
-    proc_tcp_path: &Path,
-    proc_arp_path: &Path,
-    udhcpd_leases_path: &Path,
-    udhcpd_conf_path: &Path,
+    paths: WifiStaPaths<'_>,
 ) -> Vec<String> {
     if stations.is_empty() || !is_live_hostapd_ctrl_sock(ctrl_sock) {
         return Vec::new();
     }
-    let Ok(svc) = read_proc_net_tcp_service_state(proc_tcp_path) else {
+    let Ok(svc) = read_proc_net_tcp_service_state(paths.proc_tcp) else {
         return Vec::new();
     };
-    let arp = if svc.protected_ips.is_empty() {
-        Default::default()
-    } else {
-        read_arp_table(proc_arp_path, iface)
-    };
-    let ProtectedStaResolution::Resolved(protected_macs) = resolve_protected_sta_macs_with_arp(
-        &svc.protected_ips,
-        &arp,
-        udhcpd_leases_path,
-        udhcpd_conf_path,
-    ) else {
+    let Some(protected_macs) = resolve_protected_macs(iface, &svc, paths) else {
         return Vec::new();
     };
     let targets = select_all_non_service_wifi_stas_to_evict(stations, &protected_macs);
     deauth_targets(ctrl_sock, targets)
 }
 
-/// Evict every associated STA on `iface` except peers protected by `:80` HTTP or `:22` SSH sockets
-/// on `192.168.100.1`.
-pub fn evict_all_non_service_wifi_stas(iface: &str, ctrl_sock: &Path) -> Vec<String> {
-    if !is_live_hostapd_ctrl_sock(ctrl_sock) {
-        return Vec::new();
-    }
-    let stations = dump_wifi_stations(iface);
-    evict_all_non_service_wifi_stas_with(
-        iface,
-        ctrl_sock,
-        &stations,
-        Path::new(PROC_NET_TCP_PATH),
-        Path::new(PROC_NET_ARP_PATH),
-        Path::new(UDHCPD_LEASES_PATH),
-        Path::new(UDHCPD_CONF_PATH),
-    )
-}
-
-/// Resolve a targeted AP client IPv4 (`192.168.100.100..=200`) to its STA MAC using injectable
-/// procfs / lease paths and evict it unless either its IP or resolved MAC is protected by an
-/// active/recent `:80` HTTP or `:22` SSH socket (or the resolved MAC conflicts with live ARP).
-pub fn evict_wifi_sta_by_ipv4_with(
+pub(super) fn evict_wifi_sta_by_ipv4_with(
     iface: &str,
     ctrl_sock: &Path,
     ipv4: [u8; 4],
-    proc_tcp_path: &Path,
-    proc_arp_path: &Path,
-    udhcpd_leases_path: &Path,
-    udhcpd_conf_path: &Path,
+    paths: WifiStaPaths<'_>,
 ) -> Option<String> {
     if !is_valid_ap_client_ipv4(ipv4) || !is_live_hostapd_ctrl_sock(ctrl_sock) {
         return None;
     }
-    let Ok(svc) = read_proc_net_tcp_service_state(proc_tcp_path) else {
-        return None;
-    };
+    let svc = read_proc_net_tcp_service_state(paths.proc_tcp).ok()?;
     if svc.protected_ips.contains(&ipv4) {
         return None;
     }
-    let arp = read_arp_table(proc_arp_path, iface);
-    let ProtectedStaResolution::Resolved(protected_macs) = resolve_protected_sta_macs_with_arp(
-        &svc.protected_ips,
-        &arp,
-        udhcpd_leases_path,
-        udhcpd_conf_path,
-    ) else {
+    let mut resolver = ApLeaseResolver::from_paths(
+        iface,
+        paths.proc_arp,
+        paths.udhcpd_leases,
+        paths.udhcpd_conf,
+    );
+    let ProtectedStaResolution::Resolved(protected_macs) =
+        resolver.resolve_protected(&svc.protected_ips)
+    else {
         return None;
     };
-    let mac = resolve_ap_client_mac_with_arp(ipv4, &arp, udhcpd_leases_path, udhcpd_conf_path)?;
+    let mac = resolver.lookup(ipv4)?;
     if protected_macs.contains(&mac) {
         return None;
     }
     deauth_single_sta(ctrl_sock, &mac).then_some(mac)
-}
-
-/// Evict a single local AP client STA by IPv4 (`192.168.100.100..=200`) via `hostapd` `DEAUTHENTICATE`.
-pub fn evict_wifi_sta_by_ipv4(iface: &str, ctrl_sock: &Path, ipv4: [u8; 4]) -> Option<String> {
-    evict_wifi_sta_by_ipv4_with(
-        iface,
-        ctrl_sock,
-        ipv4,
-        Path::new(PROC_NET_TCP_PATH),
-        Path::new(PROC_NET_ARP_PATH),
-        Path::new(UDHCPD_LEASES_PATH),
-        Path::new(UDHCPD_CONF_PATH),
-    )
 }
 
 /// Reason a local AP (`wlan0`) STA was evicted by [`AsyncWifiStaCleaner`].
@@ -236,7 +179,7 @@ impl WifiStaEvicted {
             WifiStaEvictReason::TargetedIpv4(ip) => format!(
                 "evicted targeted {iface} STA {} (ip={})",
                 self.mac,
-                format_ipv4(ip)
+                Ipv4Addr::from(ip)
             ),
             WifiStaEvictReason::ClearAllNonService => {
                 format!("evicted {iface} STA {} (clear-all non-service)", self.mac)
@@ -295,6 +238,7 @@ impl AsyncWifiStaCleaner {
             .name("mzd-wifi-sta".into())
             .spawn(move || {
                 let (lock, cvar) = &*bg;
+                let sys_paths = WifiStaPaths::system();
                 loop {
                     let (next_evict, run_sweep) = {
                         let Ok(mut g) = lock.lock() else { return };
@@ -313,16 +257,23 @@ impl AsyncWifiStaCleaner {
                         }
                     };
                     let records: Vec<WifiStaEvicted> = if let Some(ipv4) = next_evict {
-                        if is_clear_all_non_service_ipv4(ipv4) {
-                            evict_all_non_service_wifi_stas(&iface, &ctrl_sock)
-                                .into_iter()
-                                .map(|mac| WifiStaEvicted {
-                                    mac,
-                                    reason: WifiStaEvictReason::ClearAllNonService,
-                                })
-                                .collect()
+                        if ipv4 == [0; 4] {
+                            let stations = if is_live_hostapd_ctrl_sock(&ctrl_sock) {
+                                dump_wifi_stations(&iface)
+                            } else {
+                                Vec::new()
+                            };
+                            evict_all_non_service_wifi_stas_with(
+                                &iface, &ctrl_sock, &stations, sys_paths,
+                            )
+                            .into_iter()
+                            .map(|mac| WifiStaEvicted {
+                                mac,
+                                reason: WifiStaEvictReason::ClearAllNonService,
+                            })
+                            .collect()
                         } else if is_valid_ap_client_ipv4(ipv4) {
-                            evict_wifi_sta_by_ipv4(&iface, &ctrl_sock, ipv4)
+                            evict_wifi_sta_by_ipv4_with(&iface, &ctrl_sock, ipv4, sys_paths)
                                 .into_iter()
                                 .map(|mac| WifiStaEvicted {
                                     mac,
@@ -333,7 +284,12 @@ impl AsyncWifiStaCleaner {
                             Vec::new()
                         }
                     } else if run_sweep {
-                        evict_idle_wifi_stas(&iface, &ctrl_sock)
+                        let stations = if is_live_hostapd_ctrl_sock(&ctrl_sock) {
+                            dump_wifi_stations(&iface)
+                        } else {
+                            Vec::new()
+                        };
+                        evict_idle_wifi_stas_with(&iface, &ctrl_sock, &stations, sys_paths)
                             .into_iter()
                             .map(|mac| WifiStaEvicted {
                                 mac,
@@ -354,7 +310,7 @@ impl AsyncWifiStaCleaner {
 
     /// Enqueue an explicit `CmdEvictWifiSta` request (O(1), non-blocking, bounded & deduplicated).
     pub fn request_evict(&self, ipv4: [u8; 4]) {
-        if !is_clear_all_non_service_ipv4(ipv4) && !is_valid_ap_client_ipv4(ipv4) {
+        if ipv4 != [0; 4] && !is_valid_ap_client_ipv4(ipv4) {
             return;
         }
         let (lock, cvar) = &*self.shared;

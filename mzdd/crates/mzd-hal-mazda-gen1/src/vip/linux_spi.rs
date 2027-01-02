@@ -3,10 +3,12 @@
 //! (`GPIO84`) hardware watchdog kicker (`WdiKicker`), and zero-alloc `pread` sysfs GPIO probes.
 
 use super::constants::{
-    HW_ACC_SENSE_GPIO, HW_REVERSE_GPIO, HW_WDI_GPIO, VIP_FRAME_LEN, VIP_SPI_MODE, VIP_SPI_SPEED_HZ,
+    HW_ACC_SENSE_GPIO, HW_REVERSE_GPIO, HW_WDI_GPIO, VIP_FRAME_LEN, VIP_SPI_DEV, VIP_SPI_MODE,
+    VIP_SPI_SPEED_HZ,
 };
 use mzdd_core::HalError;
 use std::fs::{self, File, OpenOptions};
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::path::PathBuf;
 use std::thread;
@@ -35,7 +37,7 @@ struct SpiIocTransfer {
 
 /// Zero-allocation 1-syscall sysfs GPIO read via `pread(fd, buf, 2, 0)`.
 #[inline]
-pub fn pread_gpio_bool(fd: RawFd) -> Option<bool> {
+pub(crate) fn pread_gpio_bool(fd: RawFd) -> Option<bool> {
     let mut buf = [0u8; 2];
     let n = unsafe { libc::pread(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
     if n <= 0 {
@@ -48,7 +50,7 @@ pub fn pread_gpio_bool(fd: RawFd) -> Option<bool> {
     }
 }
 
-pub fn open_gpio_input_file(gpio: u32) -> Option<File> {
+pub(crate) fn open_gpio_input_file(gpio: u32) -> Option<File> {
     let dir = PathBuf::from(format!("/sys/class/gpio/gpio{gpio}"));
     if !dir.exists() {
         let _ = fs::write("/sys/class/gpio/export", format!("{gpio}\n"));
@@ -57,7 +59,7 @@ pub fn open_gpio_input_file(gpio: u32) -> Option<File> {
     File::open(dir.join("value")).ok()
 }
 
-pub fn open_gpio_falling_irq(gpio: u32) -> Option<File> {
+fn open_gpio_falling_irq(gpio: u32) -> Option<File> {
     let dir = PathBuf::from(format!("/sys/class/gpio/gpio{gpio}"));
     if !dir.exists() {
         if let Err(e) = fs::write("/sys/class/gpio/export", format!("{gpio}\n")) {
@@ -166,16 +168,33 @@ impl WdiKicker {
 }
 
 /// Full-duplex 20-byte Linux `/dev/spidev1.0` VIP SPI bus with interrupt-driven `GPIO42`
-/// falling-edge `poll(POLLPRI)` + zero-alloc `pread` fallback (`cs_change = 0`).
+/// falling-edge `poll(POLLPRI)` (`cs_change = 0`).
 pub struct VipSpiBus {
     file: File,
     irq_file: Option<File>,
-    has_edge_irq: bool,
 }
 
 impl VipSpiBus {
     pub fn open(dev: &str, irq_gpio: u32) -> Result<Self, HalError> {
-        let file = OpenOptions::new().read(true).write(true).open(dev)?;
+        // Zero-Brick Invariant #1: SPI-NOR (`/dev/spidev0.0`, `ecspi1`) is permanently off-limits.
+        // Refuse any path other than Mazda Gen-1's Renesas VIP slave `/dev/spidev1.0`.
+        if dev != VIP_SPI_DEV {
+            return Err(HalError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing non-VIP SPI device {dev:?} (only {VIP_SPI_DEV} is permitted)"),
+            )));
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(dev)?;
+        if !file.metadata()?.file_type().is_char_device() {
+            return Err(HalError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{dev} is not a character device"),
+            )));
+        }
         let fd = file.as_raw_fd();
         let mode = VIP_SPI_MODE;
         let bpw: u8 = 8;
@@ -191,28 +210,13 @@ impl VipSpiBus {
                 return Err(HalError::Io(std::io::Error::last_os_error()));
             }
         }
-        let (irq_file, has_edge_irq) = match open_gpio_falling_irq(irq_gpio) {
-            Some(f) => (Some(f), true),
-            None => match open_gpio_input_file(irq_gpio) {
-                Some(f) => {
-                    eprintln!(
-                        "mzd-vip: WARNING: GPIO{irq_gpio} falling-edge IRQ unavailable; falling back to 4ms level polling"
-                    );
-                    (Some(f), false)
-                }
-                None => {
-                    eprintln!(
-                        "mzd-vip: WARNING: GPIO{irq_gpio} IRQ input unavailable; VIP slave IRQ wakeups degraded"
-                    );
-                    (None, false)
-                }
-            },
-        };
-        Ok(Self {
-            file,
-            irq_file,
-            has_edge_irq,
-        })
+        let irq_file = open_gpio_falling_irq(irq_gpio);
+        if irq_file.is_none() {
+            eprintln!(
+                "mzd-vip: WARNING: GPIO{irq_gpio} falling-edge IRQ unavailable; VIP slave IRQ wakeups degraded"
+            );
+        }
+        Ok(Self { file, irq_file })
     }
 
     #[inline]
@@ -230,11 +234,6 @@ impl VipSpiBus {
             thread::sleep(Duration::from_millis(timeout_ms.max(1) as u64));
             return false;
         };
-        if !self.has_edge_irq {
-            let wait_ms = (timeout_ms.max(1) as u64).min(4);
-            thread::sleep(Duration::from_millis(wait_ms));
-            return self.is_irq_low();
-        }
         let mut pfd = libc::pollfd {
             fd: f.as_raw_fd(),
             events: libc::POLLPRI | libc::POLLERR,

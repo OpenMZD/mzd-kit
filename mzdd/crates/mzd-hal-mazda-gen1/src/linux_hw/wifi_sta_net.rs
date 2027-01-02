@@ -12,25 +12,23 @@ use std::path::Path;
 use std::process::Command;
 
 /// Kernel ARP/neighbor cache path on Linux.
-pub const PROC_NET_ARP_PATH: &str = "/proc/net/arp";
+pub(super) const PROC_NET_ARP_PATH: &str = "/proc/net/arp";
 /// Kernel IPv4 TCP socket table path on Linux.
-pub const PROC_NET_TCP_PATH: &str = "/proc/net/tcp";
+pub(super) const PROC_NET_TCP_PATH: &str = "/proc/net/tcp";
 /// Live BusyBox `udhcpd` binary lease file on `mzd-kit`.
-pub const UDHCPD_LEASES_PATH: &str = "/var/lib/misc/udhcpd.leases";
+pub(super) const UDHCPD_LEASES_PATH: &str = "/var/lib/misc/udhcpd.leases";
 /// Layer-1 runtime `udhcpd` config containing validated `static_lease <mac> <ip>` directives.
-pub const UDHCPD_CONF_PATH: &str = "/tmp/udhcpd.conf";
+pub(super) const UDHCPD_CONF_PATH: &str = "/tmp/udhcpd.conf";
 
 /// Local AP gateway IPv4 (`wlan0`).
-pub const WIFI_AP_GATEWAY_IPV4: [u8; 4] = [192, 168, 100, 1];
+pub(super) const WIFI_AP_GATEWAY_IPV4: [u8; 4] = [192, 168, 100, 1];
 /// Inclusive DHCP client pool range on the local AP (`192.168.100.100..=200`).
-pub const WIFI_AP_CLIENT_OCTET_MIN: u8 = 100;
-pub const WIFI_AP_CLIENT_OCTET_MAX: u8 = 200;
-/// Sentinel IPv4 requesting eviction of all non-service STAs on the local AP.
-pub const WIFI_EVICT_ALL_NON_SERVICE_IPV4: [u8; 4] = [0, 0, 0, 0];
+const WIFI_AP_CLIENT_OCTET_MIN: u8 = 100;
+const WIFI_AP_CLIENT_OCTET_MAX: u8 = 200;
 /// Local HTTP setup portal port on `192.168.100.1`.
-pub const PROTECTED_HTTP_PORT: u16 = 80;
+const PROTECTED_HTTP_PORT: u16 = 80;
 /// Local SSH daemon port on `192.168.100.1`.
-pub const PROTECTED_SSH_PORT: u16 = 22;
+const PROTECTED_SSH_PORT: u16 = 22;
 
 /// Maximum bounded read for procfs / lease text files (`256 KiB`).
 const MAX_NET_TABLE_BYTES: u64 = 256 * 1024;
@@ -48,16 +46,16 @@ const TCP_STATE_LISTEN: u8 = 0x0A;
 
 /// Parsed local AP service activity observed in Linux `/proc/net/tcp`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ProcNetTcpServiceState {
+pub(super) struct ProcNetTcpServiceState {
     /// AP client IPv4s (`192.168.100.100..=200`) protected by active/recent `:80` or `:22` sockets.
-    pub protected_ips: BTreeSet<[u8; 4]>,
+    pub(super) protected_ips: BTreeSet<[u8; 4]>,
     /// True when a `LISTEN` (`0x0A`) socket is bound specifically to `192.168.100.1:80`.
-    pub http_portal_listening: bool,
+    pub(super) http_portal_listening: bool,
 }
 
 /// Returns `true` iff `ipv4` is inside the local AP client pool (`192.168.100.100..=200`).
 #[inline]
-pub const fn is_valid_ap_client_ipv4(ipv4: [u8; 4]) -> bool {
+pub(super) const fn is_valid_ap_client_ipv4(ipv4: [u8; 4]) -> bool {
     ipv4[0] == WIFI_AP_GATEWAY_IPV4[0]
         && ipv4[1] == WIFI_AP_GATEWAY_IPV4[1]
         && ipv4[2] == WIFI_AP_GATEWAY_IPV4[2]
@@ -65,19 +63,8 @@ pub const fn is_valid_ap_client_ipv4(ipv4: [u8; 4]) -> bool {
         && ipv4[3] <= WIFI_AP_CLIENT_OCTET_MAX
 }
 
-/// Returns `true` iff `ipv4` is the `0.0.0.0` sentinel for clear-all non-service STA eviction.
-#[inline]
-pub const fn is_clear_all_non_service_ipv4(ipv4: [u8; 4]) -> bool {
-    ipv4[0] == 0 && ipv4[1] == 0 && ipv4[2] == 0 && ipv4[3] == 0
-}
-
-/// Format an IPv4 octet array in dotted-quad form.
-pub fn format_ipv4(ipv4: [u8; 4]) -> String {
-    format!("{}.{}.{}.{}", ipv4[0], ipv4[1], ipv4[2], ipv4[3])
-}
-
 /// Parse a dotted-quad IPv4 string strictly inside the local AP client pool (`192.168.100.100..=200`).
-pub fn parse_ap_client_ipv4(s: &str) -> Option<[u8; 4]> {
+pub(super) fn parse_ap_client_ipv4(s: &str) -> Option<[u8; 4]> {
     let octets = s.trim().parse::<Ipv4Addr>().ok()?.octets();
     is_valid_ap_client_ipv4(octets).then_some(octets)
 }
@@ -121,7 +108,7 @@ const fn is_protected_ssh_state(state: u8) -> bool {
 /// - Port `80` (`ESTABLISHED`/`SYN_RECV`/`FIN_WAIT1`/`FIN_WAIT2`/`TIME_WAIT`/`CLOSE_WAIT`/`LAST_ACK`):
 ///   protects stateless `Connection: close` HTTP peers across Linux's 60 s `TIME_WAIT` window.
 /// - Port `22` (`ESTABLISHED`/`SYN_RECV`): protects active and authenticating SSH sessions.
-pub fn parse_proc_net_tcp_service_state(
+pub(super) fn parse_proc_net_tcp_service_state(
     content: &str,
     gateway_ipv4: [u8; 4],
 ) -> ProcNetTcpServiceState {
@@ -178,7 +165,10 @@ fn parse_arp_flags(tok: &str) -> Option<u32> {
 
 /// Parse Linux `/proc/net/arp` and return complete (`ATF_COM`) AP-client `ipv4 -> mac` mappings
 /// strictly matching `iface` (lowercase validated unicast MACs).
-pub fn parse_proc_net_arp_for_iface(content: &str, iface: &str) -> BTreeMap<[u8; 4], String> {
+pub(super) fn parse_proc_net_arp_for_iface(
+    content: &str,
+    iface: &str,
+) -> BTreeMap<[u8; 4], String> {
     let mut out = BTreeMap::new();
     for line in content.lines() {
         let cols: Vec<&str> = line.split_whitespace().collect();
@@ -203,7 +193,7 @@ pub fn parse_proc_net_arp_for_iface(content: &str, iface: &str) -> BTreeMap<[u8;
 
 /// Parse BusyBox `dumpleases -f` stdout into validated AP-client `ipv4 -> mac` mappings.
 /// Active leases always take precedence over `expired` entries sharing the same IPv4.
-pub fn parse_dumpleases_output(content: &str) -> BTreeMap<[u8; 4], String> {
+pub(super) fn parse_dumpleases_output(content: &str) -> BTreeMap<[u8; 4], String> {
     let mut active = Vec::new();
     let mut expired = Vec::new();
     for line in content.lines() {
@@ -237,7 +227,7 @@ pub fn parse_dumpleases_output(content: &str) -> BTreeMap<[u8; 4], String> {
 
 /// Parse Layer-1 `/tmp/udhcpd.conf` `static_lease <mac> <ip>` directives into validated AP-client
 /// `ipv4 -> mac` mappings (earlier entries win, matching `generate_udhcpd_conf`).
-pub fn parse_udhcpd_conf_static_leases(content: &str) -> BTreeMap<[u8; 4], String> {
+pub(super) fn parse_udhcpd_conf_static_leases(content: &str) -> BTreeMap<[u8; 4], String> {
     let mut out = BTreeMap::new();
     for line in content.lines() {
         let mut cols = line.split_whitespace();
@@ -265,63 +255,96 @@ fn arp_maps_mac_to_different_ip(arp: &BTreeMap<[u8; 4], String>, mac: &str, ipv4
         .any(|(&live_ip, live_mac)| live_ip != ipv4 && live_mac == mac)
 }
 
-/// Resolve an AP client IPv4 to its Wi-Fi STA MAC across prioritized lookup tables:
-/// 1. `/proc/net/arp` (live complete `ATF_COM` neighbor table on `wlan0`)
-/// 2. BusyBox `dumpleases -f /var/lib/misc/udhcpd.leases`
-/// 3. Layer-1 `/tmp/udhcpd.conf` `static_lease <mac> <ip>` directives
-///
-/// Any fallback lease MAC currently bound to a different complete (`ATF_COM`) IPv4 in `arp` is
-/// rejected so stale lease records can never alias onto a live peer that moved to a new IP.
-pub fn lookup_ipv4_mac_in_tables(
-    ipv4: [u8; 4],
-    arp: &BTreeMap<[u8; 4], String>,
-    udhcpd_leases: &BTreeMap<[u8; 4], String>,
-    static_leases: &BTreeMap<[u8; 4], String>,
-) -> Option<String> {
-    if !is_valid_ap_client_ipv4(ipv4) {
-        return None;
-    }
-    if let Some(mac) = arp.get(&ipv4) {
-        return Some(mac.clone());
-    }
-    for table in [udhcpd_leases, static_leases] {
-        if let Some(mac) = table.get(&ipv4) {
-            if !arp_maps_mac_to_different_ip(arp, mac, ipv4) {
-                return Some(mac.clone());
-            }
-        }
-    }
-    None
-}
-
 /// Outcome of resolving active protected service (`:80` / `:22`) STA MACs before eviction.
 /// Fails safe (`FailSafeSkip`) if `/proc/net/tcp` cannot be read or any protected peer IP cannot
 /// be mapped to a MAC.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ProtectedStaResolution {
+pub(super) enum ProtectedStaResolution {
     Resolved(BTreeSet<String>),
     FailSafeSkip,
 }
 
-/// Pure resolver mapping active protected service peer IPv4s to their lowercase STA MACs.
-pub fn resolve_protected_sta_macs_from_tables(
-    protected_ips: &BTreeSet<[u8; 4]>,
-    arp: &BTreeMap<[u8; 4], String>,
-    udhcpd_leases: &BTreeMap<[u8; 4], String>,
-    static_leases: &BTreeMap<[u8; 4], String>,
-) -> ProtectedStaResolution {
-    let mut macs = BTreeSet::new();
-    for &ip in protected_ips {
-        let Some(mac) = lookup_ipv4_mac_in_tables(ip, arp, udhcpd_leases, static_leases) else {
-            return ProtectedStaResolution::FailSafeSkip;
-        };
-        macs.insert(mac);
+/// Single lazy resolver unifying prioritized `ARP -> udhcpd.leases -> static_lease` lookup with
+/// live-ARP conflict rejection (no stale lease can alias onto a MAC currently bound to another IP).
+pub(super) struct ApLeaseResolver<'a> {
+    arp: BTreeMap<[u8; 4], String>,
+    udhcpd_leases_path: &'a Path,
+    udhcpd_conf_path: &'a Path,
+    udhcpd: Option<BTreeMap<[u8; 4], String>>,
+    static_leases: Option<BTreeMap<[u8; 4], String>>,
+}
+
+impl<'a> ApLeaseResolver<'a> {
+    pub(super) fn from_paths(
+        iface: &str,
+        proc_arp_path: &'a Path,
+        udhcpd_leases_path: &'a Path,
+        udhcpd_conf_path: &'a Path,
+    ) -> Self {
+        Self {
+            arp: read_arp_table(proc_arp_path, iface),
+            udhcpd_leases_path,
+            udhcpd_conf_path,
+            udhcpd: None,
+            static_leases: None,
+        }
     }
-    ProtectedStaResolution::Resolved(macs)
+
+    #[cfg(test)]
+    pub(super) fn from_tables(
+        arp: BTreeMap<[u8; 4], String>,
+        udhcpd: BTreeMap<[u8; 4], String>,
+        static_leases: BTreeMap<[u8; 4], String>,
+    ) -> Self {
+        Self {
+            arp,
+            udhcpd_leases_path: Path::new(""),
+            udhcpd_conf_path: Path::new(""),
+            udhcpd: Some(udhcpd),
+            static_leases: Some(static_leases),
+        }
+    }
+
+    pub(super) fn lookup(&mut self, ipv4: [u8; 4]) -> Option<String> {
+        if !is_valid_ap_client_ipv4(ipv4) {
+            return None;
+        }
+        if let Some(mac) = self.arp.get(&ipv4) {
+            return Some(mac.clone());
+        }
+        let ud = self
+            .udhcpd
+            .get_or_insert_with(|| read_busybox_udhcpd_leases(self.udhcpd_leases_path));
+        if let Some(mac) = ud.get(&ipv4) {
+            if !arp_maps_mac_to_different_ip(&self.arp, mac, ipv4) {
+                return Some(mac.clone());
+            }
+        }
+        let st = self
+            .static_leases
+            .get_or_insert_with(|| read_udhcpd_conf_static_leases(self.udhcpd_conf_path));
+        st.get(&ipv4)
+            .filter(|mac| !arp_maps_mac_to_different_ip(&self.arp, mac, ipv4))
+            .cloned()
+    }
+
+    pub(super) fn resolve_protected(
+        &mut self,
+        protected_ips: &BTreeSet<[u8; 4]>,
+    ) -> ProtectedStaResolution {
+        let mut macs = BTreeSet::new();
+        for &ip in protected_ips {
+            let Some(mac) = self.lookup(ip) else {
+                return ProtectedStaResolution::FailSafeSkip;
+            };
+            macs.insert(mac);
+        }
+        ProtectedStaResolution::Resolved(macs)
+    }
 }
 
 /// Read a non-symlink regular file up to `MAX_NET_TABLE_BYTES` (`O_NOFOLLOW | O_CLOEXEC`).
-pub(super) fn read_regular_text_bounded(path: &Path) -> io::Result<String> {
+fn read_regular_text_bounded(path: &Path) -> io::Result<String> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
@@ -338,7 +361,9 @@ pub(super) fn read_regular_text_bounded(path: &Path) -> io::Result<String> {
 }
 
 /// Read local AP gateway (`192.168.100.1`) `:80`/`:22` TCP service state from procfs.
-pub fn read_proc_net_tcp_service_state(proc_tcp_path: &Path) -> io::Result<ProcNetTcpServiceState> {
+pub(super) fn read_proc_net_tcp_service_state(
+    proc_tcp_path: &Path,
+) -> io::Result<ProcNetTcpServiceState> {
     let content = read_regular_text_bounded(proc_tcp_path)?;
     Ok(parse_proc_net_tcp_service_state(
         &content,
@@ -346,13 +371,13 @@ pub fn read_proc_net_tcp_service_state(proc_tcp_path: &Path) -> io::Result<ProcN
     ))
 }
 
-pub(super) fn read_arp_table(proc_arp_path: &Path, iface: &str) -> BTreeMap<[u8; 4], String> {
+fn read_arp_table(proc_arp_path: &Path, iface: &str) -> BTreeMap<[u8; 4], String> {
     read_regular_text_bounded(proc_arp_path)
         .map(|t| parse_proc_net_arp_for_iface(&t, iface))
         .unwrap_or_default()
 }
 
-pub(super) fn read_busybox_udhcpd_leases(lease_path: &Path) -> BTreeMap<[u8; 4], String> {
+fn read_busybox_udhcpd_leases(lease_path: &Path) -> BTreeMap<[u8; 4], String> {
     let Ok(meta) = fs::symlink_metadata(lease_path) else {
         return BTreeMap::new();
     };
@@ -383,114 +408,8 @@ pub(super) fn read_busybox_udhcpd_leases(lease_path: &Path) -> BTreeMap<[u8; 4],
     parse_dumpleases_output(&String::from_utf8_lossy(&out.stdout))
 }
 
-pub(super) fn read_udhcpd_conf_static_leases(udhcpd_conf_path: &Path) -> BTreeMap<[u8; 4], String> {
+fn read_udhcpd_conf_static_leases(udhcpd_conf_path: &Path) -> BTreeMap<[u8; 4], String> {
     read_regular_text_bounded(udhcpd_conf_path)
         .map(|t| parse_udhcpd_conf_static_leases(&t))
         .unwrap_or_default()
-}
-
-/// Resolve a single AP client IPv4 to its STA MAC using pre-loaded ARP + lazy DHCP fallbacks,
-/// rejecting any lease-resolved MAC currently bound to a different IPv4 in live ARP.
-pub(super) fn resolve_ap_client_mac_with_arp(
-    ipv4: [u8; 4],
-    arp: &BTreeMap<[u8; 4], String>,
-    udhcpd_leases_path: &Path,
-    udhcpd_conf_path: &Path,
-) -> Option<String> {
-    if !is_valid_ap_client_ipv4(ipv4) {
-        return None;
-    }
-    if let Some(mac) = arp.get(&ipv4) {
-        return Some(mac.clone());
-    }
-    let udhcpd = read_busybox_udhcpd_leases(udhcpd_leases_path);
-    if let Some(mac) = udhcpd.get(&ipv4) {
-        if !arp_maps_mac_to_different_ip(arp, mac, ipv4) {
-            return Some(mac.clone());
-        }
-    }
-    let static_leases = read_udhcpd_conf_static_leases(udhcpd_conf_path);
-    if let Some(mac) = static_leases.get(&ipv4) {
-        if !arp_maps_mac_to_different_ip(arp, mac, ipv4) {
-            return Some(mac.clone());
-        }
-    }
-    None
-}
-
-/// Resolve a single AP client IPv4 to its STA MAC using live Linux ARP + Layer-1 lease fallbacks.
-pub fn resolve_ap_client_mac_with_paths(
-    iface: &str,
-    ipv4: [u8; 4],
-    proc_arp_path: &Path,
-    udhcpd_leases_path: &Path,
-    udhcpd_conf_path: &Path,
-) -> Option<String> {
-    if !is_valid_ap_client_ipv4(ipv4) {
-        return None;
-    }
-    let arp = read_arp_table(proc_arp_path, iface);
-    resolve_ap_client_mac_with_arp(ipv4, &arp, udhcpd_leases_path, udhcpd_conf_path)
-}
-
-/// Resolve protected service IPv4s to lowercase STA MACs using pre-loaded ARP + lazy fallbacks.
-pub(super) fn resolve_protected_sta_macs_with_arp(
-    protected_ips: &BTreeSet<[u8; 4]>,
-    arp: &BTreeMap<[u8; 4], String>,
-    udhcpd_leases_path: &Path,
-    udhcpd_conf_path: &Path,
-) -> ProtectedStaResolution {
-    if protected_ips.is_empty() {
-        return ProtectedStaResolution::Resolved(BTreeSet::new());
-    }
-    let mut udhcpd = None;
-    let mut static_leases = None;
-    let mut macs = BTreeSet::new();
-    for &ip in protected_ips {
-        if let Some(mac) = arp.get(&ip) {
-            macs.insert(mac.clone());
-            continue;
-        }
-        let ud = udhcpd.get_or_insert_with(|| read_busybox_udhcpd_leases(udhcpd_leases_path));
-        if let Some(mac) = ud.get(&ip) {
-            if !arp_maps_mac_to_different_ip(arp, mac, ip) {
-                macs.insert(mac.clone());
-                continue;
-            }
-        }
-        let st =
-            static_leases.get_or_insert_with(|| read_udhcpd_conf_static_leases(udhcpd_conf_path));
-        let Some(mac) = st
-            .get(&ip)
-            .filter(|m| !arp_maps_mac_to_different_ip(arp, m, ip))
-        else {
-            return ProtectedStaResolution::FailSafeSkip;
-        };
-        macs.insert(mac.clone());
-    }
-    ProtectedStaResolution::Resolved(macs)
-}
-
-/// Resolve all protected service (`192.168.100.1:80` / `:22`) STA MACs on `iface`.
-/// Fast path performs zero ARP/lease I/O when no protected TCP peers are present.
-pub fn resolve_protected_sta_macs_with_paths(
-    iface: &str,
-    proc_tcp_path: &Path,
-    proc_arp_path: &Path,
-    udhcpd_leases_path: &Path,
-    udhcpd_conf_path: &Path,
-) -> ProtectedStaResolution {
-    let Ok(svc) = read_proc_net_tcp_service_state(proc_tcp_path) else {
-        return ProtectedStaResolution::FailSafeSkip;
-    };
-    if svc.protected_ips.is_empty() {
-        return ProtectedStaResolution::Resolved(BTreeSet::new());
-    }
-    let arp = read_arp_table(proc_arp_path, iface);
-    resolve_protected_sta_macs_with_arp(
-        &svc.protected_ips,
-        &arp,
-        udhcpd_leases_path,
-        udhcpd_conf_path,
-    )
 }

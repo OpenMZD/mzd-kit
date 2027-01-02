@@ -3,7 +3,16 @@
 //! `udhcpd` lease resolution, `/proc/net/tcp` `:80`/`:22` protection, live `hostapd` socket
 //! gating, and end-to-end mock `hostapd` eviction.
 
-use super::*;
+use super::wifi_coex::{is_live_hostapd_ctrl_sock, is_valid_wifi_sta_mac, WifiStationInfo};
+use super::wifi_sta_net::{
+    is_valid_ap_client_ipv4, parse_ap_client_ipv4, parse_dumpleases_output,
+    parse_proc_net_arp_for_iface, parse_proc_net_tcp_service_state,
+    parse_udhcpd_conf_static_leases, ApLeaseResolver, ProtectedStaResolution, WIFI_AP_GATEWAY_IPV4,
+};
+use super::wifi_sta_worker::{
+    evict_all_non_service_wifi_stas_with, evict_idle_wifi_stas_with, evict_wifi_sta_by_ipv4_with,
+    WifiStaPaths,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::net::UnixDatagram;
@@ -110,44 +119,29 @@ impl FixturePaths {
         }
     }
 
+    fn paths<'a>(&'a self, tcp: &'a Path) -> WifiStaPaths<'a> {
+        WifiStaPaths {
+            proc_tcp: tcp,
+            proc_arp: &self.arp,
+            udhcpd_leases: &self.udhcpd,
+            udhcpd_conf: &self.udhcpd_conf,
+        }
+    }
+
     fn evict_ip(&self, ip: [u8; 4]) -> Option<String> {
         self.evict_ip_with(&self.ctrl_sock, ip, &self.tcp)
     }
 
     fn evict_ip_with(&self, sock: &Path, ip: [u8; 4], tcp: &Path) -> Option<String> {
-        evict_wifi_sta_by_ipv4_with(
-            "wlan0",
-            sock,
-            ip,
-            tcp,
-            &self.arp,
-            &self.udhcpd,
-            &self.udhcpd_conf,
-        )
+        evict_wifi_sta_by_ipv4_with("wlan0", sock, ip, self.paths(tcp))
     }
 
     fn evict_idle_with(&self, sock: &Path, stas: &[WifiStationInfo], tcp: &Path) -> Vec<String> {
-        evict_idle_wifi_stas_with(
-            "wlan0",
-            sock,
-            stas,
-            tcp,
-            &self.arp,
-            &self.udhcpd,
-            &self.udhcpd_conf,
-        )
+        evict_idle_wifi_stas_with("wlan0", sock, stas, self.paths(tcp))
     }
 
     fn evict_all_with(&self, sock: &Path, stas: &[WifiStationInfo], tcp: &Path) -> Vec<String> {
-        evict_all_non_service_wifi_stas_with(
-            "wlan0",
-            sock,
-            stas,
-            tcp,
-            &self.arp,
-            &self.udhcpd,
-            &self.udhcpd_conf,
-        )
+        evict_all_non_service_wifi_stas_with("wlan0", sock, stas, self.paths(tcp))
     }
 }
 
@@ -197,8 +191,6 @@ fn ap_client_ipv4_and_unicast_mac_validation_fail_closed() {
     ] {
         assert!(!is_valid_ap_client_ipv4(bad), "must reject {bad:?}");
     }
-    assert!(is_clear_all_non_service_ipv4([0, 0, 0, 0]));
-    assert!(!is_clear_all_non_service_ipv4([192, 168, 100, 103]));
     assert_eq!(
         parse_ap_client_ipv4("192.168.100.103"),
         Some([192, 168, 100, 103])
@@ -268,31 +260,23 @@ static_lease aa:bb:cc:dd:ee:01 192.168.100.1
     );
 
     // Precedence: ARP > udhcpd.leases > /tmp/udhcpd.conf static_lease.
+    let mut resolver = ApLeaseResolver::from_tables(arp, ud, st);
     assert_eq!(
-        lookup_ipv4_mac_in_tables([192, 168, 100, 103], &arp, &ud, &st).as_deref(),
+        resolver.lookup([192, 168, 100, 103]).as_deref(),
         Some("e4:53:41:b8:c2:04")
     );
     assert_eq!(
-        lookup_ipv4_mac_in_tables([192, 168, 100, 104], &arp, &ud, &st).as_deref(),
+        resolver.lookup([192, 168, 100, 104]).as_deref(),
         Some("58:e2:8f:45:90:a8")
     );
     assert_eq!(
-        lookup_ipv4_mac_in_tables([192, 168, 100, 110], &arp, &ud, &st).as_deref(),
+        resolver.lookup([192, 168, 100, 110]).as_deref(),
         Some("aa:bb:cc:dd:ee:10")
     );
     // Live ARP conflict guard: 22:33:44:55:66:77 is live on .105 in ARP, so stale .112/.113 fail.
-    assert_eq!(
-        lookup_ipv4_mac_in_tables([192, 168, 100, 112], &arp, &ud, &st),
-        None
-    );
-    assert_eq!(
-        lookup_ipv4_mac_in_tables([192, 168, 100, 113], &arp, &ud, &st),
-        None
-    );
-    assert_eq!(
-        lookup_ipv4_mac_in_tables([192, 168, 100, 1], &arp, &ud, &st),
-        None
-    );
+    assert_eq!(resolver.lookup([192, 168, 100, 112]), None);
+    assert_eq!(resolver.lookup([192, 168, 100, 113]), None);
+    assert_eq!(resolver.lookup([192, 168, 100, 1]), None);
 }
 
 #[test]
@@ -322,9 +306,10 @@ fn proc_net_tcp_protects_stateless_http_states_http_listen_and_ssh_handshake() {
     let expected: BTreeSet<[u8; 4]> = (101u8..=109u8).map(|o| [192, 168, 100, o]).collect();
     assert_eq!(svc.protected_ips, expected);
 
-    let empty = BTreeMap::new();
+    let mut empty_resolver =
+        ApLeaseResolver::from_tables(BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
     assert_eq!(
-        resolve_protected_sta_macs_from_tables(&svc.protected_ips, &empty, &empty, &empty),
+        empty_resolver.resolve_protected(&svc.protected_ips),
         ProtectedStaResolution::FailSafeSkip
     );
 }

@@ -2,13 +2,9 @@
 //! Clean-room Mazda Connect Gen-1 UART5 RS-485 **SDLP** (Serial Data Link Protocol) wire codec.
 //!
 //! Decodes the receive-only `500,000 bps` 8N1 RS-485 stream on `/dev/ttymxc4` (`&uart5`,
-//! `DO_RS485_BUF_EN` `GPIO102` driven LOW) carrying TAU Tuner Data Services:
-//! - `0x01`: RDS-TMC (`5 B` sub-header + `group_count: u8` + `N × 8 B` standard IEC 62106 4-block
-//!   `[Block A, Block B, Block C, Block D]` big-endian groups)
-//! - `0x02` / `0x03`: HD Radio Main / Sub Tuner (`LOT` header/body, `AAS`, `ServiceInfo`,
-//!   `BasicSIS` TLV stream, `TuneGetStatus`)
-//! - `0x04`: Japan FM VICS traffic payload
-//! - `0x05`: HD Radio Digital Signal Quality Metric (`DSQM`)
+//! `DO_RS485_BUF_EN` `GPIO102` driven LOW) carrying TAU Tuner Data Services (`0x01` RDS-TMC:
+//! `5 B` sub-header + `group_count: u8` + `N × 8 B` standard IEC 62106 4-block
+//! `[Block A, Block B, Block C, Block D]` big-endian groups).
 //!
 //! ## Wire Framing Summary (see `docs/UART5_SDLP_RDS.md`)
 //! - **Delimiter:** `0x7E` (`SDLP_FRAME_SEP`), zero-length runs between consecutive `0x7E` are idle flags.
@@ -29,14 +25,10 @@ mod payloads;
 #[cfg(test)]
 mod tests;
 
-pub use payloads::{
-    decode_sdlp_payload, encode_rds_tmc_payload, HdBasicSis, HdBasicSisTlv, HdBasicSisTlvIter,
-    HdSubKind, HdTuneStatus, HdTunerId, SdlpDsqmMessage, SdlpHdMessage, SdlpMessage,
-    SdlpPayloadError, SdlpRdsTmcMessage, SdlpVicsMessage,
-};
+#[cfg(test)]
+pub(crate) use payloads::encode_rds_tmc_payload;
+pub use payloads::{decode_sdlp_payload, SdlpMessage, SdlpPayloadError, SdlpRdsTmcMessage};
 
-/// UART5 RS-485 baud rate (`B500000`, 8N1, receive-only).
-pub const SDLP_BAUD_RATE: u32 = 500_000;
 /// Frame delimiter (`<SEP>`).
 pub const SDLP_FRAME_SEP: u8 = 0x7E;
 /// Literal escape prefix (`<ESC>`): only `7D 7D -> 7D` and `7D 7E -> 7E` are valid.
@@ -54,14 +46,6 @@ pub const SDLP_MAX_PAYLOAD_LEN: usize = SDLP_MAX_FRAME_LEN - SDLP_MIN_FRAME_LEN;
 
 /// SDLP `msg_id` for RDS-TMC raw 4-block groups.
 pub const SDLP_MSG_RDS_TMC: u8 = 0x01;
-/// SDLP `msg_id` for HD Radio Main Tuner data services.
-pub const SDLP_MSG_HD_MAIN_TUNER: u8 = 0x02;
-/// SDLP `msg_id` for HD Radio Sub-Tuner data services.
-pub const SDLP_MSG_HD_SUB_TUNER: u8 = 0x03;
-/// SDLP `msg_id` for Japan FM VICS traffic data.
-pub const SDLP_MSG_JAPAN_VICS: u8 = 0x04;
-/// SDLP `msg_id` for HD Radio DSQM telemetry.
-pub const SDLP_MSG_HD_DSQM: u8 = 0x05;
 
 /// Compile-time CRC-16/KERMIT lookup table (reflected CCITT poly `0x8408`, init `0x0000`).
 const CRC16_KERMIT_TABLE: [u16; 256] = {
@@ -139,37 +123,6 @@ pub struct SdlpFrameRef<'a> {
     pub payload: &'a [u8],
 }
 
-impl<'a> SdlpFrameRef<'a> {
-    pub fn to_owned(self) -> SdlpFrame {
-        SdlpFrame {
-            msg_id: self.msg_id,
-            flags: self.flags,
-            seq: self.seq,
-            payload: self.payload.to_vec(),
-        }
-    }
-}
-
-/// Owned copy of one CRC-verified unescaped SDLP frame.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SdlpFrame {
-    pub msg_id: u8,
-    pub flags: u8,
-    pub seq: u8,
-    pub payload: Vec<u8>,
-}
-
-impl SdlpFrame {
-    pub fn as_ref(&self) -> SdlpFrameRef<'_> {
-        SdlpFrameRef {
-            msg_id: self.msg_id,
-            flags: self.flags,
-            seq: self.seq,
-            payload: &self.payload,
-        }
-    }
-}
-
 /// Zero-allocation streaming RX state machine for Mazda SDLP over UART5 RS-485.
 #[derive(Debug, Clone)]
 pub struct SdlpDecoder {
@@ -206,13 +159,6 @@ impl SdlpDecoder {
     #[inline]
     pub const fn stats(&self) -> SdlpStats {
         self.stats
-    }
-
-    /// Reset in-flight framing state (preserves cumulative diagnostic counters).
-    pub fn reset_frame(&mut self) {
-        self.len = 0;
-        self.in_escape = false;
-        self.tainted = false;
     }
 
     fn append_unescaped(&mut self, byte: u8) -> Option<SdlpError> {
@@ -318,27 +264,6 @@ impl SdlpDecoder {
         for &b in bytes {
             self.feed_byte_ref(b, &mut on_event);
         }
-    }
-
-    /// Feed a single byte, returning an owned [`SdlpFrame`] or [`SdlpError`] when produced.
-    pub fn push_byte(&mut self, byte: u8) -> Option<Result<SdlpFrame, SdlpError>> {
-        let mut out = None;
-        self.feed_byte_ref(byte, |res| {
-            out = Some(res.map(SdlpFrameRef::to_owned));
-        });
-        out
-    }
-
-    /// Feed a slice of bytes, collecting all CRC-verified frames (malformed frames are counted
-    /// in [`Self::stats`] and discarded cleanly).
-    pub fn push_bytes(&mut self, bytes: &[u8]) -> Vec<SdlpFrame> {
-        let mut frames = Vec::new();
-        self.feed_bytes_ref(bytes, |res| {
-            if let Ok(frame) = res {
-                frames.push(frame.to_owned());
-            }
-        });
-        frames
     }
 }
 
