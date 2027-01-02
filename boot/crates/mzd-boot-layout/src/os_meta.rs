@@ -18,6 +18,7 @@
 
 #![forbid(unsafe_code)]
 
+use crate::sha256::Digest;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -36,8 +37,6 @@ pub const OS_NEXT_DIR_REL_PATH: &str = "mzd-boot/os.next";
 pub const OS_PREV_DIR_REL_PATH: &str = "mzd-boot/os.prev";
 /// Canonical relative path of the installed OS boot payload directory inside `mmcblk0p4`.
 pub const OS_BOOT_DIR_REL_PATH: &str = "mzd-boot/os/boot";
-/// Canonical relative path of the installed OS rootfs directory inside `mmcblk0p4`.
-pub const OS_ROOTFS_DIR_REL_PATH: &str = "mzd-boot/os/rootfs";
 /// Canonical relative path of `meta.toml` inside mounted `mmcblk0p4`.
 pub const OS_META_REL_PATH: &str = "mzd-boot/os/meta.toml";
 /// Canonical relative path of backed-up 512 B factory MBR inside mounted `mmcblk0p3`.
@@ -177,7 +176,10 @@ impl OsMeta {
             validate_printable_field("version", ver, 48)?;
         }
         if let Some(ref sha) = self.rootfs_tar_sha256 {
-            validate_sha256_hex("rootfs_tar_sha256", sha)?;
+            Digest::from_hex_strict(sha).map_err(|e| OsMetaError::InvalidField {
+                field: "rootfs_tar_sha256",
+                detail: e.to_string(),
+            })?;
         }
         if let Some(ref mbv) = self.mzd_boot_version {
             validate_printable_field("mzd_boot_version", mbv, 32)?;
@@ -232,34 +234,22 @@ impl OsMeta {
             return Err(OsMetaError::InvalidSchema(schema_v));
         }
 
-        let name = match parsed.name {
-            Some(s) => validate_printable_field("name", &s, 64)?.to_string(),
-            None => DEFAULT_UNNAMED_OS.to_string(),
-        };
-        let version = match parsed.version {
-            Some(s) if !s.is_empty() => {
-                Some(validate_printable_field("version", &s, 48)?.to_string())
-            }
-            _ => None,
-        };
-        let mzd_boot_version = match parsed.mzd_boot_version {
-            Some(s) if !s.is_empty() => {
-                Some(validate_printable_field("mzd_boot_version", &s, 32)?.to_string())
-            }
-            _ => None,
-        };
-
-        let meta = Self {
+        let mut meta = Self {
             id: parsed.id.filter(|s| !s.is_empty()),
-            name,
-            version,
+            name: parsed
+                .name
+                .unwrap_or_else(|| DEFAULT_UNNAMED_OS.to_string()),
+            version: parsed.version.filter(|s| !s.is_empty()),
             rootfs_tar_sha256: parsed
                 .rootfs_tar_sha256
                 .filter(|s| !s.is_empty())
                 .map(|s| s.to_ascii_lowercase()),
-            mzd_boot_version,
+            mzd_boot_version: parsed.mzd_boot_version.filter(|s| !s.is_empty()),
         };
         meta.validate()?;
+        meta.name = meta.name.trim().to_string();
+        meta.version = meta.version.map(|v| v.trim().to_string());
+        meta.mzd_boot_version = meta.mzd_boot_version.map(|v| v.trim().to_string());
         Ok(meta)
     }
 }
@@ -348,7 +338,7 @@ pub fn save_os_meta_atomic(path: &Path, meta: &OsMeta) -> Result<(), OsMetaError
     Ok(())
 }
 
-pub(crate) fn line_from_span(input: &str, span: Option<Range<usize>>) -> usize {
+fn line_from_span(input: &str, span: Option<Range<usize>>) -> usize {
     let offset = span.map(|r| r.start).unwrap_or(0).min(input.len());
     input.as_bytes()[..offset]
         .iter()
@@ -376,16 +366,6 @@ fn validate_printable_field<'a>(
         });
     }
     Ok(trimmed)
-}
-
-pub(crate) fn validate_sha256_hex(field: &'static str, s: &str) -> Result<(), OsMetaError> {
-    if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(OsMetaError::InvalidField {
-            field,
-            detail: format!("expected 64-char hex SHA-256, got len={}", s.len()),
-        });
-    }
-    Ok(())
 }
 
 #[cfg(test)]

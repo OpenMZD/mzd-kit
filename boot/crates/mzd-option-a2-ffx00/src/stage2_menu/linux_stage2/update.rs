@@ -18,7 +18,7 @@ use crate::stage2_menu::error_report::{
     classify_update_error_code,
 };
 use crate::stage2_menu::{
-    BootControlStore, OsUpdateSource, STAGED_UPDATE_REL_PATH, Stage2ActionOutcome,
+    Mzb1BootControlStore, OsUpdateSource, STAGED_UPDATE_REL_PATH, Stage2ActionOutcome,
     resolve_os_update_progress, update_phase_label,
 };
 use mzd_boot_menu::state::UsbBundleInfo;
@@ -208,7 +208,7 @@ fn start_update_progress_emitter(
     hw: &mut LinuxStage2Hardware,
     vip_guard: &VipKeepaliveGuard,
     bundle: &UsbBundleInfo,
-    store: &mut dyn BootControlStore,
+    store: &mut Mzb1BootControlStore,
 ) -> UpdateProgressEmitter {
     let installed_meta = store.load().ok().flatten().and_then(|snap| snap.os_meta);
     let (fb_kind, progress_transition) =
@@ -276,7 +276,7 @@ pub(super) fn execute_os_update(
     bundle: &UsbBundleInfo,
     usb_dev: Option<&Path>,
     source: OsUpdateSource,
-    store: &mut dyn BootControlStore,
+    store: &mut Mzb1BootControlStore,
 ) -> Stage2ActionOutcome {
     let vip_guard = match hw.start_vip_for_action() {
         Ok(g) => g,

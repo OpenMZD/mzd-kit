@@ -4,7 +4,7 @@
 //! (`boot`, `pause`, `resume`, `status`, `lease-sync`, `post-rw-sync`, `check-early-radio`,
 //! `udhcpc-hook`).
 
-use mzd_net::ap::{WifiApPaths, pause_ap, resume_ap, status_ap};
+use mzd_net::ap::{pause_ap, resume_ap, status_ap};
 use mzd_net::boot::boot_network;
 use mzd_net::dhcp::{
     DEFAULT_DHCP_LEASES_PERSIST, DEFAULT_UDHCPD_LEASES_BIN, sync_udhcpd_leases,
@@ -79,28 +79,31 @@ fn cmd_ap_action(action: &str, args: &[String]) -> ExitCode {
     while i < args.len() {
         match args[i].as_str() {
             "--iface" => {
-                if let Some(v) = args.get(i + 1) {
-                    iface.clone_from(v);
-                    i += 2;
-                    continue;
-                }
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("mzd-wifi-ap {action}: missing value for --iface");
+                    return ExitCode::FAILURE;
+                };
+                iface.clone_from(v);
+                i += 2;
             }
             "--sta-iface" => {
-                if let Some(v) = args.get(i + 1) {
-                    sta_iface.clone_from(v);
-                    i += 2;
-                    continue;
-                }
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("mzd-wifi-ap {action}: missing value for --sta-iface");
+                    return ExitCode::FAILURE;
+                };
+                sta_iface.clone_from(v);
+                i += 2;
             }
-            _ => {}
+            other => {
+                eprintln!("mzd-wifi-ap {action}: unknown argument `{other}`");
+                return ExitCode::FAILURE;
+            }
         }
-        i += 1;
     }
-    let paths = WifiApPaths::default();
     let res = match action {
-        "pause" => pause_ap(&paths, &iface, &sta_iface),
-        "resume" => resume_ap(&paths, &iface, &sta_iface),
-        _ => status_ap(&paths, &iface),
+        "pause" => pause_ap(&iface, &sta_iface),
+        "resume" => resume_ap(&iface, &sta_iface),
+        _ => status_ap(&iface),
     };
     match res {
         Ok(_) => ExitCode::SUCCESS,

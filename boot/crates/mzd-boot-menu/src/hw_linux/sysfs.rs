@@ -224,6 +224,20 @@ pub(super) fn is_media_absent_open_errno(errno: Option<i32>) -> bool {
 }
 
 #[cfg(target_os = "linux")]
+fn is_valid_sd_disk_name(disk: &str) -> bool {
+    disk.starts_with("sd")
+        && (3..=4).contains(&disk.len())
+        && disk[2..].bytes().all(|b| b.is_ascii_lowercase())
+}
+
+#[cfg(target_os = "linux")]
+fn is_removable_sd_sysfs(disk_sysfs: &Path) -> bool {
+    std::fs::read_to_string(disk_sysfs.join("removable"))
+        .map(|s| s.trim() == "1")
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
 fn probe_linux_removable_disk_media_absent(disk_sysfs: &Path) -> bool {
     use super::linux_ffi::{O_CLOEXEC, O_NOFOLLOW};
     use std::os::unix::fs::OpenOptionsExt;
@@ -234,17 +248,7 @@ fn probe_linux_removable_disk_media_absent(disk_sysfs: &Path) -> bool {
     let Some(disk) = disk_sysfs.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
-    if !disk.starts_with("sd")
-        || disk.len() < 3
-        || disk.len() > 4
-        || !disk[2..].bytes().all(|b| b.is_ascii_lowercase())
-    {
-        return false;
-    }
-    if std::fs::read_to_string(disk_sysfs.join("removable"))
-        .map(|s| s.trim() != "1")
-        .unwrap_or(true)
-    {
+    if !is_valid_sd_disk_name(disk) || !is_removable_sd_sysfs(disk_sysfs) {
         return false;
     }
     let dev_path = PathBuf::from(format!("/dev/{disk}"));
@@ -315,18 +319,8 @@ pub fn probe_empty_removable_scsi_disk(disk: &str) -> u64 {
         use super::linux_ffi::{O_CLOEXEC, O_NOFOLLOW, O_NONBLOCK};
         use std::os::unix::fs::OpenOptionsExt;
 
-        if !disk.starts_with("sd")
-            || disk.len() < 3
-            || disk.len() > 4
-            || !disk[2..].bytes().all(|b| b.is_ascii_lowercase())
-        {
-            return 0;
-        }
         let disk_sysfs = PathBuf::from(format!("/sys/block/{disk}"));
-        if std::fs::read_to_string(disk_sysfs.join("removable"))
-            .map(|s| s.trim() != "1")
-            .unwrap_or(true)
-        {
+        if !is_valid_sd_disk_name(disk) || !is_removable_sd_sysfs(&disk_sysfs) {
             return 0;
         }
         let dev_path = PathBuf::from(format!("/dev/{disk}"));
@@ -348,4 +342,70 @@ pub fn probe_empty_removable_scsi_disk(disk: &str) -> u64 {
         let _ = disk;
         0
     }
+}
+
+/// Discover and materialize block nodes for removable SCSI USB/SD partitions (`/dev/sd*`,
+/// strictly never `mmcblk*`/`ffx*`). Single source of truth shared by `LiveUsbScanner` and
+/// `diag_log::linux_flush`.
+#[cfg(target_os = "linux")]
+pub(crate) fn list_removable_usb_parts(probe_empty_readers: bool) -> Vec<String> {
+    let mut parts = Vec::new();
+    let Ok(rd) = std::fs::read_dir("/sys/block") else {
+        return parts;
+    };
+    let mut disks: Vec<String> = rd
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| is_valid_sd_disk_name(n))
+        .collect();
+    disks.sort();
+    for disk in disks {
+        let disk_sysfs = PathBuf::from(format!("/sys/block/{disk}"));
+        if !is_removable_sd_sysfs(&disk_sysfs) {
+            continue;
+        }
+        let mut size_sectors = std::fs::read_to_string(disk_sysfs.join("size"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        if size_sectors == 0 {
+            if probe_empty_readers {
+                size_sectors = probe_empty_removable_scsi_disk(&disk);
+            }
+            if size_sectors == 0 {
+                continue;
+            }
+        }
+        let mut found_part = false;
+        for p in 1..=4u8 {
+            let cand = format!("/dev/{disk}{p}");
+            let sysfs_dev = format!("/sys/block/{disk}/{disk}{p}/dev");
+            match ensure_dev_node_from_sysfs(
+                Path::new(&cand),
+                Path::new(&sysfs_dev),
+                SysfsDevKind::Block,
+            ) {
+                Ok(true) => {
+                    parts.push(cand);
+                    found_part = true;
+                }
+                Ok(false) => {}
+                Err(e) => eprintln!("MZD_BOOT_USB_DEV_ERR: {cand}: {e}"),
+            }
+        }
+        if !found_part {
+            let whole = format!("/dev/{disk}");
+            let sysfs_dev = format!("/sys/block/{disk}/dev");
+            match ensure_dev_node_from_sysfs(
+                Path::new(&whole),
+                Path::new(&sysfs_dev),
+                SysfsDevKind::Block,
+            ) {
+                Ok(true) => parts.push(whole),
+                Ok(false) => {}
+                Err(e) => eprintln!("MZD_BOOT_USB_DEV_ERR: {whole}: {e}"),
+            }
+        }
+    }
+    parts
 }

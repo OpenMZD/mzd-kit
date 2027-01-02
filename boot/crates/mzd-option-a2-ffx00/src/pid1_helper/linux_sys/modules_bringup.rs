@@ -20,14 +20,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-/// Requirements driving two-phase Stock module bring-up and VIP keepalive enforcement.
-#[derive(Debug, Clone, Copy)]
-pub(in crate::pid1_helper) struct StockModulePlan {
-    pub(in crate::pid1_helper) need_mmc: bool,
-    pub(in crate::pid1_helper) need_storage: bool,
-    pub(in crate::pid1_helper) need_vip: bool,
-}
-
 fn try_insmod_optional_set(rootfs_root: &Path, release: &str, rels: &[&str]) {
     let mods_root = rootfs_root.join("lib/modules");
     for rel in rels {
@@ -58,26 +50,17 @@ fn is_kernel_module_loaded(mod_name: &str) -> bool {
     })
 }
 
-fn start_vip_keepalive(
-    spidev_res: Result<(), String>,
-    need_vip: bool,
-) -> Result<Option<VipKeepaliveGuard>, String> {
+fn start_vip_keepalive(spidev_res: Result<(), String>) -> Result<VipKeepaliveGuard, String> {
     match spidev_res.and_then(|()| VipKeepaliveGuard::start()) {
         Ok(g) => {
             mzd_boot_menu::diag_log::log_stdout(&format!(
-                "GL_FLASH_HELPER_VIP_STARTED: dev={VIP_SPI_DEV} required={need_vip}"
+                "GL_FLASH_HELPER_VIP_STARTED: dev={VIP_SPI_DEV}"
             ));
-            Ok(Some(g))
+            Ok(g)
         }
-        Err(e) if need_vip => Err(format!(
-            "VIP SPI keepalive required for long flash (>20s WDT): {e}"
+        Err(e) => Err(format!(
+            "VIP SPI keepalive required for Stage 2 (>20s WDT): {e}"
         )),
-        Err(e) => {
-            mzd_boot_menu::diag_log::log_stderr(&format!(
-                "GL_FLASH_HELPER_VIP_WARN: {e} (proceeding with fast 512 B Sector-0 revert)"
-            ));
-            Ok(None)
-        }
     }
 }
 
@@ -104,30 +87,11 @@ fn load_spidev_module(newroot: &Path, release: &str, spi_ready: bool) -> Result<
     }
 }
 
-fn load_storage_modules_phase_b(
-    newroot: &Path,
-    release: &str,
-    plan: StockModulePlan,
-) -> Result<(), String> {
-    // Load Stock 3.0.35 eMMC stack (`mmc_core -> sdhci -> sdhci-platform -> mmc_block`)
-    // whenever Path A or eMMC `boot1` (`MZF1` anchor / scrub) needs `/dev/mmcblk0*`.
-    if plan.need_mmc {
-        let mmc_mods = resolve_mmc_module_paths(newroot, release);
-        for ko in &mmc_mods {
-            match insmod_file(ko) {
-                Ok(()) => println!("GL_FLASH_HELPER_INSMOD_OK: {}", ko.display()),
-                Err(e) => {
-                    if plan.need_storage {
-                        return Err(format!("insmod mmc dep {}: {e}", ko.display()));
-                    }
-                    eprintln!("GL_FLASH_HELPER_INSMOD_WARN: {}: {e}", ko.display());
-                }
-            }
-        }
-    }
-
-    if !plan.need_storage {
-        return Ok(());
+fn load_storage_modules_phase_b(newroot: &Path, release: &str) -> Result<(), String> {
+    // Load Stock 3.0.35 eMMC stack (`mmc_core -> sdhci -> sdhci-platform -> mmc_block`).
+    for ko in &resolve_mmc_module_paths(newroot, release) {
+        insmod_file(ko).map_err(|e| format!("insmod mmc dep {}: {e}", ko.display()))?;
+        println!("GL_FLASH_HELPER_INSMOD_OK: {}", ko.display());
     }
 
     // P0-3: Stock 3.0.35 ships ext4 as loadable modules (`mbcache -> jbd2 -> ext4`).
@@ -165,7 +129,7 @@ fn load_storage_modules_phase_b(
 /// Result of two-phase Stock module bring-up (active VIP keepalive guard + optional Stock
 /// region probed during the single RO `/newroot` mount window).
 pub(in crate::pid1_helper) struct StockBringupResult {
-    pub(in crate::pid1_helper) vip_guard: Option<VipKeepaliveGuard>,
+    pub(in crate::pid1_helper) vip_guard: VipKeepaliveGuard,
     pub(in crate::pid1_helper) detected_region: Option<mzd_boot_layout::RegionProfile>,
 }
 
@@ -182,19 +146,17 @@ pub(in crate::pid1_helper) struct StockBringupResult {
 ///    `/dev/ffx00` writes!).
 pub(in crate::pid1_helper) fn load_stock_modules_and_start_vip(
     release: &str,
-    plan: StockModulePlan,
 ) -> Result<StockBringupResult, (Option<VipKeepaliveGuard>, String)> {
     let spi_ready = std::fs::symlink_metadata(Path::new(VIP_SPI_DEV))
         .map(|m| m.file_type().is_char_device())
         .unwrap_or(false);
-    let mmc_ready = !plan.need_mmc || Path::new("/sys/block/mmcblk0/dev").exists();
-    let storage_ready = !plan.need_storage
-        || (is_fs_registered("ext4")
-            && (is_kernel_module_loaded("usb_storage")
-                || Path::new("/sys/module/usb_storage").exists()));
+    let mmc_ready = Path::new("/sys/block/mmcblk0/dev").exists();
+    let storage_ready = is_fs_registered("ext4")
+        && (is_kernel_module_loaded("usb_storage")
+            || Path::new("/sys/module/usb_storage").exists());
 
     if spi_ready && mmc_ready && storage_ready {
-        return start_vip_keepalive(Ok(()), plan.need_vip)
+        return start_vip_keepalive(Ok(()))
             .map(|vip_guard| StockBringupResult {
                 vip_guard,
                 detected_region: None,
@@ -232,7 +194,7 @@ pub(in crate::pid1_helper) fn load_stock_modules_and_start_vip(
 
     // --- Phase A: load spidev.ko FIRST and start VIP SPI + DO_WDI immediately! ---
     let spidev_res = load_spidev_module(newroot, release, spi_ready);
-    let vip_guard = match start_vip_keepalive(spidev_res, plan.need_vip) {
+    let vip_guard = match start_vip_keepalive(spidev_res) {
         Ok(g) => g,
         Err(e) => {
             drop(ro_root);
@@ -241,13 +203,13 @@ pub(in crate::pid1_helper) fn load_stock_modules_and_start_vip(
     };
 
     // --- Phase B: load eMMC & Path A storage modules + read Stock region while VIP is active ---
-    let storage_res = load_storage_modules_phase_b(newroot, release, plan);
+    let storage_res = load_storage_modules_phase_b(newroot, release);
     let detected_region = read_stock_region_profile_from_mounted_newroot();
 
     // ALWAYS unmount /newroot immediately before returning or writing to /dev/ffx00!
     drop(ro_root);
     if let Err(e) = storage_res {
-        return Err((vip_guard, e));
+        return Err((Some(vip_guard), e));
     }
     Ok(StockBringupResult {
         vip_guard,

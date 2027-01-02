@@ -5,15 +5,11 @@
 //! Stock `3.0.35` `/dev/fb0` (`mzd_boot_menu::fbdev::Fb0Display` + `render`) in **ONE continuous
 //! zero-flicker `/dev/fb0` session** (no DRM-to-fb0 handover, no Linux 7 hop!):
 //! - `ConfirmInstall` -> `0%..100%` Path A Install -> `Install Complete`
-//! - `MainMenu` (`Boot <OS>`, `Boot Mazda Connect`, `★` Default toggle via [`BootControlStore`],
+//! - `MainMenu` (`Boot <OS>`, `Boot Mazda Connect`, `★` Default toggle via [`Mzb1BootControlStore`],
 //!   live USB single-slot atomic `Update <OS>`, `Try <OS>` via `oc_kexec_jump.ko`, Zero-USB
 //!   `Restore Factory` restoring factory 2-partition MBR -> `relrs` in-place grow `p1` ->
 //!   reverting `/dev/ffx00` + scrubbing `boot1` -> `Restore Complete`)
 //! - `Recovery` & calm `Error` screens!
-//!
-//! [`BootControlStore`] abstracts single-slot `MZB1 v2` (`mmcblk0boot1` sectors `1`/`5`) +
-//! immutable `p4:/mzd-boot/os/meta.toml` metadata for both live Stock `3.0.35` execution and
-//! deterministic offline tests.
 
 mod boot_store;
 mod carrier_args;
@@ -21,35 +17,40 @@ pub mod error_report;
 #[cfg(target_os = "linux")]
 pub mod linux_stage2;
 mod session;
+#[cfg(target_os = "linux")]
 mod session_actions;
 mod storage_probe;
 
 #[cfg(test)]
 mod tests;
 
-pub use boot_store::{BootControlStore, Mzb1BootControlStore, Stage2BootSnapshot};
 #[cfg(any(target_os = "linux", test))]
 pub(crate) use boot_store::{
     BootStockTransition, prepare_installed_os_boot_transition, resolve_boot_stock_transition,
 };
+pub use boot_store::{Mzb1BootControlStore, Stage2BootSnapshot};
 pub use carrier_args::{
     StockCmdlineSource, build_stage2_boot_stock_args, build_stage2_try_usb_args,
     build_stage2_wdog_reset_args, sanitize_stock_cmdline_fallback, select_stage2_os_data_dev,
 };
+#[cfg(target_os = "linux")]
+pub use session::run_stage2_session;
 pub use session::{
-    Stage2HardwareOps, build_initial_menu_state, build_initial_menu_state_for_storage,
-    resolve_os_update_progress, run_stage2_session, update_phase_label,
+    build_initial_menu_state, build_initial_menu_state_for_storage, resolve_os_update_progress,
+    update_phase_label,
 };
 pub use storage_probe::{
     probe_boot1_state, probe_cmu_storage_from_paths, probe_cmu_storage_from_paths_with_p1,
 };
 
+#[cfg(target_os = "linux")]
 use crate::pid1_helper::{ReexecResumeAction, ReexecResumeSource};
 use mzd_boot_layout::mzb1::{MZB1_RC_OS_LOAD_ERR, MZB1_RC_STRIKE_EXHAUSTED};
 use mzd_boot_layout::os_meta::DefaultOs;
-use mzd_boot_menu::state::{
-    DEFAULT_RECOVERY_COUNTDOWN_S, DefaultOsChoice, InitialScreen, MenuAction, UsbBundleInfo,
-};
+use mzd_boot_menu::state::{DEFAULT_RECOVERY_COUNTDOWN_S, DefaultOsChoice, InitialScreen};
+#[cfg(target_os = "linux")]
+use mzd_boot_menu::state::{MenuAction, UsbBundleInfo};
+#[cfg(target_os = "linux")]
 use std::path::{Path, PathBuf};
 
 /// Relative path of the one-shot Stage 2 boot intent file inside `p4`.
@@ -131,7 +132,8 @@ pub enum OsUpdateSource {
     Staged,
 }
 
-/// Event-driven self-reexec request passed to [`Stage2HardwareOps::maybe_reexec_from_bundle`].
+/// Event-driven self-reexec request passed to `LinuxStage2Hardware::maybe_reexec_from_bundle`.
+#[cfg(target_os = "linux")]
 #[derive(Debug, Clone, Copy)]
 pub struct SelfReexecRequest<'a> {
     pub source: ReexecResumeSource,
@@ -206,6 +208,7 @@ impl Default for Stage2SessionConfig {
 }
 
 /// Output of one interactive menu step returned to the Stage 2 orchestrator.
+#[cfg(target_os = "linux")]
 #[derive(Debug, Clone)]
 pub struct Stage2MenuRunResult {
     pub action: MenuAction,
@@ -229,6 +232,7 @@ pub const fn check_stage2_battery_mv(battery_mv: Option<u16>) -> Result<(), u16>
 }
 
 /// Result of executing a mutating Stage 2 operation (First-Time Install, Single-Slot Update, Restore Factory).
+#[cfg(target_os = "linux")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Stage2ActionOutcome {
     Succeeded {
@@ -242,6 +246,7 @@ pub enum Stage2ActionOutcome {
 }
 
 /// Outcome when `maybe_reexec_from_bundle` does not replace PID 1.
+#[cfg(target_os = "linux")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SelfReexecError {
     /// Re-exec was skipped or rolled back cleanly with all mounts intact; caller may proceed.
@@ -261,7 +266,7 @@ pub(crate) fn bundle_ro_mount_root(bundle_path: &Path) -> PathBuf {
         .unwrap_or_else(|| bundle_path.to_path_buf())
 }
 
-/// Terminal exit reason of [`run_stage2_session`].
+/// Terminal exit reason of Stage 2 interactive session execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Stage2ExitReason {
     BootedInstalled,

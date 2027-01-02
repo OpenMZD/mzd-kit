@@ -115,24 +115,6 @@ pub fn create_unix_socket(seqpacket: bool) -> io::Result<OwnedFd> {
     open_unix_socket(ty, true, true)
 }
 
-/// Create a non-blocking, close-on-exec `AF_UNIX` `SOCK_DGRAM` socket with optional `SO_SNDBUF`.
-pub fn create_unix_dgram_nonblock(sndbuf: Option<i32>) -> io::Result<OwnedFd> {
-    let fd = open_unix_socket(libc::SOCK_DGRAM, true, false)?;
-    if let Some(sz) = sndbuf {
-        let sz = sz as libc::c_int;
-        unsafe {
-            let _ = libc::setsockopt(
-                fd.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_SNDBUF,
-                (&raw const sz).cast(),
-                size_of::<libc::c_int>() as libc::socklen_t,
-            );
-        }
-    }
-    Ok(fd)
-}
-
 /// Accept one pending client non-blockingly with `CLOEXEC` (and `SO_NOSIGPIPE` on macOS).
 pub fn accept_nonblock(listen_fd: RawFd) -> io::Result<OwnedFd> {
     #[cfg(target_os = "linux")]

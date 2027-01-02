@@ -4,11 +4,11 @@
 #![forbid(unsafe_code)]
 
 use super::gpio_lvds::kick_hw_wdi;
-use super::vip_io::{VipIrqPin, VipSpiDevice};
 use super::vip_protocol::{
     pump_vip_burst, VipMenuLink, VipPumpStats, VIP_IRQ_ALIASES, VIP_IRQ_GPIO, VIP_PUMP_MAX_BURST,
 };
 use crate::state::MenuInput;
+use mzd_boot_kexec::vip::{VipIrqPin, VipSpiDevice};
 use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};

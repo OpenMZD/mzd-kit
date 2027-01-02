@@ -20,7 +20,7 @@ use crate::mzb1::{
     MZB1_SIZE,
 };
 use std::fs::{self, File, OpenOptions};
-use std::io::{Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
@@ -34,47 +34,80 @@ pub const MAX_BOOT1_BYTES: u64 = 16 * 1024 * 1024;
 
 // Verified OS open(2) flags (zero external crate deps, zero unsafe).
 #[cfg(all(target_os = "linux", any(target_arch = "arm", target_arch = "aarch64")))]
-const OS_O_NOFOLLOW: i32 = 1 << 15;
+pub const OS_O_NOFOLLOW: i32 = 1 << 15;
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64")
 ))]
-const OS_O_NOFOLLOW: i32 = 1 << 17;
+pub const OS_O_NOFOLLOW: i32 = 1 << 17;
 #[cfg(target_os = "macos")]
-const OS_O_NOFOLLOW: i32 = 0x0100;
+pub const OS_O_NOFOLLOW: i32 = 0x0100;
 
 #[cfg(target_os = "linux")]
-const OS_O_CLOEXEC: i32 = 1 << 19;
+pub const OS_O_CLOEXEC: i32 = 1 << 19;
 #[cfg(target_os = "macos")]
-const OS_O_CLOEXEC: i32 = 0x0100_0000;
+pub const OS_O_CLOEXEC: i32 = 0x0100_0000;
 
-struct Boot1ForceRoGuard {
+fn write_force_ro_nofollow(val: &[u8]) -> Result<(), String> {
+    let sysfs = Path::new(BOOT1_FORCE_RO_SYSFS);
+    let sym = fs::symlink_metadata(sysfs)
+        .map_err(|e| format!("lstat {BOOT1_FORCE_RO_SYSFS} failed: {e}"))?;
+    if sym.file_type().is_symlink() {
+        return Err(format!("refusing symlink {BOOT1_FORCE_RO_SYSFS}"));
+    }
+    let mut f = OpenOptions::new()
+        .write(true)
+        .custom_flags(OS_O_NOFOLLOW | OS_O_CLOEXEC)
+        .open(sysfs)
+        .map_err(|e| format!("open {BOOT1_FORCE_RO_SYSFS} rw failed: {e}"))?;
+    f.write_all(val)
+        .map_err(|e| format!("write {BOOT1_FORCE_RO_SYSFS} failed: {e}"))
+}
+
+/// RAII guard temporarily unlocking `/sys/block/mmcblk0boot1/force_ro` (with `O_NOFOLLOW`) on
+/// live hardware and unconditionally re-locking `force_ro = 1` on drop.
+pub struct Boot1ForceRoGuard {
     should_relock: bool,
 }
 
 impl Boot1ForceRoGuard {
-    fn unlock_if_needed(is_hw_boot1: bool) -> Result<Self, String> {
+    /// Unlock `/sys/block/mmcblk0boot1/force_ro` iff `is_hw_boot1` is true and sysfs reports `1`.
+    pub fn unlock_if_needed(is_hw_boot1: bool) -> Result<Self, String> {
         if !is_hw_boot1 {
             return Ok(Self {
                 should_relock: false,
             });
         }
         let sysfs = Path::new(BOOT1_FORCE_RO_SYSFS);
-        match fs::read_to_string(sysfs) {
-            Ok(raw) if raw.trim() == "1" => {
-                fs::write(sysfs, b"0\n")
-                    .map_err(|e| format!("unlock {BOOT1_FORCE_RO_SYSFS} failed: {e}"))?;
-                Ok(Self {
-                    should_relock: true,
-                })
+        let sym = match fs::symlink_metadata(sysfs) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self {
+                    should_relock: false,
+                });
             }
-            Ok(_) => Ok(Self {
+            Err(e) => return Err(format!("lstat {BOOT1_FORCE_RO_SYSFS} failed: {e}")),
+        };
+        if sym.file_type().is_symlink() {
+            return Err(format!("refusing symlink {BOOT1_FORCE_RO_SYSFS}"));
+        }
+        let mut f = OpenOptions::new()
+            .read(true)
+            .custom_flags(OS_O_NOFOLLOW | OS_O_CLOEXEC)
+            .open(sysfs)
+            .map_err(|e| format!("open {BOOT1_FORCE_RO_SYSFS} ro failed: {e}"))?;
+        let mut raw = String::new();
+        f.read_to_string(&mut raw)
+            .map_err(|e| format!("read {BOOT1_FORCE_RO_SYSFS} failed: {e}"))?;
+        if raw.trim() == "1" {
+            write_force_ro_nofollow(b"0\n")?;
+            Ok(Self {
+                should_relock: true,
+            })
+        } else {
+            Ok(Self {
                 should_relock: false,
-            }),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self {
-                should_relock: false,
-            }),
-            Err(e) => Err(format!("read {BOOT1_FORCE_RO_SYSFS} failed: {e}")),
+            })
         }
     }
 }
@@ -82,7 +115,7 @@ impl Boot1ForceRoGuard {
 impl Drop for Boot1ForceRoGuard {
     fn drop(&mut self) {
         if self.should_relock {
-            if let Err(e) = fs::write(BOOT1_FORCE_RO_SYSFS, b"1\n") {
+            if let Err(e) = write_force_ro_nofollow(b"1\n") {
                 eprintln!("MZB1_BOOT1_RELOCK_WARN: failed to relock {BOOT1_FORCE_RO_SYSFS}: {e}");
             }
         }
@@ -114,11 +147,16 @@ pub fn validate_mzb1_boot1_path(boot1_path: &Path, allow_regular_file: bool) -> 
     Ok(())
 }
 
-fn open_mzb1_target(
+/// Open and validate a `/dev/mmcblk0boot1` (or offline regular-file) target with strict
+/// path-allowlist, symlink refusal, `O_NOFOLLOW | O_CLOEXEC`, `dev`/`ino` TOCTOU verification,
+/// and `[MIN_BOOT1_BYTES, MAX_BOOT1_BYTES]` bounds checking.
+///
+/// Returns `(file, size_bytes, is_block_device)`.
+pub fn open_boot1_target(
     boot1_path: &Path,
     writable: bool,
     allow_regular_file: bool,
-) -> Result<(File, bool), String> {
+) -> Result<(File, u64, bool), String> {
     validate_mzb1_boot1_path(boot1_path, allow_regular_file)?;
 
     let sym = fs::symlink_metadata(boot1_path)
@@ -186,7 +224,7 @@ fn open_mzb1_target(
             boot1_path.display()
         ));
     }
-    Ok((file, is_block))
+    Ok((file, size, is_block))
 }
 
 fn read_both_sectors(file: &File) -> Result<([u8; MZB1_SIZE], [u8; MZB1_SIZE]), String> {
@@ -228,7 +266,7 @@ pub fn read_mzb1_from_boot1(
     boot1_path: &Path,
     allow_regular_file: bool,
 ) -> Result<Option<Mzb1Arbitration>, String> {
-    let (file, _) = open_mzb1_target(boot1_path, false, allow_regular_file)?;
+    let (file, _, _) = open_boot1_target(boot1_path, false, allow_regular_file)?;
     let (a, b) = read_both_sectors(&file)?;
     match Mzb1ControlBlock::arbitrate(&a, &b) {
         Ok(arb) => Ok(Some(arb)),
@@ -251,7 +289,7 @@ pub fn write_mzb1_atomic_to_boot1(
     block.validate().map_err(|e| e.to_string())?;
     let is_hw = boot1_path.to_string_lossy() == DEFAULT_BOOT1_DEV;
     let _ro_guard = Boot1ForceRoGuard::unlock_if_needed(is_hw)?;
-    let (file, _is_block) = open_mzb1_target(boot1_path, true, allow_regular_file)?;
+    let (file, _, _is_block) = open_boot1_target(boot1_path, true, allow_regular_file)?;
     let (cur_a, cur_b) = read_both_sectors(&file)?;
 
     match Mzb1ControlBlock::arbitrate(&cur_a, &cur_b) {
@@ -290,7 +328,7 @@ where
 {
     let is_hw = boot1_path.to_string_lossy() == DEFAULT_BOOT1_DEV;
     let _ro_guard = Boot1ForceRoGuard::unlock_if_needed(is_hw)?;
-    let (file, _is_block) = open_mzb1_target(boot1_path, true, allow_regular_file)?;
+    let (file, _, _is_block) = open_boot1_target(boot1_path, true, allow_regular_file)?;
     let (cur_a, cur_b) = read_both_sectors(&file)?;
     let arb = Mzb1ControlBlock::arbitrate(&cur_a, &cur_b).map_err(|e| e.to_string())?;
     let updated = mutate(&arb.block)?;

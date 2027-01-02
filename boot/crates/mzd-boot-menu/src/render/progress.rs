@@ -271,40 +271,6 @@ pub fn render_standalone_progress(spec: &StandaloneProgressFrame<'_>) -> Canvas 
     c
 }
 
-/// Render a calm 800×480 `XRGB8888` transition status screen (e.g. `"Returning to Mazda Connect..."`,
-/// `"Starting Greenlight..."`) immediately on OS-boot exit actions so the screen
-/// never appears frozen while unmounting, blanking LVDS, or triggering reset/kexec.
-pub fn render_standalone_status(title: &str, subtitle: Option<&str>, version: &str) -> Canvas {
-    let mut c = Canvas::new();
-    draw_header(&mut c, version);
-    let title_h = 36;
-    let sub_h = 28;
-    let total_h = if subtitle.is_some() {
-        title_h + 10 + sub_h
-    } else {
-        title_h
-    };
-    let mut y = BODY_Y + (BODY_H - total_h) / 2;
-    let fitted_title = Canvas::fit_text(&INTER_BOLD_28, title, ROW_W);
-    c.draw_text_center(
-        &INTER_BOLD_28,
-        Rect::new(0, y, SCREEN_W as i32, title_h),
-        COL_FG,
-        &fitted_title,
-    );
-    if let Some(sub) = subtitle {
-        y += title_h + 10;
-        let fitted_sub = Canvas::fit_text(&INTER_REG_22, sub, ROW_W);
-        c.draw_text_center(
-            &INTER_REG_22,
-            Rect::new(0, y, SCREEN_W as i32, sub_h),
-            COL_MUTED,
-            &fitted_sub,
-        );
-    }
-    c
-}
-
 /// Render a standalone 800×480 `XRGB8888` Install/Update/Restore Complete screen (blank footer
 /// while Restore waits for USB/SD removal; `OK  ·  Restart` once ready or on Install/Update).
 pub fn render_standalone_complete(

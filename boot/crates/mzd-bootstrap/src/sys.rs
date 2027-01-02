@@ -3,13 +3,14 @@
 //! SHA-256 verification, `/proc/mounts` queries, atomic directory locks, and USB logging.
 
 use anyhow::{Context, Result, bail};
+use mzd_boot_kexec::kexec::{parse_gpio_value, resolve_gpio_active_low};
+use mzd_boot_kexec::proc_mounts::{normalize_mount_path, parse_proc_mounts};
 use mzd_boot_kexec::toob::{
     BootloaderPreflightReport, read_regular_bounded, read_virtual_file_bounded,
     verify_bootloader_preflight_ro,
 };
 use mzd_boot_layout::MIN_SAFE_BATTERY_MV;
 use mzd_boot_layout::sha256::{Digest, Sha256};
-use mzd_carrier::platform::{parse_gpio_value, resolve_gpio_active_low};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 #[cfg(unix)]
@@ -49,16 +50,8 @@ pub fn sha256_bytes(bytes: &[u8]) -> Digest {
 
 pub fn sha256_file(path: &Path) -> Result<Digest> {
     let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 64 * 1024];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(hasher.finalize())
+    let (digest, _) = Sha256::hash_reader(&mut file)?;
+    Ok(digest)
 }
 
 /// Fail-closed single-entry SHA256SUMS verification against a staged file on disk.
@@ -235,14 +228,11 @@ pub fn mount_has_opt(proc_mounts: &Path, target: &str, opt: &str) -> bool {
     let Ok(text) = fs::read_to_string(proc_mounts) else {
         return false;
     };
-    text.lines()
-        .filter_map(|line| {
-            let mut cols = line.split_whitespace();
-            let (_, mp, _, opts) = (cols.next()?, cols.next()?, cols.next()?, cols.next()?);
-            (mp == target).then_some(opts)
-        })
-        .next_back()
-        .is_some_and(|opts| opts.split(',').any(|o| o == opt))
+    let norm = normalize_mount_path(target);
+    parse_proc_mounts(&text)
+        .into_iter()
+        .rfind(|entry| entry.mountpoint == norm)
+        .is_some_and(|entry| entry.has_option(opt))
 }
 
 fn remount(target: &Path, rw: bool) -> Result<()> {

@@ -14,6 +14,7 @@ pub(crate) use display_wait::{
 };
 pub use entry::run_as_pid1;
 pub(crate) use modules_bringup::read_stock_region_profile_ro;
+pub(crate) use mzd_boot_menu::hw_linux::sync_filesystems as sync_all_filesystems;
 pub(crate) use path_a_ops::{Pid1PathAOps, Pid1PathAOpsConfig};
 pub(crate) use stage2_launch::{execve_in_place, write_reexec_sentinel_atomic};
 pub(crate) use vip_guard::VipKeepaliveGuard;
@@ -31,7 +32,6 @@ use std::process::Command;
 use std::time::Duration;
 
 const O_RDWR: c_int = 2;
-pub(super) const O_NOCTTY: c_int = 0o400;
 const EEXIST: i32 = 17;
 const LINUX_REBOOT_CMD_RESTART: c_int = 0x0123_4567;
 pub(crate) const MS_NOSUID: c_ulong = 0x0002;
@@ -42,39 +42,10 @@ pub(crate) const MS_REMOUNT: c_ulong = 0x0020;
 pub(crate) const MS_NOATIME: c_ulong = 0x0400;
 const ENOENT_ERRNO: i32 = 2;
 const EINVAL_ERRNO: i32 = 22;
-pub(super) const POLLPRI: i16 = 0x0002;
-pub(super) const POLLERR: i16 = 0x0008;
-
-// Linux kernel UAPI termios ioctls & flags (verified via arm-linux-gnueabihf-gcc
-// <asm/termbits.h> & <asm/ioctls.h> — identical across glibc and musl!).
-pub(super) const TCGETS: usize = 0x5401;
-pub(super) const TCSETS: usize = 0x5402;
-pub(super) const B230400: u32 = 0o010003;
-pub(super) const CBAUD: u32 = 0o010017;
-pub(super) const CSIZE: u32 = 0o000060;
-pub(super) const CS8: u32 = 0o000060;
-pub(super) const PARENB: u32 = 0o000400;
-pub(super) const PARODD: u32 = 0o001000;
-pub(super) const CSTOPB: u32 = 0o000100;
-pub(super) const CLOCAL: u32 = 0o004000;
-pub(super) const CREAD: u32 = 0o000200;
-pub(super) const CRTSCTS: u32 = 0o20000000000;
 
 pub(super) const F_GETFL: c_int = 3;
 pub(super) const F_SETFL: c_int = 4;
 pub(super) const O_NONBLOCK: c_int = 0o4000;
-
-#[repr(C)]
-pub(super) struct KernelTermios {
-    pub(super) c_iflag: u32,
-    pub(super) c_oflag: u32,
-    pub(super) c_cflag: u32,
-    pub(super) c_lflag: u32,
-    pub(super) c_line: u8,
-    pub(super) c_cc: [u8; 19],
-}
-
-const _: () = assert!(std::mem::size_of::<KernelTermios>() == 36);
 
 #[cfg(target_arch = "arm")]
 const SYS_INIT_MODULE: c_long = 128;
@@ -82,13 +53,6 @@ const SYS_INIT_MODULE: c_long = 128;
 const SYS_INIT_MODULE: c_long = 175;
 #[cfg(target_arch = "aarch64")]
 const SYS_INIT_MODULE: c_long = 105;
-
-#[repr(C)]
-pub(super) struct PollFd {
-    pub(super) fd: c_int,
-    pub(super) events: i16,
-    pub(super) revents: i16,
-}
 
 unsafe extern "C" {
     pub(super) fn getpid() -> c_int;
@@ -102,18 +66,10 @@ unsafe extern "C" {
     fn open(path: *const c_char, oflag: c_int, ...) -> c_int;
     fn dup2(oldfd: c_int, newfd: c_int) -> c_int;
     fn close(fd: c_int) -> c_int;
-    pub(super) fn poll(fds: *mut PollFd, nfds: c_ulong, timeout: c_int) -> c_int;
-    pub(super) fn ioctl(fd: c_int, request: usize, ...) -> c_int;
-    pub(super) fn sync();
     fn reboot(cmd: c_int) -> c_int;
     pub(super) fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
     pub(super) fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
     fn syscall(num: c_long, ...) -> c_long;
-    pub(super) fn execve(
-        path: *const c_char,
-        argv: *const *const c_char,
-        envp: *const *const c_char,
-    ) -> c_int;
 }
 
 pub(crate) fn mount_fs(
@@ -270,12 +226,10 @@ pub(crate) fn is_mountpoint_active(target: &str) -> bool {
     let Ok(txt) = std::fs::read_to_string("/proc/mounts") else {
         return false;
     };
-    let norm = target.trim_end_matches('/');
-    txt.lines().any(|line| {
-        line.split_whitespace()
-            .nth(1)
-            .is_some_and(|mp| mp.trim_end_matches('/') == norm)
-    })
+    let norm = mzd_boot_kexec::proc_mounts::normalize_mount_path(target);
+    mzd_boot_kexec::proc_mounts::parse_proc_mounts(&txt)
+        .into_iter()
+        .any(|entry| entry.mountpoint == norm)
 }
 
 pub(super) fn umount_strict(target: &str, ctx: &str) -> Result<(), OptionA2Error> {
@@ -290,14 +244,6 @@ pub(super) fn umount_strict(target: &str, ctx: &str) -> Result<(), OptionA2Error
         )));
     }
     Ok(())
-}
-
-pub(crate) fn sync_all_filesystems() {
-    // SAFETY: POSIX `sync(2)` takes no arguments and synchronously flushes all dirty kernel
-    // VFS superblocks, FAT32 directory/FAT tables, and block-layer buffers.
-    unsafe {
-        sync();
-    }
 }
 
 pub(super) fn attach_console() {
@@ -368,10 +314,7 @@ pub(super) fn insmod_file(path: &Path) -> Result<(), String> {
 }
 
 pub(crate) fn sync_and_reboot_with_carrier(carrier_bin: Option<&Path>) -> ! {
-    // SAFETY: Standard Linux sync(2) flushes dirty VFS/block buffers before reset.
-    unsafe {
-        sync();
-    }
+    sync_all_filesystems();
     std::thread::sleep(Duration::from_millis(100));
 
     // On Stock 3.0.35 PID 1 (`CONFIG_MAGIC_SYSRQ=n`, no JCI `sm`), `reboot(RESTART)` can

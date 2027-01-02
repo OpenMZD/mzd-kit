@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Pure-safe `MZD1` Stage 1 bootloader image header parser and verifier (Issue #38).
 //!
-//! Matches `boot/stage1/pack_stage1.py` and `boot/stage1/board/mazda/cmu_gen1/cmu_gen1.c`
+//! Matches `mzd-pack`'s `MZD1` packer and `boot/stage1/board/mazda/cmu_gen1/cmu_gen1.c`
 //! byte-for-byte so `option-a2-ffx00`, `mzd-boot-kexec`, `mzd-boot-cli`, and `mzd-pack` share
 //! a single source of truth for `mzd-stage1.bin` validation.
 
@@ -31,9 +31,9 @@ pub const MZD1_STUB_OFF: usize = 0x80;
 pub const MZD1_MIN_BYTES: usize = MZD1_PREAMBLE_LEN + 64;
 /// Maximum allowed packed Stage 1 image size (`256 KiB`; production U-Boot SPL is `< 96 KiB`).
 pub const MZD1_MAX_BYTES: usize = 256 * 1024;
-/// Recommended production Stage 1 size budget (`96 KiB`, matching `build-stage1-uboot.sh`).
+/// Recommended production Stage 1 size budget (`96 KiB`).
 pub const MZD1_STAGE1_BUDGET_BYTES: usize = 96 * 1024;
-/// Backend flag for stripped mainline U-Boot Stage 1 (`pack_stage1.py::MZD1_BACKEND_UBOOT`).
+/// Backend flag for stripped mainline U-Boot Stage 1.
 pub const MZD1_BACKEND_UBOOT: u16 = 0x0001;
 /// Default Stage 1 capability bitmap (`cmu_gen1.c::MZD_STAGE1_CAPS`).
 pub const MZD1_CAPS_DEFAULT: u32 = 0x0000_003F;
@@ -85,16 +85,6 @@ impl Mzd1Header {
     /// Canonical `"MAJOR.MINOR.PATCH"` semver string matching `cmu_gen1.c::MZD_STAGE1_VER_STR`.
     pub fn semver_string(&self) -> String {
         format!("{}.{}.{}", self.ver_major, self.ver_minor, self.ver_patch)
-    }
-
-    /// Lowercase 32-char hex representation of the truncated 16-byte git/build SHA.
-    pub fn build_sha_hex(&self) -> String {
-        let mut out = String::with_capacity(32);
-        for b in &self.build_sha {
-            use std::fmt::Write as _;
-            let _ = write!(&mut out, "{b:02x}");
-        }
-        out
     }
 }
 

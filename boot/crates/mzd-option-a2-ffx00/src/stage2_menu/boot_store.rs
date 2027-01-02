@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Stage 2 boot-control persistence: abstract [`BootControlStore`] trait and concrete
-//! [`Mzb1BootControlStore`] bridging atomic `mmcblk0boot1` `MZB1 v2` sectors `1`/`5` with
-//! `p4:/mzd-boot/os/meta.toml` and one-shot `next-action` files.
+//! Concrete Stage 2 boot-control persistence ([`Mzb1BootControlStore`]) bridging atomic
+//! `mmcblk0boot1` `MZB1 v2` sectors `1`/`5` with `p4:/mzd-boot/os/meta.toml` and one-shot
+//! `next-action` files.
 
 use super::{MAX_NEXT_ACTION_BYTES, NEXT_ACTION_REL_PATH, Stage2BootIntent, choice_to_default_os};
-use crate::mzf1::{read_mzb1_guarded, update_mzb1_guarded, write_mzb1_guarded};
-use mzd_boot_layout::mzb1::{Mzb1Arbitration, Mzb1ControlBlock, Mzb1NextAction};
+use crate::mzf1::{read_mzb1_guarded, update_mzb1_guarded};
+use mzd_boot_layout::mzb1::{Mzb1Arbitration, Mzb1NextAction};
 use mzd_boot_layout::os_meta::{DefaultOs, OS_META_REL_PATH, OsMeta, load_os_meta};
 use mzd_boot_menu::state::DefaultOsChoice;
 use std::fs;
-use std::path::{Path, PathBuf};
+#[cfg(any(target_os = "linux", test))]
+use std::path::Path;
+use std::path::PathBuf;
 
 /// Snapshot of single-slot OS metadata (`p4:/mzd-boot/os/meta.toml`) paired with live Stage 1
 /// boot-control policy from `MZB1 v2` (`/dev/mmcblk0boot1` sectors `1` & `5`).
@@ -41,49 +43,8 @@ impl Stage2BootSnapshot {
     }
 }
 
-/// Abstract boot-control persistence store for Stage 2 `mzd-boot`.
-///
-/// Implemented by [`Mzb1BootControlStore`] (`mmcblk0boot1` atomic alternating `MZB1 v2` sectors
-/// `1`/`5` paired with immutable `p4:/mzd-boot/os/meta.toml` metadata).
-pub trait BootControlStore {
-    /// Load the current [`Stage2BootSnapshot`] (`Ok(None)` on a Bone-Stock car with neither
-    /// `os/meta.toml` nor `MZB1` on `boot1`).
-    fn load(&self) -> Result<Option<Stage2BootSnapshot>, String>;
-
-    /// Persist a `★` Favorites power-on default toggle (`Custom` vs `Stock`) atomically.
-    /// Must fail loudly (`Err`) if persistence cannot be durably committed so the UI reverts the
-    /// star and shows `"Could not save default."`.
-    fn save_default_os(&mut self, choice: DefaultOsChoice) -> Result<(), String>;
-
-    /// Atomically read & remove any one-shot `next-action` boot intent before acting on it.
-    fn consume_next_action(&mut self) -> Option<Stage2BootIntent>;
-
-    /// Optional live installed Stage 1 `MZD1` version string (e.g. `"2.0.0"`) read from `/dev/ffx00`.
-    fn installed_mzd_boot_version(&self) -> Option<String> {
-        None
-    }
-
-    /// Return `true` when a valid Stage 1 `MZB1 v2` control block is present in `mmcblk0boot1`.
-    fn has_valid_mzb1(&self) -> bool {
-        false
-    }
-
-    /// Arm Stage 1 `MZB1 v2` to cold-boot the installed single-slot OS once (clearing
-    /// `boot_attempts = 0` while preserving `trial_pending` so Recovery `Retry <OS>` keeps full
-    /// 3-strike protection). Returns `Ok(true)` if `MZB1 v2` was updated, `Ok(false)` when absent.
-    fn prepare_stage1_boot_custom(&mut self) -> Result<bool, String> {
-        Ok(false)
-    }
-
-    /// Arm Stage 1 `MZB1 v2` to cold-boot factory Stock Mazda Connect once (`Mzb1NextAction::BootStock`).
-    /// Returns `Ok(true)` if `MZB1 v2` was updated, `Ok(false)` when absent.
-    fn prepare_stage1_boot_stock(&mut self) -> Result<bool, String> {
-        Ok(false)
-    }
-}
-
 /// Atomic `#38` Stage 1 `MZB1 v2` (`mmcblk0boot1` sectors `1` & `5`) + immutable
-/// `p4:/mzd-boot/os/meta.toml` implementation of [`BootControlStore`].
+/// `p4:/mzd-boot/os/meta.toml` boot-control persistence store.
 #[derive(Debug, Clone)]
 pub struct Mzb1BootControlStore {
     data_root: PathBuf,
@@ -110,20 +71,12 @@ impl Mzb1BootControlStore {
         }
     }
 
-    pub fn data_root(&self) -> &Path {
-        &self.data_root
-    }
-
     pub fn os_meta_path(&self) -> PathBuf {
         self.data_root.join(OS_META_REL_PATH)
     }
 
     pub fn next_action_path(&self) -> PathBuf {
         self.data_root.join(NEXT_ACTION_REL_PATH)
-    }
-
-    pub fn boot1_path(&self) -> Option<&Path> {
-        self.boot1_path.as_deref()
     }
 
     fn load_os_meta_opt(&self) -> Result<Option<OsMeta>, String> {
@@ -180,22 +133,6 @@ impl Mzb1BootControlStore {
         read_mzb1_guarded(boot1, self.allow_regular_boot1).map_err(|e| e.to_string())
     }
 
-    pub fn write_mzb1_block(
-        &mut self,
-        block: &Mzb1ControlBlock,
-    ) -> Result<Mzb1Arbitration, String> {
-        let boot1 = self
-            .boot1_path
-            .as_deref()
-            .ok_or_else(|| "boot1 path not configured for MZB1 write".to_string())?;
-        let out = write_mzb1_guarded(boot1, block, self.allow_regular_boot1)
-            .map_err(|e| e.to_string())?;
-        if self.sync_on_write {
-            mzd_boot_menu::hw_linux::sync_filesystems();
-        }
-        Ok(out)
-    }
-
     pub fn set_mzb1_next_action(&mut self, action: Mzb1NextAction) -> Result<bool, String> {
         let Some(ref boot1) = self.boot1_path else {
             return Ok(false);
@@ -220,10 +157,10 @@ impl Mzb1BootControlStore {
         let ffx00 = self.ffx00_path.as_deref()?;
         crate::inspect_installed_stage1_mzd1(ffx00).ok().flatten()
     }
-}
 
-impl BootControlStore for Mzb1BootControlStore {
-    fn load(&self) -> Result<Option<Stage2BootSnapshot>, String> {
+    /// Load the current [`Stage2BootSnapshot`] (`Ok(None)` on a Bone-Stock car with neither
+    /// `os/meta.toml` nor `MZB1` on `boot1`).
+    pub fn load(&self) -> Result<Option<Stage2BootSnapshot>, String> {
         let os_meta = self.load_os_meta_opt()?;
         let mzb_v2 = match self.read_mzb1() {
             Ok(opt) => opt,
@@ -271,10 +208,10 @@ impl BootControlStore for Mzb1BootControlStore {
         }
     }
 
-    fn save_default_os(&mut self, choice: DefaultOsChoice) -> Result<(), String> {
-        if self.read_mzb1()?.is_none() {
-            return Err("no valid MZB1 v2 control block to persist default_os".to_string());
-        }
+    /// Persist a `★` Favorites power-on default toggle (`Custom` vs `Stock`) atomically.
+    /// Fails loudly (`Err`) if persistence cannot be durably committed so the UI reverts the
+    /// star and shows `"Could not save default."`.
+    pub fn save_default_os(&mut self, choice: DefaultOsChoice) -> Result<(), String> {
         let boot1 = self
             .boot1_path
             .as_deref()
@@ -291,7 +228,8 @@ impl BootControlStore for Mzb1BootControlStore {
         Ok(())
     }
 
-    fn consume_next_action(&mut self) -> Option<Stage2BootIntent> {
+    /// Atomically read & remove any one-shot `next-action` boot intent before acting on it.
+    pub fn consume_next_action(&mut self) -> Option<Stage2BootIntent> {
         let file_intent = self.consume_next_action_file();
         let mut mzb_intent = None;
         if let Ok(Some(arb)) = self.read_mzb1() {
@@ -323,16 +261,21 @@ impl BootControlStore for Mzb1BootControlStore {
         }
     }
 
-    fn installed_mzd_boot_version(&self) -> Option<String> {
+    /// Optional live installed Stage 1 `MZD1` version string (e.g. `"2.0.0"`) read from `/dev/ffx00`.
+    pub fn installed_mzd_boot_version(&self) -> Option<String> {
         self.inspect_installed_stage1()
             .map(|info| info.header.semver_string())
     }
 
-    fn has_valid_mzb1(&self) -> bool {
+    /// Return `true` when a valid Stage 1 `MZB1 v2` control block is present in `mmcblk0boot1`.
+    pub fn has_valid_mzb1(&self) -> bool {
         matches!(self.read_mzb1(), Ok(Some(_)))
     }
 
-    fn prepare_stage1_boot_custom(&mut self) -> Result<bool, String> {
+    /// Arm Stage 1 `MZB1 v2` to cold-boot the installed single-slot OS once (clearing
+    /// `boot_attempts = 0` while preserving `trial_pending` so Recovery `Retry <OS>` keeps full
+    /// 3-strike protection). Returns `Ok(true)` if `MZB1 v2` was updated, `Ok(false)` when absent.
+    pub fn prepare_stage1_boot_custom(&mut self) -> Result<bool, String> {
         let Some(ref boot1) = self.boot1_path else {
             return Ok(false);
         };
@@ -355,7 +298,9 @@ impl BootControlStore for Mzb1BootControlStore {
         Ok(true)
     }
 
-    fn prepare_stage1_boot_stock(&mut self) -> Result<bool, String> {
+    /// Arm Stage 1 `MZB1 v2` to cold-boot factory Stock Mazda Connect once (`Mzb1NextAction::BootStock`).
+    /// Returns `Ok(true)` if `MZB1 v2` was updated, `Ok(false)` when absent.
+    pub fn prepare_stage1_boot_stock(&mut self) -> Result<bool, String> {
         self.set_mzb1_next_action(Mzb1NextAction::BootStock)
     }
 }
@@ -378,7 +323,7 @@ pub(crate) enum BootStockTransition {
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn resolve_boot_stock_transition(
     ffx00_path: &Path,
-    store: &mut dyn BootControlStore,
+    store: &mut Mzb1BootControlStore,
     zimg: &Path,
     initrd: &Path,
     has_p3_or_p4: bool,
@@ -442,7 +387,7 @@ pub(crate) fn resolve_boot_stock_transition(
 pub(crate) fn prepare_installed_os_boot_transition(
     ffx00_path: &Path,
     stage1_boot_dir: &Path,
-    store: &mut dyn BootControlStore,
+    store: &mut Mzb1BootControlStore,
 ) -> Result<(), String> {
     match crate::probe_live_factory_stock_sector0(ffx00_path) {
         Ok(Some(_)) => {

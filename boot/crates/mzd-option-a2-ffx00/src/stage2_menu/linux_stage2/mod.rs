@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Live Stock `3.0.35` `/dev/fb0` Stage 2 hardware driver implementing [`Stage2HardwareOps`].
+//! Live Stock `3.0.35` `/dev/fb0` Stage 2 hardware driver.
 
 mod install;
 mod reexec_staged;
@@ -7,9 +7,9 @@ mod restore;
 mod update;
 
 use super::{
-    BootControlStore, OsUpdateSource, SelfReexecError, SelfReexecRequest, Stage2ActionOutcome,
-    Stage2HardwareOps, Stage2MenuRunResult, Stage2SessionConfig, StockCmdlineSource,
-    build_stage2_boot_stock_args, build_stage2_try_usb_args, probe_cmu_storage_from_paths_with_p1,
+    Mzb1BootControlStore, OsUpdateSource, SelfReexecError, SelfReexecRequest, Stage2ActionOutcome,
+    Stage2MenuRunResult, Stage2SessionConfig, StockCmdlineSource, build_stage2_boot_stock_args,
+    build_stage2_try_usb_args, probe_cmu_storage_from_paths_with_p1,
     sanitize_stock_cmdline_fallback,
 };
 use crate::WriteSafetyAuth;
@@ -113,7 +113,7 @@ impl Default for LinuxStage2Paths {
 
 use reexec_staged::ActiveUsbMount;
 
-/// Live Stock `3.0.35` `/dev/fb0` hardware driver implementing [`Stage2HardwareOps`].
+/// Live Stock `3.0.35` `/dev/fb0` Stage 2 hardware driver.
 /// Holds ONE continuous `Fb0Display` handle across Menu <-> Progress <-> Complete/Error,
 /// and keeps the active USB bundle mounted strictly READ-ONLY across `TryUsb`,
 /// `execute_first_time_install`, and `execute_os_update`.
@@ -309,8 +309,8 @@ impl LinuxStage2Hardware {
     }
 }
 
-impl Stage2HardwareOps for LinuxStage2Hardware {
-    fn classify_storage(&mut self) -> CmuStorageState {
+impl LinuxStage2Hardware {
+    pub(super) fn classify_storage(&mut self) -> CmuStorageState {
         if let Some(ref cached) = self.cached_storage_state {
             return cached.clone();
         }
@@ -323,19 +323,17 @@ impl Stage2HardwareOps for LinuxStage2Hardware {
         st
     }
 
-    fn run_menu_step(
+    pub(super) fn run_menu_step(
         &mut self,
         state: &mut MenuState,
         initial_screen: InitialScreen,
         skip_initial_screen_override: bool,
         watch_removed_dev: Option<&Path>,
-        store: &mut dyn BootControlStore,
+        store: &mut Mzb1BootControlStore,
     ) -> Result<Stage2MenuRunResult, String> {
         // Release any prior step's RO USB mount before scanning fresh hotplug devices.
         self.active_usb = None;
         let menu_cfg = StandaloneMenuConfig {
-            probe_ms: 0,
-            skip_hw_probe: false,
             initial_screen,
             usb_settle_ms: self.cfg.usb_settle_ms,
             bench_stdin: self.cfg.bench_stdin,
@@ -370,7 +368,7 @@ impl Stage2HardwareOps for LinuxStage2Hardware {
         Ok(res)
     }
 
-    fn execute_first_time_install(
+    pub(super) fn execute_first_time_install(
         &mut self,
         bundle: &UsbBundleInfo,
         usb_dev: Option<&Path>,
@@ -378,17 +376,17 @@ impl Stage2HardwareOps for LinuxStage2Hardware {
         install::execute_first_time_install(self, bundle, usb_dev)
     }
 
-    fn execute_os_update(
+    pub(super) fn execute_os_update(
         &mut self,
         bundle: &UsbBundleInfo,
         usb_dev: Option<&Path>,
         source: OsUpdateSource,
-        store: &mut dyn BootControlStore,
+        store: &mut Mzb1BootControlStore,
     ) -> Stage2ActionOutcome {
         update::execute_os_update(self, bundle, usb_dev, source, store)
     }
 
-    fn execute_restore_factory(
+    pub(super) fn execute_restore_factory(
         &mut self,
         os_name: &str,
         usb_dev: Option<&Path>,
@@ -396,10 +394,10 @@ impl Stage2HardwareOps for LinuxStage2Hardware {
         restore::execute_restore_factory(self, os_name, usb_dev)
     }
 
-    fn boot_installed_os(
+    pub(super) fn boot_installed_os(
         &mut self,
         _meta: &OsMeta,
-        store: &mut dyn BootControlStore,
+        store: &mut Mzb1BootControlStore,
     ) -> Result<(), String> {
         // Bootloader cold-boot handoff: verify live `/dev/ffx00` has NOT been reverted to
         // FactoryStock (e.g. post-`.up`), verify valid MZB1 v2 + `p4:/mzd-boot/os/boot/`
@@ -414,7 +412,10 @@ impl Stage2HardwareOps for LinuxStage2Hardware {
         self.reboot_system()
     }
 
-    fn boot_stock_mazda_connect(&mut self, store: &mut dyn BootControlStore) -> Result<(), String> {
+    pub(super) fn boot_stock_mazda_connect(
+        &mut self,
+        store: &mut Mzb1BootControlStore,
+    ) -> Result<(), String> {
         let zimg = self.paths.p3_dir.join(STAGE2_STOCK_ZIMAGE_REL);
         let initrd = self.paths.p3_dir.join(STAGE2_STOCK_INITRD_REL);
         let has_p3_or_p4 = Path::new("/sys/block/mmcblk0/mmcblk0p3/dev").exists()
@@ -463,7 +464,7 @@ impl Stage2HardwareOps for LinuxStage2Hardware {
         self.run_carrier(&args, true, "stage2-boot-stock")
     }
 
-    fn try_usb_bundle(
+    pub(super) fn try_usb_bundle(
         &mut self,
         bundle: &UsbBundleInfo,
         _usb_dev: Option<&Path>,
@@ -472,13 +473,13 @@ impl Stage2HardwareOps for LinuxStage2Hardware {
         self.run_carrier(&args, false, "stage2-try-usb")
     }
 
-    fn is_media_removed(&self, dev: &Path) -> bool {
+    pub(super) fn is_media_removed(&self, dev: &Path) -> bool {
         block_disk_name_from_dev_path(dev)
             .map(|disk| is_removable_disk_absent_or_empty(&disk))
             .unwrap_or(true)
     }
 
-    fn reboot_system(&mut self) -> Result<(), String> {
+    pub(super) fn reboot_system(&mut self) -> Result<(), String> {
         // Blank immediately if LVDS/fb0 is still awake (on `Restart` / `BootStock`,
         // `hw_linux.rs` already blanked dark immediately before returning!).
         if self.lvds_awake || self.fb0.is_some() {
@@ -501,26 +502,33 @@ impl Stage2HardwareOps for LinuxStage2Hardware {
         sync_and_reboot_with_carrier(Some(&self.paths.carrier_bin));
     }
 
-    fn on_stage2_error(&mut self, code: &'static str, detail: &str, store: &dyn BootControlStore) {
+    pub(super) fn on_stage2_error(
+        &mut self,
+        code: &'static str,
+        detail: &str,
+        store: &Mzb1BootControlStore,
+    ) {
         reexec_staged::on_stage2_error(self, code, detail, store);
     }
 
-    fn take_reexec_resume(&mut self) -> Option<ReexecResumePlan> {
+    pub(super) fn take_reexec_resume(&mut self) -> Option<ReexecResumePlan> {
         self.pending_reexec_resume.take()
     }
 
-    fn maybe_reexec_from_bundle(
+    pub(super) fn maybe_reexec_from_bundle(
         &mut self,
         req: &SelfReexecRequest<'_>,
     ) -> Result<(), SelfReexecError> {
         reexec_staged::maybe_reexec_from_bundle(self, req)
     }
 
-    fn prepare_staged_update_bundle(&mut self) -> Result<UsbBundleInfo, (&'static str, String)> {
+    pub(super) fn prepare_staged_update_bundle(
+        &mut self,
+    ) -> Result<UsbBundleInfo, (&'static str, String)> {
         reexec_staged::prepare_staged_update_bundle(self)
     }
 
-    fn prepare_resumed_usb_bundle(
+    pub(super) fn prepare_resumed_usb_bundle(
         &mut self,
         plan: &ReexecResumePlan,
     ) -> Result<(UsbBundleInfo, PathBuf), (&'static str, String)> {

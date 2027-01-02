@@ -3,27 +3,19 @@
 //!
 //! Assembles a contiguous, 4-byte-aligned, 32-byte-padded `zImage || dtb || zero_pad`
 //! payload in pinned userspace RAM, computes 4x-unrolled word-wise FNV-1a, detects
-//! `/chosen/greenlight,inplace-zreladdr` via a pure-Rust FDT v16/v17 walker, and publishes
-//! ONLY the 32-byte `"GLK2"` descriptor at physical `0x37ff1000` (mapping just 8 KiB of
+//! `/chosen/greenlight,inplace-zreladdr` via the canonical FDT v17 parser, and builds the
+//! 32-byte `"GLK2"` descriptor written at physical `0x37ff1000` (mapping just 8 KiB of
 //! `/dev/mem` — zero bulk uncached DDR3 writes!). `oc_kexec_jump.ko` streams the payload
 //! straight into `MT_DEVICE_CACHED` DDR3 (`0x38000000`) via Stock 3.0.35 `__copy_from_user`.
-//!
-//! Safety invariants:
-//! - `/dev/mem` descriptor access is strictly confined to `[0x37ff0000, 0x37ff2000)` inside
-//!   the 256 MiB `galcore` carveout — never touches Linux System RAM, MMIO, or flash.
-//! - Invalidates `hdr[0..8] = 0` before writing and on any error/abort so no stale
-//!   `GLK2` descriptor ever lingers in DDR3.
 
 mod plan;
 mod prepare;
 
-pub use plan::{dtb_has_chosen_property, plan_staged_payload, plan_staged_payload_from_slices};
+pub use plan::{dtb_has_chosen_property, plan_staged_payload_from_slices};
 pub use prepare::{
     prepare_cached_stage_payload, prepare_cached_stage_payload_with_initramfs,
     prepare_stock_pid1_stage_payload,
 };
-
-use std::sync::atomic::{Ordering, fence};
 
 /// Physical base of the MMU-off trampoline + handoff header page (`galcore` carveout).
 pub const PHYS_TRAMP: u64 = 0x37ff_0000;
@@ -41,11 +33,6 @@ pub const PHYS_STAGING: u64 = PHYS_TRAMP + (STAGING_OFF as u64);
 pub const PHYS_LEGACY_ZIMAGE: u64 = 0x1200_0000;
 /// Mandatory zero-filled scratch headroom placed between `zImage || dtb` and an external
 /// `initramfs` staged inside the 64 MiB `GLK2` DDR3 buffer (`2 MiB`).
-///
-/// Linux ARM `arch/arm/boot/compressed/head.S` uses up to `1 MiB` (`atags_to_fdt` max DTB
-/// workspace) + `.bss` + 4 KiB stack + 64 KiB `MALLOC_SIZE` + 16 KiB page directory directly
-/// above `_edata + fdt_totalsize`. Keeping `2 MiB` headroom guarantees zero overlap with the
-/// staged `initramfs` before `vmlinux` unpacks `/chosen/linux,initrd-{start,end}`.
 pub const GLK2_INITRD_HEADROOM_BYTES: usize = 2 * 1024 * 1024;
 
 /// Handoff header magic `"GLK2"` (`0x474c4b32` little-endian `u32`, cached `__copy_from_user`).
@@ -64,8 +51,7 @@ pub const GLKX_FLAGS_ALLOWED: u32 = GLKX_FLAG_INPLACE_BOOT | GLKX_FLAG_STOCK_PID
 /// `.modinfo` capability marker embedded in `oc_kexec_jump.ko` when `GLK2` cached staging is supported.
 pub const GLKX_V2_ABI_MARKER: &[u8] = b"glkx_abi=v2_cached\0";
 /// `.modinfo` capability marker embedded in `oc_kexec_jump.ko` when the trampoline passes
-/// `r2 = appended_dtb_phys` (skipping stale Stock `0x10000100` ATAG fallback on
-/// `CONFIG_ARM_ATAG_DTB_COMPAT=y` kernels).
+/// `r2 = appended_dtb_phys`.
 pub const GLKX_DTB_R2_ABI_MARKER: &[u8] = b"glkx_dtb_r2=1\0";
 /// `.modinfo` capability marker embedded in `oc_kexec_jump.ko` when `GLKX_FLAG_STOCK_PID1` is supported.
 pub const GLKX_STOCK_PID1_ABI_MARKER: &[u8] = b"glkx_stock_pid1=1\0";
@@ -79,8 +65,7 @@ pub const SP1H_ATAGS_OFF: usize = 0x0100;
 pub const SP1H_MAX_ATAGS_BYTES: usize = 0x0f00;
 /// Fixed 4 KiB offset of Stock `3.0.35` `zImage` inside a `GLKX_FLAG_STOCK_PID1` payload (`0x1000`).
 pub const SP1H_ZIMAGE_OFF: usize = 0x1000;
-/// Maximum staged payload size permitted in `GLKX_FLAG_STOCK_PID1` mode (`40 MiB`:
-/// `4 KiB` SP1H/ATAGS + `<= 8 MiB` Stock `zImage` + `<= 32 MiB` Stock/Stage 2 `initrd`).
+/// Maximum staged payload size permitted in `GLKX_FLAG_STOCK_PID1` mode (`40 MiB`).
 pub const MAX_STOCK_PID1_PAYLOAD_BYTES: usize = 40 * 1024 * 1024;
 /// Authoritative DTB boolean property under `/chosen` advertising zero-copy `0x38000000` zImage boot.
 pub const DTB_INPLACE_ZRELADDR_PROP: &str = "greenlight,inplace-zreladdr";
@@ -92,14 +77,11 @@ pub const ZIMAGE_MAGIC: u32 = 0x016f_2818;
 /// Minimum staged `zImage+dtb` payload size accepted by `oc_kexec_jump.ko` (4 KiB).
 pub const MIN_STAGED_PAYLOAD_BYTES: usize = 4096;
 /// Maximum staged `zImage+dtb` payload size accepted by `oc_kexec_jump.ko` (64 MiB).
-/// Bounds staging strictly to `0x38000000..0x3c000000` inside the `0x30000000..0x3fffffff`
-/// `galcore` carveout.
 pub const MAX_STAGED_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
 /// Required 32-byte payload alignment for the `ldmia`/`stmia` copy loop in `oc_kexec_jump_tramp.S`.
 pub const STAGING_ALIGN: usize = 32;
 /// Page granularity for `/dev/mem` `mmap` sizing.
 pub const PAGE_ALIGN: usize = 4096;
-
 /// Upper bound on a decoupled `oc_kexec_jump.ko` jump module (actual compiled size is ~6-7 KiB).
 pub const MAX_STAGED_JUMP_MODULE_BYTES: u64 = 512 * 1024;
 
@@ -107,33 +89,6 @@ pub const MAX_STAGED_JUMP_MODULE_BYTES: u64 = 512 * 1024;
 pub const FNV1A_OFFSET_BASIS: u32 = 2_166_136_261;
 /// FNV-1a 32-bit prime matching `oc_kexec_jump.c`.
 pub const FNV1A_PRIME: u32 = 16_777_619;
-
-/// Word-wise (`u32`) FNV-1a checksum matching `oc_kexec_jump.c` bit-for-bit.
-#[derive(Debug, Clone, Copy)]
-pub struct Fnv1a32Words(u32);
-
-impl Default for Fnv1a32Words {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Fnv1a32Words {
-    pub const fn new() -> Self {
-        Self(FNV1A_OFFSET_BASIS)
-    }
-
-    #[inline]
-    pub fn update_word(&mut self, word: u32) {
-        self.0 ^= word;
-        self.0 = self.0.wrapping_mul(FNV1A_PRIME);
-    }
-
-    #[inline]
-    pub const fn finalize(self) -> u32 {
-        self.0
-    }
-}
 
 /// Round `n` up to the next multiple of 32 bytes (returns `None` on overflow).
 pub const fn align_up_32(n: usize) -> Option<usize> {
@@ -154,22 +109,13 @@ pub const fn align_up_4096(n: usize) -> Option<usize> {
 /// Verified plan computed before touching `/dev/mem`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StagedPayloadPlan {
-    /// Bytes from `kernel` staged to DDR3 (`zImage` prefix if an old DTB was appended).
     pub kernel_staged_len: usize,
-    /// Total length of the `kernel` file on disk (hashed in full against `manifest.sha256.kernel`).
     pub kernel_file_len: usize,
-    /// Whether an already-appended DTB at `zImage` `_end - _start` will be replaced by `manifest.dtb`.
     pub replaced_embedded_dtb: bool,
-    /// Exact length of the `dtb` file appended after `kernel_staged_len`.
     pub dtb_len: usize,
-    /// Optional byte offset from `LOAD_BASE` (`0x38000000` / `0x12000000`) where an external
-    /// `manifest.initramfs` is staged inside the contiguous 64 MiB `GLK2` DDR3 buffer.
     pub initrd_offset: Option<usize>,
-    /// Length of the external `manifest.initramfs` staged at `initrd_offset` (`0` if embedded).
     pub initrd_len: usize,
-    /// Combined payload length written into `hdr[1]` (`zImage || dtb` or `zImage || dtb || gap || initrd`).
     pub payload_bytes: usize,
-    /// 32-byte-aligned payload size hashed by FNV-1a and copied by `oc_kexec_jump.ko`.
     pub payload_aligned_bytes: usize,
 }
 
@@ -181,15 +127,13 @@ pub struct StagedSummary {
     pub payload_aligned_bytes: usize,
     pub fnv1a: u32,
     pub replaced_embedded_dtb: bool,
-    /// Always `true` (`GLK2` cached `__copy_from_user` protocol).
-    pub cached_v2: bool,
     /// `true` when DTB `/chosen/greenlight,inplace-zreladdr` armed 0 ms in-place `0x38000000` boot.
     pub in_place_boot: bool,
     /// Exact `GLK2` descriptor flags word written into `hdr[5]`.
     pub flags: u32,
 }
 
-/// Staging errors (always fail-closed; `hdr[0..8]` is invalidated before returning).
+/// Staging errors (always fail-closed).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum StageError {
     #[error("staged zImage+dtb payload size {payload_bytes} bytes outside [{min}, {max}]")]
@@ -202,41 +146,8 @@ pub enum StageError {
     InvalidZimageHeader(String),
     #[error("staging integrity check failed: {0}")]
     IntegrityMismatch(String),
-    #[error("staging region too small: need {needed_words} u32 words, have {available_words}")]
-    RegionTooSmall {
-        needed_words: usize,
-        available_words: usize,
-    },
     #[error("staging I/O error: {0}")]
     Io(String),
-}
-
-/// Testable volatile word-addressable view of the 8 KiB handoff header window
-/// `[PHYS_TRAMP, PHYS_TRAMP + HDR_MAP_BYTES)`.
-pub trait StagingRegion {
-    fn len_words(&self) -> usize;
-    fn read_word(&self, word_idx: usize) -> u32;
-    fn write_word(&mut self, word_idx: usize, val: u32);
-
-    fn memory_barrier(&self) {
-        fence(Ordering::SeqCst);
-    }
-}
-
-/// Immediately invalidate `hdr[0]` (`GLK2` magic = 0) and scrub `hdr[1..8]` with barriers.
-pub fn clear_handoff_header(region: &mut dyn StagingRegion) {
-    if region.len_words() > HDR_WORD_OFF {
-        region.memory_barrier();
-        region.write_word(HDR_WORD_OFF, 0);
-        region.memory_barrier();
-        let clear_words = (region.len_words() - HDR_WORD_OFF).min(8);
-        for off in 1..clear_words {
-            region.write_word(HDR_WORD_OFF + off, 0);
-        }
-        if clear_words > 1 {
-            region.memory_barrier();
-        }
-    }
 }
 
 /// Return `true` iff `module_bytes` advertises `glkx_abi=v2_cached\0` in `.modinfo`.
@@ -246,16 +157,14 @@ pub fn module_supports_glk2_cached(module_bytes: &[u8]) -> bool {
         .any(|w| w == GLKX_V2_ABI_MARKER)
 }
 
-/// Return `true` iff `module_bytes` advertises `glkx_dtb_r2=1\0` in `.modinfo` (passes
-/// `r2 = appended_dtb_phys` so `CONFIG_ARM_ATAG_DTB_COMPAT=y` kernels skip `0x10000100`).
+/// Return `true` iff `module_bytes` advertises `glkx_dtb_r2=1\0` in `.modinfo`.
 pub fn module_supports_glk2_dtb_r2(module_bytes: &[u8]) -> bool {
     module_bytes
         .windows(GLKX_DTB_R2_ABI_MARKER.len())
         .any(|w| w == GLKX_DTB_R2_ABI_MARKER)
 }
 
-/// Return `true` iff `module_bytes` advertises `glkx_stock_pid1=1\0` in `.modinfo` (supports
-/// direct Stock `3.0.35` -> Stock `3.0.35` PID-1 handoff via `GLKX_FLAG_STOCK_PID1` + `SP1H`).
+/// Return `true` iff `module_bytes` advertises `glkx_stock_pid1=1\0` in `.modinfo`.
 pub fn module_supports_stock_pid1(module_bytes: &[u8]) -> bool {
     module_bytes
         .windows(GLKX_STOCK_PID1_ABI_MARKER.len())
@@ -305,8 +214,7 @@ pub const fn compute_sp1h_header_check(hdr: [u32; 7]) -> u32 {
     hdr[0] ^ hdr[1] ^ hdr[2] ^ hdr[3] ^ hdr[4] ^ hdr[5] ^ hdr[6] ^ SP1H_HDR_XOR_MASK
 }
 
-/// Guaranteed 4-byte-aligned, 32-byte-padded contiguous `zImage || dtb || zero_pad` buffer
-/// owned in userspace RAM for `GLK2` `oc_kexec_jump.ko` `__copy_from_user` staging (#45).
+/// Guaranteed 4-byte-aligned, 32-byte-padded contiguous payload buffer in userspace RAM.
 #[derive(Debug)]
 pub enum AlignedStagePayload {
     /// Zero-copy reuse of `kernel_bytes` when allocator address is already 4-byte aligned.
@@ -351,54 +259,28 @@ pub struct PreparedCachedPayload {
     pub stock_pid1: bool,
 }
 
-/// Publish the 32-byte `GLK2` handoff descriptor at `0x37ff1000` (writing `GLK2_MAGIC` LAST
-/// after a full memory barrier so partial writes can never appear valid).
-pub fn write_glk2_handoff_header(
-    region: &mut dyn StagingRegion,
-    plan: &StagedPayloadPlan,
-    fnv1a: u32,
-    user_vaddr: u32,
-    in_place_boot: bool,
-    caller_pid: u32,
-) -> Result<StagedSummary, StageError> {
-    let flags = resolve_glk2_flags(in_place_boot);
-    write_glk2_handoff_header_with_flags(region, plan, fnv1a, user_vaddr, flags, caller_pid)
-}
-
-/// Publish the 32-byte `GLK2` handoff descriptor at `0x37ff1000` with explicit validated flags
-/// (`GLKX_FLAG_INPLACE_BOOT`, `GLKX_FLAG_STOCK_PID1`).
-pub fn write_glk2_handoff_header_with_flags(
-    region: &mut dyn StagingRegion,
+/// Validate `GLK2` descriptor invariants and build the exact 8-word (`32 B`) descriptor for
+/// `0x37ff1000` (`hdr[0]` is `GLK2_MAGIC`, written LAST with memory barriers by `/dev/mem`).
+pub fn build_glk2_handoff_header(
     plan: &StagedPayloadPlan,
     fnv1a: u32,
     user_vaddr: u32,
     flags: u32,
     caller_pid: u32,
-) -> Result<StagedSummary, StageError> {
-    if region.len_words() < HDR_WORD_OFF + 8 {
-        clear_handoff_header(region);
-        return Err(StageError::RegionTooSmall {
-            needed_words: HDR_WORD_OFF + 8,
-            available_words: region.len_words(),
-        });
-    }
-    if let Err(err) = validate_glk2_flags(flags, plan.payload_aligned_bytes) {
-        clear_handoff_header(region);
-        return Err(err);
-    }
+) -> Result<([u32; 8], StagedSummary), StageError> {
+    validate_glk2_flags(flags, plan.payload_aligned_bytes)?;
     if user_vaddr == 0
         || !user_vaddr.is_multiple_of(4)
         || u64::from(user_vaddr) >= USER_VADDR_LIMIT_32
         || (plan.payload_aligned_bytes as u64) > (USER_VADDR_LIMIT_32 - u64::from(user_vaddr))
     {
-        clear_handoff_header(region);
         return Err(StageError::IntegrityMismatch(format!(
             "invalid GLK2 user_vaddr 0x{user_vaddr:08x} for {} bytes (must be 4B-aligned below 0x{USER_VADDR_LIMIT_32:08x})",
             plan.payload_aligned_bytes
         )));
     }
 
-    let hdr_words = [
+    let hdr7 = [
         GLK2_MAGIC,
         plan.payload_bytes as u32,
         fnv1a,
@@ -407,28 +289,21 @@ pub fn write_glk2_handoff_header_with_flags(
         flags,
         caller_pid,
     ];
-    let chk = compute_glk2_header_check(hdr_words);
+    let chk = compute_glk2_header_check(hdr7);
+    let words = [
+        hdr7[0], hdr7[1], hdr7[2], hdr7[3], hdr7[4], hdr7[5], hdr7[6], chk,
+    ];
 
-    clear_handoff_header(region);
-    region.write_word(HDR_WORD_OFF + 1, hdr_words[1]);
-    region.write_word(HDR_WORD_OFF + 2, hdr_words[2]);
-    region.write_word(HDR_WORD_OFF + 3, hdr_words[3]);
-    region.write_word(HDR_WORD_OFF + 4, hdr_words[4]);
-    region.write_word(HDR_WORD_OFF + 5, hdr_words[5]);
-    region.write_word(HDR_WORD_OFF + 6, hdr_words[6]);
-    region.write_word(HDR_WORD_OFF + 7, chk);
-    region.memory_barrier();
-    region.write_word(HDR_WORD_OFF, GLK2_MAGIC);
-    region.memory_barrier();
-
-    Ok(StagedSummary {
-        phys_addr: PHYS_STAGING,
-        payload_bytes: plan.payload_bytes,
-        payload_aligned_bytes: plan.payload_aligned_bytes,
-        fnv1a,
-        replaced_embedded_dtb: plan.replaced_embedded_dtb,
-        cached_v2: true,
-        in_place_boot: (flags & GLKX_FLAG_INPLACE_BOOT) != 0,
-        flags,
-    })
+    Ok((
+        words,
+        StagedSummary {
+            phys_addr: PHYS_STAGING,
+            payload_bytes: plan.payload_bytes,
+            payload_aligned_bytes: plan.payload_aligned_bytes,
+            fnv1a,
+            replaced_embedded_dtb: plan.replaced_embedded_dtb,
+            in_place_boot: (flags & GLKX_FLAG_INPLACE_BOOT) != 0,
+            flags,
+        },
+    ))
 }

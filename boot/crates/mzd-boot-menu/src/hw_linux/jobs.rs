@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Background keepalive and non-blocking worker primitives for VIP SPI / `DO_WDI`-safe I/O.
+//! Non-blocking worker primitive for VIP SPI / `DO_WDI`-safe background I/O.
 
 #![forbid(unsafe_code)]
 
@@ -7,56 +7,6 @@ use std::time::Duration;
 
 #[cfg(target_os = "linux")]
 use std::sync::{atomic::AtomicBool, Arc};
-
-/// Run a potentially slow blocking I/O closure (`work`) on a short-lived worker thread while
-/// repeatedly invoking `on_keepalive` on the caller thread every `tick` until completion.
-///
-/// Guarantees Renesas VIP SPI `0x0030` heartbeats and hardware `DO_WDI` kicks NEVER stall > ~40 ms
-/// during slow USB 2.0 `mount()` / `verify_os_bundle()` operations — even on 1–2 MiB/s USB sticks!
-///
-/// Always joins the worker thread before returning and fails loudly (`Err`) if thread spawn fails
-/// or the worker panics.
-pub fn run_with_keepalive<T, W, K>(
-    tick: Duration,
-    work: W,
-    mut on_keepalive: K,
-) -> Result<T, String>
-where
-    T: Send + 'static,
-    W: FnOnce() -> T + Send + 'static,
-    K: FnMut(),
-{
-    let (tx, rx) = std::sync::mpsc::sync_channel::<T>(1);
-    let handle = std::thread::Builder::new()
-        .name("mzd-usb-io".to_string())
-        .spawn(move || {
-            let val = work();
-            let _ = tx.send(val);
-        })
-        .map_err(|e| format!("spawn mzd-usb-io worker thread failed: {e}"))?;
-
-    let step = if tick.is_zero() {
-        Duration::from_millis(1)
-    } else {
-        tick
-    };
-
-    let res = loop {
-        on_keepalive();
-        match rx.recv_timeout(step) {
-            Ok(val) => break Ok(val),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                break Err("mzd-usb-io worker terminated without returning a result".to_string());
-            }
-        }
-    };
-
-    match handle.join() {
-        Ok(()) => res,
-        Err(_) => Err("mzd-usb-io worker thread panicked".to_string()),
-    }
-}
 
 /// Non-blocking single-shot background worker handle with cooperative cancellation and
 /// guaranteed thread join (`try_take` never blocks the VIP SPI / Commander UI event loop).
@@ -170,8 +120,6 @@ impl<T: Send + 'static> Drop for NonBlockingJob<T> {
 }
 
 /// Compile-time capability token minted ONLY inside [`spawn_blocking_io_job`].
-/// Required by every blocking USB/scratch I/O primitive so calling any blocking USB/scratch
-/// filesystem probe directly on the VIP SPI UI thread is a compile-time error.
 #[cfg(target_os = "linux")]
 pub(super) struct KeepaliveWorkerToken(());
 

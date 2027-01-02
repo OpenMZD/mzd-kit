@@ -12,14 +12,12 @@ use crate::state::MenuInput;
 use std::time::Duration;
 
 pub use mzd_boot_kexec::vip::{
-    encode_vip_frame, validate_vip_spi_dev, vip_checksum, VipRxFrame, VipSpiLink, VIP_FRAME_ACK,
-    VIP_FRAME_IDLE, VIP_FRAME_LEN, VIP_FRAME_NACK, VIP_IRQ_GPIO, VIP_MSG_HB_REQ, VIP_MSG_HB_RESP,
+    encode_vip_frame, validate_vip_spi_dev, vip_checksum, VipRxFrame, VipSpiLink,
+    VIP_BLIND_POLL_INTER_FRAME_DELAY_MS, VIP_FRAME_ACK, VIP_FRAME_IDLE, VIP_FRAME_LEN,
+    VIP_FRAME_NACK, VIP_IRQ_ALIASES, VIP_IRQ_GPIO, VIP_MSG_HB_REQ, VIP_MSG_HB_RESP,
     VIP_MSG_MAP_NORMAL_MODE, VIP_MSG_MAP_POWERDOWN_READY, VIP_MSG_POWER_HOLD,
     VIP_MSG_SPI_COMM_READY, VIP_MSG_SYS_HELLO, VIP_SPI_DEV, VIP_SPI_MODE, VIP_SPI_SPEED_HZ,
 };
-
-/// Ordered `/sys/class/gpio/<name>` aliases for `VIP_IRQ_GPIO` (`gpio42`).
-pub const VIP_IRQ_ALIASES: [&str; 3] = ["VIP Interrupt", "SPI Interrupt", "gpio42"];
 
 pub const VIP_MSG_CAN_DAY_MODE: u16 = 0x00e0;
 pub const VIP_MSG_HEC_ILLUMINATION_STATUS: u16 = 0x0118;
@@ -31,11 +29,6 @@ pub const VIP_ATOD_BATTERY_CHANNEL: u8 = 0x03;
 pub const VIP_MSG_FAVORITES_BTN: u16 = 0x00a9;
 /// Legacy `KEY_F3` switch ID accepted alongside `0x00a9` for backwards compatibility.
 pub const VIP_MSG_FAVORITES_BTN_LEGACY: u16 = 0x00b6;
-
-/// Safe inter-frame pacing delay (ms) between consecutive blind VIP SPI frames when `VIP_IRQ`
-/// (`gpio42`) is unexported (e.g., Stock `3.0.35` Stage 2), preventing 50 us back-to-back SPI
-/// bursts from outrunning Renesas VIP MCU DMA re-arm after `VIP_FRAME_ACK`.
-pub const VIP_BLIND_POLL_INTER_FRAME_DELAY_MS: u64 = 2;
 
 /// Maximum consecutive VIP SPI frames drained per `pump_vip_burst()` call under live-car CAN load.
 pub const VIP_PUMP_MAX_BURST: usize = 48;
@@ -153,10 +146,7 @@ pub struct VipMenuLink {
     pressed_msg_ids: Vec<u16>,
     logged_unknown_sw: Vec<u16>,
     last_rx_bad_checksum: bool,
-    pub back_pressed_seen: bool,
     pub illumination: VipIlluminationState,
-    pub last_dimmer_pct: u8,
-    pub desired_lvds_brightness: Option<u16>,
     /// Latest calibrated 12 V automotive battery rail reading (`mV`) decoded from VIP `0x0081`.
     pub last_battery_mv: Option<u16>,
 }
@@ -169,8 +159,6 @@ impl VipMenuLink {
     /// Seed illumination state already observed before menu entry (e.g. during PID-1 VIP keepalive).
     pub fn seed_illumination(&mut self, state: VipIlluminationState) {
         self.illumination = state;
-        self.last_dimmer_pct = state.last_dimmer_pct.unwrap_or(0);
-        self.desired_lvds_brightness = state.desired_lvds_brightness;
     }
 
     #[cfg(test)]
@@ -193,13 +181,6 @@ impl VipMenuLink {
             VIP_MSG_ATOD_REQUEST_1,
             &[VIP_ATOD_BATTERY_CHANNEL],
         ));
-    }
-
-    /// Minimal early-boot VIP SPI handshake (`0x0002` + `0x0160` `MSG_SPI_COMM_READY` + `0x0030`).
-    pub fn enqueue_early_probe_handshake(&mut self) {
-        self.enqueue(encode_vip_frame(VIP_MSG_SYS_HELLO, &[]));
-        self.enqueue(encode_vip_frame(VIP_MSG_SPI_COMM_READY, &[]));
-        self.enqueue_heartbeat();
     }
 
     pub fn enqueue_heartbeat(&mut self) {
@@ -245,10 +226,7 @@ impl VipMenuLink {
                 }
             }
             VIP_MSG_CAN_DAY_MODE | VIP_MSG_HEC_ILLUMINATION_STATUS => {
-                if self.illumination.on_vip_msg(msg_id, payload).is_some() {
-                    self.last_dimmer_pct = self.illumination.last_dimmer_pct.unwrap_or(0);
-                    self.desired_lvds_brightness = self.illumination.desired_lvds_brightness;
-                }
+                let _ = self.illumination.on_vip_msg(msg_id, payload);
             }
             // Verified-on-car Commander Rotary CW / CCW (`payload[0]` = step count 1..=16)
             0x0086 => {
@@ -308,10 +286,7 @@ impl VipMenuLink {
                     self.pressed_msg_ids.push(msg_id);
                 }
                 match msg_id {
-                    0x009b | 0x00b3 => {
-                        self.back_pressed_seen = true;
-                        out.push(MenuInput::Back);
-                    }
+                    0x009b | 0x00b3 => out.push(MenuInput::Back),
                     0x009d | 0x00aa => out.push(MenuInput::RotateCcw),
                     0x009f | 0x00ac => out.push(MenuInput::RotateCw),
                     0x00a0 | 0x00ad => out.push(MenuInput::Left),

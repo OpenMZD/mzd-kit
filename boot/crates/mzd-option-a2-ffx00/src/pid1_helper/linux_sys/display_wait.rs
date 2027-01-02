@@ -3,9 +3,7 @@
 //! Complete / Error confirmation wait loops prior to reboot.
 
 use super::{
-    B230400, CBAUD, CLOCAL, CREAD, CRTSCTS, CS8, CSIZE, CSTOPB, F_GETFL, F_SETFL, KernelTermios,
-    O_NOCTTY, O_NONBLOCK, PARENB, PARODD, TCGETS, TCSETS, VipKeepaliveGuard, fcntl, ioctl, read,
-    sync_and_reboot, wait_char_dev,
+    F_GETFL, F_SETFL, O_NONBLOCK, VipKeepaliveGuard, fcntl, read, sync_and_reboot, wait_char_dev,
 };
 use crate::fb_progress::Fb0ProgressPresenter;
 use crate::pid1_helper::{
@@ -14,23 +12,20 @@ use crate::pid1_helper::{
     configure_cpufreq_at, encode_lvds_brightness_cmd, run_lvds_wake_passes, set_lvds_pwrdwn_gpio,
     set_sysfs_gpio_output,
 };
-use mzd_boot_menu::hw_linux::authorize_usb_devices_best_effort;
+use mzd_boot_kexec::kexec::lvds::{open_lvds_tx_only, write_all_tty_retry};
+use mzd_boot_menu::hw_linux::{
+    authorize_usb_devices_best_effort, blank_lvds_backlight_write_only, is_lvds_pwrdwn_held_low,
+    mark_lvds_pwrdwn_held_low,
+};
 use std::ffi::c_void;
-use std::fs::{File, OpenOptions};
-use std::io::Write;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-/// Tracks whether `blank_lvds_display_best_effort()` already drove `DO_LVDS_PWRDWN` (`gpio148`)
-/// LOW so `wake_lvds_display_best_effort()` only inserts an extra 30 ms reset pulse when needed.
-static LVDS_PWRDWN_HELD_LOW: AtomicBool = AtomicBool::new(false);
-
-/// Mark `LVDS_PWRDWN_HELD_LOW` true after `--usb-reexec` inherits an already-blanked display.
+/// Mark the process-wide `LVDS_PWRDWN_HELD_LOW` flag true after `--usb-reexec` inherits an
+/// already-blanked display.
 pub(in crate::pid1_helper) fn mark_lvds_already_blanked_low() {
-    LVDS_PWRDWN_HELD_LOW.store(true, Ordering::Relaxed);
+    mark_lvds_pwrdwn_held_low();
 }
 
 /// Best-effort switch i.MX6Q cpufreq to full clock (`performance` governor or `userspace`
@@ -61,33 +56,10 @@ pub(in crate::pid1_helper) fn enable_usb_hub_power_best_effort() {
     println!("GL_FLASH_HELPER_USB_PWR: host1={h1} otg={otg}");
 }
 
-fn configure_lvds_uart_tx_only(tty: &File) {
-    let fd = tty.as_raw_fd();
-    // SAFETY: Zeroed 36-byte Linux kernel `struct termios` matches ARM32/AArch64/x86_64 UAPI.
-    let mut tio: KernelTermios = unsafe { std::mem::zeroed() };
-    // SAFETY: Valid TTY fd and 36-byte KernelTermios pointer for TCGETS/TCSETS.
-    if unsafe { ioctl(fd, TCGETS, &mut tio) } == 0 {
-        tio.c_iflag = 0;
-        tio.c_oflag = 0;
-        tio.c_lflag = 0;
-        tio.c_cflag = (tio.c_cflag & !(CSIZE | PARODD | CSTOPB | CRTSCTS | CBAUD | CREAD))
-            | CS8
-            | PARENB
-            | CLOCAL
-            | B230400;
-        // SAFETY: Valid TTY fd and initialized KernelTermios pointer.
-        let _ = unsafe { ioctl(fd, TCSETS, &tio) };
-    }
-}
-
 /// Send an 11-byte write-only LVDS brightness adjustment frame (`0x00E0` / `0x0118` day/night +
 /// dash dimmer) on `/dev/ttymxc0` (`230400 8E1`, `CREAD=0`, zero touch RX!).
 pub(super) fn send_lvds_brightness_best_effort(level: u16) -> bool {
-    let mut tty = match OpenOptions::new()
-        .write(true)
-        .custom_flags(O_NOCTTY | crate::os_o_nofollow() | crate::os_o_cloexec())
-        .open("/dev/ttymxc0")
-    {
+    let tty = match open_lvds_tx_only() {
         Ok(f) => f,
         Err(e) => {
             mzd_boot_menu::diag_log::log_stderr(&format!(
@@ -96,9 +68,8 @@ pub(super) fn send_lvds_brightness_best_effort(level: u16) -> bool {
             return false;
         }
     };
-    configure_lvds_uart_tx_only(&tty);
     let cmd = encode_lvds_brightness_cmd(level);
-    if let Err(e) = tty.write_all(&cmd) {
+    if let Err(e) = write_all_tty_retry(tty.as_raw_fd(), &cmd) {
         mzd_boot_menu::diag_log::log_stderr(&format!(
             "GL_FLASH_HELPER_LVDS_BRIGHT: warn=write({e})"
         ));
@@ -110,12 +81,9 @@ pub(super) fn send_lvds_brightness_best_effort(level: u16) -> bool {
 /// Best-effort MAX9259 LVDS wake (`gpio148` / `LVDS Powerdown` clean LOW->HIGH hardware reset
 /// edge + `100 ms` GMSL lock settle + two-pass verified 37-byte write-only HDCP-off &
 /// brightness sequence separated by `150 ms` on `/dev/ttymxc0` `230400 8E1`, `CREAD=0`, zero
-/// touch RX!). Mirrors `mzd-boot`'s silicon-proven warm-kexec settle + retry so direct
-/// `mzd_boot.stock_pid1=1` / Stage 2 from running Stock `74.00.324A` (`HdcpModeStatus = 1`)
-/// hardware-resets MAX9259 out of Stock's HDCP cipher latch and never exhibits HDCP snow.
+/// touch RX!).
 pub(crate) fn wake_lvds_display_best_effort(brightness: u16) {
-    let was_held_low = LVDS_PWRDWN_HELD_LOW.swap(false, Ordering::Relaxed);
-    if !was_held_low {
+    if !is_lvds_pwrdwn_held_low() {
         if let Err(e) = set_lvds_pwrdwn_gpio(false) {
             println!("GL_FLASH_HELPER_LVDS_WAKE: pwrdwn_low_warn={e}");
         }
@@ -140,21 +108,17 @@ pub(crate) fn wake_lvds_display_best_effort(brightness: u16) {
         Duration::from_millis(20),
     );
 
-    let mut tty = match OpenOptions::new()
-        .write(true)
-        .custom_flags(O_NOCTTY | crate::os_o_nofollow() | crate::os_o_cloexec())
-        .open("/dev/ttymxc0")
-    {
+    let tty = match open_lvds_tx_only() {
         Ok(f) => f,
         Err(e) => {
             println!("GL_FLASH_HELPER_LVDS_WAKE: warn=open_ttymxc0({e})");
             return;
         }
     };
-    configure_lvds_uart_tx_only(&tty);
+    let fd = tty.as_raw_fd();
     let ok = run_lvds_wake_passes(
         brightness,
-        |frame| tty.write_all(frame).is_ok(),
+        |frame| write_all_tty_retry(fd, frame).is_ok(),
         |ms| std::thread::sleep(Duration::from_millis(ms)),
     );
     if ok {
@@ -166,11 +130,9 @@ pub(crate) fn wake_lvds_display_best_effort(brightness: u16) {
     }
 }
 
-/// Fade LVDS backlight cleanly to PWM=0 and drive `DO_LVDS_PWRDWN` (`gpio148` = MAX9259
-/// `PWDNB`) LOW (at PID-1 entry before `/dev/fb0` open, and before rebooting) so MAX9259
-/// hardware-resets cleanly out of warm-Stock `HdcpModeStatus = 1` cipher state while dark!
-/// Materializes `/dev/ttymxc0` via `wait_char_dev` first so this works at PID-1 start on
-/// Stock `3.0.35` (`CONFIG_DEVTMPFS=n`).
+/// Fade LVDS backlight cleanly to PWM=0 + Sleep Mode 6 and drive `DO_LVDS_PWRDWN` (`gpio148` =
+/// MAX9259 `PWDNB`) LOW so MAX9259 hardware-resets cleanly out of warm-Stock `HdcpModeStatus = 1`
+/// cipher state while dark.
 pub(crate) fn blank_lvds_display_best_effort() {
     let _ = wait_char_dev(
         Path::new("/dev/ttymxc0"),
@@ -178,33 +140,9 @@ pub(crate) fn blank_lvds_display_best_effort() {
         5,
         Duration::from_millis(20),
     );
-    let tty_status = match OpenOptions::new()
-        .write(true)
-        .custom_flags(O_NOCTTY | crate::os_o_nofollow() | crate::os_o_cloexec())
-        .open("/dev/ttymxc0")
-    {
-        Ok(mut tty) => {
-            configure_lvds_uart_tx_only(&tty);
-            let blank = encode_lvds_brightness_cmd(0);
-            let mut write_res = tty.write_all(&blank);
-            std::thread::sleep(Duration::from_millis(8));
-            if let Err(e) = tty.write_all(&mzd_boot_menu::hw_linux::LVDS_SLEEP_MODE_CMD) {
-                write_res = Err(e);
-            }
-            std::thread::sleep(Duration::from_millis(8));
-            match write_res {
-                Ok(()) => "ok".to_string(),
-                Err(e) => format!("warn=write({e})"),
-            }
-        }
-        Err(e) => format!("warn=open_ttymxc0({e})"),
-    };
-    // Drive `LVDS Powerdown` (`gpio148` = MAX9259 PWDNB) LOW while backlight is dark so
-    // MAX9259 exits warm-Stock's latched HDCP encryption state before `/dev/fb0` modeset &
-    // wake!
+    blank_lvds_backlight_write_only();
     let pwrdwn_status = match set_lvds_pwrdwn_gpio(false) {
         Ok(dir) => {
-            LVDS_PWRDWN_HELD_LOW.store(true, Ordering::Relaxed);
             let name = dir
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -214,7 +152,7 @@ pub(crate) fn blank_lvds_display_best_effort() {
         Err(e) => format!("warn({e})"),
     };
     mzd_boot_menu::diag_log::log_stdout(&format!(
-        "GL_FLASH_HELPER_LVDS_BLANK: {tty_status} pwrdwn={pwrdwn_status}"
+        "GL_FLASH_HELPER_LVDS_BLANK: pwrdwn={pwrdwn_status}"
     ));
 }
 

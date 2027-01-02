@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Pure-libc Linux DRM dumb-buffer scanout, write-only 37-byte LVDS cold-wake, Renesas VIP
-//! SPI Commander-only listener + `DO_WDI` kicker, live `/dev/sd*` USB bundle scanner, and
+//! Linux DRM dumb-buffer scanout, write-only 37-byte LVDS cold-wake, Renesas VIP SPI
+//! Commander-only listener + `DO_WDI` kicker, live `/dev/sd*` USB bundle scanner, and
 //! hosted `--stdin-keys --no-hw-io` runner for `mzd-boot` (Phase 2).
 //!
 //! Safety invariants:
-//! - Zero external crate dependencies (zero `libc` crate, zero `serde`, zero Mesa/EGL/libdrm).
 //! - Zero touchscreen RX (`LVDS_TOUCH_POLL_CMD` never sent; `/dev/ttymxc0` opened strictly
 //!   `O_WRONLY` ONLY in standalone early-boot mode).
 //! - Zero hardcoded `/dev/dri/card0` (dynamically discovers `imx-drm` LVDS KMS node).
@@ -20,8 +19,6 @@ mod diag_flusher;
 #[cfg(target_os = "linux")]
 mod drm_display;
 #[cfg(target_os = "linux")]
-mod early_hosted;
-#[cfg(target_os = "linux")]
 mod exit_handoff;
 mod gpio_lvds;
 mod jobs;
@@ -33,7 +30,6 @@ mod runner;
 mod sysfs;
 #[cfg(target_os = "linux")]
 mod usb_scanner;
-mod vip_io;
 #[cfg(target_os = "linux")]
 mod vip_keepalive;
 mod vip_protocol;
@@ -44,7 +40,8 @@ mod tests;
 pub use bundle_staging::build_usb_bundle_info_from_report;
 pub use gpio_lvds::{
     compute_lvds_brightness_level, encode_lvds_brightness_cmd, find_exported_sysfs_gpio_dir,
-    initial_last_sent_brightness, kick_hw_wdi_at, percent_to_stock_boot_pwm, set_lvds_pwrdwn_gpio,
+    initial_last_sent_brightness, is_lvds_pwrdwn_held_low, kick_hw_wdi_at,
+    mark_lvds_pwrdwn_held_low, percent_to_stock_boot_pwm, set_lvds_pwrdwn_gpio,
     set_sysfs_gpio_output, set_sysfs_gpio_output_at, LvdsWakeRetry, HEC_DIMMER_DEFAULT_PCT,
     HEC_DIMMER_MAX_PCT, HEC_DIMMER_MIN_PCT, HW_WDI_ALIASES, HW_WDI_DISABLE_ALIASES,
     HW_WDI_DISABLE_GPIO, HW_WDI_GPIO, LVDS_BACKLIGHT_BLANK_CMD, LVDS_BRIGHTNESS_DAY,
@@ -55,10 +52,16 @@ pub use gpio_lvds::{
     REVERSE_GPIO, STOCK_DAY_CURVE, STOCK_NIGHT_CURVE, USB_HOST1_PWR_ALIASES, USB_HOST1_PWR_GPIO,
     USB_OTG_PWR_ALIASES, USB_OTG_PWR_GPIO,
 };
-pub use jobs::{run_with_keepalive, NonBlockingJob};
+#[cfg(target_os = "linux")]
+pub use gpio_lvds::{send_lvds_brightness_write_only, wake_lvds_backlight_write_only};
+pub use jobs::NonBlockingJob;
+#[cfg(unix)]
+pub use mzd_boot_kexec::vip::VipIrqPin;
 #[cfg(target_os = "linux")]
 pub use rcu_umount::umount2_rcu_safe;
 pub use rcu_umount::{run_with_rcu_kicker, MNT_DETACH, UMOUNT_RCU_KICK_INTERVAL_MS};
+#[cfg(target_os = "linux")]
+pub(crate) use sysfs::list_removable_usb_parts;
 pub use sysfs::{
     block_disk_name_from_dev_path, encode_linux_dev, ensure_dev_node_from_sysfs,
     ensure_dev_node_major_minor, is_removable_disk_absent_or_empty,
@@ -66,8 +69,6 @@ pub use sysfs::{
     parse_sysfs_dev_major_minor, probe_empty_removable_scsi_disk, wait_dev_node_from_sysfs,
     SysfsDevKind,
 };
-#[cfg(unix)]
-pub use vip_io::VipIrqPin;
 pub use vip_protocol::{
     decode_vip_atod_battery_mv, encode_vip_frame, pump_vip_burst, validate_vip_spi_dev,
     vip_blind_poll_inter_frame_delay, vip_checksum, VipIlluminationState, VipMenuLink,
@@ -96,8 +97,6 @@ pub const EXIT_PREEMPTED: u8 = 12;
 pub const EXIT_DEFERRED_ON_REVERSE: u8 = 13;
 
 /// Default USB enumeration settle wait (ms) when launching `--initial-screen confirm-install`.
-/// Exits immediately as soon as the USB stick enumerates (~200–500 ms on fast sticks), while
-/// keeping slower USB 2.0 sticks covered with active VIP SPI + `DO_WDI` heartbeats.
 pub const DEFAULT_USB_SETTLE_MS: u64 = 4_000;
 
 /// Best-effort authorization of all USB devices under `/sys/bus/usb/devices` on Stock `3.0.35`.
@@ -106,39 +105,11 @@ pub fn authorize_usb_devices_best_effort() {
     gpio_lvds::authorize_usb_devices_best_effort();
 }
 
-/// Best-effort write-only LVDS backlight blank (`PWM = 0`) + 25 ms UART/MCU settle before
-/// tearing down DRM or kexecing into another kernel (eliminates pulsing static flicker!).
+/// Best-effort write-only LVDS backlight blank (`PWM = 0` + Sleep Mode 6) before DRM teardown,
+/// `WDOG1` reset, or kexec handover.
 pub fn blank_lvds_backlight_write_only() {
     #[cfg(target_os = "linux")]
     gpio_lvds::blank_lvds_backlight_write_only_linux();
-}
-
-/// Mount an ext4 block device strictly read-only (`MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC |
-/// MS_NOATIME | MS_NODIRATIME`), rejecting symlinked device or mountpoint paths fail-closed.
-pub fn mount_ext4_ro(dev: &Path, mnt: &Path) -> Result<(), String> {
-    #[cfg(target_os = "linux")]
-    {
-        linux_ffi::mount_ext4_ro_linux(dev, mnt)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (dev, mnt);
-        Err("mount_ext4_ro requires Linux".to_string())
-    }
-}
-
-/// Direct Linux `mount(NULL, mnt, NULL, MS_REMOUNT | ..., NULL)` helper for `mmcblk0p3`
-/// (bypasses BusyBox `/etc/fstab` lookup and preserves `exec` permissions — never sets `MS_NOEXEC`).
-pub fn remount_p3_mountpoint(mnt: &Path, rw: bool, sync_io: bool) -> Result<(), String> {
-    #[cfg(target_os = "linux")]
-    {
-        linux_ffi::remount_p3_mountpoint_linux(mnt, rw, sync_io)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (mnt, rw, sync_io);
-        Err("remount_p3_mountpoint requires Linux".to_string())
-    }
 }
 
 /// Flush kernel dirty buffers directly via libc `sync(2)` (no subprocess).
@@ -166,14 +137,18 @@ pub fn prompt_action_to_exit_code(action: &MenuAction) -> Option<u8> {
     }
 }
 
-/// Deterministic headless `--stdin-keys` runner (used on non-Linux hosts, CI tests, and
-/// `--headless` invocations) exercising the exact same state machine & renderer!
-pub fn run_stdin_prompt_headless<R: Read>(
+fn run_stdin_prompt_loop<R, P>(
     state: &mut MenuState,
     reader: &mut R,
-) -> Result<(u8, Canvas), String> {
+    mut on_present: P,
+) -> Result<(u8, Canvas), String>
+where
+    R: Read,
+    P: FnMut(&Canvas) -> Result<(), String>,
+{
     let mut canvas = Canvas::new();
     render_menu(state, &mut canvas);
+    on_present(&canvas)?;
     let mut byte = [0u8; 1];
     loop {
         match reader.read(&mut byte) {
@@ -188,6 +163,7 @@ pub fn run_stdin_prompt_headless<R: Read>(
                 if let Some(ev) = parse_stdin_key_byte(byte[0]) {
                     let act = state.handle_input(ev);
                     render_menu(state, &mut canvas);
+                    on_present(&canvas)?;
                     if let Some(code) = prompt_action_to_exit_code(&act) {
                         return Ok((code, canvas));
                     }
@@ -199,6 +175,15 @@ pub fn run_stdin_prompt_headless<R: Read>(
     }
 }
 
+/// Deterministic headless `--stdin-keys` runner (used on non-Linux hosts, CI tests, and
+/// `--headless` invocations) exercising the exact same state machine & renderer.
+pub fn run_stdin_prompt_headless<R: Read>(
+    state: &mut MenuState,
+    reader: &mut R,
+) -> Result<(u8, Canvas), String> {
+    run_stdin_prompt_loop(state, reader, |_| Ok(()))
+}
+
 /// Run hosted `mzd-boot usb-prompt` (`--stdin-keys --no-hw-io`):
 /// - On Linux (when `!cfg.headless`): opens ONLY `imx-drm` dumb-buffer scanout (zero SPI, zero
 ///   WDI, zero UART1, zero GPIO!) and reads 1-byte Commander tokens from `stdin`.
@@ -207,22 +192,22 @@ pub fn run_hosted_usb_prompt(
     state: &mut MenuState,
     cfg: &HostedPromptConfig,
 ) -> Result<u8, String> {
+    let mut stdin = std::io::stdin();
     #[cfg(target_os = "linux")]
     if !cfg.headless {
-        return early_hosted::run_hosted_usb_prompt_drm(state, cfg.drm_device.as_deref());
+        let mut disp = drm_display::DrmDumbDisplay::open(cfg.drm_device.as_deref())?;
+        let (code, _) = run_stdin_prompt_loop(state, &mut stdin, |c| disp.present(c))?;
+        return Ok(code);
     }
     #[cfg(not(target_os = "linux"))]
     let _ = cfg;
-    let mut stdin = std::io::stdin();
-    let (code, _canvas) = run_stdin_prompt_headless(state, &mut stdin)?;
+    let (code, _) = run_stdin_prompt_headless(state, &mut stdin)?;
     Ok(code)
 }
 
 /// Standalone early-boot menu configuration (Stage 2 Stock `3.0.35` `/dev/fb0` menu).
 #[derive(Debug, Clone)]
 pub struct StandaloneMenuConfig {
-    pub probe_ms: u64,
-    pub skip_hw_probe: bool,
     pub initial_screen: InitialScreen,
     /// Bounded USB enumeration settle wait (ms) for `--initial-screen confirm-install`.
     pub usb_settle_ms: u64,
@@ -230,27 +215,21 @@ pub struct StandaloneMenuConfig {
     /// `/proc/cmdline` explicitly contains `mzd.bench=1`). Always `false` on production boots!
     pub bench_stdin: bool,
     /// Optional removable block device (e.g. `/dev/sda1`) to monitor for physical unplug while
-    /// showing `Screen::ActionComplete` (updates `"Remove the USB drive..."` -> `"Drive removed."`).
+    /// showing `Screen::ActionComplete`.
     pub watch_removed_dev: Option<PathBuf>,
-    /// When `true`, preserve the caller-supplied `state.screen` (e.g. `ActionComplete` or `Error`)
-    /// instead of running `apply_initial_screen()` on entry.
+    /// When `true`, preserve the caller-supplied `state.screen` instead of `apply_initial_screen()`.
     pub skip_initial_screen_override: bool,
-    /// When `true`, skip initial LVDS cold-wake & Pass 2 retry (used when re-entering Stage 2
-    /// menu on an already-awake continuous `/dev/fb0` session with zero flicker).
+    /// When `true`, skip initial LVDS cold-wake & Pass 2 retry.
     pub lvds_already_awake: bool,
-    /// Optional VIP illumination state already decoded before menu entry (e.g. during PID-1
-    /// `VipKeepaliveGuard` bring-up) so first paint wakes directly at the real Day/Night PWM.
+    /// Optional VIP illumination state already decoded before menu entry.
     pub initial_illumination: VipIlluminationState,
-    /// Actual LVDS PWM currently displayed on the panel when `lvds_already_awake == true`
-    /// (`None` forces tick-0 reconciliation as soon as a desired brightness is available).
+    /// Actual LVDS PWM currently displayed on the panel when `lvds_already_awake == true`.
     pub initial_lvds_brightness: Option<u16>,
 }
 
 impl Default for StandaloneMenuConfig {
     fn default() -> Self {
         Self {
-            probe_ms: 0,
-            skip_hw_probe: false,
             initial_screen: InitialScreen::Menu,
             usb_settle_ms: DEFAULT_USB_SETTLE_MS,
             bench_stdin: false,
@@ -263,32 +242,20 @@ impl Default for StandaloneMenuConfig {
     }
 }
 
-/// Standalone menu outcome keeping any active USB mountpoint and/or progress DRM scanout
-/// alive until the caller finishes executing `action` (e.g. `TryUsb` / `InstallUsb` /
-/// `UninstallStock`), then cleanly unmounting and releasing DRM master on `Drop`.
+/// Standalone menu outcome keeping any active USB mountpoint and/or `/dev/fb0` handle alive
+/// until the caller finishes executing `action`.
 pub struct StandaloneMenuOutcome {
     pub action: MenuAction,
-    /// Verified OS USB bundle block device (if detected).
     pub usb_dev: Option<PathBuf>,
-    /// Latest calibrated 12 V automotive battery voltage (`mV`) received from VIP ATOD (`0x0081`),
-    /// used by Stage 2's pre-install `MIN_SAFE_BATTERY_MV` (`11.0 V`) interlock.
     pub last_battery_mv: Option<u16>,
-    /// True iff `run_standalone_menu_linux` already blanked `/dev/fb0` / LVDS dark (`PWM = 0` +
-    /// `LVDS_SLEEP_MODE_CMD` + `LVDS Powerdown LOW`) immediately upon exit (e.g. `Restart` / `BootStock`).
     pub lvds_blanked: bool,
-    /// Latest VIP Day/Night + dimmer state observed while in the menu (handed back to Stage 2
-    /// Progress/Complete/Error screens so live brightness tracking continues uninterrupted).
     pub illumination: VipIlluminationState,
-    /// Last LVDS PWM level written to UART1 while in the menu.
     pub last_lvds_brightness: u16,
     #[cfg(target_os = "linux")]
     _guard: drm_display::StandaloneMenuGuard,
 }
 
 impl StandaloneMenuOutcome {
-    /// Take ownership of the live `/dev/fb0` display handle so Stage 2 can seamlessly drive
-    /// Progress / ActionComplete / Error screens on the exact same framebuffer with zero reopen
-    /// or flicker.
     pub fn take_fb0_display(&mut self) -> Option<crate::fbdev::Fb0Display> {
         #[cfg(target_os = "linux")]
         {
@@ -300,7 +267,6 @@ impl StandaloneMenuOutcome {
         }
     }
 
-    /// Return the active RO USB mount directory retained by this outcome (if any).
     pub fn usb_mount_dir(&self) -> Option<&Path> {
         #[cfg(target_os = "linux")]
         {
@@ -314,8 +280,7 @@ impl StandaloneMenuOutcome {
 }
 
 /// Run the full interactive standalone menu while optionally reusing an already-open
-/// [`crate::fbdev::Fb0Display`] (used by Pure-Stock-3.0.35 Stage 2 for one continuous
-/// zero-flicker `/dev/fb0` session across menu, progress, complete, and error screens).
+/// [`crate::fbdev::Fb0Display`].
 pub fn run_standalone_menu_with_fb0<F>(
     state: &mut MenuState,
     cfg: &StandaloneMenuConfig,
@@ -339,14 +304,4 @@ where
 /// Return `true` iff FMVSS 111 Reverse gear is engaged (fails closed `true` on corrupt state).
 pub fn is_reverse_gpio_engaged() -> bool {
     mzd_boot_kexec::kexec::probe_reverse_engaged(None, None).unwrap_or(true)
-}
-
-/// Optional short transition screen title painted when leaving the standalone menu.
-///
-/// Every exit/boot/restart action (`BootStock`, `Restart`, `BootInstalled`, `TryUsb`) returns
-/// `None` so Stage 2 / `mzd-boot` NEVER flashes a transient sub-second `"Restarting..."` or
-/// `"Starting <OS>..."` message right before blanking LVDS dark and executing warm reset / kexec.
-pub fn standalone_transition_title(act: &MenuAction, _installed_base_name: &str) -> Option<String> {
-    let _ = act;
-    None
 }

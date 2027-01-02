@@ -7,31 +7,10 @@ use crate::{
     FFX00_SLOT_ALIGN_SECTORS, FFX00_TOTAL_SECTORS, IBC_SIM_SPP_VALUES, IBC_TAIL_HEADROOM_SECTORS,
     LINUX7_CMDLINE_SECTOR, LINUX7_KERNEL_START_SECTOR, LINUX7_MAX_END_SECTOR_EXCL, OptionA2Error,
     SECTOR_SIZE, STOCK_PROTECTED_FIRST_SECTOR, STOCK_PROTECTED_LAST_SECTOR_INCL,
-    STOCK_TAIL_GUARD_SECTORS, TOOB_ENTRIES_OFFSET, TOOB_ENTRY_SIZE, TOOB_MAGIC, TOOB_MAX_ENTRIES,
-    TOOB_TYPE_CMDLINE, TOOB_TYPE_KERNEL,
+    STOCK_TAIL_GUARD_SECTORS, TOOB_ENTRIES_OFFSET, TOOB_ENTRY_SIZE, TOOB_MAGIC, TOOB_TYPE_CMDLINE,
+    TOOB_TYPE_KERNEL,
 };
-
-/// One parsed 20-byte `TOOB` table entry from sector 0.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ToobEntry {
-    pub kind: u32,
-    pub entry_size: u32,
-    pub payload_bytes: u32,
-    pub start_sector: u32,
-    pub num_sectors: u32,
-}
-
-impl ToobEntry {
-    pub fn end_sector_excl(&self) -> Option<u32> {
-        self.start_sector.checked_add(self.num_sectors)
-    }
-}
-
-/// Parsed sector-0 `TOOB` table.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ToobTable {
-    pub entries: Vec<ToobEntry>,
-}
+pub use mzd_boot_layout::toob::{ToobEntry, ToobTable};
 
 /// Dynamic, per-vehicle `/dev/ffx00` FlashFX geometry derived strictly from the vehicle's own
 /// parsed factory Sector 0 `TOOB` and live `/dev/ffx00` block-device capacity.
@@ -262,59 +241,8 @@ pub fn parse_toob_sector_for_total(
     sector0: &[u8],
     total_sectors: u32,
 ) -> Result<ToobTable, OptionA2Error> {
-    if sector0.len() != SECTOR_SIZE {
-        return Err(OptionA2Error::InvalidInput(format!(
-            "sector 0 must be exactly {SECTOR_SIZE} bytes, got {}",
-            sector0.len()
-        )));
-    }
-    let magic = u32::from_le_bytes(sector0[0..4].try_into().unwrap());
-    if magic != TOOB_MAGIC {
-        return Err(OptionA2Error::InvalidInput(format!(
-            "sector 0 missing TOOB magic (got 0x{magic:08x}, expected 0x{TOOB_MAGIC:08x})"
-        )));
-    }
-    let count = u32::from_le_bytes(sector0[4..8].try_into().unwrap()) as usize;
-    if count == 0 || count > TOOB_MAX_ENTRIES {
-        return Err(OptionA2Error::InvalidInput(format!(
-            "invalid TOOB count {count} (must be 1..={TOOB_MAX_ENTRIES})"
-        )));
-    }
-    let mut entries = Vec::with_capacity(count);
-    for i in 0..count {
-        let off = TOOB_ENTRIES_OFFSET + i * (TOOB_ENTRY_SIZE as usize);
-        let entry = ToobEntry {
-            kind: u32::from_le_bytes(sector0[off..off + 4].try_into().unwrap()),
-            entry_size: u32::from_le_bytes(sector0[off + 4..off + 8].try_into().unwrap()),
-            payload_bytes: u32::from_le_bytes(sector0[off + 8..off + 12].try_into().unwrap()),
-            start_sector: u32::from_le_bytes(sector0[off + 12..off + 16].try_into().unwrap()),
-            num_sectors: u32::from_le_bytes(sector0[off + 16..off + 20].try_into().unwrap()),
-        };
-        if entry.entry_size != TOOB_ENTRY_SIZE {
-            return Err(OptionA2Error::InvalidInput(format!(
-                "TOOB entry[{i}] has invalid entry_size {} (expected {TOOB_ENTRY_SIZE})",
-                entry.entry_size
-            )));
-        }
-        let end = entry.end_sector_excl().ok_or_else(|| {
-            OptionA2Error::InvalidInput(format!("TOOB entry[{i}] sector overflow"))
-        })?;
-        if entry.start_sector == 0 || entry.num_sectors == 0 || end > total_sectors {
-            return Err(OptionA2Error::InvalidInput(format!(
-                "TOOB entry[{i}] range [{}..{end}) outside 1..{total_sectors}",
-                entry.start_sector
-            )));
-        }
-        let capacity = (entry.num_sectors as u64) * (SECTOR_SIZE as u64);
-        if entry.payload_bytes == 0 || (entry.payload_bytes as u64) > capacity {
-            return Err(OptionA2Error::InvalidInput(format!(
-                "TOOB entry[{i}] payload_bytes {} outside [1, {capacity}]",
-                entry.payload_bytes
-            )));
-        }
-        entries.push(entry);
-    }
-    Ok(ToobTable { entries })
+    mzd_boot_layout::toob::parse_toob_sector0(sector0, total_sectors)
+        .map_err(|e| OptionA2Error::InvalidInput(e.0))
 }
 
 /// Parse and structurally validate a 512-byte sector-0 `"TOOB"` block (bounded by

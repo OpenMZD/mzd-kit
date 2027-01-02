@@ -11,7 +11,8 @@ Third-Party Components
    Licensed under the MIT License; full text in LICENSES/MIT-Kenatia.txt.
 
 2. Inter Typeface (sdk/templates/hello-cmu/assets/Inter-{Regular,Bold}.ttf,
-   sdk/crates/mzd-vm/assets/Inter-{Regular,Bold}.ttf)
+   sdk/crates/mzd-vm/assets/Inter-{Regular,Bold}.ttf,
+   boot/crates/mzd-boot-menu/assets/inter-atlas.mzf4)
    Copyright 2020 The Inter Project Authors (https://github.com/rsms/inter).
    Licensed under the SIL Open Font License 1.1; full text in LICENSES/OFL-1.1.txt.
 

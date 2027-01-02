@@ -3,18 +3,20 @@
 #![forbid(unsafe_code)]
 
 use super::*;
+use crate::mbr::encode_mbr_entry;
+use crate::toob::{TOOB_ENTRIES_OFFSET, TOOB_ENTRY_SIZE, TOOB_MAGIC};
 use crate::two_stage_mbr::{patch_two_stage_mbr_sector, plan_two_stage_install};
-use crate::{FactoryMbrLayout, RegionProfile, ShrinkPolicy, HARDWARE_EMMC_TOTAL_SECTORS};
+use crate::{
+    FactoryMbrLayout, RegionProfile, ShrinkPolicy, HARDWARE_EMMC_TOTAL_SECTORS, MBR_ENTRY_SIZE,
+    MBR_SIGNATURE, MBR_SIG_OFFSET, MBR_TABLE_OFFSET,
+};
 
 fn build_mbr_from_parts(parts: [Option<MbrPartition>; 4]) -> [u8; 512] {
     let mut mbr = [0u8; 512];
     for (idx, p_opt) in parts.iter().enumerate() {
         if let Some(p) = p_opt {
             let off = MBR_TABLE_OFFSET + idx * MBR_ENTRY_SIZE;
-            mbr[off] = if p.bootable { 0x80 } else { 0x00 };
-            mbr[off + 4] = p.partition_type;
-            mbr[off + 8..off + 12].copy_from_slice(&(p.start_sector as u32).to_le_bytes());
-            mbr[off + 12..off + 16].copy_from_slice(&(p.sector_count as u32).to_le_bytes());
+            mbr[off..off + MBR_ENTRY_SIZE].copy_from_slice(&encode_mbr_entry(p).unwrap());
         }
     }
     mbr[MBR_SIG_OFFSET..512].copy_from_slice(&MBR_SIGNATURE);

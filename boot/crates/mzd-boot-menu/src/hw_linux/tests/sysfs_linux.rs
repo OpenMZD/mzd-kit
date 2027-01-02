@@ -222,14 +222,9 @@ fn stock_3035_fake_sysfs_gpio_aliases_wdi_usb_pwr_and_fail_loudly() {
     std::fs::write(wdi_dis.join("value"), "0\n").unwrap();
     std::fs::write(wdi_int.join("value"), "0\n").unwrap();
 
-    let dis_dir = set_sysfs_gpio_output_at(
-        &tmp,
-        HW_WDI_DISABLE_GPIO,
-        &HW_WDI_DISABLE_ALIASES,
-        true,
-        || panic!("must not export pre-exported Watchdog Disable"),
-    )
-    .expect("Watchdog Disable must drive HIGH via value-only fallback");
+    let dis_dir =
+        set_sysfs_gpio_output_at(&tmp, HW_WDI_DISABLE_GPIO, &HW_WDI_DISABLE_ALIASES, true)
+            .expect("Watchdog Disable must drive HIGH via value-only fallback");
     assert_eq!(dis_dir, wdi_dis);
     assert!(!wdi_dis.join("direction").exists());
     assert_eq!(
@@ -237,8 +232,7 @@ fn stock_3035_fake_sysfs_gpio_aliases_wdi_usb_pwr_and_fail_loudly() {
         "1\n"
     );
 
-    let kicked_dir = kick_hw_wdi_at(&tmp).expect("kick_hw_wdi_at must pulse Watchdog Interrupt");
-    assert_eq!(kicked_dir, wdi_int);
+    kick_hw_wdi_at(&tmp).expect("kick_hw_wdi_at must pulse Watchdog Interrupt");
     assert!(!wdi_int.join("direction").exists());
     assert_eq!(
         std::fs::read_to_string(wdi_int.join("value")).unwrap(),
@@ -248,46 +242,60 @@ fn stock_3035_fake_sysfs_gpio_aliases_wdi_usb_pwr_and_fail_loudly() {
     let h1_dir = tmp.join("DO_HOST1_PWR");
     std::fs::create_dir_all(&h1_dir).unwrap();
     std::fs::write(h1_dir.join("value"), "0\n").unwrap();
-    let h1_res = set_sysfs_gpio_output_at(
-        &tmp,
-        USB_HOST1_PWR_GPIO,
-        &USB_HOST1_PWR_ALIASES,
-        true,
-        || panic!("must not export pre-exported DO_HOST1_PWR"),
-    )
-    .expect("DO_HOST1_PWR must drive HIGH");
+    let h1_res = set_sysfs_gpio_output_at(&tmp, USB_HOST1_PWR_GPIO, &USB_HOST1_PWR_ALIASES, true)
+        .expect("DO_HOST1_PWR must drive HIGH");
     assert_eq!(h1_res, h1_dir);
     assert_eq!(
         std::fs::read_to_string(h1_dir.join("value")).unwrap(),
         "1\n"
     );
 
-    let export_file = tmp.join("export");
-    std::fs::write(&export_file, "").unwrap();
-    let otg_res =
-        set_sysfs_gpio_output_at(&tmp, USB_OTG_PWR_GPIO, &USB_OTG_PWR_ALIASES, true, || {
-            assert_eq!(std::fs::read_to_string(&export_file).unwrap(), "111\n");
-            let d = tmp.join("DO_OTG_PWR");
-            std::fs::create_dir_all(&d).unwrap();
-            std::fs::write(d.join("direction"), "in\n").unwrap();
-            std::fs::write(d.join("value"), "0\n").unwrap();
-        })
-        .expect("post-export DO_OTG_PWR must resolve");
-    assert_eq!(otg_res, tmp.join("DO_OTG_PWR"));
+    // Space-containing Stock 3.0.35 LVDS alias + numeric gpio148 fallback + fail-loud errors.
+    let lvds_dir = tmp.join("LVDS Powerdown");
+    std::fs::create_dir_all(&lvds_dir).unwrap();
+    std::fs::write(lvds_dir.join("direction"), "in\n").unwrap();
+    std::fs::write(lvds_dir.join("value"), "1\n").unwrap();
+    let lvds_res = set_sysfs_gpio_output_at(&tmp, LVDS_PWRDWN_GPIO, &LVDS_PWRDWN_ALIASES, false)
+        .expect("LVDS Powerdown space alias must resolve");
+    assert_eq!(lvds_res, lvds_dir);
     assert_eq!(
-        std::fs::read_to_string(otg_res.join("direction")).unwrap(),
-        "high\n"
+        std::fs::read_to_string(lvds_dir.join("direction")).unwrap(),
+        "low\n"
     );
     assert_eq!(
-        std::fs::read_to_string(otg_res.join("value")).unwrap(),
+        std::fs::read_to_string(lvds_dir.join("value")).unwrap(),
+        "0\n"
+    );
+
+    let num_root = tmp.join("numeric-linux7");
+    let num_dir = num_root.join("gpio148");
+    std::fs::create_dir_all(&num_dir).unwrap();
+    std::fs::write(num_dir.join("direction"), "in\n").unwrap();
+    std::fs::write(num_dir.join("value"), "0\n").unwrap();
+    let num_res = set_sysfs_gpio_output_at(&num_root, LVDS_PWRDWN_GPIO, &LVDS_PWRDWN_ALIASES, true)
+        .expect("numeric gpio148 fallback must resolve");
+    assert_eq!(num_res, num_dir);
+    assert_eq!(
+        std::fs::read_to_string(num_dir.join("value")).unwrap(),
         "1\n"
     );
 
     let empty_root = tmp.join("empty-gpio");
     std::fs::create_dir_all(&empty_root).unwrap();
     let wdi_err = kick_hw_wdi_at(&empty_root).expect_err("missing gpio84 must fail loudly");
-    assert!(wdi_err.contains("sysfs gpio 84"), "{wdi_err}");
-    assert!(wdi_err.contains("Watchdog Interrupt"), "{wdi_err}");
+    assert!(wdi_err.contains("gpio84"), "{wdi_err}");
+
+    let silent_root = tmp.join("silent-export");
+    std::fs::create_dir_all(&silent_root).unwrap();
+    std::fs::write(silent_root.join("export"), "").unwrap();
+    let err_no_dir =
+        set_sysfs_gpio_output_at(&silent_root, LVDS_PWRDWN_GPIO, &LVDS_PWRDWN_ALIASES, false)
+            .expect_err("export without matching dir must fail loudly");
+    assert!(err_no_dir.contains("LVDS Powerdown"), "{err_no_dir}");
+    assert_eq!(
+        std::fs::read_to_string(silent_root.join("export")).unwrap(),
+        "148\n"
+    );
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
@@ -383,15 +391,13 @@ mod linux_runtime_tests {
             self, fcntl, poll, tcgetattr, tcsetattr, write, PollFd, Termios, ECHO, ECHONL, F_GETFL,
             ICANON, ICRNL, IGNCR, INLCR, ISIG, IXON, O_NOFOLLOW, O_NONBLOCK, TCSANOW, VMIN, VTIME,
         },
-        umount2_rcu_safe,
-        usb_scanner::LiveUsbScanner,
-        MNT_DETACH,
+        umount2_rcu_safe, MNT_DETACH,
     };
     use crate::state::MenuInput;
     use std::ffi::{c_char, c_int, c_void, CStr};
     use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::io::AsRawFd;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
     use std::time::{Duration, Instant};
 
     #[test]
@@ -418,18 +424,6 @@ mod linux_runtime_tests {
         assert_eq!(err.raw_os_error(), Some(40));
 
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn linux_live_usb_scanner_take_mount_dir_preserves_usb_dev() {
-        let mut scanner =
-            LiveUsbScanner::for_test_with_mounted(PathBuf::from("/run/mzd-boot/usb"), "/dev/sdb1");
-        let taken = scanner
-            .take_mount_dir_and_dev()
-            .expect("must return both mount_dir and usb_dev");
-        assert_eq!(taken.0, PathBuf::from("/run/mzd-boot/usb"));
-        assert_eq!(taken.1, "/dev/sdb1");
-        assert!(scanner.take_mount_dir_and_dev().is_none());
     }
 
     #[test]

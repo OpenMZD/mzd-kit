@@ -197,7 +197,7 @@ impl StandaloneMenuSession {
     fn sync_lvds_and_harvest_workers(&mut self, now: Instant, events: &mut Vec<MenuInput>) {
         // Dynamically apply Stock 74.00.324A Day/Night + dimmer LVDS PWM on every change from
         // VIP `0x00e0` / `0x0118` (no coarse deadband that would swallow 10..=1500 night steps).
-        if let Some(target_lvl) = self.vip.link.desired_lvds_brightness {
+        if let Some(target_lvl) = self.vip.link.illumination.desired_lvds_brightness {
             if target_lvl != self.last_sent_brightness {
                 send_lvds_brightness_write_only(target_lvl);
                 self.last_sent_brightness = target_lvl;
@@ -255,7 +255,7 @@ impl StandaloneMenuSession {
                 crate::state::Screen::ActionComplete { .. } | crate::state::Screen::Error { .. }
             ) && !self.diag_flusher.is_busy()
             {
-                let (usb_ev, next_usb) = self.scanner.poll_nonblocking(true);
+                let (usb_ev, next_usb) = self.scanner.poll_nonblocking();
                 if let Some(ev) = usb_ev {
                     events.push(apply_usb_scan_event(ev));
                 }

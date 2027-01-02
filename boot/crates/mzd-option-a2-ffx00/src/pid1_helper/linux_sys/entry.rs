@@ -5,7 +5,7 @@ use super::display_wait::{
     blank_lvds_display_best_effort, enable_usb_hub_power_best_effort,
     mark_lvds_already_blanked_low, set_cpu_performance_governor_best_effort, wait_error_and_reboot,
 };
-use super::modules_bringup::{StockModulePlan, load_stock_modules_and_start_vip};
+use super::modules_bringup::load_stock_modules_and_start_vip;
 use super::stage2_launch::{Stage2MenuLaunch, run_pid1_stage2_menu};
 use super::{
     attach_console, insmod_file, is_mountpoint_active, mount_fs, sync_and_reboot, wait_block_dev,
@@ -15,7 +15,7 @@ use crate::fb_progress::{Fb0ProgressPresenter, FbProgressKind};
 use crate::pid1_helper::{
     DEFAULT_ACTION_ENV_PATH, FlashHelperConfig, REEXEC_RESUME_PATH, ReexecResumePlan,
     USB_REEXEC_SENTINEL_PATH, consume_reexec_resume, is_usb_reexec_active, load_action_env,
-    needs_mmc_modules, requires_vip_keepalive, resolve_flashfx_module_paths,
+    resolve_flashfx_module_paths,
 };
 use mzd_boot_menu::diag_log::PRE_REEXEC_LOG_PATH;
 use std::os::unix::fs::FileTypeExt;
@@ -211,12 +211,7 @@ pub fn run_as_pid1() -> ! {
         &mut fb_prog,
     );
 
-    let bringup_plan = StockModulePlan {
-        need_mmc: needs_mmc_modules(&cfg),
-        need_storage: true,
-        need_vip: requires_vip_keepalive(&cfg),
-    };
-    let bringup = match load_stock_modules_and_start_vip(&release, bringup_plan) {
+    let bringup = match load_stock_modules_and_start_vip(&release) {
         Ok(b) => b,
         Err((maybe_guard, e)) => {
             mzd_boot_menu::diag_log::log_stderr(&format!("GL_FLASH_HELPER_FAIL: {e}"));
@@ -224,7 +219,7 @@ pub fn run_as_pid1() -> ! {
             wait_error_and_reboot(&mut fb_prog, maybe_guard, &copy, wake_lvds_on_err);
         }
     };
-    let (vip_guard, preloaded_region) = (bringup.vip_guard, bringup.detected_region);
+    let (vip_guard, preloaded_region) = (Some(bringup.vip_guard), bringup.detected_region);
 
     let FlashHelperConfig::Stage2Menu {
         initial_screen,

@@ -171,64 +171,21 @@ pub fn flush_bytes_to_armed_mount_root(
     })
 }
 
-fn unescape_proc_mounts_field(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\\'
-            && i + 3 < bytes.len()
-            && (b'0'..=b'7').contains(&bytes[i + 1])
-            && (b'0'..=b'7').contains(&bytes[i + 2])
-            && (b'0'..=b'7').contains(&bytes[i + 3])
-        {
-            let val =
-                ((bytes[i + 1] - b'0') << 6) | ((bytes[i + 2] - b'0') << 3) | (bytes[i + 3] - b'0');
-            out.push(val);
-            i += 4;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 /// Look up `(device, fstype)` for an exact normalized mountpoint in `/proc/mounts` text.
 pub fn parse_proc_mounts_for_target(proc_mounts: &str, target: &Path) -> Option<(String, String)> {
-    let norm = target.to_string_lossy();
-    let norm = norm.trim_end_matches('/');
-    // Iterate in reverse so the most recently mounted entry wins if stacked.
-    for line in proc_mounts.lines().rev() {
-        let mut fields = line.split_whitespace();
-        let Some(dev) = fields.next() else {
-            continue;
-        };
-        let Some(mp) = fields.next() else {
-            continue;
-        };
-        let Some(fstype) = fields.next() else {
-            continue;
-        };
-        let mp_unesc = unescape_proc_mounts_field(mp);
-        if mp_unesc.trim_end_matches('/') == norm {
-            return Some((unescape_proc_mounts_field(dev), fstype.to_string()));
-        }
-    }
-    None
+    let norm = mzd_boot_kexec::proc_mounts::normalize_mount_path(&target.to_string_lossy());
+    mzd_boot_kexec::proc_mounts::parse_proc_mounts(proc_mounts)
+        .into_iter()
+        .rfind(|entry| entry.mountpoint == norm)
+        .map(|entry| (entry.device, entry.fstype.to_string()))
 }
 
 /// Collect all mounted block device paths listed in `/proc/mounts` text.
 pub fn mounted_devices_from_proc_mounts(proc_mounts: &str) -> Vec<String> {
     let mut out = Vec::new();
-    for line in proc_mounts.lines() {
-        if let Some(dev) = line.split_whitespace().next() {
-            if dev.starts_with("/dev/") {
-                let unesc = unescape_proc_mounts_field(dev);
-                if !out.contains(&unesc) {
-                    out.push(unesc);
-                }
-            }
+    for entry in mzd_boot_kexec::proc_mounts::parse_proc_mounts(proc_mounts) {
+        if entry.device.starts_with("/dev/") && !out.contains(&entry.device) {
+            out.push(entry.device);
         }
     }
     out

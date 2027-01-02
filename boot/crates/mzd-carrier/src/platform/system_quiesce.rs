@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Pre-kexec CPU hotplug offline, CPU 0 affinity pin, and PU-domain client quiesce RAII guards.
 
-use super::{PlatformError, read_bounded_to_string};
+use super::{PlatformError, read_virtual_utf8_bounded};
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+
+pub use mzd_boot_kexec::kexec::lvds::{is_pid_fully_stopped_or_gone, parse_proc_stat_state};
 
 /// Parse a sysfs CPU directory name (`"cpu1"`, `"cpu2"`, ...) into a secondary CPU ID (`>= 1`).
 /// Always returns `None` for `"cpu0"` (boot CPU) and non-numeric entries (`"cpufreq"`, `"cpuidle"`).
@@ -84,8 +86,7 @@ fn read_sysfs_cpu_online(path: &Path) -> io::Result<bool> {
     }
 }
 
-/// Write `"0\n"` or `"1\n"` to an existing sysfs `cpu<N>/online` attribute (`O_NOFOLLOW | O_CLOEXEC`,
-/// never `O_CREAT`).
+/// Write `"0\n"` or `"1\n"` to an existing sysfs `cpu<N>/online` attribute (`O_NOFOLLOW | O_CLOEXEC`).
 fn write_sysfs_cpu_online(path: &Path, online: bool) -> io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
@@ -106,8 +107,7 @@ fn write_sysfs_cpu_online(path: &Path, online: bool) -> io::Result<()> {
 }
 
 /// RAII guard that cleanly offlines secondary CPUs (`cpu[1..N]/online <- 0`) before soft-kexec
-/// and automatically restores every offlined CPU back online (`1`) in reverse order on drop
-/// (e.g., if `SYS_init_module` returns an error and we fall through to stock Mazda Connect).
+/// and automatically restores every offlined CPU back online (`1`) in reverse order on drop.
 #[derive(Debug)]
 pub struct SecondaryCpuOfflineGuard {
     offlined_paths: Vec<PathBuf>,
@@ -117,13 +117,6 @@ impl SecondaryCpuOfflineGuard {
     const MAX_RETRIES: usize = 5;
     const RETRY_DELAY_MS: u64 = 20;
 
-    /// Offline all currently-online secondary CPUs under `cpu_sysfs_dir`.
-    ///
-    /// - CPUs already reading `"0"` are untouched (and not re-onlined on rollback).
-    /// - Transient `EBUSY`/`EAGAIN`/`EINTR` writes are retried briefly (up to 5 tries).
-    /// - `ENOSYS`/`EOPNOTSUPP` (kernel without hotplug for that CPU) logs a warning and continues.
-    /// - Any other error (symlink `ELOOP`, permission denied, readback staying `"1"`) fails closed
-    ///   and immediately restores any CPUs already offlined via `Drop`.
     pub fn offline_all(cpu_sysfs_dir: &Path) -> Result<Self, PlatformError> {
         let mut guard = Self {
             offlined_paths: Vec::new(),
@@ -228,9 +221,6 @@ impl Drop for SecondaryCpuOfflineGuard {
 
 /// Return `true` if a `/proc/<pid>/fd/*` symlink target refers to an i.MX6 PU-domain device
 /// (Vivante GPU `/dev/galcore*` or CODA960 VPU `/dev/mxc_vpu*`).
-///
-/// Never matches display/VIP/watchdog devices (`/dev/fb*`, `/dev/spidev*`, `/dev/cmu_io`, etc.)
-/// so `lvds_service` and `vim_app` (`DO_WDI`) continue uninterrupted.
 pub fn is_pu_device_path(target: &str) -> bool {
     let clean = target.strip_suffix(" (deleted)").unwrap_or(target);
     clean == "/dev/galcore"
@@ -244,11 +234,6 @@ pub fn is_pu_device_path(target: &str) -> bool {
             .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
 }
 
-pub use mzd_boot_kexec::kexec::lvds::{is_pid_fully_stopped_or_gone, parse_proc_stat_state};
-
-/// Extract the optional pathname column from a Linux `/proc/<pid>/maps` line
-/// (`addr perms offset dev inode    pathname...`), resilient to arbitrary column padding
-/// while preserving trailing `" (deleted)"` markers.
 fn proc_maps_pathname(line: &str) -> Option<&str> {
     let mut s = line.trim_start();
     for _ in 0..5 {
@@ -259,8 +244,6 @@ fn proc_maps_pathname(line: &str) -> Option<&str> {
     (!path.is_empty()).then_some(path)
 }
 
-/// Return `true` if `pid_dir` (`/proc/<pid>`) currently references a PU-domain device via either
-/// an open `/proc/<pid>/fd/*` descriptor or a `/proc/<pid>/maps` mapping.
 fn pid_dir_holds_pu_device(pid_dir: &Path) -> bool {
     if let Ok(fds) = fs::read_dir(pid_dir.join("fd")) {
         for fd_entry in fds.flatten() {
@@ -272,7 +255,7 @@ fn pid_dir_holds_pu_device(pid_dir: &Path) -> bool {
             }
         }
     }
-    if let Ok(maps) = read_bounded_to_string(&pid_dir.join("maps"), 256 * 1024) {
+    if let Ok(maps) = read_virtual_utf8_bounded(&pid_dir.join("maps"), 256 * 1024) {
         for line in maps.lines() {
             if let Some(pathname) = proc_maps_pathname(line)
                 && is_pu_device_path(pathname)
@@ -305,9 +288,8 @@ pub fn discover_pu_client_pids(proc_dir: &Path, exclude_pids: &[u32]) -> Vec<u32
         if pid <= 1 || exclude_pids.contains(&pid) {
             continue;
         }
-        // Skip processes already stopped/zombie so we never spuriously SIGCONT them on rollback.
         let pid_dir = entry.path();
-        if let Ok(raw_stat) = read_bounded_to_string(&pid_dir.join("stat"), 4096)
+        if let Ok(raw_stat) = read_virtual_utf8_bounded(&pid_dir.join("stat"), 4096)
             && let Some(st) = parse_proc_stat_state(&raw_stat)
             && matches!(st, 'T' | 't' | 'Z' | 'X')
         {
@@ -321,79 +303,24 @@ pub fn discover_pu_client_pids(proc_dir: &Path, exclude_pids: &[u32]) -> Vec<u32
     pids
 }
 
-/// Signal/sleep abstraction for [`PuClientQuiesceGuard`] (enables deterministic host testing
-/// without signaling arbitrary OS processes).
-pub trait ProcessQuiesceOps {
-    /// Send `SIGSTOP` to `pid`; returns `Ok(true)` if delivered, `Ok(false)` if process exited (`ESRCH`).
-    fn sigstop(&mut self, pid: u32) -> io::Result<bool>;
-    /// Send `SIGCONT` to `pid` (best-effort rollback).
-    fn sigcont(&mut self, pid: u32);
-    /// Sleep for `ms` milliseconds.
-    fn sleep_ms(&mut self, ms: u64);
-}
-
+/// RAII guard that pauses active userspace Vivante GPU (`/dev/galcore`) and CODA960 VPU
+/// (`/dev/mxc_vpu`) clients via `SIGSTOP` and waits for in-flight AXI bursts to drain idle
+/// BEFORE `oc_kexec_jump.ko` asserts `SRC_SCR.pu_rst` + `GPC_CNTR.gpu_vpu_pdn_req`.
 #[cfg(target_os = "linux")]
-pub(crate) struct LinuxProcessQuiesceOps;
-
-#[cfg(target_os = "linux")]
-impl ProcessQuiesceOps for LinuxProcessQuiesceOps {
-    fn sigstop(&mut self, pid: u32) -> io::Result<bool> {
-        let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
-            return Ok(false);
-        };
-        if raw_pid <= 1 {
-            return Ok(false);
-        }
-        let rc = unsafe { libc::kill(raw_pid, libc::SIGSTOP) };
-        if rc == 0 {
-            return Ok(true);
-        }
-        let err = io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::ESRCH) {
-            return Ok(false);
-        }
-        Err(err)
-    }
-
-    fn sigcont(&mut self, pid: u32) {
-        if let Ok(raw_pid) = libc::pid_t::try_from(pid)
-            && raw_pid > 1
-        {
-            unsafe {
-                let _ = libc::kill(raw_pid, libc::SIGCONT);
-            }
-        }
-    }
-
-    fn sleep_ms(&mut self, ms: u64) {
-        std::thread::sleep(std::time::Duration::from_millis(ms));
-    }
-}
-
-/// RAII guard that pauses active userspace Vivante GC2000/GC320/GC355 (`/dev/galcore`) and
-/// CODA960 VPU (`/dev/mxc_vpu`) clients via `SIGSTOP` and waits for in-flight AXI GPU/VPU bursts
-/// to drain idle BEFORE `oc_kexec_jump.ko` asserts `SRC_SCR.pu_rst` + `GPC_CNTR.gpu_vpu_pdn_req`!
-///
-/// Asserting i.MX6Q PU reset / GPC power-gate mid-GC2000 AXI burst deadlocks the NIC-301 AXI
-/// interconnect permanently between breadcrumbs `'P'` and `'Q'`. On any kexec error rollback,
-/// `Drop` sends `SIGCONT` to every process we paused (that is still in stopped `'T'` state) so
-/// stock Mazda Connect UI resumes cleanly.
-pub struct PuClientQuiesceGuard<O: ProcessQuiesceOps> {
+pub(super) struct PuClientQuiesceGuard {
     proc_dir: PathBuf,
     stopped_pids: Vec<u32>,
-    ops: O,
 }
 
-impl<O: ProcessQuiesceOps> PuClientQuiesceGuard<O> {
+#[cfg(target_os = "linux")]
+impl PuClientQuiesceGuard {
     const STOP_WAIT_POLL_MS: u64 = 5;
-    const STOP_WAIT_MAX_POLLS: usize = 30; // up to 150 ms for threads to exit ioctl -> T state
-    const HW_DRAIN_MS: u64 = 150; // allow in-flight GC2000/VPU command buffers to finish idle
+    const STOP_WAIT_MAX_POLLS: usize = 30;
+    const HW_DRAIN_MS: u64 = 150;
     const MAX_SCAN_PASSES: usize = 2;
 
-    /// Discover, `SIGSTOP`, and drain all active PU-domain clients under `proc_dir`.
-    pub fn quiesce(proc_dir: &Path, exclude_pids: &[u32], mut ops: O) -> Self {
-        let mut stopped_pids: Vec<u32> = Vec::new();
-
+    pub(super) fn quiesce(proc_dir: &Path, exclude_pids: &[u32]) -> Self {
+        let mut stopped_pids = Vec::new();
         for _pass in 0..Self::MAX_SCAN_PASSES {
             let candidates = discover_pu_client_pids(proc_dir, exclude_pids);
             let mut newly_stopped = Vec::new();
@@ -401,15 +328,21 @@ impl<O: ProcessQuiesceOps> PuClientQuiesceGuard<O> {
                 if stopped_pids.contains(&pid) {
                     continue;
                 }
-                match ops.sigstop(pid) {
-                    Ok(true) => {
-                        stopped_pids.push(pid);
-                        newly_stopped.push(pid);
-                    }
-                    Ok(false) => {}
-                    Err(e) => {
+                let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
+                    continue;
+                };
+                if raw_pid <= 1 {
+                    continue;
+                }
+                // SAFETY: Valid positive non-init PID and POSIX `SIGSTOP`.
+                if unsafe { libc::kill(raw_pid, libc::SIGSTOP) } == 0 {
+                    stopped_pids.push(pid);
+                    newly_stopped.push(pid);
+                } else {
+                    let err = io::Error::last_os_error();
+                    if err.raw_os_error() != Some(libc::ESRCH) {
                         eprintln!(
-                            "WARN: kexec_load_module: failed SIGSTOP on PU client pid {pid}: {e}"
+                            "WARN: kexec_load_module: failed SIGSTOP on PU client pid {pid}: {err}"
                         );
                     }
                 }
@@ -417,8 +350,6 @@ impl<O: ProcessQuiesceOps> PuClientQuiesceGuard<O> {
             if newly_stopped.is_empty() {
                 break;
             }
-            // Wait until every newly signaled process reaches stopped ('T') state across all
-            // threads so no thread remains mid-ioctl(/dev/galcore) submitting a new GPU command.
             for _ in 0..Self::STOP_WAIT_MAX_POLLS {
                 if newly_stopped
                     .iter()
@@ -426,44 +357,38 @@ impl<O: ProcessQuiesceOps> PuClientQuiesceGuard<O> {
                 {
                     break;
                 }
-                ops.sleep_ms(Self::STOP_WAIT_POLL_MS);
+                std::thread::sleep(std::time::Duration::from_millis(Self::STOP_WAIT_POLL_MS));
             }
-            // Let any already-queued GC2000/GC320/VPU hardware command buffer drain 100% idle.
-            ops.sleep_ms(Self::HW_DRAIN_MS);
+            std::thread::sleep(std::time::Duration::from_millis(Self::HW_DRAIN_MS));
         }
 
         Self {
             proc_dir: proc_dir.to_path_buf(),
             stopped_pids,
-            ops,
         }
-    }
-
-    pub fn stopped_pids(&self) -> &[u32] {
-        &self.stopped_pids
-    }
-
-    pub fn ops(&self) -> &O {
-        &self.ops
     }
 }
 
-impl<O: ProcessQuiesceOps> Drop for PuClientQuiesceGuard<O> {
+#[cfg(target_os = "linux")]
+impl Drop for PuClientQuiesceGuard {
     fn drop(&mut self) {
         for pid in self.stopped_pids.drain(..).rev() {
-            // Only send SIGCONT if the PID still exists AND is either in stopped ('T'/'t') state
-            // or still holds a PU device fd/mapping (guards against signaling an unrelated reused
-            // PID while still resuming a client transiently in 'D' state at drop time).
             let pid_dir = self.proc_dir.join(pid.to_string());
-            let still_ours = match read_bounded_to_string(&pid_dir.join("stat"), 4096) {
+            let still_ours = match read_virtual_utf8_bounded(&pid_dir.join("stat"), 4096) {
                 Ok(raw) => {
                     matches!(parse_proc_stat_state(&raw), Some('T' | 't'))
                         || pid_dir_holds_pu_device(&pid_dir)
                 }
                 Err(_) => false,
             };
-            if still_ours {
-                self.ops.sigcont(pid);
+            if still_ours
+                && let Ok(raw_pid) = libc::pid_t::try_from(pid)
+                && raw_pid > 1
+            {
+                // SAFETY: Valid positive non-init PID paused by this guard.
+                unsafe {
+                    let _ = libc::kill(raw_pid, libc::SIGCONT);
+                }
             }
         }
     }
@@ -471,10 +396,6 @@ impl<O: ProcessQuiesceOps> Drop for PuClientQuiesceGuard<O> {
 
 /// RAII guard that pins the calling thread strictly to CPU 0 (`sched_setaffinity`) before
 /// offlining secondary CPUs and invoking `SYS_init_module(oc_kexec_jump.ko)`.
-///
-/// Running `oc_kexec_jump.ko` on CPU 1 causes CPU 1 to stop CPU 0 via `smp_send_stop()` and
-/// then hardware-reset itself via `SRC_SCR.CORE1_ENABLE = 0`! On error rollback, `Drop`
-/// restores the previous CPU affinity mask cleanly.
 #[cfg(target_os = "linux")]
 pub(super) struct Cpu0AffinityGuard {
     prev_set: Option<libc::cpu_set_t>,
@@ -508,7 +429,6 @@ impl Cpu0AffinityGuard {
             prev_set: have_prev.then_some(prev_set),
         };
 
-        // Confirm migration onto CPU 0 completed (ARM EABI SYS_getcpu #345, Linux >= 2.6.19).
         let cpu = unsafe { libc::sched_getcpu() };
         if cpu > 0 {
             return Err(PlatformError::KexecFailed(format!(

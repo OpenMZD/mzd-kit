@@ -21,21 +21,22 @@ mod shim;
 mod tests;
 
 pub use bundle::{validate_install_initramfs_magic, RetainedBundlePayloads, VerifiedBundleReport};
-#[cfg(not(target_os = "linux"))]
-pub use linux_ffi::HostStubKexecTransport;
-#[cfg(target_os = "linux")]
-pub use linux_ffi::LinuxKexecTransport;
-pub use linux_ffi::{native_kexec_transport, switch_emmc_to_user_area};
+pub use linux_ffi::{execute_kexec_plan, switch_emmc_to_user_area};
 pub use live_usb::{
-    cmdline_has_token, parse_gpio_value, probe_reverse_engaged, run_live_usb_override,
+    cmdline_has_token, parse_gpio_value, probe_reverse_engaged, resolve_gpio_active_low,
+    run_live_usb_override,
 };
 #[cfg(target_os = "linux")]
-pub use lvds::{blank_lvds_backlight_with_stopped_count, LvdsServicePauseGuard};
 pub use lvds::{
-    discover_pids_by_comm, is_pid_fully_stopped_or_gone, parse_proc_stat_state,
-    proc_pid_comm_matches, run_lvds_pre_kexec_disarm, LVDS_BACKLIGHT_BLANK_CMD,
-    LVDS_DESER_HDCP_OFF_CMD, LVDS_PRE_KEXEC_FRAME_GAP_MS, LVDS_PRE_KEXEC_HDCP_OFF_PASSES,
-    LVDS_SER_HDCP_OFF_CMD, STOCK_LVDS_SERVICE_COMM,
+    blank_lvds_backlight_with_stopped_count, open_lvds_tx_only, write_all_tty_retry,
+    LvdsServicePauseGuard,
+};
+pub use lvds::{
+    discover_pids_by_comm, encode_lvds_brightness_cmd, is_pid_fully_stopped_or_gone,
+    parse_proc_stat_state, proc_pid_comm_matches, run_lvds_pre_kexec_disarm,
+    LVDS_BACKLIGHT_BLANK_CMD, LVDS_DESER_AUTO_RESET_CMD, LVDS_DESER_HDCP_OFF_CMD,
+    LVDS_NORMAL_MODE_CMD, LVDS_PRE_KEXEC_FRAME_GAP_MS, LVDS_PRE_KEXEC_HDCP_OFF_PASSES,
+    LVDS_SER_HDCP_OFF_CMD, LVDS_SLEEP_MODE_CMD, STOCK_LVDS_SERVICE_COMM,
 };
 pub use mzd_bundle::{
     discover_mzd_bundles_in_dir, is_mzd_bundle_path, read_mzd_bundle_manifest, verify_mzd_bundle,
@@ -217,35 +218,10 @@ pub enum LiveUsbOutcome {
     AlreadyLiveUsb,
     /// Reverse gear is engaged (`defer_on_reverse = true`) — refused kexec to protect camera.
     DeferredOnReverse { source: String },
-    /// Validated Live-USB kexec plan ready (returned on `dry_run`, `load_only`, or mock transport).
+    /// Validated Live-USB kexec plan ready (returned on `dry_run` or `load_only`).
     LiveUsbReady {
         source: String,
         manifest: Box<BootManifest>,
         plan: Box<KexecPlan>,
     },
-}
-
-/// Testable boundary for `SYS_kexec_load` + `sync()` + eMMC `PARTITION_ACCESS=0` + `reboot(KEXEC)`.
-pub trait KexecTransport {
-    fn kexec_load(&mut self, plan: &KexecPlan) -> Result<(), KexecError>;
-    fn sync_fs(&mut self);
-    fn prepare_emmc_user_area(&mut self) -> Result<(), KexecError>;
-    fn reboot_kexec(&mut self) -> Result<(), KexecError>;
-}
-
-/// Execute a validated [`KexecPlan`] through `transport`.
-pub fn execute_kexec_plan(
-    plan: &KexecPlan,
-    transport: &mut dyn KexecTransport,
-    load_only: bool,
-) -> Result<(), KexecError> {
-    validate_kexec_segments(&plan.segments)?;
-    transport.sync_fs();
-    transport.kexec_load(plan)?;
-    if !load_only {
-        transport.sync_fs();
-        transport.prepare_emmc_user_area()?;
-        transport.reboot_kexec()?;
-    }
-    Ok(())
 }

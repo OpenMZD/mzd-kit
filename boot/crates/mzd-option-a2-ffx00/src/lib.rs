@@ -27,7 +27,6 @@ pub mod cpio;
 pub mod fb_progress;
 mod ffx_io;
 mod ffx_ops;
-pub mod gzip;
 pub mod mzf1;
 pub mod path_a;
 pub mod pid1_helper;
@@ -113,31 +112,14 @@ pub const IBC_TAIL_HEADROOM_SECTORS: u32 = 64;
 pub const LINUX7_MAX_END_SECTOR_EXCL: u32 = FFX00_TOTAL_SECTORS - IBC_TAIL_HEADROOM_SECTORS;
 /// Reference Mazda `74.00.324A` maximum payload sectors (`36,472`).
 pub const LINUX7_MAX_KERNEL_SECTORS: u32 = LINUX7_MAX_END_SECTOR_EXCL - LINUX7_KERNEL_START_SECTOR;
-/// Reference Mazda `74.00.324A` maximum payload bytes (`18,673,664`).
-pub const LINUX7_MAX_KERNEL_BYTES: usize = (LINUX7_MAX_KERNEL_SECTORS as usize) * SECTOR_SIZE;
-/// Minimum plausible ARM `zImage-dtb` payload size (`4 KiB`).
-pub const LINUX7_MIN_KERNEL_BYTES: usize = 4096;
 
 /// Factory FlashFX unallocated sector fill byte (verified from IBC `0x0091bbe6` `memset(0xfe)`).
 pub const FFX_ERASED_FILL_BYTE: u8 = 0xfe;
 
-/// Default 1-sector Linux 7 `type=2` cmdline string (NUL-terminated inside sector `8,192`).
-pub const DEFAULT_LINUX7_CMDLINE: &str = "greenlight.direct_ibc=1";
-
-/// IBC `TOOB` sector-0 magic (`"TOOB"` little-endian `u32`).
-pub const TOOB_MAGIC: u32 = 0x424f_4f54;
-/// Byte offset of entry array inside sector 0.
-pub const TOOB_ENTRIES_OFFSET: usize = 0x40;
-/// Exact size of each `TOOB` entry in bytes (`0x14 = 20`).
-pub const TOOB_ENTRY_SIZE: u32 = 20;
-/// Maximum entries that fit inside a 512-byte sector 0 (`(512 - 64) / 20 = 22`).
-pub const TOOB_MAX_ENTRIES: usize =
-    (SECTOR_SIZE - TOOB_ENTRIES_OFFSET) / (TOOB_ENTRY_SIZE as usize);
-
-pub const TOOB_TYPE_KERNEL: u32 = 0;
-pub const TOOB_TYPE_INITRD: u32 = 1;
-pub const TOOB_TYPE_CMDLINE: u32 = 2;
-pub const TOOB_TYPE_FDT: u32 = 3;
+pub use mzd_boot_layout::toob::{
+    TOOB_ENTRIES_OFFSET, TOOB_ENTRY_SIZE, TOOB_MAGIC, TOOB_MAX_ENTRIES, TOOB_TYPE_CMDLINE,
+    TOOB_TYPE_INITRD, TOOB_TYPE_KERNEL,
+};
 
 /// ARM32 Linux `zImage` header magic (`0x016f2818` little-endian at offset `0x24`).
 pub const ARM_ZIMAGE_MAGIC_OFFSET: usize = 0x24;

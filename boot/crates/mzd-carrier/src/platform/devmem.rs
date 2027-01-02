@@ -5,13 +5,15 @@
 #[cfg(target_os = "linux")]
 use super::PlatformError;
 #[cfg(target_os = "linux")]
-use crate::stager::{HDR_MAP_BYTES, PHYS_TRAMP, StagingRegion};
+use crate::stager::{HDR_MAP_BYTES, HDR_WORD_OFF, PHYS_TRAMP};
 #[cfg(target_os = "linux")]
 use std::fs;
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 #[cfg(target_os = "linux")]
 use std::path::Path;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{Ordering, fence};
 
 /// RAII volatile `/dev/mem` mapping strictly confined to the 8 KiB trampoline + `"GLK2"`
 /// handoff descriptor pages (`0x37ff0000..0x37ff2000`).
@@ -23,23 +25,12 @@ pub(super) struct MappedDevMem {
 
 #[cfg(target_os = "linux")]
 impl MappedDevMem {
-    pub(super) fn open_and_map(
-        path: &Path,
-        phys_offset: u64,
-        map_bytes: usize,
-    ) -> Result<Self, PlatformError> {
+    pub(super) fn open_glk2_header() -> Result<Self, PlatformError> {
         use std::os::fd::AsRawFd;
 
-        if !phys_offset.is_multiple_of(4096) || map_bytes != HDR_MAP_BYTES {
-            return Err(PlatformError::KernelStaging(format!(
-                "invalid /dev/mem mapping request: offset=0x{phys_offset:x} len={map_bytes} (expected {HDR_MAP_BYTES})"
-            )));
-        }
-        let end_offset = phys_offset.checked_add(map_bytes as u64).ok_or_else(|| {
-            PlatformError::KernelStaging("mapping offset + len overflow".to_string())
-        })?;
-        let off = libc::off_t::try_from(phys_offset).map_err(|_| {
-            PlatformError::KernelStaging(format!("phys_offset 0x{phys_offset:x} overflows off_t"))
+        let path = Path::new("/dev/mem");
+        let off = libc::off_t::try_from(PHYS_TRAMP).map_err(|_| {
+            PlatformError::KernelStaging(format!("PHYS_TRAMP 0x{PHYS_TRAMP:x} overflows off_t"))
         })?;
 
         let file = fs::OpenOptions::new()
@@ -47,42 +38,22 @@ impl MappedDevMem {
             .write(true)
             .custom_flags(libc::O_SYNC | libc::O_CLOEXEC | libc::O_NOFOLLOW)
             .open(path)
-            .map_err(|e| {
-                PlatformError::KernelStaging(format!("open {} failed: {e}", path.display()))
-            })?;
+            .map_err(|e| PlatformError::KernelStaging(format!("open /dev/mem failed: {e}")))?;
 
-        let meta = file.metadata().map_err(|e| {
-            PlatformError::KernelStaging(format!("fstat {} failed: {e}", path.display()))
-        })?;
-        let ft = meta.file_type();
-        if ft.is_char_device() {
-            // Real `/dev/mem`: strictly confined to the 8 KiB GLK2 header window [0x37ff0000, 0x37ff2000).
-            if phys_offset != PHYS_TRAMP || map_bytes != HDR_MAP_BYTES {
-                return Err(PlatformError::KernelStaging(format!(
-                    "refusing char device mapping [0x{phys_offset:x}, 0x{end_offset:x}) outside GLK2 header window [0x{PHYS_TRAMP:x}, 0x{:x})",
-                    PHYS_TRAMP + (HDR_MAP_BYTES as u64)
-                )));
-            }
-        } else if ft.is_file() {
-            // Regular backing file (Linux test harness): enforce length >= end_offset to prevent SIGBUS!
-            if meta.len() < end_offset {
-                return Err(PlatformError::KernelStaging(format!(
-                    "backing file {} too small ({} bytes < required {end_offset} bytes)",
-                    path.display(),
-                    meta.len()
-                )));
-            }
-        } else {
-            return Err(PlatformError::KernelStaging(format!(
-                "refusing non-char/non-regular staging target {} (block devices, FIFOs, sockets, dirs forbidden)",
-                path.display()
-            )));
+        let meta = file
+            .metadata()
+            .map_err(|e| PlatformError::KernelStaging(format!("fstat /dev/mem failed: {e}")))?;
+        if !meta.file_type().is_char_device() {
+            return Err(PlatformError::KernelStaging(
+                "refusing non-char-device /dev/mem for GLK2 handoff header".to_string(),
+            ));
         }
 
+        // SAFETY: Valid open `/dev/mem` char fd, page-aligned `PHYS_TRAMP`, bounded `HDR_MAP_BYTES` (8 KiB).
         let raw = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
-                map_bytes,
+                HDR_MAP_BYTES,
                 libc::PROT_READ | libc::PROT_WRITE,
                 libc::MAP_SHARED,
                 file.as_raw_fd(),
@@ -92,38 +63,51 @@ impl MappedDevMem {
         if raw == libc::MAP_FAILED {
             let err = std::io::Error::last_os_error();
             return Err(PlatformError::KernelStaging(format!(
-                "mmap({}, offset=0x{phys_offset:x}, len={map_bytes}) failed: {err}",
-                path.display()
+                "mmap(/dev/mem, offset=0x{PHYS_TRAMP:x}, len={HDR_MAP_BYTES}) failed: {err}"
             )));
         }
 
         Ok(Self {
             ptr: raw.cast::<u32>(),
-            byte_len: map_bytes,
+            byte_len: HDR_MAP_BYTES,
         })
     }
-}
 
-#[cfg(target_os = "linux")]
-impl StagingRegion for MappedDevMem {
-    fn len_words(&self) -> usize {
-        self.byte_len / 4
-    }
-
-    fn read_word(&self, word_idx: usize) -> u32 {
-        assert!(word_idx < self.len_words(), "MappedDevMem read OOB");
-        unsafe { std::ptr::read_volatile(self.ptr.add(word_idx)) }
-    }
-
+    #[inline]
     fn write_word(&mut self, word_idx: usize, val: u32) {
-        assert!(word_idx < self.len_words(), "MappedDevMem write OOB");
+        assert!(word_idx < self.byte_len / 4, "MappedDevMem write OOB");
+        // SAFETY: `self.ptr` is page-aligned and valid for `self.byte_len` bytes.
         unsafe { std::ptr::write_volatile(self.ptr.add(word_idx), val) }
+    }
+
+    /// Immediately invalidate `hdr[0]` (`GLK2` magic = 0) and scrub `hdr[1..8]` with barriers.
+    pub(super) fn clear_glk2_header(&mut self) {
+        fence(Ordering::SeqCst);
+        self.write_word(HDR_WORD_OFF, 0);
+        fence(Ordering::SeqCst);
+        for off in 1..8 {
+            self.write_word(HDR_WORD_OFF + off, 0);
+        }
+        fence(Ordering::SeqCst);
+    }
+
+    /// Publish the 32-byte `GLK2` descriptor at `0x37ff1000`, writing `words[0]` (`GLK2_MAGIC`)
+    /// LAST after a full memory barrier so partial writes can never appear valid.
+    pub(super) fn write_glk2_header(&mut self, words: &[u32; 8]) {
+        self.clear_glk2_header();
+        for (off, &word) in words.iter().enumerate().skip(1) {
+            self.write_word(HDR_WORD_OFF + off, word);
+        }
+        fence(Ordering::SeqCst);
+        self.write_word(HDR_WORD_OFF, words[0]);
+        fence(Ordering::SeqCst);
     }
 }
 
 #[cfg(target_os = "linux")]
 impl Drop for MappedDevMem {
     fn drop(&mut self) {
+        // SAFETY: `self.ptr` was returned by `libc::mmap` with length `self.byte_len`.
         unsafe {
             libc::munmap(self.ptr.cast::<libc::c_void>(), self.byte_len);
         }

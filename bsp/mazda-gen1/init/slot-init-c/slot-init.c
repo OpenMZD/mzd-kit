@@ -406,12 +406,6 @@ static __attribute__((noreturn)) void sys_exit(int code)
 		(void)sc1(__NR_exit, code);
 }
 
-static const char *sys_getenv(const char *name)
-{
-	(void)name;
-	return NULL;
-}
-
 #else /* Host libc build for native unit tests */
 
 #include <errno.h>
@@ -632,7 +626,9 @@ static int mkdir_p(const char *path, unsigned int mode)
  * Slot-Init Helpers (Exact Parity with bsp/mazda-gen1/init/slot-init)
  * ============================================================================ */
 
+#ifndef MZD_SLOT_INIT_FREESTANDING
 static int g_test_mode;
+#endif
 static const char *g_p4_mnt = "/run/mzd-boot/p4-root";
 
 static __attribute__((noreturn)) void slot_fail(const char *msg)
@@ -640,8 +636,6 @@ static __attribute__((noreturn)) void slot_fail(const char *msg)
 	write_str(2, "PATH_A_DISPATCH_FAIL: ");
 	write_str(2, msg);
 	write_str(2, "\n");
-	if (g_test_mode)
-		sys_exit(1);
 #ifdef MZD_SLOT_INIT_FREESTANDING
 	if (sys_umount2("/newroot", 0) != 0)
 		(void)sys_umount2("/newroot", MNT_DETACH);
@@ -652,6 +646,8 @@ static __attribute__((noreturn)) void slot_fail(const char *msg)
 	for (;;)
 		sys_usleep(60000000U);
 #else
+	if (g_test_mode)
+		sys_exit(1);
 	sys_sync();
 	sys_exit(1);
 #endif
@@ -737,8 +733,10 @@ static int dev_ready(const char *path)
 		return 0;
 	if (S_ISLNK(st.st_mode))
 		return 0;
+#ifndef MZD_SLOT_INIT_FREESTANDING
 	if (g_test_mode)
 		return 1;
+#endif
 	return S_ISBLK(st.st_mode) ? 1 : 0;
 }
 
@@ -959,6 +957,7 @@ static void clean_initramfs_dir(int dirfd, uint64_t root_dev, int depth)
 }
 #endif
 
+#ifndef MZD_SLOT_INIT_FREESTANDING
 static uint32_t parse_u32_default(const char *s, uint32_t def)
 {
 	uint32_t v = 0U;
@@ -974,15 +973,23 @@ static uint32_t parse_u32_default(const char *s, uint32_t def)
 	}
 	return v;
 }
+#endif
 
 static int slot_init_run(void)
 {
+#ifdef MZD_SLOT_INIT_FREESTANDING
+	const char *cmdline_path = "/proc/cmdline";
+	const char *p4_dev = "/dev/mmcblk0p4";
+	const char *run_boot = "/run/mzd-boot";
+	const uint32_t max_wait_ticks = 600U;
+#else
 	const char *env_tm = sys_getenv("MZD_SLOT_INIT_TEST_MODE");
 	const char *cmdline_path = sys_getenv("MZD_SLOT_PROC_CMDLINE");
 	const char *p4_dev = sys_getenv("MZD_SLOT_P4_DEV");
 	const char *run_boot = sys_getenv("MZD_SLOT_RUN_BOOT");
 	const char *p4_mnt_env = sys_getenv("MZD_SLOT_P4_MNT");
-	const char *wait_ticks_env = sys_getenv("MZD_SLOT_WAIT_TICKS");
+	const uint32_t max_wait_ticks = parse_u32_default(sys_getenv("MZD_SLOT_WAIT_TICKS"), 600U);
+#endif
 
 	char run_boot_buf[192];
 	char p4_mnt_buf[224];
@@ -998,6 +1005,7 @@ static int slot_init_run(void)
 	stat_t st;
 	int fd;
 
+#ifndef MZD_SLOT_INIT_FREESTANDING
 	g_test_mode = (env_tm && c_strcmp(env_tm, "1") == 0) ? 1 : 0;
 	if (!cmdline_path || cmdline_path[0] == '\0')
 		cmdline_path = "/proc/cmdline";
@@ -1005,29 +1013,31 @@ static int slot_init_run(void)
 		p4_dev = "/dev/mmcblk0p4";
 	if (!run_boot || run_boot[0] == '\0')
 		run_boot = "/run/mzd-boot";
+#endif
 	c_strlcpy(run_boot_buf, run_boot, sizeof(run_boot_buf));
+#ifndef MZD_SLOT_INIT_FREESTANDING
 	if (p4_mnt_env && p4_mnt_env[0] != '\0') {
 		c_strlcpy(p4_mnt_buf, p4_mnt_env, sizeof(p4_mnt_buf));
-	} else {
+	} else
+#endif
+	{
 		if (path_join2(p4_mnt_buf, sizeof(p4_mnt_buf), run_boot_buf, "/p4-root") != 0)
 			slot_fail("p4_mnt path overflow");
 	}
 	g_p4_mnt = p4_mnt_buf;
 
 #ifdef MZD_SLOT_INIT_FREESTANDING
-	if (!g_test_mode) {
-		if (sys_faccessat(AT_FDCWD, "/proc/mounts", R_OK) != 0)
-			(void)sys_mount("proc", "/proc", "proc", 0, NULL);
-		emit_boot_stage("init_start");
-		if (!is_mounted("/sys"))
-			(void)sys_mount("sysfs", "/sys", "sysfs", 0, NULL);
-		if (!is_mounted("/dev"))
-			(void)sys_mount("devtmpfs", "/dev", "devtmpfs", 0, NULL);
-		(void)mkdir_p("/run", 0755U);
-		(void)mkdir_p("/newroot", 0755U);
-		if (!is_mounted("/run"))
-			(void)sys_mount("tmpfs", "/run", "tmpfs", 0, "size=32M,mode=0755");
-	}
+	if (sys_faccessat(AT_FDCWD, "/proc/mounts", R_OK) != 0)
+		(void)sys_mount("proc", "/proc", "proc", 0, NULL);
+	emit_boot_stage("init_start");
+	if (!is_mounted("/sys"))
+		(void)sys_mount("sysfs", "/sys", "sysfs", 0, NULL);
+	if (!is_mounted("/dev"))
+		(void)sys_mount("devtmpfs", "/dev", "devtmpfs", 0, NULL);
+	(void)mkdir_p("/run", 0755U);
+	(void)mkdir_p("/newroot", 0755U);
+	if (!is_mounted("/run"))
+		(void)sys_mount("tmpfs", "/run", "tmpfs", 0, "size=32M,mode=0755");
 #else
 	if (!g_test_mode)
 		emit_boot_stage("init_start");
@@ -1037,19 +1047,24 @@ static int slot_init_run(void)
 
 	/* 0 ms fast path when /dev/mmcblk0p4 is already present; else 5 ms poll up to 3 s. */
 	if (!dev_ready(p4_dev)) {
-		uint32_t max_ticks = parse_u32_default(wait_ticks_env, 600U);
 		uint32_t t;
 		int found = 0;
 
-		for (t = 0; t < max_ticks; t++) {
+		for (t = 0; t < max_wait_ticks; t++) {
 			if (dev_ready(p4_dev)) {
 				found = 1;
 				break;
 			}
+#ifdef MZD_SLOT_INIT_FREESTANDING
+			if (t == 200U)
+				pulse_wdi_once();
+			sys_usleep(5000U);
+#else
 			if (t == 200U && !g_test_mode)
 				pulse_wdi_once();
 			if (!g_test_mode)
 				sys_usleep(5000U);
+#endif
 		}
 		if (!found)
 			slot_fail("stage1 eMMC data device unavailable (/dev/mmcblk0p4)");
@@ -1060,7 +1075,7 @@ static int slot_init_run(void)
 	(void)sys_chmod(p4_mnt_buf, 0700U);
 
 #ifdef MZD_SLOT_INIT_FREESTANDING
-	if (!g_test_mode) {
+	{
 		unsigned long ro_flags = MS_RDONLY | MS_NOATIME | MS_NODIRATIME |
 					 MS_NOSUID | MS_NODEV;
 		if (sys_mount(p4_dev, p4_mnt_buf, "ext4", ro_flags, NULL) != 0)
@@ -1144,8 +1159,10 @@ static int slot_init_run(void)
 	if (sys_rename(booted_tmp, booted_dst) != 0)
 		slot_fail("failed renaming p3-booted.tmp -> p3-booted");
 
+#ifndef MZD_SLOT_INIT_FREESTANDING
 	if (g_test_mode)
 		return 0;
+#endif
 
 #ifdef MZD_SLOT_INIT_FREESTANDING
 	{

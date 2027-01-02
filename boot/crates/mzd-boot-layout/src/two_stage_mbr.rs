@@ -17,7 +17,10 @@
 
 #![forbid(unsafe_code)]
 
-use crate::mbr::{ceil_div_u128, decode_mbr_entry, encode_mbr_entry, validate_part_bounds};
+use crate::mbr::{
+    ceil_div_u128, decode_mbr_sector_entries, encode_mbr_entry, validate_part_bounds,
+    validate_parts_non_overlapping,
+};
 use crate::{
     parse_factory_mbr_sector, required_relfs_p1_bytes, target_relfs_p1_bytes, DiskGeometry,
     FactoryMbrLayout, LayoutError, MbrPartition, ShrinkPolicy, MBR_ENTRY_SIZE, MBR_SIGNATURE,
@@ -34,13 +37,9 @@ pub const STAGE2_P3_MIB: u64 = 16;
 pub const STAGE2_P3_SECTORS: u64 = STAGE2_P3_MIB * SECTORS_PER_MIB;
 
 /// Canonical relative paths inside kernel-RO Stage 2 `mmcblk0p3`.
-pub const STAGE2_FACTORY_DIR_REL: &str = "mzd-boot/factory";
 pub const STAGE2_STOCK_ZIMAGE_REL: &str = "mzd-boot/factory/stock-zimage";
 pub const STAGE2_STOCK_INITRD_REL: &str = "mzd-boot/factory/stock-initrd";
 pub const STAGE2_STOCK_CMDLINE_REL: &str = "mzd-boot/factory/stock-cmdline";
-pub const STAGE2_OVERLAY_CPIO_REL: &str = "mzd-boot/factory/stage2-overlay.cpio";
-pub const STAGE2_FACTORY_MBR_REL: &str = "mzd-boot/factory/mbr-factory.bin";
-pub const STAGE2_FACTORY_SECTOR0_REL: &str = "mzd-boot/factory/ffx00-sector0.bin";
 
 /// Installed 4-partition two-stage MBR layout (`p1` shrunk, `p2` untouched, `p3` 16 MiB Stage 2 RO,
 /// `p4` writable OS sandbox).
@@ -124,7 +123,7 @@ fn choose_aligned_p3_start(
 /// - `p1`: shrunk Stock `relfs` (same start sector as factory `p1`)
 /// - `p2`: byte-identical untouched factory `data_persist`
 /// - `p3`: fixed `16 MiB` (`32,768` sectors, `4 MiB` aligned) Stage 2 + factory store
-/// - `p4`: remainder (`4 MiB` aligned, `>= policy.min_p3_mib`) writable OS A/B + persist sandbox
+/// - `p4`: remainder (`4 MiB` aligned, `>= policy.min_p3_mib`) writable single-slot OS + persist sandbox
 pub fn plan_two_stage_install(
     factory: &FactoryMbrLayout,
     used_p1_bytes: u64,
@@ -400,33 +399,14 @@ pub fn parse_two_stage_mbr_sector(
     if disk.sector_size != SECTOR_SIZE {
         return Err(LayoutError::UnsupportedSectorSize(disk.sector_size));
     }
-    if sector0[MBR_SIG_OFFSET..512] != MBR_SIGNATURE {
-        return Err(LayoutError::InvalidFactoryLayout(
-            "missing 0x55AA MBR boot signature",
-        ));
-    }
-    let p1 = decode_mbr_entry(
-        &sector0[MBR_TABLE_OFFSET..MBR_TABLE_OFFSET + MBR_ENTRY_SIZE],
-        1,
-    )
-    .ok_or(LayoutError::InvalidFactoryLayout("missing MBR entry p1"))?;
-    let p2 = decode_mbr_entry(
-        &sector0[MBR_TABLE_OFFSET + MBR_ENTRY_SIZE..MBR_TABLE_OFFSET + 2 * MBR_ENTRY_SIZE],
-        2,
-    )
-    .ok_or(LayoutError::InvalidFactoryLayout("missing MBR entry p2"))?;
-    let p3 = decode_mbr_entry(
-        &sector0[MBR_TABLE_OFFSET + 2 * MBR_ENTRY_SIZE..MBR_TABLE_OFFSET + 3 * MBR_ENTRY_SIZE],
-        3,
-    )
-    .ok_or(LayoutError::InvalidFactoryLayout("missing MBR entry p3"))?;
-    let p4 = decode_mbr_entry(
-        &sector0[MBR_TABLE_OFFSET + 3 * MBR_ENTRY_SIZE..MBR_TABLE_OFFSET + 4 * MBR_ENTRY_SIZE],
-        4,
-    )
-    .ok_or(LayoutError::InvalidFactoryLayout("missing MBR entry p4"))?;
+    let [e1, e2, e3, e4] = decode_mbr_sector_entries(sector0)?;
+    let p1 = e1.ok_or(LayoutError::InvalidFactoryLayout("missing MBR entry p1"))?;
+    let p2 = e2.ok_or(LayoutError::InvalidFactoryLayout("missing MBR entry p2"))?;
+    let p3 = e3.ok_or(LayoutError::InvalidFactoryLayout("missing MBR entry p3"))?;
+    let p4 = e4.ok_or(LayoutError::InvalidFactoryLayout("missing MBR entry p4"))?;
 
-    for p in [&p1, &p2, &p3, &p4] {
+    let parts = [p1, p2, p3, p4];
+    for p in &parts {
         validate_part_bounds(p, disk.total_sectors)?;
         if p.partition_type != MBR_TYPE_LINUX {
             return Err(LayoutError::InvalidFactoryLayout(
@@ -434,16 +414,7 @@ pub fn parse_two_stage_mbr_sector(
             ));
         }
     }
-    let parts = [p1, p2, p3, p4];
-    for i in 0..parts.len() {
-        for j in (i + 1)..parts.len() {
-            if parts[i].overlaps(&parts[j])? {
-                return Err(LayoutError::OverlappingPartitions(
-                    "two-stage MBR partitions overlap",
-                ));
-            }
-        }
-    }
+    validate_parts_non_overlapping(&parts, "two-stage MBR partitions overlap")?;
     Ok(TwoStageMbrLayout {
         disk,
         p1,
@@ -500,11 +471,6 @@ pub fn plan_two_stage_factory_revert(
         p3: None,
         p4: None,
     };
-    if restored != *factory_backup {
-        return Err(LayoutError::InvariantViolation(
-            "restored MBR does not match factory backup bit-for-bit",
-        ));
-    }
 
     Ok(TwoStageRevertPlan {
         current: *installed,

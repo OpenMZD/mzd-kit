@@ -637,11 +637,7 @@ fn standalone_progress_tip_rotation_bounds_and_restore_suppression() {
 }
 
 #[test]
-fn standalone_status_complete_and_error_helpers_render_distinctly() {
-    let status = render_standalone_status("Starting Greenlight...", None, "v0.4.0");
-    assert_eq!(status.pixels.len(), SCREEN_PIXELS);
-    assert!(status.pixels.contains(&COL_FG));
-
+fn standalone_complete_and_error_helpers_render_distinctly() {
     let c_inst = render_standalone_complete(CompleteKind::Install, false, Some(3), "v0.4.0");
     let c_upd = render_standalone_complete(CompleteKind::Update, false, Some(2), "v0.4.0");
     let c_rest = render_standalone_complete(CompleteKind::Restore, false, None, "v0.4.0");

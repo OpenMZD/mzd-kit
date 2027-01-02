@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Focused unit tests for `mzd-net`: identity/MAC derivation, quiet channel scoring,
-//! DHCP lease merge, BusyBox symlink exec guard, fail-closed `pid_alive`, and `mzd-wifi-ap`.
+//! DHCP lease merge, BusyBox symlink exec guard, fail-closed `pid_alive`, `WifiApLock`,
+//! `hostapd` log/argv guards, and pure `udhcpc` planning (zero shell-script mocks).
 
 use mzd_net::ap::{
-    WifiApPaths, is_safe_exec_bin, pause_ap, pid_alive, prepare_hostapd_log, resume_ap, status_ap,
+    WifiApLock, build_hostapd_args, is_safe_exec_bin, pid_alive, prepare_hostapd_log,
     validate_iface_name,
 };
 use mzd_net::boot::{render_hostapd_conf, select_quiet_wifi_channel};
@@ -13,9 +14,12 @@ use mzd_net::identity::{
     validate_ap_dhcp_ip, validate_wifi_psk,
 };
 use mzd_net::udhcpc::{
-    UdhcpcEnv, parse_dns_servers, parse_subnet_prefix, run_udhcpc_hook_with, write_resolv_conf,
+    UdhcpcEnv, clear_resolv_conf, parse_dns_servers, parse_subnet_prefix, plan_udhcpc_bound,
+    write_resolv_conf,
 };
+use std::ffi::OsString;
 use std::fs;
+use std::net::Ipv4Addr;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -119,162 +123,63 @@ fn safe_exec_bin_and_fail_closed_pid_alive() {
 }
 
 #[test]
-fn wifi_ap_pause_resume_fail_closed_and_symlink_lock() {
+fn wifi_ap_iface_lock_and_hostapd_log_guards() {
     assert!(validate_iface_name("wlan0"));
     assert!(!validate_iface_name("../wlan0"));
-    let d = tmp_dir("ap");
-    let ok_bin = d.join("ok_bin");
-    let fail_bin = d.join("fail_bin");
-    fs::write(&ok_bin, "#!/bin/sh\nexit 0\n").unwrap();
-    fs::write(&fail_bin, "#!/bin/sh\nexit 1\n").unwrap();
-    fs::set_permissions(&ok_bin, fs::Permissions::from_mode(0o755)).unwrap();
-    fs::set_permissions(&fail_bin, fs::Permissions::from_mode(0o755)).unwrap();
-    fs::write(d.join("hostapd.conf"), "interface=wlan0\n").unwrap();
-    fs::write(d.join("udhcpd.conf"), "interface wlan0\n").unwrap();
+    assert!(!validate_iface_name("-wlan0"));
 
-    let mut paths = WifiApPaths {
-        run_init_dir: d.join("run"),
-        proc_dir: d.join("proc"),
-        sys_net_dir: d.join("net"),
-        debugfs_ieee80211: d.join("debugfs"),
-        hostapd_ctrl_dir: d.join("ctrl"),
-        hostapd_bin: ok_bin.clone(),
-        hostapd_conf: d.join("hostapd.conf"),
-        hostapd_log: d.join("hostapd.log"),
-        udhcpd_bin: fail_bin.clone(),
-        udhcpd_conf: d.join("udhcpd.conf"),
-        udhcpd_conf_fallback: d.join("missing.conf"),
-        udhcpd_log: d.join("udhcpd.log"),
-        ip_bin: ok_bin.clone(),
-        iw_bin: ok_bin.clone(),
-        carrier_timeout_ms: 80,
-    };
-    fs::create_dir_all(paths.sys_net_dir.join("wlan0")).unwrap();
-    fs::write(paths.sys_net_dir.join("wlan0/carrier"), "0\n").unwrap();
+    let d = tmp_dir("ap-guards");
+    let proc_dir = d.join("proc");
+    let lock_dir = d.join("run/wifi-ap-ctl.lock");
 
-    assert!(
-        pause_ap(&paths, "wlan0", "wlan1")
-            .unwrap()
-            .contains("MZD_WIFI_AP_NOOP")
-    );
-    assert!(
-        pause_ap(&paths, "wlan0", "wlan0")
-            .unwrap()
-            .contains("MZD_WIFI_AP_PAUSED")
-    );
-
-    // udhcpd failure must fail loudly and keep pause marker intact.
-    assert!(resume_ap(&paths, "wlan0", "wlan0").is_err());
-    assert!(paths.run_init_dir.join("wifi-ap-sta-paused").is_file());
-
-    // carrier=0 must fail loudly and keep pause marker intact until carrier=1.
-    paths.udhcpd_bin = ok_bin.clone();
-    assert!(resume_ap(&paths, "wlan0", "wlan0").is_err());
-    assert!(paths.run_init_dir.join("wifi-ap-sta-paused").is_file());
-
-    // carrier=1 succeeds and clears pause marker.
-    fs::write(paths.sys_net_dir.join("wlan0/carrier"), "1\n").unwrap();
-    assert!(
-        resume_ap(&paths, "wlan0", "wlan0")
-            .unwrap()
-            .contains("MZD_WIFI_AP_RESUMED")
-    );
-    assert!(!paths.run_init_dir.join("wifi-ap-sta-paused").exists());
-    assert!(status_ap(&paths, "wlan0").unwrap().contains("paused=0"));
+    // Acquire and release RAII directory lock cleanly.
+    {
+        let _lk = WifiApLock::acquire(&lock_dir, &proc_dir).unwrap();
+        assert!(lock_dir.join("pid").is_file());
+    }
+    assert!(!lock_dir.exists());
 
     // Symlink lock_dir fails closed immediately (not after 5 s spin).
-    symlink(
-        d.join("target"),
-        paths.run_init_dir.join("wifi-ap-ctl.lock"),
-    )
-    .unwrap();
+    symlink(d.join("target"), &lock_dir).unwrap();
     let t0 = Instant::now();
-    assert!(pause_ap(&paths, "wlan0", "wlan0").is_err());
+    assert!(WifiApLock::acquire(&lock_dir, &proc_dir).is_err());
     assert!(t0.elapsed().as_millis() < 500);
-    let _ = fs::remove_dir_all(&d);
-}
 
-#[test]
-fn resume_ap_passes_hostapd_log_file_flag_and_blocks_symlinks() {
-    let d = tmp_dir("hostapd-args");
-    let args_out = d.join("recorded-args.txt");
-    let ok_bin = d.join("ok_bin");
-    let hostapd_stub = d.join("hostapd_stub");
-    fs::write(&ok_bin, "#!/bin/sh\nexit 0\n").unwrap();
-    fs::write(
-        &hostapd_stub,
-        format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" > {:?}\nexit 0\n",
-            args_out.to_string_lossy()
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(&ok_bin, fs::Permissions::from_mode(0o755)).unwrap();
-    fs::set_permissions(&hostapd_stub, fs::Permissions::from_mode(0o755)).unwrap();
-    fs::write(d.join("hostapd.conf"), "interface=wlan0\n").unwrap();
-    fs::write(d.join("udhcpd.conf"), "interface wlan0\n").unwrap();
-
-    let mut paths = WifiApPaths {
-        run_init_dir: d.join("run"),
-        proc_dir: d.join("proc"),
-        sys_net_dir: d.join("net"),
-        debugfs_ieee80211: d.join("debugfs"),
-        hostapd_ctrl_dir: d.join("ctrl"),
-        hostapd_bin: hostapd_stub,
-        hostapd_conf: d.join("hostapd.conf"),
-        hostapd_log: d.join("hostapd.log"),
-        udhcpd_bin: ok_bin.clone(),
-        udhcpd_conf: d.join("udhcpd.conf"),
-        udhcpd_conf_fallback: d.join("missing.conf"),
-        udhcpd_log: d.join("udhcpd.log"),
-        ip_bin: ok_bin.clone(),
-        iw_bin: ok_bin,
-        carrier_timeout_ms: 80,
-    };
-    fs::create_dir_all(paths.sys_net_dir.join("wlan0")).unwrap();
-    fs::write(paths.sys_net_dir.join("wlan0/carrier"), "1\n").unwrap();
-
-    resume_ap(&paths, "wlan0", "wlan0").unwrap();
-    let argv: Vec<String> = fs::read_to_string(&args_out)
-        .unwrap()
-        .lines()
-        .map(str::to_owned)
-        .collect();
-    assert_eq!(
-        argv,
-        vec![
-            "-B".to_owned(),
-            "-t".to_owned(),
-            "-P".to_owned(),
-            paths
-                .run_init_dir
-                .join("hostapd.pid")
-                .to_string_lossy()
-                .into_owned(),
-            "-f".to_owned(),
-            paths.hostapd_log.to_string_lossy().into_owned(),
-            paths.hostapd_conf.to_string_lossy().into_owned(),
-        ]
-    );
-    let log_meta = fs::symlink_metadata(&paths.hostapd_log).unwrap();
+    // Regular hostapd log file succeeds with 0644 permissions and builds `-f` argv.
+    let log = d.join("hostapd.log");
+    let (_, _, ok_reg) = prepare_hostapd_log(&log);
+    assert!(ok_reg);
+    let log_meta = fs::symlink_metadata(&log).unwrap();
     assert!(log_meta.file_type().is_file());
     assert_eq!(log_meta.permissions().mode() & 0o022, 0);
 
-    // Symlinked hostapd_log must be refused (never passed to hostapd -f).
+    let pidfile = d.join("hostapd.pid");
+    let conf = d.join("hostapd.conf");
+    assert_eq!(
+        build_hostapd_args(&pidfile, Some(&log), &conf),
+        vec![
+            OsString::from("-B"),
+            OsString::from("-t"),
+            OsString::from("-P"),
+            pidfile.as_os_str().to_os_string(),
+            OsString::from("-f"),
+            log.as_os_str().to_os_string(),
+            conf.as_os_str().to_os_string(),
+        ]
+    );
+    assert!(
+        !build_hostapd_args(&pidfile, None, &conf)
+            .iter()
+            .any(|a| a == "-f")
+    );
+
+    // Symlinked hostapd_log must be refused without touching target.
     let secret = d.join("secret.txt");
     fs::write(&secret, "KEEP").unwrap();
     let sym_log = d.join("sym-hostapd.log");
     symlink(&secret, &sym_log).unwrap();
     let (_, _, ok_sym) = prepare_hostapd_log(&sym_log);
     assert!(!ok_sym);
-    paths.hostapd_log = sym_log;
-    resume_ap(&paths, "wlan0", "wlan0").unwrap();
-    let argv_sym: Vec<String> = fs::read_to_string(&args_out)
-        .unwrap()
-        .lines()
-        .map(str::to_owned)
-        .collect();
-    assert!(!argv_sym.iter().any(|a| a == "-f"));
     assert_eq!(fs::read_to_string(&secret).unwrap(), "KEEP");
     let _ = fs::remove_dir_all(&d);
 }
@@ -307,7 +212,7 @@ fn early_radio_checks_real_toml_and_bluez() {
 }
 
 #[test]
-fn udhcpc_hook_plans_routes_dns_and_rejects_symlinks() {
+fn udhcpc_planning_and_resolv_conf_symlink_guards() {
     assert_eq!(parse_subnet_prefix("255.255.255.0"), Some(24));
     assert_eq!(parse_subnet_prefix("255.255.0.0"), Some(16));
     assert_eq!(parse_subnet_prefix("255.255.255.255"), Some(32));
@@ -321,7 +226,6 @@ fn udhcpc_hook_plans_routes_dns_and_rejects_symlinks() {
 
     let d = tmp_dir("udhcpc");
     let rc = d.join("resolv.conf");
-    let mut cmds: Vec<Vec<String>> = Vec::new();
     let env = UdhcpcEnv {
         interface: "eth0",
         ip: Some("192.0.2.12"),
@@ -332,61 +236,47 @@ fn udhcpc_hook_plans_routes_dns_and_rejects_symlinks() {
         dns: Some("1.1.1.1 8.8.8.8 9.9.9.9 4.2.2.2"),
         resolv_conf_path: &rc,
     };
-    run_udhcpc_hook_with("bound", &env, |args| {
-        cmds.push(args.iter().map(|s| (*s).to_owned()).collect());
-        // Simulate 1 existing default route removed, then none left.
-        if args.starts_with(&["-4", "route", "del"]) {
-            return cmds
-                .iter()
-                .filter(|c| {
-                    c.starts_with(&["-4".to_string(), "route".to_string(), "del".to_string()])
-                })
-                .count()
-                == 1;
-        }
-        true
-    })
-    .unwrap();
-    assert!(cmds.iter().any(|c| {
-        c == &[
-            "-4",
-            "addr",
-            "add",
-            "192.0.2.12/24",
-            "broadcast",
-            "192.0.2.255",
-            "dev",
-            "eth0",
-        ]
-    }));
-    assert!(cmds.iter().any(|c| {
-        c == &[
-            "-4",
-            "route",
-            "add",
-            "default",
-            "via",
-            "192.0.2.1",
-            "dev",
-            "eth0",
-        ]
-    }));
-    assert!(!cmds.iter().any(|c| c.contains(&"192.0.2.2".to_string())));
+    let plan = plan_udhcpc_bound(&env).unwrap();
+    assert_eq!(plan.interface, "eth0");
+    assert_eq!(plan.cidr, "192.0.2.12/24");
+    assert_eq!(plan.broadcast, Some(Ipv4Addr::new(192, 0, 2, 255)));
+    assert_eq!(
+        plan.routers,
+        vec![Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::new(192, 0, 2, 2)]
+    );
+
+    // Reject invalid interface (including leading dash) and missing/bad IP.
+    assert!(
+        plan_udhcpc_bound(&UdhcpcEnv {
+            interface: "-eth0",
+            ..env.clone()
+        })
+        .is_err()
+    );
+    assert!(
+        plan_udhcpc_bound(&UdhcpcEnv {
+            ip: None,
+            ..env.clone()
+        })
+        .is_err()
+    );
+    assert!(
+        plan_udhcpc_bound(&UdhcpcEnv {
+            subnet: Some("255.0.255.0"),
+            ..env.clone()
+        })
+        .is_err()
+    );
+
+    write_resolv_conf(&rc, env.dns).unwrap();
     assert_eq!(
         fs::read_to_string(&rc).unwrap(),
         "nameserver 1.1.1.1\nnameserver 8.8.8.8\nnameserver 9.9.9.9\n"
     );
-
-    // deconfig flushes address and removes resolv.conf.
-    run_udhcpc_hook_with("deconfig", &env, |_| false).unwrap();
+    clear_resolv_conf(&rc);
     assert!(!rc.exists());
 
-    // Reject invalid interface (including leading dash) and symlink resolv.conf.
-    let bad_if = UdhcpcEnv {
-        interface: "-eth0",
-        ..env.clone()
-    };
-    assert!(run_udhcpc_hook_with("deconfig", &bad_if, |_| true).is_err());
+    // Refuse symlink resolv.conf without modifying target.
     let target = d.join("real");
     fs::write(&target, "keep").unwrap();
     symlink(&target, &rc).unwrap();

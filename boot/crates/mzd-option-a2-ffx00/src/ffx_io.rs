@@ -231,16 +231,17 @@ pub(crate) fn open_target(
     })
 }
 
-pub(crate) fn flush_and_drop_cache(target: &OpenedTarget) -> Result<(), OptionA2Error> {
-    target
-        .file
-        .sync_all()
+pub(crate) fn flush_file_and_blkdev_cache(
+    file: &File,
+    is_block_device: bool,
+) -> Result<(), OptionA2Error> {
+    file.sync_all()
         .map_err(|e| OptionA2Error::Io(format!("fsync target failed: {e}")))?;
     #[cfg(target_os = "linux")]
-    if target.is_block_device {
+    if is_block_device {
         use std::os::fd::AsRawFd;
         // SAFETY: Valid open block-device fd; `BLKFLSBUF` takes no extra pointer argument.
-        let rc = unsafe { ioctl(target.file.as_raw_fd(), BLKFLSBUF) };
+        let rc = unsafe { ioctl(file.as_raw_fd(), BLKFLSBUF) };
         if rc != 0 {
             let err = std::io::Error::last_os_error();
             return Err(OptionA2Error::Io(format!(
@@ -248,7 +249,12 @@ pub(crate) fn flush_and_drop_cache(target: &OpenedTarget) -> Result<(), OptionA2
             )));
         }
     }
+    let _ = is_block_device;
     Ok(())
+}
+
+pub(crate) fn flush_and_drop_cache(target: &OpenedTarget) -> Result<(), OptionA2Error> {
+    flush_file_and_blkdev_cache(&target.file, target.is_block_device)
 }
 
 pub(crate) fn read_exact_at_offset(

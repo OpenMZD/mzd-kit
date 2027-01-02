@@ -2,13 +2,12 @@
 //! High-level `MZF1` anchor read/ensure, fallback Sector-0 resolution, and factory `boot1` scrub.
 
 use crate::mzf1::boot1_io::{
-    Boot1ForceRoGuard, EmmcUserAreaGuard, flush_blkdev_cache, open_boot1, read_exact_at,
-    write_all_at,
+    EmmcUserAreaGuard, acquire_boot1_force_ro, finish_with_emmc_restore, flush_blkdev_cache,
+    open_boot1, read_exact_at, write_all_at,
 };
 use crate::mzf1::{
-    Boot1ScrubReport, DEFAULT_STOCK_TOOB_FALLBACK, FactorySector0Source, MZF1_MAGIC,
-    MZF1_RECORD_LEN, MZF1_SLOT_A_OFFSET, MZF1_SLOT_B_OFFSET, Mzf1Anchor, Mzf1AnchorLoad,
-    Mzf1AnchorOutcome, POST_SWITCH_ROOT_STOCK_TOOB_FALLBACK, ResolvedFactorySector0,
+    Boot1ScrubReport, FactorySector0Source, MZF1_MAGIC, MZF1_RECORD_LEN, MZF1_SLOT_A_OFFSET,
+    MZF1_SLOT_B_OFFSET, Mzf1Anchor, Mzf1AnchorLoad, Mzf1AnchorOutcome, ResolvedFactorySector0,
 };
 use crate::sha256::{Digest, Sha256};
 use crate::{OptionA2Error, SECTOR_SIZE, validate_factory_sector0};
@@ -28,14 +27,7 @@ pub fn read_mzf1_anchor(boot1_path: &Path) -> Result<Option<Mzf1AnchorLoad>, Opt
     let emmc_guard = EmmcUserAreaGuard::arm_hardware(is_block);
     let res = read_mzf1_anchor_from_file(&file, boot1_path);
     drop(file);
-    match (res, emmc_guard.restore_now()) {
-        (Ok(val), Ok(())) => Ok(val),
-        (Ok(_), Err(restore_err)) => Err(restore_err),
-        (Err(read_err), Ok(())) => Err(read_err),
-        (Err(read_err), Err(restore_err)) => Err(OptionA2Error::Io(format!(
-            "{read_err}; additionally failed to restore eMMC user area: {restore_err}"
-        ))),
-    }
+    finish_with_emmc_restore(res, emmc_guard)
 }
 
 fn decode_mzf1_slots_from_file(
@@ -221,13 +213,13 @@ fn write_both_mzf1_slots_verified(
     allow_regular_file: bool,
 ) -> Result<(), OptionA2Error> {
     let encoded = anchor.encode();
-    let _ro_guard = Boot1ForceRoGuard::acquire(is_block)?;
+    let _ro_guard = acquire_boot1_force_ro(is_block)?;
     let (rw_file, _, _) = open_boot1(boot1_path, true, allow_regular_file)?;
 
     write_all_at(&rw_file, &encoded, MZF1_SLOT_A_OFFSET, boot1_path)?;
-    flush_blkdev_cache(&rw_file, is_block);
+    flush_blkdev_cache(&rw_file, is_block)?;
     write_all_at(&rw_file, &encoded, MZF1_SLOT_B_OFFSET, boot1_path)?;
-    flush_blkdev_cache(&rw_file, is_block);
+    flush_blkdev_cache(&rw_file, is_block)?;
 
     let mut rb_a = [0u8; MZF1_RECORD_LEN];
     let mut rb_b = [0u8; MZF1_RECORD_LEN];
@@ -249,7 +241,7 @@ fn heal_single_mzf1_slot(
     is_block: bool,
     allow_regular_file: bool,
 ) -> Result<(), OptionA2Error> {
-    let _ro_guard = Boot1ForceRoGuard::acquire(is_block)?;
+    let _ro_guard = acquire_boot1_force_ro(is_block)?;
     let (rw_file, _, _) = open_boot1(boot1_path, true, allow_regular_file)?;
     let encoded = existing.anchor.encode();
     let heal_off = if !existing.slot_a_valid {
@@ -258,7 +250,7 @@ fn heal_single_mzf1_slot(
         MZF1_SLOT_B_OFFSET
     };
     write_all_at(&rw_file, &encoded, heal_off, boot1_path)?;
-    flush_blkdev_cache(&rw_file, is_block);
+    flush_blkdev_cache(&rw_file, is_block)?;
     let mut rb = [0u8; MZF1_RECORD_LEN];
     read_exact_at(&rw_file, &mut rb, heal_off, boot1_path)?;
     if rb != encoded {
@@ -489,20 +481,7 @@ pub fn resolve_factory_sector0_with_fallback(
         });
     }
 
-    let resolved_stock_path = match stock_toob_fallback {
-        Some(p) if p.exists() => Some(p),
-        Some(p) if p == Path::new(DEFAULT_STOCK_TOOB_FALLBACK) => {
-            let run_copy = Path::new(POST_SWITCH_ROOT_STOCK_TOOB_FALLBACK);
-            if run_copy.exists() {
-                Some(run_copy)
-            } else {
-                Some(p)
-            }
-        }
-        other => other,
-    };
-
-    if let Some(stock_path) = resolved_stock_path {
+    if let Some(stock_path) = stock_toob_fallback {
         let sym = std::fs::symlink_metadata(stock_path)
             .map_err(|e| OptionA2Error::Io(format!("lstat {}: {e}", stock_path.display())))?;
         if sym.file_type().is_symlink() || !sym.file_type().is_file() {
@@ -577,43 +556,25 @@ fn write_boot1_atomic_sentinel_scrub(
     )?;
 
     match sentinel {
-        Boot1ScrubSentinel::Mzb1B => {
+        Boot1ScrubSentinel::Mzb1B | Boot1ScrubSentinel::Mzb1A => {
+            let (first_mzb1, sentinel_mzb1) = if matches!(sentinel, Boot1ScrubSentinel::Mzb1B) {
+                (
+                    mzd_boot_layout::mzb1::MZB1_OFFSET_A,
+                    mzd_boot_layout::mzb1::MZB1_OFFSET_B,
+                )
+            } else {
+                (
+                    mzd_boot_layout::mzb1::MZB1_OFFSET_B,
+                    mzd_boot_layout::mzb1::MZB1_OFFSET_A,
+                )
+            };
             write_all_at(rw_file, &mzf1_buf, MZF1_SLOT_A_OFFSET, boot1_path)?;
             write_all_at(rw_file, &mzf1_buf, MZF1_SLOT_B_OFFSET, boot1_path)?;
-            write_all_at(
-                rw_file,
-                &sector_buf,
-                mzd_boot_layout::mzb1::MZB1_OFFSET_A,
-                boot1_path,
-            )?;
-            flush_blkdev_cache(rw_file, is_block);
-            // DEAD LAST: single 512 B sentinel sector 5 (`MZB1 B`) -> atomic `HasMzb1 -> Blank`!
-            write_all_at(
-                rw_file,
-                &sector_buf,
-                mzd_boot_layout::mzb1::MZB1_OFFSET_B,
-                boot1_path,
-            )?;
-            flush_blkdev_cache(rw_file, is_block);
-        }
-        Boot1ScrubSentinel::Mzb1A => {
-            write_all_at(rw_file, &mzf1_buf, MZF1_SLOT_A_OFFSET, boot1_path)?;
-            write_all_at(rw_file, &mzf1_buf, MZF1_SLOT_B_OFFSET, boot1_path)?;
-            write_all_at(
-                rw_file,
-                &sector_buf,
-                mzd_boot_layout::mzb1::MZB1_OFFSET_B,
-                boot1_path,
-            )?;
-            flush_blkdev_cache(rw_file, is_block);
-            // DEAD LAST: single 512 B sentinel sector 1 (`MZB1 A`) -> atomic `HasMzb1 -> Blank`!
-            write_all_at(
-                rw_file,
-                &sector_buf,
-                mzd_boot_layout::mzb1::MZB1_OFFSET_A,
-                boot1_path,
-            )?;
-            flush_blkdev_cache(rw_file, is_block);
+            write_all_at(rw_file, &sector_buf, first_mzb1, boot1_path)?;
+            flush_blkdev_cache(rw_file, is_block)?;
+            // DEAD LAST: single 512 B sentinel `MZB1` sector -> atomic `HasMzb1 -> Blank`!
+            write_all_at(rw_file, &sector_buf, sentinel_mzb1, boot1_path)?;
+            flush_blkdev_cache(rw_file, is_block)?;
         }
         Boot1ScrubSentinel::Mzf1 { slot_b_present } => {
             write_all_at(
@@ -634,9 +595,9 @@ fn write_boot1_atomic_sentinel_scrub(
                 (MZF1_SLOT_B_OFFSET, MZF1_SLOT_A_OFFSET)
             };
             write_all_at(rw_file, &mzf1_buf, first_mzf1, boot1_path)?;
-            flush_blkdev_cache(rw_file, is_block);
+            flush_blkdev_cache(rw_file, is_block)?;
             write_all_at(rw_file, &mzf1_buf, last_mzf1, boot1_path)?;
-            flush_blkdev_cache(rw_file, is_block);
+            flush_blkdev_cache(rw_file, is_block)?;
         }
     }
     Ok(())
@@ -725,7 +686,7 @@ pub fn scrub_boot1_to_factory_fill(
         });
     }
 
-    let _ro_guard = Boot1ForceRoGuard::acquire(is_block)?;
+    let _ro_guard = acquire_boot1_force_ro(is_block)?;
     let (rw_file, rw_size, _) = open_boot1(boot1_path, true, allow_regular_file)?;
     if rw_size != size {
         return Err(OptionA2Error::SafetyInterlock(format!(

@@ -10,10 +10,8 @@ use std::ffi::{c_char, c_int, c_long, c_ulong, c_void, CString};
 use std::fs;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::Path;
-use std::ptr;
 
 pub(super) const O_NONBLOCK: c_int = 0o4000;
-pub(super) const O_NOCTTY: c_int = 0o400;
 // Linux UAPI `O_NOFOLLOW`: ARM32/AArch64 use 0o100000 (0o400000 is O_LARGEFILE on ARM!).
 #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
 pub(super) const O_NOFOLLOW: c_int = 0o100000;
@@ -24,9 +22,8 @@ pub(super) const PROT_READ: c_int = 1;
 pub(super) const PROT_WRITE: c_int = 2;
 pub(super) const MAP_SHARED: c_int = 1;
 pub(super) const MAP_FAILED: *mut c_void = !0usize as *mut c_void;
+#[cfg(test)]
 pub(super) const POLLIN: i16 = 0x0001;
-pub(super) const POLLHUP: i16 = 0x0010;
-pub(super) const POLLERR: i16 = 0x0008;
 pub(super) const F_GETFL: c_int = 3;
 pub(super) const F_SETFL: c_int = 4;
 
@@ -34,10 +31,6 @@ pub(super) const MS_RDONLY: c_ulong = 1;
 pub(super) const MS_NOSUID: c_ulong = 2;
 pub(super) const MS_NODEV: c_ulong = 4;
 pub(super) const MS_NOEXEC: c_ulong = 8;
-pub(super) const MS_SYNCHRONOUS: c_ulong = 16;
-pub(super) const MS_REMOUNT: c_ulong = 32;
-pub(super) const MS_NOATIME: c_ulong = 1024;
-pub(super) const MS_NODIRATIME: c_ulong = 2048;
 pub(super) const ENOENT_ERRNO: i32 = 2;
 pub(super) const EINTR_ERRNO: i32 = 4;
 pub(super) const EAGAIN_ERRNO: i32 = 11;
@@ -74,17 +67,8 @@ pub(super) const ECHO: u32 = 0o000010;
 pub(super) const ECHONL: u32 = 0o000100;
 pub(super) const VTIME: usize = 5;
 pub(super) const VMIN: usize = 6;
-pub(super) const B230400: u32 = 0o010003;
-pub(super) const CBAUD: u32 = 0o010017;
-pub(super) const CSIZE: u32 = 0o000060;
-pub(super) const CS8: u32 = 0o000060;
-pub(super) const PARENB: u32 = 0o000400;
-pub(super) const PARODD: u32 = 0o001000;
-pub(super) const CSTOPB: u32 = 0o000100;
-pub(super) const CLOCAL: u32 = 0o004000;
-pub(super) const CREAD: u32 = 0o000200;
-pub(super) const CRTSCTS: u32 = 0o20000000000;
 
+#[cfg(test)]
 #[repr(C)]
 pub(super) struct PollFd {
     pub(super) fd: c_int,
@@ -261,9 +245,11 @@ unsafe extern "C" {
         offset: i64,
     ) -> *mut c_void;
     pub(super) fn munmap(addr: *mut c_void, length: usize) -> c_int;
+    #[cfg(test)]
     pub(super) fn poll(fds: *mut PollFd, nfds: c_ulong, timeout: c_int) -> c_int;
     pub(super) fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
     pub(super) fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
+    #[cfg(test)]
     pub(super) fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
     pub(super) fn tcgetattr(fd: c_int, termios_p: *mut Termios) -> c_int;
     pub(super) fn tcsetattr(fd: c_int, optional_actions: c_int, termios_p: *const Termios)
@@ -331,76 +317,6 @@ pub(super) fn mknodat_and_verify(
             dev_path.display(),
             meta.rdev(),
             expected_dev
-        ));
-    }
-    Ok(())
-}
-
-pub(super) fn mount_ext4_ro_linux(dev: &Path, mnt: &Path) -> Result<(), String> {
-    let dev_meta =
-        fs::symlink_metadata(dev).map_err(|e| format!("lstat {} failed: {e}", dev.display()))?;
-    if dev_meta.file_type().is_symlink() || !dev_meta.file_type().is_block_device() {
-        return Err(format!(
-            "refusing non-block or symlink device {}",
-            dev.display()
-        ));
-    }
-    let mnt_meta =
-        fs::symlink_metadata(mnt).map_err(|e| format!("lstat {} failed: {e}", mnt.display()))?;
-    if mnt_meta.file_type().is_symlink() || !mnt_meta.file_type().is_dir() {
-        return Err(format!(
-            "refusing non-directory or symlink mountpoint {}",
-            mnt.display()
-        ));
-    }
-    let cdev = CString::new(dev.to_string_lossy().as_bytes())
-        .map_err(|_| format!("invalid device path {}", dev.display()))?;
-    let cmnt = CString::new(mnt.to_string_lossy().as_bytes())
-        .map_err(|_| format!("invalid mountpoint path {}", mnt.display()))?;
-    let cfs = CString::new("ext4").map_err(|e| e.to_string())?;
-    let flags = MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_NOATIME | MS_NODIRATIME;
-    // SAFETY: Valid NUL-terminated device, mountpoint, and fstype strings with RO flags.
-    let rc = unsafe {
-        mount(
-            cdev.as_ptr(),
-            cmnt.as_ptr(),
-            cfs.as_ptr(),
-            flags,
-            ptr::null(),
-        )
-    };
-    if rc != 0 {
-        return Err(format!(
-            "mount({}, {}, ext4, ro) failed: {}",
-            dev.display(),
-            mnt.display(),
-            std::io::Error::last_os_error()
-        ));
-    }
-    Ok(())
-}
-
-pub(super) fn remount_p3_mountpoint_linux(
-    mnt: &Path,
-    rw: bool,
-    sync_io: bool,
-) -> Result<(), String> {
-    let ctgt = CString::new(mnt.to_string_lossy().as_bytes())
-        .map_err(|_| format!("invalid mountpoint path {}", mnt.display()))?;
-    let mut flags = MS_REMOUNT | MS_NOSUID | MS_NODEV | MS_NOATIME | MS_NODIRATIME;
-    if !rw {
-        flags |= MS_RDONLY;
-    }
-    if sync_io {
-        flags |= MS_SYNCHRONOUS;
-    }
-    // SAFETY: Valid NUL-terminated target mountpoint path with MS_REMOUNT flag.
-    let rc = unsafe { mount(ptr::null(), ctgt.as_ptr(), ptr::null(), flags, ptr::null()) };
-    if rc != 0 {
-        return Err(format!(
-            "mount(MS_REMOUNT, {}, rw={rw}, sync={sync_io}) failed: {}",
-            mnt.display(),
-            std::io::Error::last_os_error()
         ));
     }
     Ok(())
