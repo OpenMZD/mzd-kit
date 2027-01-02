@@ -46,8 +46,8 @@ mod test_stage1;
 pub use ffx_io::{extract_stock_toob_image, probe_ffx00_size_bytes, validate_target_path};
 pub use ffx_ops::{
     ExtractedStockComponents, InspectReport, RevertOptions, RevertReport,
-    extract_stock_components_from_ffx00, inspect_target, revert_to_factory,
-    revert_to_factory_from_bytes,
+    extract_stock_components_from_ffx00, inspect_target, probe_live_factory_stock_sector0,
+    revert_to_factory, revert_to_factory_from_bytes,
 };
 pub use stage1_install::{
     DEFAULT_STAGE1_CMDLINE, InstalledStage1Info, Stage1InstallOptions, Stage1InstallReport,
@@ -118,12 +118,6 @@ pub const LINUX7_MAX_KERNEL_SECTORS: u32 = LINUX7_MAX_END_SECTOR_EXCL - LINUX7_K
 pub const LINUX7_MAX_KERNEL_BYTES: usize = (LINUX7_MAX_KERNEL_SECTORS as usize) * SECTOR_SIZE;
 /// Minimum plausible ARM `zImage-dtb` payload size (`4 KiB`).
 pub const LINUX7_MIN_KERNEL_BYTES: usize = 4096;
-
-/// Exact number of factory Stock 3.0.35 sectors embedded in `/lib/stock/ffx00-stock.bin`
-/// (`0..=7,783` = `7,784` sectors = `3,985,408` bytes: factory sector 0 + Stock kernel/cmdline/initrd).
-pub const STOCK_EMBED_SECTOR_COUNT: u32 = 7_784;
-/// Exact byte size of embedded Stock 3.0.35 image (`3,985,408` bytes).
-pub const STOCK_EMBED_BYTES: usize = (STOCK_EMBED_SECTOR_COUNT as usize) * SECTOR_SIZE;
 
 /// Factory FlashFX unallocated sector fill byte (verified from IBC `0x0091bbe6` `memset(0xfe)`).
 pub const FFX_ERASED_FILL_BYTE: u8 = 0xfe;

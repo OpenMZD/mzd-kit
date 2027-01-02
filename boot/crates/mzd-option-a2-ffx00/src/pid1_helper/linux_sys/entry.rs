@@ -206,19 +206,18 @@ pub fn run_as_pid1() -> ! {
     let is_usb_reexec = is_usb_reexec_active(&raw_args, Path::new(USB_REEXEC_SENTINEL_PATH));
     mount_pid1_pseudo_fs(is_usb_reexec);
 
-    let resume_plan: Option<ReexecResumePlan> = if is_usb_reexec {
-        match consume_reexec_resume(Path::new(REEXEC_RESUME_PATH)) {
-            Ok(plan) => plan,
-            Err(e) => {
-                mzd_boot_menu::diag_log::log_stderr(&format!(
-                    "STAGE2_REEXEC_RESUME_PARSE_WARN: {e}"
-                ));
-                None
-            }
-        }
-    } else {
-        None
-    };
+    let resume_plan: Option<ReexecResumePlan> = is_usb_reexec
+        .then(|| {
+            consume_reexec_resume(Path::new(REEXEC_RESUME_PATH))
+                .map_err(|e| {
+                    mzd_boot_menu::diag_log::log_stderr(&format!(
+                        "STAGE2_REEXEC_RESUME_PARSE_WARN: {e}"
+                    ));
+                })
+                .ok()
+                .flatten()
+        })
+        .flatten();
     let lvds_already_awake = resume_plan.as_ref().is_some_and(|p| p.lvds_awake);
 
     let cfg = load_pid1_config_or_reboot();
@@ -257,14 +256,15 @@ pub fn run_as_pid1() -> ! {
         need_storage: true,
         need_vip: requires_vip_keepalive(&cfg),
     };
-    let vip_guard = match load_stock_modules_and_start_vip(&release, bringup_plan) {
-        Ok(g) => g,
+    let bringup = match load_stock_modules_and_start_vip(&release, bringup_plan) {
+        Ok(b) => b,
         Err((maybe_guard, e)) => {
             mzd_boot_menu::diag_log::log_stderr(&format!("GL_FLASH_HELPER_FAIL: {e}"));
             let copy = crate::fb_progress::classify_pid1_error(fb_kind, &e, false);
             wait_error_and_reboot(&mut fb_prog, maybe_guard, &copy, wake_lvds_on_err);
         }
     };
+    let (vip_guard, preloaded_region) = (bringup.vip_guard, bringup.detected_region);
 
     if !is_stage2_menu && let Some(ref g) = vip_guard {
         g.enable_live_lvds_brightness(LVDS_BRIGHTNESS_WAKE_SAFE);
@@ -296,6 +296,7 @@ pub fn run_as_pid1() -> ! {
                 raw_args,
                 lvds_awake: lvds_already_awake,
                 resume_plan,
+                detected_region: preloaded_region,
             },
         );
     }

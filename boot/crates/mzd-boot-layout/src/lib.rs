@@ -185,12 +185,35 @@ pub fn is_allowlisted_bootloader_sha256(part: BootloaderPartition, sha256_hex: &
 /// Regional firmware reference profiles measured from factory units and `.up` packages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegionProfile {
-    /// North America (`74.00.324A`, ~`878 MiB` `/tmp/mnt/resources`).
+    /// North America (`74.00.324A`, exact `919,593,532 B` = `876.99 MiB` `/tmp/mnt/resources`).
     Na,
-    /// 4A / ADR (`74.00.333A`, `1,978.6 MiB` uncompressed `/tmp/mnt/resources`).
+    /// 4A / ADR (`74.00.333A`, exact `2,074,701,158 B` = `1,978.59 MiB` `/tmp/mnt/resources`).
     Adr4a,
-    /// Europe (`74.00.324A`, `~2,437 MiB` estimated uncompressed `/tmp/mnt/resources`).
+    /// Europe (`74.00.324A`, exact `2,529,973,599 B` = `2,412.77 MiB` `/tmp/mnt/resources`).
     Eu,
+}
+
+/// Regional `74.x` `/tmp/mnt/resources` (`mmcblk0p1`) minimum shrink floors in MiB.
+/// Never shrink `mmcblk0p1` below the car's regional `74.x` `resources` floor (defaulting
+/// conservatively to `REGION_MIN_P1_EU_MIB` whenever `JCI_SW_FLAVOR` is absent or unknown).
+pub const REGION_MIN_P1_NA_MIB: u64 = 920;
+pub const REGION_MIN_P1_4A_MIB: u64 = 1_980;
+pub const REGION_MIN_P1_EU_MIB: u64 = 2_415;
+
+/// Estimate realistic first-time Two-Stage install duration in whole minutes from `p1`
+/// (`resources`) payload size, calibrated against measured NA `74.00.324A` silicon
+/// (`877 MiB` -> `~6 min`, `4A ADR 1,979 MiB` -> `~13 min`, `EU 2,413 MiB` -> `~16 min`).
+pub const fn estimate_first_install_minutes(used_p1_bytes: u64) -> u8 {
+    let mib = used_p1_bytes / MIB;
+    let est_secs = 40u64.saturating_add(mib.saturating_mul(375) / 1000);
+    let mins = est_secs.saturating_add(30) / 60;
+    if mins < 2 {
+        2
+    } else if mins > 90 {
+        90
+    } else {
+        mins as u8
+    }
 }
 
 impl RegionProfile {
@@ -204,6 +227,59 @@ impl RegionProfile {
         }
     }
 
+    /// Try to parse Stock Mazda Connect `/jci/version.ini` `JCI_SW_FLAVOR` value (e.g.
+    /// `cmu150_NA`, `cmu150_ADR`, `cmu150_EU`). Returns `None` for unrecognized/empty values
+    /// (such as `cmu150_JP`) so callers can log a fallback warning before defaulting to `Eu`.
+    pub fn try_from_jci_sw_flavor(flavor: &str) -> Option<Self> {
+        let cleaned = flavor.trim().trim_matches('"').trim();
+        let upper = cleaned.to_ascii_uppercase();
+        if upper == "NA" || upper.ends_with("_NA") {
+            Some(Self::Na)
+        } else if upper == "4A"
+            || upper == "ADR"
+            || upper.ends_with("_4A")
+            || upper.ends_with("_ADR")
+        {
+            Some(Self::Adr4a)
+        } else if upper == "EU" || upper.ends_with("_EU") {
+            Some(Self::Eu)
+        } else {
+            None
+        }
+    }
+
+    /// Parse Stock Mazda Connect `/jci/version.ini` `JCI_SW_FLAVOR` value (e.g. `cmu150_NA`,
+    /// `cmu150_ADR`, `cmu150_EU`), conservatively defaulting to [`Self::Eu`] (`2,415 MiB` floor)
+    /// when `JP`, empty, or unrecognized.
+    pub fn from_jci_sw_flavor(flavor: &str) -> Self {
+        Self::try_from_jci_sw_flavor(flavor).unwrap_or(Self::Eu)
+    }
+
+    /// Try to extract and parse `JCI_SW_FLAVOR` from Stock `/jci/version.ini` text.
+    /// Returns `Err(Some(raw_value))` when `JCI_SW_FLAVOR` is present but unrecognized, or
+    /// `Err(None)` when `JCI_SW_FLAVOR` is absent.
+    pub fn try_from_version_ini(contents: &str) -> Result<Self, Option<&str>> {
+        for line in contents.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if let Some((k, v)) = trimmed.split_once('=') {
+                if k.trim() == "JCI_SW_FLAVOR" {
+                    let raw = v.trim();
+                    return Self::try_from_jci_sw_flavor(raw).ok_or(Some(raw));
+                }
+            }
+        }
+        Err(None)
+    }
+
+    /// Extract `JCI_SW_FLAVOR` from Stock `/jci/version.ini` text, safely defaulting to
+    /// [`Self::Eu`] (`2,415 MiB` floor) whenever absent or unrecognized.
+    pub fn from_version_ini(contents: &str) -> Self {
+        Self::try_from_version_ini(contents).unwrap_or(Self::Eu)
+    }
+
     /// Canonical short name.
     pub fn as_str(self) -> &'static str {
         match self {
@@ -213,13 +289,32 @@ impl RegionProfile {
         }
     }
 
+    /// Minimum safe `74.x` `mmcblk0p1` floor in MiB for this region.
+    pub const fn min_p1_mib(self) -> u64 {
+        match self {
+            Self::Na => REGION_MIN_P1_NA_MIB,
+            Self::Adr4a => REGION_MIN_P1_4A_MIB,
+            Self::Eu => REGION_MIN_P1_EU_MIB,
+        }
+    }
+
+    /// Minimum safe `74.x` `mmcblk0p1` floor in bytes for this region.
+    pub const fn min_p1_bytes(self) -> u64 {
+        self.min_p1_mib() * MIB
+    }
+
     /// Typical uncompressed `/tmp/mnt/resources` usage in bytes for this region.
     pub fn typical_resources_used_bytes(self) -> u64 {
         match self {
-            Self::Na => 878 * MIB,
+            Self::Na => 919_593_532, // Exact NA 74.00.324A uncompressed sum (~876.99 MiB)
             Self::Adr4a => 2_074_701_158, // Exact 4A ADR 74.00.333A uncompressed sum (~1,978.59 MiB)
-            Self::Eu => 2437 * MIB,
+            Self::Eu => 2_529_973_599,    // Exact EU 74.00.324A uncompressed sum (~2,412.77 MiB)
         }
+    }
+
+    /// Realistic first-time install duration estimate in whole minutes for this region.
+    pub fn estimated_first_install_minutes(self) -> u8 {
+        estimate_first_install_minutes(self.typical_resources_used_bytes())
     }
 }
 
@@ -247,6 +342,10 @@ pub struct ShrinkPolicy {
     /// allows, gracefully clamped down toward `relfs_safety_margin_mib` only if needed so
     /// `mmcblk0p3` remains `>= min_p3_mib`.
     pub relfs_target_cushion_mib: u64,
+    /// Regional `74.x` `mmcblk0p1` floor in MiB (`0` disables floor; use
+    /// [`ShrinkPolicy::for_region`] on live installs so `p1` never shrinks below the region's
+    /// `74.x` `resources` floor: `NA >= 920 MiB`, `4A >= 1,980 MiB`, `EU/unknown >= 2,415 MiB`).
+    pub min_p1_mib: u64,
     /// Alignment granularity in sectors (`2048` = `1 MiB`).
     pub align_sectors: u64,
     /// Minimum acceptable `mmcblk0p3` total size in MiB (fail closed below this).
@@ -273,6 +372,7 @@ impl Default for ShrinkPolicy {
             relfs_fixed_metadata_mib: 16,
             relfs_safety_margin_mib: 32,
             relfs_target_cushion_mib: 256,
+            min_p1_mib: 0,
             align_sectors: DEFAULT_ALIGN_SECTORS,
             min_p3_mib: 512,
             ext4_overhead_pct: 6,
@@ -286,6 +386,15 @@ impl Default for ShrinkPolicy {
 }
 
 impl ShrinkPolicy {
+    /// Construct the default shrink policy pinned to `region`'s `74.x` `mmcblk0p1` floor
+    /// (`NA >= 920 MiB`, `4A >= 1,980 MiB`, `EU/unknown >= 2,415 MiB`).
+    pub fn for_region(region: RegionProfile) -> Self {
+        Self {
+            min_p1_mib: region.min_p1_mib(),
+            ..Self::default()
+        }
+    }
+
     /// Validate policy invariants fail-closed.
     pub fn validate(&self) -> Result<(), LayoutError> {
         if self.relfs_overhead_den == 0 || self.relfs_overhead_num < self.relfs_overhead_den {
@@ -417,6 +526,10 @@ fn relfs_p1_bytes_with_margin(
     let total = scaled
         .checked_add(fixed_bytes)
         .ok_or(LayoutError::ArithmeticOverflow("required_p1_bytes"))?;
+    let floor_bytes = u128::from(policy.min_p1_mib)
+        .checked_mul(u128::from(MIB))
+        .ok_or(LayoutError::ArithmeticOverflow("min_p1_mib"))?;
+    let total = total.max(floor_bytes);
     u64::try_from(total).map_err(|_| LayoutError::ArithmeticOverflow("required_p1_bytes u64"))
 }
 

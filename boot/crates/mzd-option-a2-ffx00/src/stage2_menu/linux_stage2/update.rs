@@ -14,7 +14,8 @@ use crate::pid1_helper::linux_sys::{
 };
 use crate::sha256::Digest;
 use crate::stage2_menu::error_report::{
-    ERR_UPD_MZB1, ERR_UPD_P3RW, ERR_UPD_VERIFY, ERR_UPD_VIP, classify_update_error_code,
+    ERR_UPD_MZB1, ERR_UPD_P3RW, ERR_UPD_PREFLIGHT, ERR_UPD_VERIFY, ERR_UPD_VIP,
+    classify_update_error_code,
 };
 use crate::stage2_menu::{
     BootControlStore, OsUpdateSource, STAGED_UPDATE_REL_PATH, Stage2ActionOutcome,
@@ -100,14 +101,17 @@ enum P3RwCleanup {
     Umount,
 }
 
-/// Remount/mount `p3` RW ONLY when the bundle's `boot/recovery.cpio.*` actually differs from
-/// on-disk `p3`; FAIL LOUDLY if `p3` cannot be made writable before flashing Bootloader or `MZB1`!
+/// Remount/mount `p3` RW ONLY when post-`.up` self-repair needs to refresh factory Stock backups
+/// OR when the bundle's `boot/recovery.cpio.*` actually differs from on-disk `p3`; FAIL LOUDLY if
+/// `p3` cannot be made writable before flashing Bootloader or `MZB1`!
 fn prepare_p3_rw_if_needed(
     paths: &LinuxStage2Paths,
     p3_str: &str,
     ov_sha: Option<Digest>,
+    force_p3_rw: bool,
 ) -> Result<P3RwCleanup, String> {
-    let need_p3_rw = ov_sha.is_some_and(|d| !p3_stage2_overlay_matches_sha256(&paths.p3_dir, d));
+    let need_p3_rw =
+        force_p3_rw || ov_sha.is_some_and(|d| !p3_stage2_overlay_matches_sha256(&paths.p3_dir, d));
     if !need_p3_rw {
         return Ok(P3RwCleanup::None);
     }
@@ -249,6 +253,25 @@ fn fail_update_early(
     }
 }
 
+/// Run canonical SPI-NOR `mtd0..mtd3` allowlist preflight + fail-loud `/dev/ffx00` Sector 0
+/// `FactoryStock` check strictly BEFORE remounting kernel-RO `p3` RW or mutating storage.
+fn verify_update_preflight_and_ffx(
+    ffx00_path: &Path,
+    bundle: &UsbBundleInfo,
+) -> Result<bool, String> {
+    crate::pid1_helper::linux_sys::verify_live_stage2_bootloader_preflight()?;
+    let live_ffx_is_factory_stock = crate::probe_live_factory_stock_sector0(ffx00_path)
+        .map_err(|err| format!("probe /dev/ffx00 Sector 0 failed: {err}"))?
+        .is_some();
+    if live_ffx_is_factory_stock && bundle.bundled_mzd_boot_sha256.is_none() {
+        return Err(
+            "reinstalling after a Mazda Connect update requires a bundle with Bootloader (boot/loader.bin)"
+                .to_string(),
+        );
+    }
+    Ok(live_ffx_is_factory_stock)
+}
+
 pub(super) fn execute_os_update(
     hw: &mut LinuxStage2Hardware,
     bundle: &UsbBundleInfo,
@@ -305,11 +328,18 @@ pub(super) fn execute_os_update(
         }
     };
 
+    let live_ffx_is_factory_stock =
+        match verify_update_preflight_and_ffx(&hw.paths.ffx00_path, bundle) {
+            Ok(v) => v,
+            Err(err) => return fail_update_early(hw, emitter, vip_guard, ERR_UPD_PREFLIGHT, err),
+        };
+
     let p3_str = hw.paths.p3_dir.to_string_lossy().to_string();
-    let p3_cleanup = match prepare_p3_rw_if_needed(&hw.paths, &p3_str, ov_sha) {
-        Ok(c) => c,
-        Err(e) => return fail_update_early(hw, emitter, vip_guard, ERR_UPD_P3RW, e),
-    };
+    let p3_cleanup =
+        match prepare_p3_rw_if_needed(&hw.paths, &p3_str, ov_sha, live_ffx_is_factory_stock) {
+            Ok(c) => c,
+            Err(e) => return fail_update_early(hw, emitter, vip_guard, ERR_UPD_P3RW, e),
+        };
 
     let update_opts = SingleSlotUpdateOptions {
         p4_dir: hw.paths.data_dir.clone(),

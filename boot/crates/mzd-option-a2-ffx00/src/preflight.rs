@@ -65,41 +65,55 @@ pub fn verify_boot1_clean_canvas(
     boot1_path: &Path,
     allow_existing_mzd_boot: bool,
 ) -> Result<(u64, Boot1CanvasState), OptionA2Error> {
-    let mut file = open_ro_nofollow(boot1_path)?;
-    // Heap-allocated to stay well inside Stock Linux 3.0.35's 128 KiB `RLIMIT_STACK`.
-    let mut buf = vec![0u8; 65_536];
-    let mut total: u64 = 0;
-    let mut all_zero = true;
-    let mut all_ff = true;
-    let mut first4 = [0u8; 4];
-    let mut have_first4 = 0usize;
+    let file = open_ro_nofollow(boot1_path)?;
+    let is_block = file
+        .metadata()
+        .map(|m| m.file_type().is_block_device())
+        .unwrap_or(false);
+    let emmc_guard = crate::mzf1::EmmcUserAreaGuard::arm_hardware(is_block);
 
-    loop {
-        let n = file
-            .read(&mut buf)
-            .map_err(|e| OptionA2Error::Io(format!("read {}: {e}", boot1_path.display())))?;
-        if n == 0 {
-            break;
+    // Move `file` into the inner closure so it unconditionally closes BEFORE `emmc_guard`
+    // restores `EXT_CSD[179] = 0`, even on early read/cap errors.
+    let scan_res: Result<(u64, bool, bool, [u8; 4]), OptionA2Error> = (move || {
+        let mut file = file;
+        // Heap-allocated to stay well inside Stock Linux 3.0.35's 128 KiB `RLIMIT_STACK`.
+        let mut buf = vec![0u8; 65_536];
+        let mut total: u64 = 0;
+        let mut all_zero = true;
+        let mut all_ff = true;
+        let mut first4 = [0u8; 4];
+        let mut have_first4 = 0usize;
+
+        loop {
+            let n = file
+                .read(&mut buf)
+                .map_err(|e| OptionA2Error::Io(format!("read {}: {e}", boot1_path.display())))?;
+            if n == 0 {
+                break;
+            }
+            if have_first4 < 4 {
+                let take = (4 - have_first4).min(n);
+                first4[have_first4..have_first4 + take].copy_from_slice(&buf[..take]);
+                have_first4 += take;
+            }
+            if all_zero && buf[..n].iter().any(|&b| b != 0x00) {
+                all_zero = false;
+            }
+            if all_ff && buf[..n].iter().any(|&b| b != 0xff) {
+                all_ff = false;
+            }
+            total = total.saturating_add(n as u64);
+            if total > MAX_BOOT1_BYTES {
+                return Err(OptionA2Error::InvalidInput(format!(
+                    "{} exceeds bounded boot1 read cap {MAX_BOOT1_BYTES} bytes",
+                    boot1_path.display()
+                )));
+            }
         }
-        if have_first4 < 4 {
-            let take = (4 - have_first4).min(n);
-            first4[have_first4..have_first4 + take].copy_from_slice(&buf[..take]);
-            have_first4 += take;
-        }
-        if all_zero && buf[..n].iter().any(|&b| b != 0x00) {
-            all_zero = false;
-        }
-        if all_ff && buf[..n].iter().any(|&b| b != 0xff) {
-            all_ff = false;
-        }
-        total = total.saturating_add(n as u64);
-        if total > MAX_BOOT1_BYTES {
-            return Err(OptionA2Error::InvalidInput(format!(
-                "{} exceeds bounded boot1 read cap {MAX_BOOT1_BYTES} bytes",
-                boot1_path.display()
-            )));
-        }
-    }
+        Ok((total, all_zero, all_ff, first4))
+    })();
+    let (total, all_zero, all_ff, first4) =
+        crate::mzf1::finish_with_emmc_restore(scan_res, emmc_guard)?;
 
     if total < MIN_BOOT1_BYTES {
         return Err(OptionA2Error::SafetyInterlock(format!(
@@ -120,7 +134,7 @@ pub fn verify_boot1_clean_canvas(
                 Boot1CanvasState::ExistingMzdBoot(crate::mzf1::MZF1_MAGIC),
             ));
         }
-        if let Ok(Some(_mzb1)) = mzd_boot_layout::mzb1_io::read_mzb1_from_boot1(boot1_path, true) {
+        if let Ok(Some(_mzb1)) = crate::mzf1::read_mzb1_guarded(boot1_path, !is_block) {
             return Ok((
                 total,
                 Boot1CanvasState::ExistingMzdBoot(mzd_boot_layout::mzb1::MZB1_MAGIC),

@@ -756,8 +756,8 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
             title: "Live backup camera feed",
             direction: CapabilityDirection::CarToOsEvent,
             status: VerificationStatus::VerifiedOnCar,
-            notes: "Stream live progressive video straight from the rear bumper camera into your own UI if you want custom guidelines or overlays, plus live signal-lock status so you never display static. The Stock-matching CSI→RAM→mem2mem VDIC (MED_MOTION, ~29.97p) pipeline awaits live in-car NTSC verification; PAL is untested.",
-            tech_note: "Zero-copy ADV7182/IPU2 CSI->MEM + mem2mem VDIC (MED_MOTION, 3-field temporal ~29.97p; awaiting live car NTSC verification, PAL untested) progressive `800x480` `RG16` DMABUF frames on `/run/mzd/camera.sock`, `EvtCamera` lock status, and `/run/mzd/camera.shm` failover ring.",
+            notes: "Stream live progressive video straight from the rear bumper camera into your own UI if you want custom guidelines or overlays, plus live signal-lock status so you never display static. The Stock-matching CSI→RAM→mem2mem VDIC (MED_MOTION, ~29.97p) pipeline is proven on live car hardware for NTSC; PAL is untested.",
+            tech_note: "Zero-copy ADV7182/IPU2 CSI->MEM + mem2mem VDIC (MED_MOTION, 3-field temporal ~29.97p; proven on live car hardware for NTSC, PAL untested) progressive `800x480` `RG16` DMABUF frames on `/run/mzd/camera.sock`, `EvtCamera` lock status, and `/run/mzd/camera.shm` failover ring.",
             wire_ref: WireRef::Protocol {
                 label: "PROTOCOL_V1 §7.1 & §7.2",
                 protocol_anchor: "7-zero-copy-media-endpoints-camerasock-camerashm-videosock-vpu-streamsock",

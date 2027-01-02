@@ -19,6 +19,7 @@ pub const ERR_UPD_ROOTFS: &str = "E-UPD-ROOTFS";
 pub const ERR_UPD_VIP: &str = "E-UPD-VIP";
 pub const ERR_UPD_MZB1: &str = "E-UPD-MZB1";
 pub const ERR_UPD_P3RW: &str = "E-UPD-P3RW";
+pub const ERR_UPD_PREFLIGHT: &str = "E-UPD-PREFLIGHT";
 pub const ERR_UPD_VERIFY: &str = "E-UPD-VERIFY";
 pub const ERR_UPD_EXTRACT: &str = "E-UPD-EXTRACT";
 pub const ERR_UPD_STAGE: &str = "E-UPD-STAGE";

@@ -959,3 +959,120 @@ fn upfront_preflight_refuses_corrupt_or_tampered_rootfs_source_with_zero_writes(
     assert_eq!(read_prefix_512(&ffx00).unwrap(), factory_s0);
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn post_up_restore_factory_preserves_live_newer_stock_sector0_and_scrubs_orphaned_tail() {
+    use crate::mzf1::ensure_mzf1_anchor;
+    use mzd_boot_layout::two_stage_mbr::{patch_two_stage_mbr_sector, plan_two_stage_install};
+    use std::io::{Read, Seek, SeekFrom};
+
+    let root = std::env::temp_dir().join(format!(
+        "mzd-path-a-post-up-restore-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+
+    let factory_layout = FactoryMbrLayout::hardware_factory();
+    let factory_mbr = make_synthetic_factory_mbr(&factory_layout);
+    let plan = plan_two_stage_install(
+        &factory_layout,
+        mzd_boot_layout::RegionProfile::Na.typical_resources_used_bytes(),
+        &ShrinkPolicy::default(),
+    )
+    .unwrap();
+    let mbr_file = root.join("mmcblk0.mbr");
+    fs::write(
+        &mbr_file,
+        patch_two_stage_mbr_sector(&factory_mbr, &plan, &ShrinkPolicy::default()).unwrap(),
+    )
+    .unwrap();
+
+    let (stale_s0, stale_stock_sha) = make_synthetic_ffx00(&root.join("stale_ffx00.img"));
+    let boot1 = root.join("mmcblk0boot1.img");
+    fs::write(&boot1, vec![0xffu8; 1024 * 1024]).unwrap();
+    ensure_mzf1_anchor(&boot1, &stale_s0, stale_stock_sha, true, false).unwrap();
+
+    let ffx00 = root.join("ffx00.img");
+    let (newer_s0, newer_stock_sha, newer_layout) = super::make_synthetic_newer_post_up_ffx00(
+        &ffx00,
+        b"console=ttymxc1,115200\0\0",
+        0x55,
+        0xAB,
+    );
+    assert_ne!(newer_s0, stale_s0);
+    assert_eq!(newer_layout.stock_protected_end_excl, 7_791);
+
+    let p1_dir = root.join("p1");
+    fs::create_dir_all(p1_dir.join("jci/fonts")).unwrap();
+    fs::write(p1_dir.join("jci/fonts/new_up.ttf"), vec![0x61u8; 16 * 1024]).unwrap();
+    let orig_p1_hash = hash_dir_tree(&p1_dir, |_, _| {}).unwrap();
+
+    let p3_dir = root.join("p3");
+    fs::create_dir_all(p3_dir.join("mzd-boot/factory")).unwrap();
+    write_atomic_regular_backup(&p3_dir.join(FACTORY_MBR_REL_PATH), &factory_mbr).unwrap();
+    write_atomic_regular_backup(&p3_dir.join(FACTORY_SECTOR0_REL_PATH), &stale_s0).unwrap();
+
+    let scratch_dir = root.join("usb_scratch");
+    fs::create_dir_all(&scratch_dir).unwrap();
+    let mut ops = MockPathAOps {
+        disk: factory_layout.disk,
+        scratch_dir: scratch_dir.clone(),
+        mbr_file: mbr_file.clone(),
+        p1_dir,
+        p3_dir,
+        p4_dir: None,
+        ffx00: ffx00.clone(),
+        boot1: boot1.clone(),
+        p1_format_calls: 0,
+        p1_fsck_calls: 0,
+        p3_format_calls: 0,
+        p4_format_calls: 0,
+        progress_events: Vec::new(),
+        events: std::cell::RefCell::new(Vec::new()),
+        fail_sync_on_stage: None,
+    };
+
+    let rep = execute_path_a_uninstall_or_resume(
+        &mut ops,
+        &PathAUninstallOptions {
+            scratch_dir,
+            scratch_kind: ScratchMediaKind::UsbDrive,
+            min_scratch_free_bytes: 1024 * 1024,
+            os_name: "Greenlight".to_string(),
+            expected_stock_sha256: None,
+            stock_toob_fallback: None,
+            stop_after_stage_for_test: None,
+        },
+    )
+    .expect("post-.up Restore Factory must preserve live newer Stock Sector 0");
+
+    assert_eq!(read_prefix_512(&ffx00).unwrap(), newer_s0);
+    let mut f = fs::File::open(&ffx00).unwrap();
+    let mut stock_after = vec![0u8; ((newer_layout.stock_protected_end_excl - 1) as usize) * 512];
+    f.seek(SeekFrom::Start(512)).unwrap();
+    f.read_exact(&mut stock_after).unwrap();
+    assert_eq!(Sha256::hash_bytes(&stock_after), newer_stock_sha);
+
+    let mut tail_after = vec![
+        0u8;
+        ((newer_layout.max_end_sector_excl - newer_layout.stock_protected_end_excl)
+            as usize)
+            * 512
+    ];
+    f.seek(SeekFrom::Start(
+        u64::from(newer_layout.stock_protected_end_excl) * 512,
+    ))
+    .unwrap();
+    f.read_exact(&mut tail_after).unwrap();
+    assert!(tail_after.iter().all(|&b| b == FFX_ERASED_FILL_BYTE));
+    assert_eq!(read_prefix_512(&mbr_file).unwrap(), factory_mbr);
+    assert_eq!(rep.restored_p1_tree_sha256, orig_p1_hash.tree_sha256);
+    assert!(rep.boot1_scrubbed);
+    assert!(fs::read(&boot1).unwrap().iter().all(|&b| b == 0xff));
+    let _ = fs::remove_dir_all(&root);
+}

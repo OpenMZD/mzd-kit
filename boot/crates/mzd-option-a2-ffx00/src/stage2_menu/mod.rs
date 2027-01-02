@@ -178,6 +178,9 @@ pub struct Stage2SessionConfig {
     pub allow_install: bool,
     pub allow_uninstall: bool,
     pub cancel_exits_to_stock: bool,
+    /// Stock Mazda Connect region read from RO `/jci/version.ini` `JCI_SW_FLAVOR`, safely
+    /// defaulting to [`mzd_boot_layout::RegionProfile::Eu`] (`2,415 MiB` `p1` floor) when absent.
+    pub detected_region: mzd_boot_layout::RegionProfile,
     pub stock_toob_fallback_dst: Option<PathBuf>,
     pub recovery_countdown_s: u8,
 }
@@ -192,6 +195,7 @@ impl Default for Stage2SessionConfig {
             allow_install: true,
             allow_uninstall: true,
             cancel_exits_to_stock: false,
+            detected_region: mzd_boot_layout::RegionProfile::Eu,
             stock_toob_fallback_dst: Some(PathBuf::from("/run/mzd-boot/ffx00-stock.bin")),
             recovery_countdown_s: DEFAULT_RECOVERY_COUNTDOWN_S,
         }

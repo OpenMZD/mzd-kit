@@ -30,10 +30,14 @@
 mod boot1_io;
 mod ops;
 
-pub use boot1_io::validate_boot1_target_path;
+pub(crate) use boot1_io::finish_with_emmc_restore;
+pub use boot1_io::{
+    EmmcUserAreaGuard, read_mzb1_guarded, restore_emmc_user_area_if_linux, update_mzb1_guarded,
+    validate_boot1_target_path, write_mzb1_guarded,
+};
 pub use ops::{
-    ensure_mzf1_anchor, read_mzf1_anchor, resolve_factory_sector0_with_fallback,
-    scrub_boot1_to_factory_fill,
+    ensure_mzf1_anchor, read_mzf1_anchor, refresh_mzf1_anchor_from_live_stock,
+    resolve_factory_sector0_with_fallback, scrub_boot1_to_factory_fill,
 };
 
 use crate::sha256::{Digest, Sha256};
@@ -84,6 +88,9 @@ pub enum Mzf1AnchorOutcome {
         boot1_factory_fill: u8,
         healed_slot: bool,
     },
+    /// Existing pre-`.up` anchor refreshed in place from live `/dev/ffx00` `FactoryStock` while
+    /// preserving the original `boot1_factory_fill`.
+    Refreshed { boot1_factory_fill: u8 },
     /// Dry-run plan only; no writes performed.
     DryRun {
         already_present: bool,

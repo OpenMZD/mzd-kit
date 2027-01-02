@@ -23,16 +23,17 @@ impl MenuState {
                 }
             }
             InitialScreen::ConfirmInstall => {
+                let return_to = self.confirm_return_to;
                 if self.usb_bundles.len() > 1 && self.install_allowed() {
                     self.screen = Screen::UsbPicker {
                         focus: 0,
                         intent: UsbPickerIntent::Install,
-                        return_to: ReturnScreen::ExitToCaller,
+                        return_to,
                     };
                 } else if !self.usb_bundles.is_empty() && self.install_allowed() {
                     self.screen = Screen::ConfirmInstall {
                         focus: 0,
-                        return_to: ReturnScreen::ExitToCaller,
+                        return_to,
                     };
                 } else if !self.usb_bundles.is_empty() {
                     self.screen = Screen::MainWithUsb { focus: 0 };

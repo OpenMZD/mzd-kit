@@ -451,3 +451,193 @@ fn write_atomic_regular_backup_syncs_parent_dir_overwrites_cleanly_and_rejects_s
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn four_a_adr_7791_sector_stock_toob_inspect_install_and_revert() {
+    let dir = std::env::temp_dir().join(format!(
+        "mzd-a2-4a-adr-7791-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let ffx = dir.join("ffx00_4a_adr.img");
+
+    // 4A ADR 74.00.333A Stock TOOB spans sectors 1..=7,785 (stock_entries_end_excl = 7,786,
+    // stock_protected_end_excl = 7,791), exceeding the legacy hardcoded 7,784 / 7,789 bounds!
+    let adr_s0 = encode_toob_sector0(&[
+        (TOOB_TYPE_KERNEL, 4_002 * 512, 1, 4_002),
+        (TOOB_TYPE_CMDLINE, 64, 4_003, 1),
+        (TOOB_TYPE_INITRD, 3_782 * 512, 4_004, 3_782),
+    ]);
+    let (_, layout) = Ffx00Layout::from_factory_toob(&adr_s0, FFX00_TOTAL_SECTORS)
+        .expect("4A ADR 7,791-sector layout must be accepted");
+    assert_eq!(layout.stock_protected_end_excl, 7_791);
+    assert_eq!(layout.cmdline_sector, 8_192);
+    assert_eq!(layout.payload_start_sector, 8_208);
+
+    let mut img = vec![FFX_ERASED_FILL_BYTE; FFX00_TOTAL_BYTES as usize];
+    img[0..512].copy_from_slice(&adr_s0);
+    // Mark Stock sectors 1..7,791 with distinct pattern including sectors 7,789 and 7,790!
+    img[512..7_791 * 512].fill(0x4A);
+    img[512 + ARM_ZIMAGE_MAGIC_OFFSET..512 + ARM_ZIMAGE_MAGIC_OFFSET + 4]
+        .copy_from_slice(&ARM_ZIMAGE_MAGIC_LE);
+    let expected_stock_sha = Sha256::hash_bytes(&img[512..7_791 * 512]);
+    fs::write(&ffx, &img).unwrap();
+
+    // 1. FactoryStock inspect_target reports dynamic 7,791 protected end!
+    let rep_stock = inspect_target(&ffx).expect("inspect 4A ADR FactoryStock");
+    assert_eq!(rep_stock.stock_protected_end_excl, 7_791);
+    assert_eq!(rep_stock.stock_protected_sha256, expected_stock_sha);
+    assert!(rep_stock.toob_error.is_none());
+    assert!(rep_stock.tail_is_erased_fe);
+
+    // 2. Install Stage 1 cleanly without touching sectors 1..7,791!
+    let stage1 =
+        mzd_boot_layout::mzd1::build_synthetic_mzd1_image(2, 0, 0, 2, &vec![0x77u8; 76 * 1024]);
+    let s1_sha = Sha256::hash_bytes(&stage1);
+    let inst = install_stage1_toob_bytes(
+        &ffx,
+        &stage1,
+        &adr_s0,
+        &Stage1InstallOptions {
+            cmdline: DEFAULT_STAGE1_CMDLINE.to_string(),
+            expected_stock_sha256: Some(expected_stock_sha),
+            expected_stage1_sha256: Some(s1_sha),
+            boot1_path: None,
+            require_clean_canvas: true,
+            allow_upgrade_from_option_a2: false,
+            dry_run: false,
+            auth: WriteSafetyAuth {
+                allow_regular_file: true,
+                ..WriteSafetyAuth::default()
+            },
+        },
+    )
+    .expect("Stage 1 install on 4A ADR 7,791-sector ffx00 must succeed");
+    assert_eq!(inst.stage1_sha256, s1_sha);
+
+    // 3. Stage-1-installed inspect_target uses dynamic stage1_start (8,192), never truncated 7,789!
+    let rep_s1 = inspect_target(&ffx).expect("inspect 4A ADR Stage 1 installed");
+    assert_eq!(rep_s1.stock_protected_end_excl, 8_192);
+    assert!(rep_s1.toob_error.is_none());
+
+    // 4. Revert restores exact 4A ADR Sector 0 and scrubs strictly [7,791..max_end) leaving
+    //    sectors 7,789..7,791 inside the Stock protected window untouched!
+    let rev = revert_to_factory_from_bytes(
+        &ffx,
+        &adr_s0,
+        &RevertOptions {
+            expected_stock_sha256: Some(expected_stock_sha),
+            restore_erased_fill: true,
+            boot1_path: None,
+            scrub_boot1: false,
+            dry_run: false,
+            auth: WriteSafetyAuth {
+                allow_regular_file: true,
+                ..WriteSafetyAuth::default()
+            },
+        },
+    )
+    .expect("revert 4A ADR ffx00");
+    assert_eq!(rev.stock_protected_sha256, expected_stock_sha);
+    let final_bytes = fs::read(&ffx).unwrap();
+    assert_eq!(
+        final_bytes, img,
+        "4A ADR revert must be bit-for-bit identical"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn torn_post_up_mzf1_refresh_recovers_on_retry_and_preserves_boot1_fill_on_scrub() {
+    use crate::mzf1::{
+        MZF1_SLOT_A_OFFSET, MZF1_SLOT_B_OFFSET, Mzf1Anchor, Mzf1AnchorOutcome, ensure_mzf1_anchor,
+        read_mzf1_anchor, refresh_mzf1_anchor_from_live_stock, scrub_boot1_to_factory_fill,
+    };
+    use crate::sha256::Digest;
+
+    let dir = std::env::temp_dir().join(format!(
+        "mzd-a2-torn-mzf1-refresh-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let boot1 = dir.join("boot1.img");
+
+    let stale_s0 = encode_toob_sector0(&[
+        (TOOB_TYPE_KERNEL, 4_000 * 512, 1, 4_000),
+        (TOOB_TYPE_CMDLINE, 64, 4_001, 1),
+        (TOOB_TYPE_INITRD, 3_782 * 512, 4_002, 3_782),
+    ]);
+    let newer_s0 = encode_toob_sector0(&[
+        (TOOB_TYPE_KERNEL, 4_002 * 512, 1, 4_002),
+        (TOOB_TYPE_CMDLINE, 64, 4_003, 1),
+        (TOOB_TYPE_INITRD, 3_782 * 512, 4_004, 3_782),
+    ]);
+    let stale_sha = Digest([0x11; 32]);
+    let newer_sha = Digest([0x22; 32]);
+
+    let write_torn_boot1 = || {
+        let mut raw = vec![0xffu8; 1024 * 1024];
+        let a_new = Mzf1Anchor::new(newer_s0, newer_sha, 0xff).unwrap().encode();
+        let b_old = Mzf1Anchor::new(stale_s0, stale_sha, 0xff).unwrap().encode();
+        raw[MZF1_SLOT_A_OFFSET as usize..MZF1_SLOT_A_OFFSET as usize + a_new.len()]
+            .copy_from_slice(&a_new);
+        raw[MZF1_SLOT_B_OFFSET as usize..MZF1_SLOT_B_OFFSET as usize + b_old.len()]
+            .copy_from_slice(&b_old);
+        fs::write(&boot1, &raw).unwrap();
+    };
+
+    // 1. Power-cut torn state: Slot A = newer post-.up (0xFF), Slot B = stale pre-.up (0xFF).
+    //    Strict read/ensure MUST still fail closed with IntegrityMismatch!
+    write_torn_boot1();
+    assert!(matches!(
+        read_mzf1_anchor(&boot1),
+        Err(OptionA2Error::IntegrityMismatch(_))
+    ));
+    assert!(matches!(
+        ensure_mzf1_anchor(&boot1, &newer_s0, newer_sha, true, false),
+        Err(OptionA2Error::IntegrityMismatch(_))
+    ));
+
+    // 2. Retrying post-.up refresh recognizes the torn refresh, preserves boot1_factory_fill=0xFF,
+    //    and writes both slots cleanly!
+    let outcome = refresh_mzf1_anchor_from_live_stock(&boot1, &newer_s0, newer_sha, true, false)
+        .expect("torn post-.up refresh retry must recover cleanly");
+    assert_eq!(
+        outcome,
+        Mzf1AnchorOutcome::Refreshed {
+            boot1_factory_fill: 0xff
+        }
+    );
+    let loaded = read_mzf1_anchor(&boot1)
+        .expect("both slots valid after recovery")
+        .expect("anchor present");
+    assert!(loaded.slot_a_valid && loaded.slot_b_valid);
+    assert_eq!(loaded.anchor.factory_sector0, newer_s0);
+    assert_eq!(loaded.anchor.stock_protected_sha256, newer_sha);
+    assert_eq!(loaded.anchor.boot1_factory_fill, 0xff);
+
+    // 3. Scrubbing directly from the torn state recovers boot1_factory_fill=0xFF (NOT 0x00!)
+    //    and restores every byte of boot1 to 0xFF!
+    write_torn_boot1();
+    let scrub = scrub_boot1_to_factory_fill(&boot1, None, true, false)
+        .expect("scrub from torn refresh must recover boot1_factory_fill=0xFF");
+    assert_eq!(scrub.fill_byte, 0xff);
+    assert!(fs::read(&boot1).unwrap().iter().all(|&b| b == 0xff));
+
+    // 4. `probe_live_factory_stock_sector0` fails loudly on missing/truncated `/dev/ffx00`!
+    assert!(probe_live_factory_stock_sector0(&dir.join("missing.img")).is_err());
+    let tiny = dir.join("tiny-ffx.img");
+    fs::write(&tiny, vec![0xfeu8; 4096]).unwrap();
+    assert!(probe_live_factory_stock_sector0(&tiny).is_err());
+
+    let _ = fs::remove_dir_all(&dir);
+}

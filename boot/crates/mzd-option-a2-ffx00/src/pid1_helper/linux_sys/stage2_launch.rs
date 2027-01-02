@@ -88,6 +88,7 @@ pub(in crate::pid1_helper) struct Stage2MenuLaunch {
     pub(in crate::pid1_helper) raw_args: Vec<String>,
     pub(in crate::pid1_helper) lvds_awake: bool,
     pub(in crate::pid1_helper) resume_plan: Option<ReexecResumePlan>,
+    pub(in crate::pid1_helper) detected_region: Option<mzd_boot_layout::RegionProfile>,
 }
 
 struct Stage2MmcPresence {
@@ -210,6 +211,18 @@ pub(in crate::pid1_helper) fn run_pid1_stage2_menu(
         mount_stage2_initial_partitions(&mmc, &p3_dir, &data_dir);
     }
 
+    // Reuse Stock region captured during module bring-up (avoiding a redundant `/dev/ffx01p1`
+    // mount on cold entry); mount RO standalone ONLY on self-reexec while VIP keepalive is active.
+    let detected_region = launch
+        .detected_region
+        .unwrap_or_else(super::read_stock_region_profile_ro);
+    mzd_boot_menu::diag_log::log_stdout(&format!(
+        "STAGE2_STOCK_REGION: region={} min_p1_mib={} est_mins={}",
+        detected_region.as_str(),
+        detected_region.min_p1_mib(),
+        detected_region.estimated_first_install_minutes()
+    ));
+
     // Release initial bring-up VipKeepaliveGuard cleanly BEFORE handing `/dev/spidev1.0`
     // to the interactive Stage 2 `/dev/fb0` menu loop (so there is zero SPI contention!),
     // preserving any VIP `0x00E0`/`0x0118` illumination state observed during early bring-up.
@@ -243,6 +256,7 @@ pub(in crate::pid1_helper) fn run_pid1_stage2_menu(
         initial_screen: effective_initial,
         bench_stdin: launch.bench_stdin || is_bench_cmdline(),
         cancel_exits_to_stock: launch.cancel_exits_to_stock,
+        detected_region,
         ..Stage2SessionConfig::default()
     };
 
@@ -277,6 +291,9 @@ pub(in crate::pid1_helper) fn run_pid1_stage2_menu(
     umount_path("/tmp/mzd-p3");
     umount_path("/tmp/mzd-data");
     mzd_boot_menu::diag_log::flush_final_before_reboot_best_effort(None);
+    if let Err(e) = crate::mzf1::restore_emmc_user_area_if_linux(true) {
+        eprintln!("STAGE2_EXIT_EMMC_USER_AREA_WARN: {e}");
+    }
     let _ = stop_vip_and_log(exit_vip);
     sync_and_reboot_with_carrier(Some(&final_carrier));
 }

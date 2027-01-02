@@ -162,19 +162,28 @@ fn load_storage_modules_phase_b(
     Ok(())
 }
 
+/// Result of two-phase Stock module bring-up (active VIP keepalive guard + optional Stock
+/// region probed during the single RO `/newroot` mount window).
+pub(in crate::pid1_helper) struct StockBringupResult {
+    pub(in crate::pid1_helper) vip_guard: Option<VipKeepaliveGuard>,
+    pub(in crate::pid1_helper) detected_region: Option<mzd_boot_layout::RegionProfile>,
+}
+
 /// Two-phase Stock module bring-up via strictly read-only `/dev/ffx01p1` relfs mount
 /// (`MS_RDONLY | MS_NOATIME`):
 /// 1. **Phase A (fast VIP bring-up):** Load `spidev.ko`, wait for `/dev/spidev1.0`, and
 ///    IMMEDIATELY start [`VipKeepaliveGuard`] so Renesas VIP SPI `0x0030` + `DO_WDI` is
 ///    already feeding the 20 s hardware watchdog BEFORE any slow eMMC/USB driver probes.
-/// 2. **Phase B (storage modules under live VIP protection):** Load eMMC (`mmc_core -> sdhci ->
-///    sdhci-platform -> mmc_block`) and Path A (`mbcache -> jbd2 -> ext4`, optional `vfat`,
-///    `usb-storage`) modules, then unconditionally unmount `/newroot` via [`RoStockRootGuard`]
-///    BEFORE returning (guaranteeing `/newroot` is NEVER mounted during `/dev/ffx00` writes!).
+/// 2. **Phase B (storage modules + Stock region probe under live VIP protection):** Load eMMC
+///    (`mmc_core -> sdhci -> sdhci-platform -> mmc_block`) and Path A (`mbcache -> jbd2 -> ext4`,
+///    optional `vfat`, `usb-storage`) modules and read `/newroot/jci/version.ini` once while
+///    `/newroot` is already mounted RO, then unconditionally unmount `/newroot` via
+///    [`RoStockRootGuard`] BEFORE returning (guaranteeing `/newroot` is NEVER mounted during
+///    `/dev/ffx00` writes!).
 pub(in crate::pid1_helper) fn load_stock_modules_and_start_vip(
     release: &str,
     plan: StockModulePlan,
-) -> Result<Option<VipKeepaliveGuard>, (Option<VipKeepaliveGuard>, String)> {
+) -> Result<StockBringupResult, (Option<VipKeepaliveGuard>, String)> {
     let spi_ready = std::fs::symlink_metadata(Path::new(VIP_SPI_DEV))
         .map(|m| m.file_type().is_char_device())
         .unwrap_or(false);
@@ -185,7 +194,12 @@ pub(in crate::pid1_helper) fn load_stock_modules_and_start_vip(
                 || Path::new("/sys/module/usb_storage").exists()));
 
     if spi_ready && mmc_ready && storage_ready {
-        return start_vip_keepalive(Ok(()), plan.need_vip).map_err(|e| (None, e));
+        return start_vip_keepalive(Ok(()), plan.need_vip)
+            .map(|vip_guard| StockBringupResult {
+                vip_guard,
+                detected_region: None,
+            })
+            .map_err(|e| (None, e));
     }
 
     if !is_fs_registered("relfs") {
@@ -226,15 +240,19 @@ pub(in crate::pid1_helper) fn load_stock_modules_and_start_vip(
         }
     };
 
-    // --- Phase B: load eMMC & Path A storage modules while VIP keepalive is active ---
+    // --- Phase B: load eMMC & Path A storage modules + read Stock region while VIP is active ---
     let storage_res = load_storage_modules_phase_b(newroot, release, plan);
+    let detected_region = read_stock_region_profile_from_mounted_newroot();
 
     // ALWAYS unmount /newroot immediately before returning or writing to /dev/ffx00!
     drop(ro_root);
     if let Err(e) = storage_res {
         return Err((vip_guard, e));
     }
-    Ok(vip_guard)
+    Ok(StockBringupResult {
+        vip_guard,
+        detected_region: Some(detected_region),
+    })
 }
 
 /// RAII guard mounting `/dev/ffx01p1` strictly read-only on `/newroot` ONLY for the duration
@@ -321,6 +339,59 @@ impl RoStockRootGuard {
         }
         Ok(())
     }
+}
+
+fn read_stock_region_profile_from_mounted_newroot() -> mzd_boot_layout::RegionProfile {
+    use mzd_boot_layout::RegionProfile;
+    let fallback_mib = RegionProfile::Eu.min_p1_mib();
+    let bytes = match mzd_boot_kexec::toob::read_regular_bounded(
+        Path::new("/newroot/jci/version.ini"),
+        64 * 1024,
+    ) {
+        Ok(b) => b,
+        Err(e) => {
+            mzd_boot_menu::diag_log::log_stderr(&format!(
+                "STAGE2_STOCK_REGION_FALLBACK_WARN: read /newroot/jci/version.ini failed ({e}); defaulting to EU floor ({fallback_mib} MiB)"
+            ));
+            return RegionProfile::Eu;
+        }
+    };
+    let text = match std::str::from_utf8(&bytes) {
+        Ok(t) => t,
+        Err(e) => {
+            mzd_boot_menu::diag_log::log_stderr(&format!(
+                "STAGE2_STOCK_REGION_FALLBACK_WARN: /newroot/jci/version.ini invalid UTF-8 ({e}); defaulting to EU floor ({fallback_mib} MiB)"
+            ));
+            return RegionProfile::Eu;
+        }
+    };
+    match RegionProfile::try_from_version_ini(text) {
+        Ok(region) => region,
+        Err(raw) => {
+            mzd_boot_menu::diag_log::log_stderr(&format!(
+                "STAGE2_STOCK_REGION_FALLBACK_WARN: unrecognized/missing JCI_SW_FLAVOR ({raw:?}); defaulting to EU floor ({fallback_mib} MiB)"
+            ));
+            RegionProfile::Eu
+        }
+    }
+}
+
+/// Standalone fallback (used ONLY on Stage 2 self-reexec where `load_stock_modules_and_start_vip`
+/// short-circuited without mounting `/newroot`): mounts `/dev/ffx01p1` strictly RO via
+/// [`RoStockRootGuard`], parses `/newroot/jci/version.ini` (logging loudly on fallback), and
+/// unconditionally unmounts `/newroot` before returning.
+pub(crate) fn read_stock_region_profile_ro() -> mzd_boot_layout::RegionProfile {
+    let _ro_root = match RoStockRootGuard::mount() {
+        Ok(g) => g,
+        Err(e) => {
+            mzd_boot_menu::diag_log::log_stderr(&format!(
+                "STAGE2_STOCK_REGION_FALLBACK_WARN: mount RO /newroot failed ({e}); defaulting to EU floor ({} MiB)",
+                mzd_boot_layout::RegionProfile::Eu.min_p1_mib()
+            ));
+            return mzd_boot_layout::RegionProfile::Eu;
+        }
+    };
+    read_stock_region_profile_from_mounted_newroot()
 }
 
 impl Drop for RoStockRootGuard {

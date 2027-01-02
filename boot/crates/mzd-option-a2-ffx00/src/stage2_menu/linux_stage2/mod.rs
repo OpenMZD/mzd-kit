@@ -563,6 +563,9 @@ impl Stage2HardwareOps for LinuxStage2Hardware {
         umount_path(&self.paths.data_dir.to_string_lossy());
         umount_path(&self.paths.p3_dir.to_string_lossy());
         mzd_boot_menu::diag_log::flush_final_before_reboot_best_effort(None);
+        if let Err(e) = crate::mzf1::restore_emmc_user_area_if_linux(true) {
+            eprintln!("STAGE2_REBOOT_EMMC_USER_AREA_WARN: {e}");
+        }
         sync_all_filesystems();
         let _ = stop_vip_and_log(reboot_vip);
         sync_and_reboot_with_carrier(Some(&self.paths.carrier_bin));

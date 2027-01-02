@@ -508,6 +508,33 @@ fn initial_screen_direct_confirm_install_exit_to_caller_and_fallback() {
         MenuAction::BootStock
     );
 
+    // 2c. Post-.up CMU (existing p3/p4 + live /dev/ffx00 is FactoryStock):
+    // `confirm_return_to = ReturnScreen::MainWithUsb` ensures Back / Cancel from ConfirmInstall
+    // reaches MainWithUsb so Restore Factory is never hidden even when launched from Stock Mazda Connect.
+    let mut st_post_up = MenuState::new_main(
+        "v0.5.2",
+        Some("Greenlight"),
+        Some(sample_usb("Greenlight 2.0.0")),
+        true,
+        true,
+    );
+    st_post_up.is_first_time_install = false;
+    st_post_up.cancel_exits_to_stock = true;
+    st_post_up.confirm_return_to = ReturnScreen::MainWithUsb;
+    st_post_up.apply_initial_screen(InitialScreen::ConfirmInstall);
+    assert_eq!(
+        st_post_up.screen,
+        Screen::ConfirmInstall {
+            focus: 0,
+            return_to: ReturnScreen::MainWithUsb,
+        }
+    );
+    assert_eq!(st_post_up.handle_input(MenuInput::Back), MenuAction::None);
+    assert_eq!(st_post_up.screen, Screen::MainWithUsb { focus: 0 });
+    assert!(st_post_up
+        .main_menu_items()
+        .contains(&MainMenuItem::RestoreFactory));
+
     // 3. Direct confirm-install with no USB found -> falls back cleanly to Main Menu
     let mut st_no_usb = MenuState::new_main("v0.4.0", Some("Greenlight"), None, true, true);
     st_no_usb.apply_initial_screen(InitialScreen::ConfirmInstall);

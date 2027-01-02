@@ -275,6 +275,15 @@ impl ChainloadPlatform for LinuxPlatform {
         prepared: PreparedCachedPayload,
         plan: &StagedPayloadPlan,
     ) -> Result<StagedSummary, PlatformError> {
+        // Fail-closed Stock Linux 3.0.35 kernel ABI gate strictly BEFORE pinning RAM or
+        // mapping/writing the 32-byte GLK2 header into raw physical `/dev/mem` (`0x37ff1000`)!
+        mzd_boot_kexec::toob::verify_stock_kernel_compatible_at(
+            &self.cfg.proc_dir.join("kallsyms"),
+        )
+        .map_err(|e| {
+            PlatformError::KernelStaging(format!("Stock kernel ABI gate refused GLK2 staging: {e}"))
+        })?;
+
         let ptr_addr = prepared.buffer.as_ptr() as usize as u64;
         if ptr_addr == 0
             || !ptr_addr.is_multiple_of(4)
@@ -346,6 +355,17 @@ impl ChainloadPlatform for LinuxPlatform {
         }
         let c_params = CString::new(req.module_params).map_err(|_| {
             PlatformError::KexecFailed("module_params contains interior NUL".to_string())
+        })?;
+
+        // 0. Fail-closed Stock Linux 3.0.35 kernel ABI gate at the SYS_init_module choke point
+        //    (covering Stage 2 Try <OS>, Stage 2 Stock kexec fallback, standalone CLI, and
+        //    mzd-bootstrap identically) strictly BEFORE pausing PU/LVDS, offlining CPUs, or
+        //    loading `oc_kexec_jump.ko`!
+        mzd_boot_kexec::toob::verify_stock_kernel_compatible_at(
+            &self.cfg.proc_dir.join("kallsyms"),
+        )
+        .map_err(|e| {
+            PlatformError::KexecFailed(format!("Stock kernel ABI gate refused kexec module: {e}"))
         })?;
 
         // 1. Pause & drain active userspace Vivante GC2000/GC320/GC355 (/dev/galcore*) and

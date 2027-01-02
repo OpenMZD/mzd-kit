@@ -13,8 +13,8 @@ use crate::tar_stream::{
     verify_tar_file_sha256,
 };
 use crate::{
-    OptionA2Error, RevertOptions, revert_to_factory_from_bytes, validate_factory_sector0,
-    write_atomic_regular_backup,
+    OptionA2Error, RevertOptions, SECTOR_SIZE, probe_ffx00_size_bytes,
+    revert_to_factory_from_bytes, validate_factory_sector0_for_total, write_atomic_regular_backup,
 };
 use mzd_boot_layout::os_meta::{FACTORY_MBR_REL_PATH, FACTORY_SECTOR0_REL_PATH};
 use mzd_boot_layout::parse_factory_mbr_sector;
@@ -67,18 +67,30 @@ fn step_uninstall_backup_p1<O: PathAOps>(
     restore_factory_mbr_sector_from_two_stage(&cur_mbr, &raw_factory_mbr, ops.disk_geometry())
         .map_err(|e| OptionA2Error::SafetyInterlock(e.to_string()))?;
 
-    // Resolve factory Sector 0 (p3 backup -> MZF1 on boot1 -> embedded Stock fallback)
-    let p3_s0_path = ops.p3_dir().join(FACTORY_SECTOR0_REL_PATH);
-    let factory_s0 = if p3_s0_path.is_file() {
-        let s0 = read_prefix_512(&p3_s0_path)?;
-        validate_factory_sector0(&s0)?;
-        s0
+    // Invariant-based post-.up safety (#103): inspect live `/dev/ffx00` Sector 0 FIRST!
+    // If live Sector 0 is ALREADY a valid `FactoryStock` TOOB (e.g., after an official Mazda `.up`
+    // firmware update), preserve live Sector 0 untouched rather than overwriting a newer Stock
+    // Sector 0 with stale pre-.up `p3:/mzd-boot/factory/ffx00-sector0.bin` or `MZF1`!
+    let live_ffx_bytes = probe_ffx00_size_bytes(ops.ffx00_path())?;
+    let live_ffx_sectors = (live_ffx_bytes / (SECTOR_SIZE as u64)) as u32;
+    let live_s0 = read_prefix_512(ops.ffx00_path())?;
+    let factory_s0 = if validate_factory_sector0_for_total(&live_s0, live_ffx_sectors).is_ok() {
+        live_s0
     } else {
-        resolve_factory_sector0_with_fallback(
-            ops.boot1_path(),
-            opts.stock_toob_fallback.as_deref(),
-        )?
-        .factory_sector0
+        let p3_s0_path = ops.p3_dir().join(FACTORY_SECTOR0_REL_PATH);
+        if p3_s0_path.is_file() {
+            let s0 = read_prefix_512(&p3_s0_path)?;
+            validate_factory_sector0_for_total(&s0, live_ffx_sectors)?;
+            s0
+        } else {
+            let resolved = resolve_factory_sector0_with_fallback(
+                ops.boot1_path(),
+                opts.stock_toob_fallback.as_deref(),
+            )?
+            .factory_sector0;
+            validate_factory_sector0_for_total(&resolved, live_ffx_sectors)?;
+            resolved
+        }
     };
 
     let mbr_sha = write_atomic_regular_backup(&paths.mbr_bak_path, &raw_factory_mbr)?;
