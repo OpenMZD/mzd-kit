@@ -8,8 +8,8 @@
 
 `boot/` has **zero** compile-time, runtime, or operational dependency on `mzdd`, `libmzd`, `mzd-protocol`, `mzd-pack`, Wayland, or any specific guest OS:
 
-- `mzd-boot-layout`, `mzd-boot-kexec`, `mzd-boot-menu`, and `mzd-boot-cli` (`mzd-boot`) carry **zero external crate dependencies** and enforce `#![forbid(unsafe_code)]` across all planning, `MZB1 v2`, `os/meta.toml`, storage classification (`classify_cmu_storage`), SHA-256, manifest, FDT, TOOB, zImage, proportional Inter UI renderer, and PNG validation modules.
-- `mzd-carrier` (Stock Linux 3.0.35 static musl carrier) and `mzd-option-a2-ffx00` (atomic `/dev/ffx00` Stage 1 + Pure-Stock-`3.0.35` Stage 2 orchestrator) depend only on `libc` and never touch `/run/mzd/*` or any Layer-1/Layer-2 daemon.
+- `mzd-boot-layout` and `mzd-boot-cli` (`mzd-boot`) enforce `#![forbid(unsafe_code)]` across planning, `MZB1 v2`, `os/meta.toml`, storage classification (`classify_cmu_storage`), and CLI orchestration, using only minimal pure-Rust standard crates (`crc32fast`, `sha2`, `serde`, `toml`, `thiserror`) with zero Layer-1/Layer-2 dependencies.
+- `mzd-boot-kexec`, `mzd-boot-menu`, `mzd-carrier` (Stock Linux 3.0.35 static musl carrier), and `mzd-option-a2-ffx00` (atomic `/dev/ffx00` Stage 1 + Pure-Stock-`3.0.35` Stage 2 orchestrator) use only minimal standard crates (`libc`, `zip`, `flate2`, `ruzstd`, `serde`, `toml`, `crc32fast`, `thiserror`) and never touch `/run/mzd/*` or any Layer-1/Layer-2 daemon.
 - `mzd-bootstrap` + `boot/usb-bootstrapper/tweaks.sh` (6-line POSIX `/bin/sh` trampoline) know only the single-file `.mzd` OS bundle boundary and invoke `mzd_carrier` in-process (zero Stock rootfs writes).
 
 This boundary is mechanically enforced by `scripts/check-safety-invariants.sh` (`[12/20]`).
@@ -39,7 +39,7 @@ board = "mazda-gen1-imx6q"
 "boot/kexec.ko" = "<64-hex>"             # optional Stock 3.0.35 kexec jump module
 
 [safety]
-max_unsettled_boots = 2                  # bounded 1..=10; decremented atomically before kexec
+max_unsettled_boots = 2                  # bounded 1..=10; validated by schema v2 (Live-USB Try Mode is zero-write)
 defer_on_reverse = true                  # FMVSS 111: exit 13 without kexec while Reverse GPIO is active
 escape_hatch = "hold-back"               # "hold-back" (Commander Back key / escape flag) or "none"
 ```

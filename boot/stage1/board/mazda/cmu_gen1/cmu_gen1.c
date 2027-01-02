@@ -12,7 +12,6 @@
  *     boot/crates/mzd-boot-layout/src/mzb1.rs
  *   - Direct FDT Linux boot (p4:/mzd-boot/os/boot/{zImage,board.dtb[,initramfs][,cmdline]})
  *   - Canonical IBC 1.68.21 ATAGS boot for preserved Stock 3.0.35 and Stage 2 overlay
- *   - Fail-closed legacy MZB1 v1 route to Stage 2 Recovery (0 boot1 writes)
  *   - Non-destructive RAM-benchmark mode when MZB1 is absent (zero eMMC writes)
  */
 

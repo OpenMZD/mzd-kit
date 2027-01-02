@@ -13,6 +13,14 @@ const F_EXTRA: u8 = 0x04;
 const F_NAME: u8 = 0x08;
 const F_COMMENT: u8 = 0x10;
 
+/// Static fixed-Huffman vector ("Hello, world!\n" compressed with fixed Huffman `btype=1`).
+/// Verified via RFC 1952 gzip (34 bytes, IEEE CRC-32 = 0x7b55a718).
+const FIXED_HELLO_GZ: &[u8] = &[
+    0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff, 0xf3, 0x48, 0xcd, 0xc9, 0xc9, 0xd7,
+    0x51, 0x28, 0xcf, 0x2f, 0xca, 0x49, 0x51, 0xe4, 0x02, 0x00, 0x18, 0xa7, 0x55, 0x7b, 0x0e, 0x00,
+    0x00, 0x00,
+];
+
 fn crc32_ieee(data: &[u8]) -> u32 {
     crc32fast::hash(data)
 }
@@ -127,12 +135,6 @@ fn decompresses_stored_fixed_dynamic_and_real_gzip_streams_with_fail_closed_chec
     }
 
     // 4. Static fixed-Huffman vector ("Hello, world!\n" compressed with fixed Huffman `btype=1`)
-    //    Verified via RFC 1952 gzip (34 bytes, IEEE CRC-32 = 0x7b55a718).
-    const FIXED_HELLO_GZ: &[u8] = &[
-        0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff, 0xf3, 0x48, 0xcd, 0xc9, 0xc9,
-        0xd7, 0x51, 0x28, 0xcf, 0x2f, 0xca, 0x49, 0x51, 0xe4, 0x02, 0x00, 0x18, 0xa7, 0x55, 0x7b,
-        0x0e, 0x00, 0x00, 0x00,
-    ];
     assert_eq!(
         decompress_gzip_bounded(FIXED_HELLO_GZ, 64).unwrap(),
         b"Hello, world!\n"
@@ -184,16 +186,38 @@ fn truncated_fextra_and_second_member_header_fail_closed() {
 
 #[test]
 fn decompress_gzip_bounded_fits_under_128kib_stack() {
-    let payload: Vec<u8> = (0..140_000usize)
-        .map(|i| ((i.wrapping_mul(37)) ^ (i >> 5)) as u8)
-        .collect();
-    let gz = wrap_gzip_stored(&payload, true);
+    use std::io::Write;
+
+    let mut payload = Vec::with_capacity(140_000);
+    payload.extend_from_slice(&[b'A'; 4096]);
+    for i in 0..4096u32 {
+        payload.extend_from_slice(format!("entry-{i:04}-greenlight-stage2\n").as_bytes());
+    }
+    for i in 0..16_384usize {
+        payload.push(((i.wrapping_mul(37)) ^ (i >> 5)) as u8);
+    }
+
+    let stored_gz = wrap_gzip_stored(&payload, true);
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+    encoder.write_all(&payload).unwrap();
+    let huffman_gz = encoder.finish().unwrap();
+
     let handle = std::thread::Builder::new()
         .name("gzip-128k-stack".to_string())
         .stack_size(128 * 1024)
         .spawn(move || {
-            let decoded = decompress_gzip_bounded(&gz, 200_000).unwrap();
-            assert_eq!(decoded, payload);
+            assert_eq!(
+                decompress_gzip_bounded(FIXED_HELLO_GZ, 64).unwrap(),
+                b"Hello, world!\n"
+            );
+            assert_eq!(
+                decompress_gzip_bounded(&stored_gz, payload.len() + 64).unwrap(),
+                payload
+            );
+            assert_eq!(
+                decompress_gzip_bounded(&huffman_gz, payload.len() + 64).unwrap(),
+                payload
+            );
         })
         .expect("spawn 128 KiB stack thread");
     handle.join().expect("128 KiB stack thread panicked");

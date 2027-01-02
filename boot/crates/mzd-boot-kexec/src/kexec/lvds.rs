@@ -337,7 +337,11 @@ pub fn blank_lvds_backlight_with_stopped_count(stopped_lvds_service: usize) {
 }
 
 /// Pause Stock `lvds_service` (`SIGSTOP` -> RAII `SIGCONT`) across the 75 ms PWM=0 + 2-pass
-/// GMSL HDCP-off disarm before kexec handover.
+/// GMSL HDCP-off disarm.
+///
+/// Kexec callers must hold [`LvdsServicePauseGuard`] and call
+/// [`blank_lvds_backlight_with_stopped_count`] directly across the reboot/kexec syscall so
+/// `lvds_service` stays paused until handover instead of resuming on return.
 #[cfg(target_os = "linux")]
 pub fn blank_lvds_backlight_best_effort() {
     let lvds_guard = LvdsServicePauseGuard::pause_stock_lvds_service();

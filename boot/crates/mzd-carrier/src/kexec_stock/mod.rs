@@ -15,8 +15,8 @@ pub use mzd_boot_kexec::kexec::{
     MAX_STOCK_CMDLINE_BYTES, MAX_STOCK_INITRD_BYTES, MAX_STOCK_ZIMAGE_SOLO,
     MAX_STOCK_ZIMAGE_WITH_INITRD, PHYS_ATAGS_ADDR, PHYS_ATAGS_PAGE, PHYS_DRAM_BASE, PHYS_SHIM_PAGE,
     PHYS_STOCK_INITRD, PHYS_STOCK_ZIMAGE, STOCK_LVDS_SERVICE_COMM, StockKexecInputs, align_up_page,
-    blank_lvds_backlight_best_effort, build_arm_kexec_shim, build_ibc_atags_page,
-    discover_pids_by_comm, execute_kexec_plan as execute_stock_kexec, native_kexec_transport,
+    build_arm_kexec_shim, build_ibc_atags_page, discover_pids_by_comm,
+    execute_kexec_plan as execute_stock_kexec, native_kexec_transport,
     plan_stock_kexec_with_inputs as plan_stock_kexec, run_lvds_pre_kexec_disarm,
     switch_emmc_to_user_area, validate_kexec_segments,
 };
