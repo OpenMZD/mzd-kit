@@ -10,7 +10,7 @@ Connect any Rust compositor or embedded UI directly to Layer-1 media daemons (`/
 - **VSYNC-safe generation ring (`DmabufSlotRing`):** Latest-frame-wins depth-1 pending queue, scanout-pinned `displayed` slot across GPU render + VSYNC, two-phase bind (`peek_pending` -> `commit_bound` / `reject_pending`), zero-alloc post-VSYNC retirement, and monotonic `generation` counters preventing recycled FD aliasing.
 - **Vivante GC2000-verified `EGLImageKHR` importer (`EglDmabufImporter`):**
   - `NV12` / `YU12` -> `GL_TEXTURE_EXTERNAL_OES` with ITU-R BT.709 limited-range cosited chroma hints.
-  - `RG16` (`DRM_FORMAT_RGB565`) -> `GL_TEXTURE_2D` with `DRM_FORMAT_MOD_LINEAR` (and automatic fallback retry without modifier attributes if rejected).
+  - `RG16` (`DRM_FORMAT_RGB565`) -> `GL_TEXTURE_2D` with `DRM_FORMAT_MOD_LINEAR`.
   - Preserves `GL_ACTIVE_TEXTURE` across binding and guarantees `eglDestroyImageKHR` runs strictly before closing underlying DMABUF FDs.
 - **GLSL ES 1.00 reference shaders (`shaders`):** `FULLSCREEN_QUAD_VERT`, `EXTERNAL_OES_FRAG`, and `TEXTURE_2D_FRAG` (attributes `aPos`, `aUv`; uniforms `uUvCrop`, `uTex`, `uFlipY`, `uAlpha`) compliant with `mzd-check glsl` and GC2000 hardware limits.
 - **Cross-platform Guest builds:** Gate `mzd-dmabuf-egl` under `[target.'cfg(target_os = "linux")'.dependencies]` in your Guest `Cargo.toml` and construct with `DmabufTextureStream::new_disconnected(resolve_video_sock_path(), importer, tex_id)` so your OS starts cleanly even before `mzd-vpu` binds `/run/mzd/video.sock`!

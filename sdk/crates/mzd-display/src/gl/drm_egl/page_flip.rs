@@ -251,11 +251,14 @@ impl DrmEglDisplay {
                 core::ptr::read_unaligned(buf.as_ptr().add(off) as *const DrmEventHeader)
             };
             let ev_len = hdr.length as usize;
-            if ev_len < size_of::<DrmEventHeader>() || off + ev_len > total {
+            let Some(next_off) = off.checked_add(ev_len) else {
+                break;
+            };
+            if ev_len < size_of::<DrmEventHeader>() || next_off > total {
                 break;
             }
             if hdr.type_ == DRM_EVENT_FLIP_COMPLETE && ev_len >= size_of::<DrmEventVblank>() {
-                // SAFETY: `ev_len >= size_of::<DrmEventVblank>()` and `off + ev_len <= total`.
+                // SAFETY: `ev_len >= size_of::<DrmEventVblank>()` and `next_off <= total`.
                 let ev: DrmEventVblank = unsafe {
                     core::ptr::read_unaligned(buf.as_ptr().add(off) as *const DrmEventVblank)
                 };
@@ -268,7 +271,7 @@ impl DrmEglDisplay {
                     self.pending_flip_cookie = None;
                 }
             }
-            off += ev_len;
+            off = next_off;
         }
         Ok(())
     }

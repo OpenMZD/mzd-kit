@@ -14,7 +14,7 @@ use mzd_protocol::{
     CAM_SHM_FILE, CAM_SHM_SIGNAL_LOCKED, CAM_SHM_SIGNAL_UNKNOWN, CameraSignalState, endpoint_path,
 };
 use mzdd_core::engine::MzdCoreEngine;
-use mzdd_core::server::{MAX_SIM_HAL_CLIENTS, MzdRuntimeServer, WakeupHandle};
+use mzdd_core::server::{MAX_SIM_HAL_CLIENTS, MzdRuntimeServer, SimCommandHook, WakeupHandle};
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
@@ -211,6 +211,17 @@ impl CamShmDriverState {
     }
 }
 
+struct CamSyncHook<'a> {
+    driver: &'a mut CamShmDriverState,
+    cam_shm: &'a mut CameraShmPublisher,
+}
+
+impl SimCommandHook for CamSyncHook<'_> {
+    fn after_shm_publish(&mut self, engine: &MzdCoreEngine, now_ms: u64) {
+        self.driver.sync(engine, self.cam_shm, now_ms);
+    }
+}
+
 fn run_sim_loop(
     mut server: MzdRuntimeServer,
     mut cam_shm: CameraShmPublisher,
@@ -223,10 +234,13 @@ fn run_sim_loop(
         let timeout_ms = server.engine.next_poll_timeout_ms(now_before).min(5);
         server.wait_readable(timeout_ms);
 
-        let mut poll_agg = server.poll_sockets_with_hooks(
-            || {},
-            |engine, now_ms| cam_driver.sync(engine, &mut cam_shm, now_ms),
-        );
+        let mut poll_agg = {
+            let mut cam_hook = CamSyncHook {
+                driver: &mut cam_driver,
+                cam_shm: &mut cam_shm,
+            };
+            server.poll_sockets_with_sim_hook(|| {}, &mut cam_hook)
+        };
         if let Some(pid) = poll_agg.evict_guest_pid.take() {
             server.drop_clients_by_pid(pid);
         }
