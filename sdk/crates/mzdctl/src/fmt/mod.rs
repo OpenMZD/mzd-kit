@@ -5,28 +5,25 @@
 //! `/run/mzd/*` wire sockets remain 100% pure binary C-ABI + TLV.
 
 mod json;
-mod json_telemetry;
 mod text;
-mod text_telemetry;
 
-pub use crate::fmt_layer1::{
-    bt_pairing_end_reason_name, display_power_mode_name, format_bt_bonded_json,
-    format_bt_bonded_text, format_bt_pairing_ended_json, format_bt_pairing_ended_text,
-    format_status_json, format_status_text,
-};
-pub use json::{
+pub(crate) use json::{
     format_ack_json, format_bt_devices_json, format_hal_frame_json, format_input_event_json,
+    format_status_json,
 };
-pub use text::{format_ack_text, format_hal_frame_text, format_input_event_text};
+pub(crate) use text::{
+    format_ack_text, format_hal_frame_text, format_input_event_text, format_status_text,
+};
 
 use mzd_protocol::{
-    AckStatus, AudioEqParam, AudioStream, CarKey, DrmYieldReason, GuestStorageBacking,
-    IgnitionState, InputPhase, InterlockBlock, MzdFlags, PowerPhase, RadioBand, ReverseSource,
-    ShutdownReason, TimeSource, VehicleGear, VehicleRegion, VideoStandard, VolumeEventOrigin,
+    AckStatus, AudioEqParam, AudioStream, BtPairingEndReason, CarKey, DisplayPowerMode,
+    DrmYieldReason, GuestStorageBacking, IgnitionState, InputPhase, InterlockBlock, MzdFlags,
+    PowerPhase, RadioBand, ReverseSource, ShutdownReason, TimeSource, VehicleGear, VehicleRegion,
+    VideoStandard, VolumeEventOrigin,
 };
 use std::fmt::Write as _;
 
-pub fn json_escape(s: &str) -> String {
+pub(crate) fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for ch in s.chars() {
@@ -59,7 +56,24 @@ pub(super) fn opt_num<T: ToString>(v: Option<T>) -> String {
     v.map(|x| x.to_string()).unwrap_or_else(|| "null".into())
 }
 
-pub fn power_phase_name(p: PowerPhase) -> &'static str {
+pub(super) fn display_power_mode_name(m: DisplayPowerMode) -> &'static str {
+    match m {
+        DisplayPowerMode::Awake => "awake",
+        DisplayPowerMode::StealthDark => "stealth_dark",
+        DisplayPowerMode::Quiescing => "quiescing",
+    }
+}
+
+pub(super) fn bt_pairing_end_reason_name(r: BtPairingEndReason) -> &'static str {
+    match r {
+        BtPairingEndReason::Bonded => "bonded",
+        BtPairingEndReason::Cancelled => "cancelled",
+        BtPairingEndReason::TimedOut => "timed_out",
+        BtPairingEndReason::Fault => "fault",
+    }
+}
+
+pub(super) fn power_phase_name(p: PowerPhase) -> &'static str {
     match p {
         PowerPhase::Running => "running",
         PowerPhase::PreWake => "prewake",
@@ -70,7 +84,7 @@ pub fn power_phase_name(p: PowerPhase) -> &'static str {
     }
 }
 
-pub fn time_source_name(src: TimeSource) -> &'static str {
+pub(super) fn time_source_name(src: TimeSource) -> &'static str {
     match src {
         TimeSource::Unknown => "unknown",
         TimeSource::Gnss => "gnss",
@@ -80,7 +94,7 @@ pub fn time_source_name(src: TimeSource) -> &'static str {
     }
 }
 
-pub fn stream_name(v: u8) -> &'static str {
+pub(super) fn stream_name(v: u8) -> &'static str {
     match AudioStream::try_from(v) {
         Ok(AudioStream::Media) => "media",
         Ok(AudioStream::Nav) => "nav",
@@ -91,7 +105,7 @@ pub fn stream_name(v: u8) -> &'static str {
     }
 }
 
-pub fn gear_name(v: u8) -> &'static str {
+pub(super) fn gear_name(v: u8) -> &'static str {
     match VehicleGear::try_from(v) {
         Ok(VehicleGear::Park) => "park",
         Ok(VehicleGear::Reverse) => "reverse",
@@ -102,7 +116,7 @@ pub fn gear_name(v: u8) -> &'static str {
     }
 }
 
-pub fn ignition_name(v: u8) -> &'static str {
+pub(super) fn ignition_name(v: u8) -> &'static str {
     match IgnitionState::try_from(v) {
         Ok(IgnitionState::Off) => "off",
         Ok(IgnitionState::Acc) => "acc",
@@ -112,7 +126,7 @@ pub fn ignition_name(v: u8) -> &'static str {
     }
 }
 
-pub fn camera_sig_name(v: u8) -> &'static str {
+pub(super) fn camera_sig_name(v: u8) -> &'static str {
     match v {
         1 => "no_signal",
         2 => "locked",
@@ -120,7 +134,7 @@ pub fn camera_sig_name(v: u8) -> &'static str {
     }
 }
 
-pub fn boot_phase_name(v: u8) -> &'static str {
+pub(super) fn boot_phase_name(v: u8) -> &'static str {
     match v {
         0 => "early_sock",
         1 => "vip_ready",
@@ -129,7 +143,7 @@ pub fn boot_phase_name(v: u8) -> &'static str {
     }
 }
 
-pub fn ack_status_name(s: AckStatus) -> &'static str {
+pub(crate) fn ack_status_name(s: AckStatus) -> &'static str {
     match s {
         AckStatus::Ok => "ok",
         AckStatus::Unsupported => "unsupported",
@@ -267,7 +281,7 @@ pub(super) fn volume_origin_name(o: VolumeEventOrigin) -> &'static str {
     }
 }
 
-pub fn active_flag_names(flags: u32) -> Vec<&'static str> {
+pub(super) fn active_flag_names(flags: u32) -> Vec<&'static str> {
     const TABLE: &[(u32, &str)] = &[
         (MzdFlags::REVERSE_GPIO, "reverse_gpio"),
         (MzdFlags::REVERSE_VIP, "reverse_vip"),

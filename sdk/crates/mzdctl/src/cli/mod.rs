@@ -2,16 +2,13 @@
 //! Zero-dependency command-line parser for `mzdctl`.
 
 mod commands;
-mod inject;
-mod inject_ext;
 
 use commands::{
     parse_backlight_scale, parse_brightness, parse_bt, parse_coex, parse_eq, parse_evict_wifi_sta,
     parse_mute, parse_night_trim, parse_seek, parse_theme, parse_tune, parse_usb_update, parse_vol,
     parse_watch,
 };
-use inject::parse_inject;
-use mzd_protocol::{AudioStream, CarKey, HalCommand, UsbUpdateMode, VehicleGear};
+use mzd_protocol::{AudioStream, HalCommand, UsbUpdateMode};
 use std::path::PathBuf;
 
 pub const DEFAULT_TIMEOUT_MS: u64 = 3_000;
@@ -39,8 +36,8 @@ pub enum Action {
         input: bool,
         count: Option<usize>,
     },
-    /// One or more binary HAL commands executed sequentially with ACK verification.
-    Commands(Vec<HalCommand>),
+    /// Binary HAL command executed with ACK verification.
+    Command(HalCommand),
 }
 
 /// Parse error with concise actionable message.
@@ -92,22 +89,6 @@ COMMANDS:
   uninstall                           Request interlock-guarded uninstall to Stock OS
   usb-update [install|try|staged]     Request USB OS install (default), try-live, or staged OTA
   apply-staged-update                 Verify, promote, and apply staged OTA on p4 into Stage 2
-  inject <target> [args...]           Simulator injection (0x0F00, mzd-vm / simulator only):
-    inject reverse <on|off> [--source gpio|vip|sim]
-    inject acc <on|off> [off|acc|run|start]
-    inject speed <kph> [--gear park|reverse|neutral|drive|low] [--steer <deg>] [--brake on|off]
-    inject battery <mv>
-    inject bose <on|off>
-    inject audio-output-ready <on|off>
-    inject dial <commander|volume> <delta>
-    inject key <name> [down|up|tap]
-    inject touch <down|move|up|cancel> <x> <y> [--slot 0..3]
-    inject wake
-    inject night <on|off> [dimmer_level]
-    inject camera <unknown|no-signal|locked> [ntsc|pal] [on|off]
-    inject time <gnss|rtc|vehicle-bus|sim> <utc_ms|invalid> [--offset-min N] [--dst-min N] [--uncertainty-ms N]
-    inject gnss <invalid|gps|dgps|dr> [--lat DEG --lon DEG] [--sats N] [--alt-m M] [--speed-kph K] [--hdg DEG] [--hdop H] [--utc-ms MS] [--nmea SENTENCE]
-    inject usb-bundle <insert [name] [--dir PATH] [--sha256 HEX] [--no-install]|remove>
 "
 }
 
@@ -134,17 +115,17 @@ fn dispatch_subcommand(cmd: &str, sub: &[&str]) -> Result<Action, ParseError> {
             Ok(Action::BtInfo)
         }
         "watch" => parse_watch(sub),
-        "vol" | "set-volume" => Ok(Action::Commands(vec![parse_vol(sub)?])),
-        "mute" | "set-mute" => Ok(Action::Commands(vec![parse_mute(sub)?])),
-        "brightness" | "set-brightness" => Ok(Action::Commands(vec![parse_brightness(sub)?])),
-        "night-trim" | "set-night-trim" => Ok(Action::Commands(vec![parse_night_trim(sub)?])),
+        "vol" | "set-volume" => Ok(Action::Command(parse_vol(sub)?)),
+        "mute" | "set-mute" => Ok(Action::Command(parse_mute(sub)?)),
+        "brightness" | "set-brightness" => Ok(Action::Command(parse_brightness(sub)?)),
+        "night-trim" | "set-night-trim" => Ok(Action::Command(parse_night_trim(sub)?)),
         "backlight-scale" | "set-backlight-scale" => {
-            Ok(Action::Commands(vec![parse_backlight_scale(sub)?]))
+            Ok(Action::Command(parse_backlight_scale(sub)?))
         }
-        "theme" | "set-night-mode" => Ok(Action::Commands(vec![parse_theme(sub)?])),
-        "eq" | "set-eq" => Ok(Action::Commands(vec![parse_eq(sub)?])),
-        "tune" | "tune-radio" => Ok(Action::Commands(vec![parse_tune(sub)?])),
-        "seek" | "seek-radio" => Ok(Action::Commands(vec![parse_seek(sub)?])),
+        "theme" | "set-night-mode" => Ok(Action::Command(parse_theme(sub)?)),
+        "eq" | "set-eq" => Ok(Action::Command(parse_eq(sub)?)),
+        "tune" | "tune-radio" => Ok(Action::Command(parse_tune(sub)?)),
+        "seek" | "seek-radio" => Ok(Action::Command(parse_seek(sub)?)),
         "bt" => {
             if sub
                 .first()
@@ -153,31 +134,30 @@ fn dispatch_subcommand(cmd: &str, sub: &[&str]) -> Result<Action, ParseError> {
                 require_no_args("bt info", &sub[1..])?;
                 Ok(Action::BtInfo)
             } else {
-                Ok(Action::Commands(vec![parse_bt(sub)?]))
+                Ok(Action::Command(parse_bt(sub)?))
             }
         }
-        "coex" | "radio-coex" => Ok(Action::Commands(vec![parse_coex(sub)?])),
-        "evict-wifi-sta" => Ok(Action::Commands(vec![parse_evict_wifi_sta(sub)?])),
+        "coex" | "radio-coex" => Ok(Action::Command(parse_coex(sub)?)),
+        "evict-wifi-sta" => Ok(Action::Command(parse_evict_wifi_sta(sub)?)),
         "reboot-stock" => {
             require_no_args("reboot-stock", sub)?;
-            Ok(Action::Commands(vec![HalCommand::RebootStock]))
+            Ok(Action::Command(HalCommand::RebootStock))
         }
         "enter-boot-menu" => {
             require_no_args("enter-boot-menu", sub)?;
-            Ok(Action::Commands(vec![HalCommand::EnterBootMenu]))
+            Ok(Action::Command(HalCommand::EnterBootMenu))
         }
         "uninstall" => {
             require_no_args("uninstall", sub)?;
-            Ok(Action::Commands(vec![HalCommand::Uninstall]))
+            Ok(Action::Command(HalCommand::Uninstall))
         }
-        "usb-update" => Ok(Action::Commands(vec![parse_usb_update(sub)?])),
+        "usb-update" => Ok(Action::Command(parse_usb_update(sub)?)),
         "apply-staged-update" => {
             require_no_args("apply-staged-update", sub)?;
-            Ok(Action::Commands(vec![HalCommand::UsbUpdate {
+            Ok(Action::Command(HalCommand::UsbUpdate {
                 mode: UsbUpdateMode::ApplyStaged,
-            }]))
+            }))
         }
-        "inject" => Ok(Action::Commands(parse_inject(sub)?)),
         other => Err(err(format!("unknown command '{other}' (see --help)"))),
     }
 }
@@ -249,18 +229,9 @@ pub fn parse_args(args: &[String]) -> Result<ParsedCli, ParseError> {
 
     let action = dispatch_subcommand(rest[0], &rest[1..])?;
     let default_timeout = match &action {
-        Action::Commands(cmds)
-            if cmds.iter().any(|c| {
-                matches!(
-                    c,
-                    HalCommand::UsbUpdate {
-                        mode: UsbUpdateMode::ApplyStaged
-                    }
-                )
-            }) =>
-        {
-            APPLY_STAGED_DEFAULT_TIMEOUT_MS
-        }
+        Action::Command(HalCommand::UsbUpdate {
+            mode: UsbUpdateMode::ApplyStaged,
+        }) => APPLY_STAGED_DEFAULT_TIMEOUT_MS,
         _ => DEFAULT_TIMEOUT_MS,
     };
     Ok(ParsedCli {
@@ -269,16 +240,6 @@ pub fn parse_args(args: &[String]) -> Result<ParsedCli, ParseError> {
         json,
         action,
     })
-}
-
-pub(super) fn parse_touch_slot(s: &str) -> Result<u8, ParseError> {
-    let slot: u8 = s
-        .parse()
-        .map_err(|_| err(format!("invalid touch slot '{s}' (expected 0..=3)")))?;
-    if slot > 3 {
-        return Err(err(format!("touch slot {slot} out of range (0..=3)")));
-    }
-    Ok(slot)
 }
 
 pub(super) fn parse_audio_stream(s: &str) -> Result<AudioStream, ParseError> {
@@ -302,65 +263,4 @@ pub(super) fn parse_bool(s: &str, name: &str) -> Result<bool, ParseError> {
             "invalid {name} value '{other}' (expected on|off)"
         ))),
     }
-}
-
-pub(super) fn parse_gear(s: &str) -> Result<VehicleGear, ParseError> {
-    match s.to_ascii_lowercase().as_str() {
-        "unknown" => Ok(VehicleGear::Unknown),
-        "park" | "p" => Ok(VehicleGear::Park),
-        "reverse" | "r" => Ok(VehicleGear::Reverse),
-        "neutral" | "n" => Ok(VehicleGear::Neutral),
-        "drive" | "d" => Ok(VehicleGear::Drive),
-        "low" | "l" => Ok(VehicleGear::Low),
-        other => Err(err(format!(
-            "invalid gear '{other}' (expected unknown|park|reverse|neutral|drive|low)"
-        ))),
-    }
-}
-
-pub(super) fn parse_car_key(s: &str) -> Result<CarKey, ParseError> {
-    let norm = s.to_ascii_lowercase().replace('_', "-");
-    match norm.as_str() {
-        "nav" => Ok(CarKey::Nav),
-        "home" => Ok(CarKey::Home),
-        "music" => Ok(CarKey::Music),
-        "back" => Ok(CarKey::Back),
-        "favorites" | "fav" => Ok(CarKey::Favorites),
-        "commander-push" | "push" | "enter" | "select" => Ok(CarKey::CommanderPush),
-        "commander-up" | "up" => Ok(CarKey::CommanderUp),
-        "commander-down" | "down" => Ok(CarKey::CommanderDown),
-        "commander-left" | "left" => Ok(CarKey::CommanderLeft),
-        "commander-right" | "right" => Ok(CarKey::CommanderRight),
-        "swc-vol-up" | "vol-up" => Ok(CarKey::SwcVolUp),
-        "swc-vol-down" | "vol-down" => Ok(CarKey::SwcVolDown),
-        "swc-mute" | "mute" => Ok(CarKey::SwcMute),
-        "swc-track-next" | "track-next" | "next" => Ok(CarKey::SwcTrackNext),
-        "swc-track-prev" | "track-prev" | "prev" => Ok(CarKey::SwcTrackPrev),
-        "swc-voice" | "voice" => Ok(CarKey::SwcVoice),
-        "swc-call-answer" | "call-answer" | "answer" => Ok(CarKey::SwcCallAnswer),
-        "swc-call-hangup" | "call-hangup" | "hangup" => Ok(CarKey::SwcCallHangup),
-        other => Err(err(format!("unknown CarKey '{other}'"))),
-    }
-}
-
-/// Parse non-negative decimal with 0.1 precision into `u16` tenths (e.g. `"54.5"` -> `545`).
-pub(super) fn parse_scaled_u16(s: &str, name: &str) -> Result<u16, ParseError> {
-    let val: f64 = s
-        .parse()
-        .map_err(|_| err(format!("invalid {name} value '{s}'")))?;
-    if !val.is_finite() || val < 0.0 || val > 6553.5 {
-        return Err(err(format!("{name} '{s}' out of range (0.0..=6553.5)")));
-    }
-    Ok((val * 10.0).round() as u16)
-}
-
-/// Parse signed decimal with 0.1 precision into `i16` tenths (e.g. `"-14.5"` -> `-145`).
-pub(super) fn parse_scaled_i16(s: &str, name: &str) -> Result<i16, ParseError> {
-    let val: f64 = s
-        .parse()
-        .map_err(|_| err(format!("invalid {name} value '{s}'")))?;
-    if !val.is_finite() || !(-3276.8..=3276.7).contains(&val) {
-        return Err(err(format!("{name} '{s}' out of range (-3276.8..=3276.7)")));
-    }
-    Ok((val * 10.0).round() as i16)
 }

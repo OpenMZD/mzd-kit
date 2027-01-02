@@ -81,7 +81,8 @@ pub(super) fn parse_vol(args: &[&str]) -> Result<HalCommand, ParseError> {
             }
         }
     }
-    let level = level.ok_or_else(|| err("usage: mzdctl vol <0..100> [--stream media|nav|call]"))?;
+    let level = level
+        .ok_or_else(|| err("usage: mzdctl vol <0..100> [--stream media|nav|voice|call|chime]"))?;
     Ok(HalCommand::SetVolume { level, stream })
 }
 

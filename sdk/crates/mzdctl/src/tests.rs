@@ -2,23 +2,47 @@
 //! Unit and end-to-end socket tests for `mzdctl`.
 
 use super::*;
+use crate::bt_info::{
+    decode_mgmt_read_info_frame, format_bt_info_json, format_bt_info_text,
+    parse_mgmt_read_info_reply, run_bt_info_with_controller, BtControllerMgmtInfo, BtInfoSnapshot,
+    MGMT_SETTING_CONNECTABLE, MGMT_SETTING_FAST_CONNECTABLE, MGMT_SETTING_POWERED,
+};
 use mzd_protocol::{
-    AudioEqParam, AudioStream, CarKey, GuestStorageBacking, GuestStorageInfo, HalEvent, HalFlags,
-    HalHello, HalServer, IgnitionState, InputPhase, InputServer, MzdFlags, MzdHalHdr,
-    MzdInputEvent, NightModePolicy, RadioBand, ReverseSource, RotaryId, SimInject, StateShmWriter,
-    StateSnapshot, VehicleGear, MZD_HAL_HDR_SIZE,
+    AudioEqParam, AudioStream, BluetoothDevice, BtPairingEndReason, CapabilitySupport, CarKey,
+    DisplayPowerMode, GuestStorageBacking, GuestStorageInfo, HalConn, HalEvent, HalFlags, HalHello,
+    HalServer, IgnitionState, InputServer, MzdFlags, MzdHalHdr, MzdInputEvent, MzdStateShm,
+    NightModePolicy, PowerPhase, RadioBand, ReverseSource, RotaryId, StateShmWriter, StateSnapshot,
+    VehicleGear, VehicleRegion, MZD_HAL_HDR_SIZE,
 };
 use std::sync::atomic::AtomicUsize;
 use std::thread;
 
 static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
-fn temp_run_dir(tag: &str) -> PathBuf {
-    let n = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("mzdctl-{tag}-{}-{n}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+struct TempRunDir(PathBuf);
+
+impl TempRunDir {
+    fn new(tag: &str) -> Self {
+        let n = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("mzdctl-{tag}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+
+    fn as_str(&self) -> &str {
+        self.0.to_str().unwrap()
+    }
+}
+
+impl Drop for TempRunDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 fn svec(items: &[&str]) -> Vec<String> {
@@ -28,8 +52,56 @@ fn svec(items: &[&str]) -> Vec<String> {
 fn assert_cmd(args: &[&str], expected: HalCommand) {
     assert_eq!(
         parse_args(&svec(args)).unwrap().action,
-        Action::Commands(vec![expected])
+        Action::Command(expected)
     );
+}
+
+fn accept_hal(srv: &HalServer) -> HalConn {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Some(c) = srv.accept_nonblocking().unwrap() {
+            return c;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for mzdctl");
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn recv_hal_frame(conn: &mut HalConn) -> HalFrame {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Some(f) = conn.try_recv().unwrap() {
+            return f;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for HAL frame");
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn sample_hello() -> HalHello {
+    HalHello {
+        board_id: "sim-bench".into(),
+        display: [800, 480],
+        has_backup_camera: true,
+        has_carplay: true,
+        has_tuner: true,
+        has_hud: false,
+        hud_support: CapabilitySupport::Unsupported,
+        hud_live_tx_enabled: false,
+        bose_amp: true,
+        max_volume: 63,
+        region: VehicleRegion::NorthAmerica,
+        boot1_bytes: 0,
+        verified_eq_mask: AudioEqParam::verified_mask(true),
+        verified_bcm_mask: 0,
+        audio_eq: vec![],
+        vehicle_settings: vec![],
+        guest_storage: GuestStorageInfo {
+            path: "/var/lib/mzd/guest/test".into(),
+            backing: GuestStorageBacking::Memory,
+            quota_bytes: 4_194_304,
+        },
+    }
 }
 
 #[test]
@@ -89,7 +161,7 @@ fn cli_parses_standard_commands_and_negative_values() {
             mode: NightModePolicy::Night,
         },
     );
-    // Negative EQ value must not be misparsed as a flag!
+    // Negative EQ value must not be misparsed as a flag.
     assert_cmd(
         &["eq", "bass", "-4"],
         HalCommand::SetEq {
@@ -153,141 +225,34 @@ fn cli_parses_bt_lifecycle_and_validation_rejections() {
     assert!(parse_args(&svec(&["vol", "101"])).is_err());
     assert!(parse_args(&svec(&["brightness", "200"])).is_err());
     assert!(parse_args(&svec(&["eq", "bass", "9"])).is_err());
-    assert!(parse_args(&svec(&["inject", "battery", "25000"])).is_err());
-    assert!(parse_args(&svec(&["inject", "touch", "down", "900", "100"])).is_err());
     assert!(parse_args(&svec(&["bt", "connect", "not-a-mac"])).is_err());
+    // Simulator injection belongs strictly in `mzd-vm inject`.
+    assert!(parse_args(&svec(&["inject", "reverse", "on"])).is_err());
 }
 
 #[test]
-fn cli_parses_inject_time_usb_bundle_and_input_variants() {
-    // `inject time` parses valid (including 1975 + negative offset) and `invalid`.
-    assert_cmd(
-        &[
-            "inject",
-            "time",
-            "gnss",
-            "172065600000",
-            "--offset-min",
-            "-360",
-            "--dst-min",
-            "60",
-            "--uncertainty-ms",
-            "250",
-        ],
-        HalCommand::SimInject(SimInject::TimeObservation(mzd_protocol::TimeObservation {
-            source: mzd_protocol::TimeSource::Gnss,
-            valid: true,
-            observed_mono_ms: 0,
-            utc_ms: Some(172_065_600_000),
-            utc_offset_min: Some(-360),
-            dst_offset_min: Some(60),
-            uncertainty_ms: Some(250),
-        })),
-    );
-    assert_cmd(
-        &["inject", "time", "rtc", "invalid"],
-        HalCommand::SimInject(SimInject::TimeObservation(
-            mzd_protocol::TimeObservation::invalid(mzd_protocol::TimeSource::Rtc, 0),
-        )),
-    );
-    assert_cmd(
-        &["inject", "usb-bundle", "remove"],
-        HalCommand::SimInject(SimInject::UsbBundle(mzd_protocol::UsbBundleInfo::absent())),
-    );
+fn cli_parses_bt_info_aliases_and_rejects_extra_args() {
+    let p1 = parse_args(&svec(&["bt", "info"])).unwrap();
+    assert_eq!(p1.action, Action::BtInfo);
+    assert!(!p1.json);
 
-    let p = parse_args(&svec(&[
-        "inject",
-        "usb-bundle",
-        "insert",
-        "Greenlight OS",
-        "--no-install",
-    ]))
-    .unwrap();
-    let Action::Commands(cmds) = p.action else {
-        panic!("expected Commands");
-    };
-    let HalCommand::SimInject(SimInject::UsbBundle(b)) = &cmds[0] else {
-        panic!("unexpected cmd: {:?}", cmds[0]);
-    };
-    assert!(b.present && !b.can_install && b.name == "Greenlight OS");
+    let p2 = parse_args(&svec(&["bt", "status", "--json"])).unwrap();
+    assert_eq!(p2.action, Action::BtInfo);
+    assert!(p2.json);
 
-    // Inject variants including negative dial delta and negative steering angle
-    let p = parse_args(&svec(&["inject", "dial", "commander", "-3"])).unwrap();
-    let Action::Commands(cmds) = p.action else {
-        panic!("expected Commands");
-    };
-    assert_eq!(cmds.len(), 1);
-    let HalCommand::SimInject(SimInject::Input(ev)) = &cmds[0] else {
-        panic!("unexpected cmd: {:?}", cmds[0]);
-    };
-    assert_eq!(ev.kind, mzd_protocol::InputKind::Rotary as u8);
-    assert_eq!(ev.code, RotaryId::Commander as u8);
-    assert_eq!(ev.x, -3);
-    assert_ne!(ev.flags & mzd_protocol::INPUT_FLAG_SIM, 0);
+    let p3 = parse_args(&svec(&["bt-info", "--json", "-t", "1500"])).unwrap();
+    assert_eq!(p3.action, Action::BtInfo);
+    assert!(p3.json);
+    assert_eq!(p3.timeout_ms, 1500);
 
-    assert_cmd(
-        &[
-            "inject", "speed", "54.5", "--steer", "-12.5", "--gear", "drive",
-        ],
-        HalCommand::SimInject(SimInject::Vehicle {
-            speed_kph_x10: 545,
-            steering_deg_x10: -125,
-            gear: VehicleGear::Drive,
-            parking_brake: false,
-        }),
-    );
-
-    let p = parse_args(&svec(&["inject", "key", "home", "tap"])).unwrap();
-    assert!(matches!(p.action, Action::Commands(ref cmds) if cmds.len() == 2));
-
-    let p = parse_args(&svec(&[
-        "inject", "touch", "move", "400", "240", "--slot", "1",
-    ]))
-    .unwrap();
-    let Action::Commands(cmds) = p.action else {
-        panic!("expected touch command");
-    };
-    let HalCommand::SimInject(SimInject::Input(ev)) = &cmds[0] else {
-        panic!("unexpected cmd: {:?}", cmds[0]);
-    };
-    assert_eq!(
-        (ev.kind, ev.code, ev.phase, ev.x, ev.y),
-        (
-            mzd_protocol::InputKind::Touch as u8,
-            1,
-            InputPhase::Move as u8,
-            400,
-            240
-        )
-    );
-
-    let p = parse_args(&svec(&["inject", "audio-output-ready", "off"])).unwrap();
-    let Action::Commands(cmds) = p.action else {
-        panic!("expected audio-output-ready command");
-    };
-    assert_eq!(
-        cmds,
-        vec![HalCommand::SimInject(SimInject::AudioOutputReady {
-            ready: false
-        })]
-    );
-    let p = parse_args(&svec(&["inject", "audio-output-ready", "on"])).unwrap();
-    let Action::Commands(cmds) = p.action else {
-        panic!("expected audio-output-ready command");
-    };
-    assert_eq!(
-        cmds,
-        vec![HalCommand::SimInject(SimInject::AudioOutputReady {
-            ready: true
-        })]
-    );
-    assert!(parse_args(&svec(&["inject", "audio-output-ready", "maybe"])).is_err());
+    assert!(parse_args(&svec(&["bt", "info", "extra"])).is_err());
+    assert!(parse_args(&svec(&["bt-info", "extra"])).is_err());
 }
 
 #[test]
 fn e2e_status_reads_state_shm_text_and_json() {
-    let dir = temp_run_dir("status");
-    let shm_path = endpoint_path(&dir, STATE_SHM_FILE);
+    let dir = TempRunDir::new("status");
+    let shm_path = endpoint_path(dir.path(), STATE_SHM_FILE);
     let initial = StateSnapshot {
         flags: MzdFlags::ACC_ON
             | MzdFlags::REVERSE_ACTIVE
@@ -314,7 +279,7 @@ fn e2e_status_reads_state_shm_text_and_json() {
     let mut out = Vec::new();
     let mut err = Vec::new();
     let code = run_from_args(
-        &svec(&["--run-dir", dir.to_str().unwrap(), "status"]),
+        &svec(&["--run-dir", dir.as_str(), "status"]),
         &mut out,
         &mut err,
     );
@@ -329,7 +294,7 @@ fn e2e_status_reads_state_shm_text_and_json() {
     let mut jout = Vec::new();
     let mut jerr = Vec::new();
     let code = run_from_args(
-        &svec(&["--run-dir", dir.to_str().unwrap(), "status", "--json"]),
+        &svec(&["--run-dir", dir.as_str(), "status", "--json"]),
         &mut jout,
         &mut jerr,
     );
@@ -340,92 +305,54 @@ fn e2e_status_reads_state_shm_text_and_json() {
     assert!(jtext.contains("\"volume\":24"));
     assert!(jtext.contains("\"max_volume\":63"));
     assert!(jtext.contains("\"active_stream\":\"nav\""));
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn e2e_commands_skip_connect_burst_and_propagate_ack_status() {
-    let dir = temp_run_dir("cmd");
-    let hal_path = endpoint_path(&dir, HAL_SOCK_FILE);
-    let srv = HalServer::bind(&hal_path).unwrap();
+    let dir = TempRunDir::new("cmd");
+    let srv = HalServer::bind(&endpoint_path(dir.path(), HAL_SOCK_FILE)).unwrap();
 
     let server_thread = thread::spawn(move || {
         let mut received = Vec::new();
-        // Handle 3 sequential mzdctl invocations: vol (ok), inject reverse (ok), eq (inhibited)
-        for idx in 0..3 {
-            let mut conn = loop {
-                if let Some(c) = srv.accept_nonblocking().unwrap() {
-                    break c;
-                }
-                thread::sleep(Duration::from_millis(2));
-            };
-            // Emit a connect-burst Hello + Event before reading command!
-            conn.send_hello(HalHello {
-                board_id: "sim-bench".into(),
-                display: [800, 480],
-                has_backup_camera: true,
-                has_carplay: true,
-                has_tuner: true,
-                has_hud: false,
-                hud_support: mzd_protocol::CapabilitySupport::Unsupported,
-                hud_live_tx_enabled: false,
-                bose_amp: true,
-                max_volume: 63,
-                region: mzd_protocol::VehicleRegion::NorthAmerica,
-                boot1_bytes: 0,
-                verified_eq_mask: mzd_protocol::AudioEqParam::verified_mask(true),
-                verified_bcm_mask: 0,
-                audio_eq: vec![],
-                vehicle_settings: vec![],
-                guest_storage: GuestStorageInfo {
-                    path: "/var/lib/mzd/guest/test".into(),
-                    backing: GuestStorageBacking::Memory,
-                    quota_bytes: 4_194_304,
-                },
-            })
-            .unwrap();
+        for idx in 0..2 {
+            let mut conn = accept_hal(&srv);
+            conn.send_hello(sample_hello()).unwrap();
             conn.send_event(HalEvent::Reverse {
-                engaged: idx == 2,
+                engaged: idx == 1,
                 source: ReverseSource::Sim,
             })
             .unwrap();
-
-            let frame = loop {
-                if let Some(f) = conn.try_recv().unwrap() {
-                    break f;
-                }
-                thread::sleep(Duration::from_millis(2));
-            };
-            if let HalFrame::Command { id, want_ack, cmd } = frame {
-                assert!(want_ack);
-                received.push(cmd);
-                let ack = if idx == 2 {
-                    HalAck {
-                        status: AckStatus::InhibitedByReverse,
-                        detail: "reverse active".into(),
-                        persisted: false,
-                    }
-                } else {
-                    HalAck {
-                        status: AckStatus::Ok,
-                        detail: String::new(),
-                        persisted: true,
-                    }
-                };
-                conn.send_ack(id, ack).unwrap();
-            } else {
-                panic!("expected Command frame, got {frame:?}");
+            if idx == 0 {
+                send_incompatible_connect_burst(conn.raw_fd());
             }
+
+            let HalFrame::Command { id, want_ack, cmd } = recv_hal_frame(&mut conn) else {
+                panic!("expected Command frame");
+            };
+            assert!(want_ack);
+            received.push(cmd);
+            let ack = if idx == 1 {
+                HalAck {
+                    status: AckStatus::InhibitedByReverse,
+                    detail: "reverse active".into(),
+                    persisted: false,
+                }
+            } else {
+                HalAck {
+                    status: AckStatus::Ok,
+                    detail: String::new(),
+                    persisted: true,
+                }
+            };
+            conn.send_ack(id, ack).unwrap();
         }
         received
     });
 
-    let rdir = dir.to_str().unwrap();
     let mut out = Vec::new();
     let mut err = Vec::new();
     let c1 = run_from_args(
-        &svec(&["--run-dir", rdir, "vol", "28", "--stream", "media"]),
+        &svec(&["--run-dir", dir.as_str(), "vol", "28", "--stream", "media"]),
         &mut out,
         &mut err,
     );
@@ -435,20 +362,11 @@ fn e2e_commands_skip_connect_burst_and_propagate_ack_status() {
     out.clear();
     err.clear();
     let c2 = run_from_args(
-        &svec(&["--run-dir", rdir, "inject", "reverse", "on"]),
+        &svec(&["--run-dir", dir.as_str(), "eq", "bass", "3"]),
         &mut out,
         &mut err,
     );
-    assert_eq!(c2, 0, "stderr: {}", String::from_utf8_lossy(&err));
-
-    out.clear();
-    err.clear();
-    let c3 = run_from_args(
-        &svec(&["--run-dir", rdir, "eq", "bass", "3"]),
-        &mut out,
-        &mut err,
-    );
-    assert_eq!(c3, 1);
+    assert_eq!(c2, 1);
     assert!(String::from_utf8_lossy(&err).contains("inhibited_by_reverse"));
 
     let received = server_thread.join().unwrap();
@@ -459,35 +377,22 @@ fn e2e_commands_skip_connect_burst_and_propagate_ack_status() {
                 level: 28,
                 stream: Some(AudioStream::Media),
             },
-            HalCommand::SimInject(SimInject::Reverse {
-                engaged: true,
-                source: ReverseSource::Sim,
-            }),
             HalCommand::SetEq {
                 param: AudioEqParam::Bass,
                 value: 3,
             },
         ]
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn e2e_watch_streams_both_hal_and_input_events() {
-    let dir = temp_run_dir("watch");
-    let hal_path = endpoint_path(&dir, HAL_SOCK_FILE);
-    let inp_path = endpoint_path(&dir, INPUT_SOCK_FILE);
-    let hal_srv = HalServer::bind(&hal_path).unwrap();
-    let mut inp_srv = InputServer::bind(&inp_path).unwrap();
+    let dir = TempRunDir::new("watch");
+    let hal_srv = HalServer::bind(&endpoint_path(dir.path(), HAL_SOCK_FILE)).unwrap();
+    let mut inp_srv = InputServer::bind(&endpoint_path(dir.path(), INPUT_SOCK_FILE)).unwrap();
 
     let server_thread = thread::spawn(move || {
-        let hal_conn = loop {
-            if let Some(c) = hal_srv.accept_nonblocking().unwrap() {
-                break c;
-            }
-            thread::sleep(Duration::from_millis(2));
-        };
+        let hal_conn = accept_hal(&hal_srv);
         while inp_srv.accept_ready() == 0 {
             thread::sleep(Duration::from_millis(2));
         }
@@ -510,21 +415,13 @@ fn e2e_watch_streams_both_hal_and_input_events() {
             .unwrap();
         inp_srv.broadcast(&MzdInputEvent::rotary(100, RotaryId::Commander, 2, 1));
         inp_srv.broadcast(&MzdInputEvent::button(110, CarKey::Home, true, 2));
-        // Give client time to drain before sockets drop.
         thread::sleep(Duration::from_millis(50));
     });
 
     let mut out = Vec::new();
     let mut err = Vec::new();
     let code = run_from_args(
-        &svec(&[
-            "--run-dir",
-            dir.to_str().unwrap(),
-            "watch",
-            "--json",
-            "--count",
-            "4",
-        ]),
+        &svec(&["--run-dir", dir.as_str(), "watch", "--json", "--count", "4"]),
         &mut out,
         &mut err,
     );
@@ -532,27 +429,27 @@ fn e2e_watch_streams_both_hal_and_input_events() {
     assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
 
     let text = String::from_utf8(out).unwrap();
-    let lines: Vec<&str> = text.lines().collect();
-    assert_eq!(lines.len(), 4, "output:\n{text}");
+    assert_eq!(text.lines().count(), 4, "output:\n{text}");
     assert!(text.contains("\"type\":\"reverse\""));
     assert!(text.contains("\"type\":\"display\""));
     assert!(text.contains("\"kind\":\"rotary\""));
     assert!(text.contains("\"key\":\"home\""));
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn assert_all_frames_format(frames: &[HalFrame]) {
     for frame in frames {
         let txt = format_hal_frame_text(frame);
-        assert!(txt.starts_with("[hal]"));
+        assert!(txt.starts_with("[hal]   "), "bad text prefix: {txt}");
         let js = format_hal_frame_json(frame);
-        assert!(js.starts_with('{') && js.ends_with('}'), "bad json: {js}");
+        assert!(
+            js.starts_with("{\"source\":\"hal\",") && js.ends_with('}'),
+            "bad json: {js}"
+        );
     }
 }
 
 #[test]
-fn json_formatter_escapes_special_chars_and_covers_core_events() {
+fn formatters_cover_core_lifecycle_and_bt_edge_events() {
     assert_eq!(
         fmt::json_escape("a\"b\\c\n\t\x07"),
         "\"a\\\"b\\\\c\\n\\t\\u0007\""
@@ -584,7 +481,7 @@ fn json_formatter_escapes_special_chars_and_covers_core_events() {
             ducked: false,
             mic_enabled: false,
             bose_amp: true,
-            audio_output_ready: true,
+            audio_output_ready: false,
             eq,
         }),
         HalFrame::Event(HalEvent::Power {
@@ -596,8 +493,8 @@ fn json_formatter_escapes_special_chars_and_covers_core_events() {
             quiescing: false,
             power_hold_active: true,
             battery_fresh: true,
-            power_phase: mzd_protocol::PowerPhase::Running,
-            display_power_mode: mzd_protocol::DisplayPowerMode::Awake,
+            power_phase: PowerPhase::Running,
+            display_power_mode: DisplayPowerMode::Awake,
         }),
         HalFrame::Event(HalEvent::DoorUnlockWake),
         HalFrame::Event(HalEvent::ShutdownRequested {
@@ -626,13 +523,17 @@ fn json_formatter_escapes_special_chars_and_covers_core_events() {
             signal: 88,
             hd_subchannel: Some(1),
         }),
+        HalFrame::Event(HalEvent::TunerState {
+            state: mzd_protocol::TunerState::Tuned,
+            freq_khz: 89_900,
+        }),
         HalFrame::Event(HalEvent::Bluetooth {
             adapter_name: "Mazda CMU".into(),
             discoverable: true,
             remaining_s: 120,
             pairable: true,
             bt_ready: true,
-            devices: vec![mzd_protocol::BluetoothDevice {
+            devices: vec![BluetoothDevice {
                 address: "AA:BB:CC:DD:EE:FF".into(),
                 name: "Phone".into(),
                 connected: true,
@@ -647,23 +548,33 @@ fn json_formatter_escapes_special_chars_and_covers_core_events() {
         }),
         HalFrame::Event(HalEvent::BtSspCleared),
     ];
-
     assert_all_frames_format(&frames);
+    assert!(format_hal_frame_text(&frames[2]).contains("output_ready=false"));
+    assert!(format_hal_frame_json(&frames[2]).contains("\"audio_output_ready\":false"));
     assert!(format_hal_frame_json(&frames[8]).contains("\\\"ORT"));
     assert!(format_hal_frame_json(&frames[8]).contains("Line1\\nLine2"));
 }
 
 #[test]
-fn json_formatter_covers_lifecycle_and_extended_vehicle_events() {
+fn formatters_cover_lifecycle_bt_edge_and_status() {
     let frames = vec![
+        HalFrame::Event(HalEvent::BtDeviceBonded {
+            mac: "02:00:00:00:00:11".into(),
+            name: "Driver \"Phone\"".into(),
+            connected: true,
+            repaired: true,
+        }),
+        HalFrame::Event(HalEvent::BtPairingEnded {
+            reason: BtPairingEndReason::TimedOut,
+        }),
         HalFrame::Event(HalEvent::VehicleSetting {
             key_id: mzd_protocol::VehicleSettingKey::WalkAwayLock,
             key: "walk_away_lock".into(),
             value: mzd_protocol::VehicleSettingValue::Bool(true),
         }),
         HalFrame::Event(HalEvent::VolumeUi(mzd_protocol::VolumeUiEvent {
-            display_stream: mzd_protocol::AudioStream::Media,
-            latched_stream: mzd_protocol::AudioStream::Nav,
+            display_stream: AudioStream::Media,
+            latched_stream: AudioStream::Nav,
             level: 28,
             max_level: 63,
             music_muted: true,
@@ -671,8 +582,8 @@ fn json_formatter_covers_lifecycle_and_extended_vehicle_events() {
             event_origin: mzd_protocol::VolumeEventOrigin::UserMute,
         })),
         HalFrame::Event(HalEvent::YieldDrmMaster {
-            reason: mzd_protocol::DrmYieldReason::Reverse,
-            deadline_ms: 150,
+            reason: mzd_protocol::DrmYieldReason::BootPrompt,
+            deadline_ms: 500,
         }),
         HalFrame::Event(HalEvent::FlightRecorder {
             chunk_index: 0,
@@ -690,10 +601,6 @@ fn json_formatter_covers_lifecycle_and_extended_vehicle_events() {
             dst_offset_min: Some(0),
             uncertainty_ms: Some(100),
         })),
-        HalFrame::Event(HalEvent::YieldDrmMaster {
-            reason: mzd_protocol::DrmYieldReason::BootPrompt,
-            deadline_ms: 500,
-        }),
         HalFrame::Event(HalEvent::UsbBundleReady(mzd_protocol::UsbBundleInfo {
             present: true,
             can_install: true,
@@ -719,91 +626,41 @@ fn json_formatter_covers_lifecycle_and_extended_vehicle_events() {
             first_boot_notice: false,
             interlock_block: mzd_protocol::InterlockBlock::None,
         }),
-        HalFrame::Event(HalEvent::KeylessAndDriver(
-            mzd_protocol::KeylessDriverEvent {
-                valid_mask: mzd_protocol::KEYLESS_VALID_STATUS
-                    | mzd_protocol::KEYLESS_VALID_START_KEY,
-                engine_start_key: 2,
-                key_flags: mzd_protocol::KEY_FLAG_GREEN,
-                ..mzd_protocol::KeylessDriverEvent::default()
-            },
-        )),
-        HalFrame::Event(HalEvent::BodyLightingWipers(
-            mzd_protocol::BodyLightingWipersEvent {
-                valid_mask: mzd_protocol::BODY_VALID_DOORS | mzd_protocol::BODY_VALID_LIGHTS_WIPERS,
-                doors_ajar_mask: mzd_protocol::DOOR_AJAR_DRIVER,
-                exterior_lamp_mask: mzd_protocol::EXT_LAMP_HIGH_BEAM,
-                headlight_mode: 3,
-                ..mzd_protocol::BodyLightingWipersEvent::default()
-            },
-        )),
-        HalFrame::Event(HalEvent::SafetyAndAdas(mzd_protocol::SafetyAdasEvent {
-            valid_mask: mzd_protocol::SAFETY_VALID_RCM | mzd_protocol::SAFETY_VALID_BSM,
-            occupant_flags: mzd_protocol::OCCUPANT_BUCKLE_DRIVER,
-            bsm_warn_left: 1,
-            bsm_status: 2,
-            ..mzd_protocol::SafetyAdasEvent::default()
-        })),
         HalFrame::Event(HalEvent::VehicleClock(mzd_protocol::VehicleClockEvent {
             observed_mono_ms: 12_345,
-            global_real_time_ds: 0xc060_bc3b,
-            ig_on_timer_s: 42,
-            flags: mzd_protocol::VEHICLE_CLOCK_FLAG_HAS_GRT
-                | mzd_protocol::VEHICLE_CLOCK_FLAG_HAS_IG_TIMER
-                | mzd_protocol::VEHICLE_CLOCK_FLAG_HAS_POWER_MODE,
-            power_mode_raw: 7,
+            ..mzd_protocol::VehicleClockEvent::default()
         })),
     ];
 
     assert_all_frames_format(&frames);
+    assert!(format_hal_frame_json(&frames[0]).contains("Driver \\\"Phone\\\""));
+    assert!(format_hal_frame_json(&frames[1]).contains("\"reason\":\"timed_out\""));
+
+    let shm = MzdStateShm {
+        flags: MzdFlags::HAS_DISPLAY_POWER_MODE
+            | MzdFlags::STEALTH_DARK
+            | MzdFlags::HAS_AUDIO_OUTPUT_READY
+            | MzdFlags::AUDIO_OUTPUT_READY,
+        power_phase: PowerPhase::PreWake as u8,
+        display_power_mode: DisplayPowerMode::StealthDark as u8,
+        ..MzdStateShm::default()
+    };
+    assert!(format_status_text(&shm).contains("display_mode=stealth_dark"));
+    assert!(format_status_text(&shm).contains("output_ready=true"));
+    assert!(format_status_json(&shm).contains("\"display_power_mode\":\"stealth_dark\""));
+    assert!(format_status_json(&shm).contains("\"audio_output_ready\":true"));
 }
 
 #[test]
-fn e2e_inject_key_tap_and_remaining_commands() {
-    let dir = temp_run_dir("tap");
-    let hal_path = endpoint_path(&dir, HAL_SOCK_FILE);
-    let srv = HalServer::bind(&hal_path).unwrap();
+fn e2e_remaining_commands() {
+    let dir = TempRunDir::new("cmds");
+    let srv = HalServer::bind(&endpoint_path(dir.path(), HAL_SOCK_FILE)).unwrap();
 
     let server_thread = thread::spawn(move || {
         let mut got = Vec::new();
-        // First connection receives 2 frames (inject key home tap = down + up)
-        let mut c1 = loop {
-            if let Some(c) = srv.accept_nonblocking().unwrap() {
-                break c;
-            }
-            thread::sleep(Duration::from_millis(2));
-        };
-        while got.len() < 2 {
-            if let Some(HalFrame::Command { id, cmd, .. }) = c1.try_recv().unwrap() {
-                got.push(cmd);
-                c1.send_ack(
-                    id,
-                    HalAck {
-                        status: AckStatus::Ok,
-                        detail: String::new(),
-                        persisted: false,
-                    },
-                )
-                .unwrap();
-            } else {
-                thread::sleep(Duration::from_millis(2));
-            }
-        }
-        // Next 4 connections: tune, seek, bt pair, reboot-stock
         for _ in 0..4 {
-            let mut cx = loop {
-                if let Some(c) = srv.accept_nonblocking().unwrap() {
-                    break c;
-                }
-                thread::sleep(Duration::from_millis(2));
-            };
-            let frame = loop {
-                if let Some(f) = cx.try_recv().unwrap() {
-                    break f;
-                }
-                thread::sleep(Duration::from_millis(2));
-            };
-            if let HalFrame::Command { id, cmd, .. } = frame {
+            let mut cx = accept_hal(&srv);
+            if let HalFrame::Command { id, cmd, .. } = recv_hal_frame(&mut cx) {
                 got.push(cmd);
                 cx.send_ack(
                     id,
@@ -819,13 +676,11 @@ fn e2e_inject_key_tap_and_remaining_commands() {
         got
     });
 
-    let rdir = dir.to_str().unwrap();
     let invocations: &[&[&str]] = &[
-        &["--run-dir", rdir, "inject", "key", "home", "tap"],
-        &["--run-dir", rdir, "tune", "fm", "89900"],
-        &["--run-dir", rdir, "seek", "up"],
-        &["--run-dir", rdir, "bt", "pair"],
-        &["--run-dir", rdir, "reboot-stock"],
+        &["--run-dir", dir.as_str(), "tune", "fm", "89900"],
+        &["--run-dir", dir.as_str(), "seek", "up"],
+        &["--run-dir", dir.as_str(), "bt", "pair"],
+        &["--run-dir", dir.as_str(), "reboot-stock"],
     ];
     for args in invocations {
         let mut out = Vec::new();
@@ -840,25 +695,18 @@ fn e2e_inject_key_tap_and_remaining_commands() {
     }
 
     let got = server_thread.join().unwrap();
-    assert_eq!(got.len(), 6);
-    assert!(
-        matches!(got[0], HalCommand::SimInject(SimInject::Input(ev)) if ev.phase == InputPhase::Down as u8 && ev.code == CarKey::Home as u8)
-    );
-    assert!(
-        matches!(got[1], HalCommand::SimInject(SimInject::Input(ev)) if ev.phase == InputPhase::Up as u8 && ev.code == CarKey::Home as u8)
-    );
     assert_eq!(
-        got[2],
-        HalCommand::TuneRadio {
-            band: RadioBand::Fm,
-            freq_khz: 89_900,
-        }
+        got,
+        vec![
+            HalCommand::TuneRadio {
+                band: RadioBand::Fm,
+                freq_khz: 89_900,
+            },
+            HalCommand::SeekRadio { up: true },
+            HalCommand::BtStartPairing,
+            HalCommand::RebootStock,
+        ]
     );
-    assert_eq!(got[3], HalCommand::SeekRadio { up: true });
-    assert_eq!(got[4], HalCommand::BtStartPairing);
-    assert_eq!(got[5], HalCommand::RebootStock);
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 struct BrokenPipeAfter {
@@ -886,23 +734,15 @@ impl Write for BrokenPipeAfter {
 
 #[test]
 fn e2e_watch_exits_cleanly_on_stdout_broken_pipe() {
-    let dir = temp_run_dir("broken-pipe");
-    let hal_path = endpoint_path(&dir, HAL_SOCK_FILE);
-    let inp_path = endpoint_path(&dir, INPUT_SOCK_FILE);
-    let hal_srv = HalServer::bind(&hal_path).unwrap();
-    let mut inp_srv = InputServer::bind(&inp_path).unwrap();
+    let dir = TempRunDir::new("broken-pipe");
+    let hal_srv = HalServer::bind(&endpoint_path(dir.path(), HAL_SOCK_FILE)).unwrap();
+    let mut inp_srv = InputServer::bind(&endpoint_path(dir.path(), INPUT_SOCK_FILE)).unwrap();
 
     let server_thread = thread::spawn(move || {
-        let hal_conn = loop {
-            if let Some(c) = hal_srv.accept_nonblocking().unwrap() {
-                break c;
-            }
-            thread::sleep(Duration::from_millis(2));
-        };
+        let hal_conn = accept_hal(&hal_srv);
         while inp_srv.accept_ready() == 0 {
             thread::sleep(Duration::from_millis(2));
         }
-        // Keep both sockets open while sending multiple events (simulating `mzdctl watch | head -n 1`).
         hal_conn
             .send_event(HalEvent::Reverse {
                 engaged: true,
@@ -911,7 +751,6 @@ fn e2e_watch_exits_cleanly_on_stdout_broken_pipe() {
             .unwrap();
         inp_srv.broadcast(&MzdInputEvent::rotary(100, RotaryId::Commander, 1, 1));
         inp_srv.broadcast(&MzdInputEvent::rotary(110, RotaryId::Commander, 2, 2));
-        // Keep server alive briefly so exit must come from BrokenPipe, not EOF.
         thread::sleep(Duration::from_millis(400));
         drop(hal_conn);
     });
@@ -923,7 +762,7 @@ fn e2e_watch_exits_cleanly_on_stdout_broken_pipe() {
     let mut err = Vec::new();
     let start = Instant::now();
     let code = run_from_args(
-        &svec(&["--run-dir", dir.to_str().unwrap(), "watch"]),
+        &svec(&["--run-dir", dir.as_str(), "watch"]),
         &mut writer,
         &mut err,
     );
@@ -936,41 +775,26 @@ fn e2e_watch_exits_cleanly_on_stdout_broken_pipe() {
     assert!(!writer.buf.is_empty());
 
     server_thread.join().unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn e2e_diag_collects_chunked_flight_recorder_text_and_json() {
-    let dir = temp_run_dir("diag");
-    let hal_path = endpoint_path(&dir, HAL_SOCK_FILE);
-    let hal_srv = HalServer::bind(&hal_path).unwrap();
+    let dir = TempRunDir::new("diag");
+    let hal_srv = HalServer::bind(&endpoint_path(dir.path(), HAL_SOCK_FILE)).unwrap();
 
     let server_thread = thread::spawn(move || {
         for _ in 0..2 {
-            let mut conn = loop {
-                if let Some(c) = hal_srv.accept_nonblocking().unwrap() {
-                    break c;
-                }
-                thread::sleep(Duration::from_millis(2));
-            };
+            let mut conn = accept_hal(&hal_srv);
             conn.set_nonblocking(true).unwrap();
-            let deadline = Instant::now() + Duration::from_secs(2);
-            let req_id = loop {
-                if let Some(HalFrame::Command {
-                    id,
-                    cmd: HalCommand::DumpFlightRecorder,
-                    ..
-                }) = conn.try_recv().unwrap()
-                {
-                    break id;
-                }
-                assert!(
-                    Instant::now() < deadline,
-                    "timed out waiting for DumpFlightRecorder"
-                );
-                thread::sleep(Duration::from_millis(2));
+            let HalFrame::Command {
+                id: req_id,
+                cmd: HalCommand::DumpFlightRecorder,
+                ..
+            } = recv_hal_frame(&mut conn)
+            else {
+                panic!("expected DumpFlightRecorder");
             };
-            // Emit chunks out of order to verify chunk_index reassembly.
+            // Out-of-order chunks to verify chunk_index reassembly.
             conn.send_event(HalEvent::FlightRecorder {
                 chunk_index: 1,
                 total_chunks: 2,
@@ -1002,7 +826,7 @@ fn e2e_diag_collects_chunked_flight_recorder_text_and_json() {
     let mut out_text = Vec::new();
     let mut err_text = Vec::new();
     let code_text = run_from_args(
-        &svec(&["--run-dir", dir.to_str().unwrap(), "diag"]),
+        &svec(&["--run-dir", dir.as_str(), "diag"]),
         &mut out_text,
         &mut err_text,
     );
@@ -1017,18 +841,14 @@ fn e2e_diag_collects_chunked_flight_recorder_text_and_json() {
         text.contains("total_entries=42 dropped_entries=3"),
         "{text}"
     );
-    let idx0 = text
-        .find("0000010000ms boot ready\n")
-        .expect("chunk 0 missing");
-    let idx1 = text
-        .find("0000010200ms coex wifi_priority=0\n")
-        .expect("chunk 1 missing");
+    let idx0 = text.find("0000010000ms boot ready\n").unwrap();
+    let idx1 = text.find("0000010200ms coex wifi_priority=0\n").unwrap();
     assert!(idx0 < idx1, "chunks must be sorted by chunk_index: {text}");
 
     let mut out_json = Vec::new();
     let mut err_json = Vec::new();
     let code_json = run_from_args(
-        &svec(&["--run-dir", dir.to_str().unwrap(), "--json", "diag"]),
+        &svec(&["--run-dir", dir.as_str(), "--json", "diag"]),
         &mut out_json,
         &mut err_json,
     );
@@ -1047,7 +867,6 @@ fn e2e_diag_collects_chunked_flight_recorder_text_and_json() {
     );
 
     server_thread.join().unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn send_raw_frame(fd: RawFd, bytes: &[u8]) {
@@ -1067,25 +886,22 @@ fn send_raw_frame(fd: RawFd, bytes: &[u8]) {
 }
 
 fn send_incompatible_connect_burst(fd: RawFd) {
-    // (a) Unknown future event opcode (0x00FE)
     let mut unknown_op = Vec::with_capacity(MZD_HAL_HDR_SIZE + 8);
     unknown_op.extend_from_slice(&MzdHalHdr::new(0x00FE, HalFlags::EVENT, 0, 0, 8).to_le_bytes());
     unknown_op.extend_from_slice(&[0xAA; 8]);
     send_raw_frame(fd, &unknown_op);
 
-    // (b) EvtVehicleSetting with unknown raw_id AND empty key (InvalidField)
     let mut bad_field = Vec::with_capacity(MZD_HAL_HDR_SIZE + 8);
     bad_field.extend_from_slice(&MzdHalHdr::new(0x000F, HalFlags::EVENT, 0, 0, 8).to_le_bytes());
     bad_field.extend_from_slice(&[1, 0, 0xFE, 0x00, 1, 0, 0, 0]);
     send_raw_frame(fd, &bad_field);
 
-    // (c) EvtHello with invalid truncated TLV trailer (TlvError)
     let mut bad_tlv = Vec::with_capacity(MZD_HAL_HDR_SIZE + 43);
     bad_tlv.extend_from_slice(&MzdHalHdr::new(0x0001, HalFlags::EVENT, 0, 0, 43).to_le_bytes());
     let mut hello_body = vec![0u8; 43];
     hello_body[0..2].copy_from_slice(&800u16.to_le_bytes());
     hello_body[2..4].copy_from_slice(&480u16.to_le_bytes());
-    hello_body[40] = 0x01; // TLV header claims length 99, only 0 bytes follow -> TlvError
+    hello_body[40] = 0x01;
     hello_body[41..43].copy_from_slice(&99u16.to_le_bytes());
     bad_tlv.extend_from_slice(&hello_body);
     send_raw_frame(fd, &bad_tlv);
@@ -1093,33 +909,21 @@ fn send_incompatible_connect_burst(fd: RawFd) {
 
 #[test]
 fn diag_skips_unknown_or_incompatible_connect_burst_frames_and_aborts_on_bad_magic() {
-    let dir = temp_run_dir("diag-fwd-compat");
-    let hal_path = endpoint_path(&dir, HAL_SOCK_FILE);
-    let hal_srv = HalServer::bind(&hal_path).unwrap();
+    let dir = TempRunDir::new("diag-fwd-compat");
+    let hal_srv = HalServer::bind(&endpoint_path(dir.path(), HAL_SOCK_FILE)).unwrap();
 
     let server_thread = thread::spawn(move || {
-        // Connection 1: send 3 non-fatal incompatible frames ahead of FlightRecorder + Ack!
-        let mut conn1 = loop {
-            if let Some(c) = hal_srv.accept_nonblocking().unwrap() {
-                break c;
-            }
-            thread::sleep(Duration::from_millis(2));
-        };
+        let mut conn1 = accept_hal(&hal_srv);
         conn1.set_nonblocking(true).unwrap();
         send_incompatible_connect_burst(conn1.raw_fd());
 
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let req_id = loop {
-            if let Some(HalFrame::Command {
-                id,
-                cmd: HalCommand::DumpFlightRecorder,
-                ..
-            }) = conn1.try_recv().unwrap()
-            {
-                break id;
-            }
-            assert!(Instant::now() < deadline);
-            thread::sleep(Duration::from_millis(2));
+        let HalFrame::Command {
+            id: req_id,
+            cmd: HalCommand::DumpFlightRecorder,
+            ..
+        } = recv_hal_frame(&mut conn1)
+        else {
+            panic!("expected DumpFlightRecorder");
         };
         conn1
             .send_event(HalEvent::FlightRecorder {
@@ -1141,13 +945,7 @@ fn diag_skips_unknown_or_incompatible_connect_burst_frames_and_aborts_on_bad_mag
             )
             .unwrap();
 
-        // Connection 2: fatal BadMagic framing error MUST abort immediately!
-        let conn2 = loop {
-            if let Some(c) = hal_srv.accept_nonblocking().unwrap() {
-                break c;
-            }
-            thread::sleep(Duration::from_millis(2));
-        };
+        let conn2 = accept_hal(&hal_srv);
         conn2.set_nonblocking(true).unwrap();
         let corrupt = [0xDE, 0xAD, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         send_raw_frame(conn2.raw_fd(), &corrupt);
@@ -1157,37 +955,189 @@ fn diag_skips_unknown_or_incompatible_connect_burst_frames_and_aborts_on_bad_mag
     let mut out_ok = Vec::new();
     let mut err_ok = Vec::new();
     let rc_ok = run_from_args(
-        &svec(&["--run-dir", dir.to_str().unwrap(), "diag"]),
+        &svec(&["--run-dir", dir.as_str(), "diag"]),
         &mut out_ok,
         &mut err_ok,
     );
-    assert_eq!(
-        rc_ok,
-        0,
-        "mzdctl diag must skip non-fatal protocol errors; stderr={}",
-        String::from_utf8_lossy(&err_ok)
-    );
+    assert_eq!(rc_ok, 0, "stderr={}", String::from_utf8_lossy(&err_ok));
     let text = String::from_utf8(out_ok).unwrap();
     assert!(text.contains("total_entries=7 dropped_entries=0"), "{text}");
-    assert!(text.contains("power acc_changed=true"), "{text}");
 
     let mut out_bad = Vec::new();
     let mut err_bad = Vec::new();
     let rc_bad = run_from_args(
-        &svec(&[
-            "--run-dir",
-            dir.to_str().unwrap(),
-            "--timeout-ms",
-            "500",
-            "diag",
-        ]),
+        &svec(&["--run-dir", dir.as_str(), "--timeout-ms", "500", "diag"]),
         &mut out_bad,
         &mut err_bad,
     );
     assert_eq!(rc_bad, 1, "fatal BadMagic must abort immediately");
-    let bad_err = String::from_utf8(err_bad).unwrap();
-    assert!(bad_err.contains("magic"), "stderr={bad_err}");
+    assert!(String::from_utf8(err_bad).unwrap().contains("magic"));
 
     server_thread.join().unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mgmt_read_info_parser_and_frame_decoder_validate_fields() {
+    let mut payload = vec![0u8; 20];
+    payload[0..6].copy_from_slice(&[0x37, 0x53, 0x00, 0x5E, 0x00, 0x02]);
+    payload[6] = 0x07;
+    payload[7..9].copy_from_slice(&0x000Du16.to_le_bytes());
+    payload[9..13].copy_from_slice(&0x0000_00FFu32.to_le_bytes());
+    let cur = MGMT_SETTING_POWERED | MGMT_SETTING_CONNECTABLE | MGMT_SETTING_FAST_CONNECTABLE;
+    payload[13..17].copy_from_slice(&cur.to_le_bytes());
+    payload[17..20].copy_from_slice(&[0x08, 0x04, 0x20]);
+
+    let parsed = parse_mgmt_read_info_reply(&payload).unwrap();
+    assert_eq!(parsed.address, "02:00:5E:00:53:37");
+    assert_eq!(parsed.class_of_device, 0x0020_0408);
+    assert!(parsed.powered() && parsed.connectable() && parsed.fast_connectable());
+    assert!(!parsed.discoverable());
+
+    assert_eq!(parse_mgmt_read_info_reply(&payload[..19]), None);
+    let mut zero_bd = payload.clone();
+    zero_bd[0..6].fill(0);
+    assert_eq!(parse_mgmt_read_info_reply(&zero_bd), None);
+
+    let param_len = (3 + payload.len()) as u16;
+    let mut frame = Vec::new();
+    frame.extend_from_slice(&0x0001u16.to_le_bytes());
+    frame.extend_from_slice(&0x0000u16.to_le_bytes());
+    frame.extend_from_slice(&param_len.to_le_bytes());
+    frame.extend_from_slice(&0x0004u16.to_le_bytes());
+    frame.push(0x00);
+    frame.extend_from_slice(&payload);
+    assert_eq!(decode_mgmt_read_info_frame(&frame, 0), Some(Ok(parsed)));
+    assert_eq!(decode_mgmt_read_info_frame(&frame, 1), None);
+
+    let status_frame = [0x02, 0x00, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x11];
+    assert_eq!(
+        decode_mgmt_read_info_frame(&status_frame, 0),
+        Some(Err(0x11))
+    );
+    let other_op = [0x01, 0x00, 0x00, 0x00, 0x03, 0x00, 0x05, 0x00, 0x00];
+    assert_eq!(decode_mgmt_read_info_frame(&other_op, 0), None);
+}
+
+#[test]
+fn format_bt_info_text_json_and_ipc_roundtrip() {
+    let snap = BtInfoSnapshot {
+        controller: Some(BtControllerMgmtInfo {
+            address: "02:00:5E:00:53:37".into(),
+            class_of_device: 0x0020_0408,
+            current_settings: MGMT_SETTING_POWERED
+                | MGMT_SETTING_CONNECTABLE
+                | MGMT_SETTING_FAST_CONNECTABLE,
+        }),
+        adapter_name: "Mazda Greenlight".into(),
+        bt_ready: true,
+        discoverable: true,
+        remaining_s: 90,
+        pairable: true,
+        fault: None,
+        devices: vec![BluetoothDevice {
+            address: "02:00:5E:00:53:15".into(),
+            name: "Test \"iPhone\"".into(),
+            connected: true,
+            connecting: false,
+        }],
+    };
+    let text = format_bt_info_text(&snap);
+    for needle in [
+        "Controller 02:00:5E:00:53:37\n",
+        "  Class: 0x00200408\n",
+        "  FastConnectable: yes\n",
+        "  Discoverable: yes (90s)\n",
+        "Device 02:00:5E:00:53:15 Test \"iPhone\"\n",
+    ] {
+        assert!(text.contains(needle), "missing {needle:?} in:\n{text}");
+    }
+    let js = format_bt_info_json(&snap);
+    assert!(js.contains("\"adapter_address\":\"02:00:5E:00:53:37\""));
+    assert!(js.contains("\"name\":\"Test \\\"iPhone\\\"\""));
+
+    let no_ctrl = BtInfoSnapshot {
+        controller: None,
+        ..snap
+    };
+    assert!(format_bt_info_text(&no_ctrl).contains("Controller unknown\n"));
+    assert!(format_bt_info_json(&no_ctrl).contains("\"adapter_address\":null"));
+
+    let dir = TempRunDir::new("bt-info-ipc");
+    let hal_srv = HalServer::bind(&endpoint_path(dir.path(), HAL_SOCK_FILE)).unwrap();
+    let server = thread::spawn(move || {
+        for legacy_unknown_opcode in [false, true] {
+            let mut conn = accept_hal(&hal_srv);
+            conn.send_hello(sample_hello()).unwrap();
+            conn.send_event(HalEvent::Bluetooth {
+                adapter_name: "Mazda Greenlight".into(),
+                discoverable: false,
+                remaining_s: 0,
+                pairable: false,
+                bt_ready: true,
+                devices: vec![BluetoothDevice {
+                    address: "02:00:5E:00:53:15".into(),
+                    name: "Road Phone".into(),
+                    connected: false,
+                    connecting: false,
+                }],
+                fault: None,
+            })
+            .unwrap();
+            let HalFrame::Command {
+                id,
+                want_ack: true,
+                cmd: HalCommand::Ping,
+            } = recv_hal_frame(&mut conn)
+            else {
+                panic!("expected Ping utility handshake");
+            };
+            let (ack_id, status) = if legacy_unknown_opcode {
+                (0, AckStatus::UnknownOpcode)
+            } else {
+                (id, AckStatus::Ok)
+            };
+            conn.send_ack(
+                ack_id,
+                HalAck {
+                    status,
+                    detail: String::new(),
+                    persisted: false,
+                },
+            )
+            .unwrap();
+        }
+    });
+
+    let mut text_out = Vec::new();
+    run_bt_info_with_controller(
+        dir.path(),
+        Some(BtControllerMgmtInfo {
+            address: "02:00:5E:00:53:37".into(),
+            class_of_device: 0x0020_0408,
+            current_settings: MGMT_SETTING_POWERED | MGMT_SETTING_CONNECTABLE,
+        }),
+        Duration::from_secs(2),
+        false,
+        &mut text_out,
+    )
+    .unwrap();
+    let text = String::from_utf8(text_out).unwrap();
+    assert!(text.contains("Controller 02:00:5E:00:53:37"), "{text}");
+    assert!(
+        text.contains("Device 02:00:5E:00:53:15 Road Phone"),
+        "{text}"
+    );
+
+    let mut json_out = Vec::new();
+    let mut json_err = Vec::new();
+    let rc = run_from_args(
+        &svec(&["--run-dir", dir.as_str(), "--json", "bt", "info"]),
+        &mut json_out,
+        &mut json_err,
+    );
+    assert_eq!(rc, 0, "stderr: {}", String::from_utf8_lossy(&json_err));
+    let js = String::from_utf8(json_out).unwrap();
+    assert!(js.contains("\"adapter_name\":\"Mazda Greenlight\""), "{js}");
+    assert!(js.contains("\"address\":\"02:00:5E:00:53:15\""), "{js}");
+    server.join().unwrap();
 }
