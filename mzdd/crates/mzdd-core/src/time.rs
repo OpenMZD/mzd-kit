@@ -285,7 +285,7 @@ fn parse_zda_tz(tz_hr_str: &str, tz_min_str: &str) -> Option<i16> {
     Some(hr * 60 + sign * mn)
 }
 
-fn verify_nmea_checksum(sentence: &str) -> Option<&str> {
+pub(crate) fn verify_nmea_checksum(sentence: &str) -> Option<&str> {
     if !sentence.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
         return None;
     }

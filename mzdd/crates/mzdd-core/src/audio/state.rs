@@ -105,7 +105,6 @@ impl AmpActiveGroups {
 pub(super) struct AmpBusState {
     pub(super) first_amp_rx_ms: Option<u64>,
     pub(super) last_external_amp_stream: Option<AudioStream>,
-    pub(super) sys_mute: bool,
     pub(super) bose_soft_mute_pending: bool,
     pub(super) groups: AmpActiveGroups,
 }

@@ -85,7 +85,7 @@ impl LvdsUart {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
-            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC)
             .open(dev)?;
         let fd = file.as_raw_fd();
         // Pre-build RX-off (`CREAD=0` -> `UCR2_RXEN=0` via kernel patch 0002) and RX-on
@@ -146,13 +146,18 @@ impl LvdsUart {
 
     #[inline]
     fn set_rx_enable(&mut self, enabled: bool) {
+        if self.rx_enabled == enabled {
+            return;
+        }
         let tio = if enabled {
             &self.tio_rx_on
         } else {
             &self.tio_rx_off
         };
         let rc = unsafe { libc::tcsetattr(self.file.as_raw_fd(), libc::TCSANOW, tio) };
-        if rc != 0 && !self.tcsetattr_err_logged {
+        if rc == 0 {
+            self.rx_enabled = enabled;
+        } else if !self.tcsetattr_err_logged {
             self.tcsetattr_err_logged = true;
             eprintln!(
                 "mzd-lvds: WARNING: tcsetattr(CREAD={}) failed: {}",
@@ -160,7 +165,6 @@ impl LvdsUart {
                 std::io::Error::last_os_error()
             );
         }
-        self.rx_enabled = enabled;
     }
 
     #[cfg(test)]
@@ -221,7 +225,12 @@ impl LvdsUart {
         unsafe {
             let mut param: libc::sched_param = std::mem::zeroed();
             param.sched_priority = 20;
-            let _ = libc::sched_setscheduler(0, libc::SCHED_FIFO, &param);
+            if libc::sched_setscheduler(0, libc::SCHED_FIFO, &param) != 0 {
+                eprintln!(
+                    "mzd-lvds: WARNING: sched_setscheduler(SCHED_FIFO, 20) failed: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
         }
     }
 

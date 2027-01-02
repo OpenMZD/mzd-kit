@@ -42,7 +42,6 @@ pub enum FmChannelStatus {
 pub enum HwBusEvent {
     BusHello,
     VbsReady,
-    HeartbeatRequest,
     Input(MzdInputEvent),
     /// Raw VIP switch press/release (`0x008b..=0x00bb`, both mapped and unmapped) for the
     /// flight recorder (`vip_sw 0x{:04x} key={:?} pressed={}`).
@@ -73,7 +72,6 @@ pub enum HwBusEvent {
     /// Normalized partial or full powertrain/environmental/EPAS telemetry delta (`EvtPowertrain`).
     Powertrain(PowertrainTelemetry),
     BatteryMv(u16),
-    DoorUnlockWake,
     AmpStatus2(AmpStatus2Snapshot),
     AmpStatus1(AmpStatus1Snapshot),
     /// Decoded `0x0195` (`TAU_Status`, CAN0 `0x411`) readiness & configuration snapshot.

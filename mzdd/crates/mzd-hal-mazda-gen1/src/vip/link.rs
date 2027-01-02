@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Stateful Renesas VIP SPI link controller ([`VipLinkState`]) combining sorted stateless RX
-//! decoder dispatch (`O(log n)` binary search, zero allocations) with owning stateful sub-controllers
-//! ([`VipSwitchTracker`], [`Hud0134CapsTracker`]).
+//! Stateful Renesas VIP SPI link controller ([`VipLinkState`]) combining direct stateless RX
+//! decoder dispatch with owning stateful sub-controllers ([`VipSwitchTracker`],
+//! [`Hud0134CapsTracker`], [`AmpStatus2LayoutTracker`]).
 
 use super::audio_tau::{
     rx_amp_status_1, rx_entertainment_mute, rx_last_mode, rx_radio_channel, rx_radio_status,
@@ -71,308 +71,78 @@ use mzd_protocol::RotaryId;
 use mzdd_core::bus::{HwBusEvent, VehicleSettingsBusDelta};
 use std::collections::VecDeque;
 
-struct RxHandler {
-    msg_id: u16,
-    decode: fn(&[u8], &mut Vec<HwBusEvent>),
-}
-
-/// Strictly ascending dispatch table of all stateless VIP RX frame decoders (`O(log n)` lookup).
-const STATELESS_RX_HANDLERS: &[RxHandler] = &[
-    RxHandler {
-        msg_id: MSG_VIP_SELF_RESET,
-        decode: rx_vip_self_reset,
-    },
-    RxHandler {
-        msg_id: MSG_SYS_POWER_STATE,
-        decode: rx_public_can_status,
-    },
-    RxHandler {
-        msg_id: MSG_POWER_MODE,
-        decode: rx_private_can_status,
-    },
-    RxHandler {
-        msg_id: MSG_POWER_HOLD_ACK,
-        decode: rx_power_hold_ack,
-    },
-    RxHandler {
-        msg_id: MSG_GPIO_STATUS,
-        decode: rx_gpio_status,
-    },
-    RxHandler {
-        msg_id: MSG_SAFE_SHUTDOWN,
-        decode: rx_safe_shutdown,
-    },
-    RxHandler {
-        msg_id: MSG_CAN_IGNITION,
-        decode: rx_can_ignition,
-    },
-    RxHandler {
-        msg_id: MSG_WHEEL_SPEED,
-        decode: rx_wheel_speed,
-    },
-    RxHandler {
-        msg_id: MSG_WIPER_LIGHTS_TURN_STATUS,
-        decode: rx_wiper_lights_turn_status,
-    },
-    RxHandler {
-        msg_id: MSG_PARKING_ASSISTANCE,
-        decode: rx_parking_assistance,
-    },
-    RxHandler {
-        msg_id: MSG_DSC_CONTROL_STATUS,
-        decode: rx_dsc_control_status,
-    },
-    RxHandler {
-        msg_id: MSG_KEYLESS_CONTROL_STATUS,
-        decode: rx_keyless_control_status,
-    },
-    RxHandler {
-        msg_id: MSG_PCM_WARNING_STATUS_1,
-        decode: rx_pcm_warning_status_1,
-    },
-    RxHandler {
-        msg_id: MSG_POWERTRAIN_DATA,
-        decode: rx_powertrain_data,
-    },
-    RxHandler {
-        msg_id: MSG_EATC_SIS_GROUP,
-        decode: rx_siss_status,
-    },
-    RxHandler {
-        msg_id: MSG_SCBS_CONTROL_STATUS,
-        decode: rx_scbs_control_status,
-    },
-    RxHandler {
-        msg_id: MSG_RCM_AIRBAG_SEATBELT_STATUS,
-        decode: rx_rcm_airbag_seatbelt_status,
-    },
-    RxHandler {
-        msg_id: MSG_SMART_BRAKE_SYSTEM_STATUS,
-        decode: rx_smart_brake_system_status,
-    },
-    RxHandler {
-        msg_id: MSG_BSM_BLIND_SPOT_STATUS,
-        decode: rx_bsm_blind_spot_status,
-    },
-    RxHandler {
-        msg_id: MSG_REGEN_CONTROL,
-        decode: rx_regen_control,
-    },
-    RxHandler {
-        msg_id: MSG_PARKING_SENSOR_INFO,
-        decode: rx_parking_sensor_info,
-    },
-    RxHandler {
-        msg_id: MSG_HUD_TILT_STATUS,
-        decode: rx_hud_tilt_status,
-    },
-    RxHandler {
-        msg_id: MSG_YAW_RATE_BRAKE_CONTROL,
-        decode: rx_yaw_brake_dynamics,
-    },
-    RxHandler {
-        msg_id: MSG_EPAS_CONTROL,
-        decode: rx_epas_control,
-    },
-    RxHandler {
-        msg_id: MSG_TRANS_GEAR_ENGINE_INFO,
-        decode: rx_trans_gear,
-    },
-    RxHandler {
-        msg_id: MSG_HEC_MULTI_SWITCH_FUEL,
-        decode: rx_fuel_level,
-    },
-    RxHandler {
-        msg_id: MSG_EATC_ENGINE_INFO,
-        decode: rx_eatc_engine_info,
-    },
-    RxHandler {
-        msg_id: MSG_TPMS_LAMP_CONTROL,
-        decode: rx_tpms_lamp_control,
-    },
-    RxHandler {
-        msg_id: MSG_ENGINE_CONF,
-        decode: rx_engine_conf,
-    },
-    RxHandler {
-        msg_id: MSG_GATEWAY_INFORMATION_1,
-        decode: rx_gateway_information_1,
-    },
-    RxHandler {
-        msg_id: MSG_HEC_DISP_CONFIG,
-        decode: rx_hec_disp_config,
-    },
-    RxHandler {
-        msg_id: MSG_HEC_CUSTOMISED_1,
-        decode: rx_hec_customised_1,
-    },
-    RxHandler {
-        msg_id: MSG_RBCM_CUSTOMISED,
-        decode: rx_rbcm_customised,
-    },
-    RxHandler {
-        msg_id: MSG_SSU_CUSTOMISED,
-        decode: rx_ssu_customised,
-    },
-    RxHandler {
-        msg_id: MSG_FSC1_CUSTOMISED,
-        decode: rx_fsc1_customised,
-    },
-    RxHandler {
-        msg_id: MSG_FSC2_CUSTOMISED,
-        decode: rx_fsc2_customised,
-    },
-    RxHandler {
-        msg_id: MSG_CCM_CUSTOMISED,
-        decode: rx_ccm_customised,
-    },
-    RxHandler {
-        msg_id: MSG_CLUSTER_WARNINGS,
-        decode: rx_cluster_warnings,
-    },
-    RxHandler {
-        msg_id: MSG_VBS_READY,
-        decode: rx_vbs_ready,
-    },
-    RxHandler {
-        msg_id: MSG_IELOOP_BARS,
-        decode: rx_ieloop_bars,
-    },
-    RxHandler {
-        msg_id: MSG_IELOOP_TOTALS,
-        decode: rx_ieloop_totals,
-    },
-    RxHandler {
-        msg_id: MSG_TSR_CONTROL,
-        decode: rx_tsr_control,
-    },
-    RxHandler {
-        msg_id: MSG_CCM_INFORMATION,
-        decode: rx_ccm_information,
-    },
-    RxHandler {
-        msg_id: MSG_DCDC_CONTROL,
-        decode: rx_dcdc_control,
-    },
-    RxHandler {
-        msg_id: MSG_PCM_WARNING_STATUS_2,
-        decode: rx_pcm_warning_status_2,
-    },
-    RxHandler {
-        msg_id: MSG_POWERTRAIN_WARNINGS,
-        decode: rx_powertrain_warnings,
-    },
-    RxHandler {
-        msg_id: MSG_SISS_GROUP,
-        decode: rx_siss_group,
-    },
-    RxHandler {
-        msg_id: MSG_ENGINE_VEHICLE_THROTTLE,
-        decode: rx_engine_throttle,
-    },
-    RxHandler {
-        msg_id: MSG_BATTERY_SOC,
-        decode: rx_battery_soc,
-    },
-    RxHandler {
-        msg_id: MSG_HUD_BRIGHTNESS_STATUS,
-        decode: rx_hud_brightness_status,
-    },
-    RxHandler {
-        msg_id: MSG_FBCM_INFO_GROUP,
-        decode: rx_fbcm_info_group,
-    },
-    RxHandler {
-        msg_id: MSG_IGNITION_STATUS_5SEC,
-        decode: rx_ignition_timer_5sec,
-    },
-    RxHandler {
-        msg_id: MSG_PT_BMS_INFO,
-        decode: rx_lateral_accel_dynamics,
-    },
-    RxHandler {
-        msg_id: MSG_HEC_CUSTOMISED_2,
-        decode: rx_hec_customised_2,
-    },
-    RxHandler {
-        msg_id: MSG_IDM_CYL_STATE,
-        decode: rx_idm_cyl_state,
-    },
-    RxHandler {
-        msg_id: MSG_SMART_KEYLESS_KEY_ID,
-        decode: rx_smart_keyless_key_id,
-    },
-    RxHandler {
-        msg_id: MSG_HUD_CALIBRATION_STATUS,
-        decode: rx_hud_calibration_status,
-    },
-    RxHandler {
-        msg_id: MSG_HUD_AUTO_BRIGHT_STATUS,
-        decode: rx_hud_auto_bright_status,
-    },
-    RxHandler {
-        msg_id: MSG_IELOOP_FLOW,
-        decode: rx_ieloop_flow,
-    },
-    RxHandler {
-        msg_id: MSG_TAU_STATUS,
-        decode: rx_tau_status,
-    },
-    RxHandler {
-        msg_id: MSG_AMP_STATUS_1,
-        decode: rx_amp_status_1,
-    },
-    RxHandler {
-        msg_id: MSG_SOUND_SELECT_STATUS,
-        decode: rx_sound_select_status,
-    },
-    RxHandler {
-        msg_id: MSG_ENTERTAINMENT_MUTE_STATUS,
-        decode: rx_entertainment_mute,
-    },
-    RxHandler {
-        msg_id: MSG_LAST_MODE_STATUS,
-        decode: rx_last_mode,
-    },
-    RxHandler {
-        msg_id: MSG_AM_VOL_MGR_STATUS,
-        decode: rx_vol_mgr_status,
-    },
-];
-
-// Compile-time proof that `STATELESS_RX_HANDLERS` is strictly ascending, unique, and disjoint
-// from all stateful `handle_rx` MsgIDs so no handler can ever be silently shadowed.
-const _: () = {
-    let mut i = 0;
-    while i < STATELESS_RX_HANDLERS.len() {
-        let id = STATELESS_RX_HANDLERS[i].msg_id;
-        if i > 0 {
-            assert!(STATELESS_RX_HANDLERS[i - 1].msg_id < id);
-        }
-        assert!(
-            !matches!(
-                id,
-                MSG_SYS_HELLO
-                    | MSG_HB_REQ
-                    | MSG_CAN_DAY_MODE
-                    | MSG_HEC_ILLUMINATION_STATUS
-                    | MSG_GCC_TELEMETRY
-                    | MSG_HEC_DISP_STATUS
-                    | MSG_RADIO_STATUS
-                    | MSG_RADIO_CHANNEL
-                    | MSG_AMP_STATUS_2
-                    | MSG_VOLUME_ROTARY_CW
-                    | MSG_VOLUME_ROTARY_CCW
-                    | MSG_COMMANDER_ROTARY_CW
-                    | MSG_COMMANDER_ROTARY_CCW
-                    | MSG_ALL_BUTTONS_RELEASED
-                    | 0x008b..=0x00bb
-            ),
-            "STATELESS_RX_HANDLERS overlaps a stateful handle_rx MsgID"
-        );
-        i += 1;
+fn dispatch_stateless_rx(msg_id: u16, p: &[u8], out: &mut Vec<HwBusEvent>) {
+    match msg_id {
+        MSG_VIP_SELF_RESET => rx_vip_self_reset(p, out),
+        MSG_SYS_POWER_STATE => rx_public_can_status(p, out),
+        MSG_POWER_MODE => rx_private_can_status(p, out),
+        MSG_POWER_HOLD_ACK => rx_power_hold_ack(p, out),
+        MSG_GPIO_STATUS => rx_gpio_status(p, out),
+        MSG_SAFE_SHUTDOWN => rx_safe_shutdown(p, out),
+        MSG_CAN_IGNITION => rx_can_ignition(p, out),
+        MSG_WHEEL_SPEED => rx_wheel_speed(p, out),
+        MSG_WIPER_LIGHTS_TURN_STATUS => rx_wiper_lights_turn_status(p, out),
+        MSG_PARKING_ASSISTANCE => rx_parking_assistance(p, out),
+        MSG_DSC_CONTROL_STATUS => rx_dsc_control_status(p, out),
+        MSG_KEYLESS_CONTROL_STATUS => rx_keyless_control_status(p, out),
+        MSG_PCM_WARNING_STATUS_1 => rx_pcm_warning_status_1(p, out),
+        MSG_POWERTRAIN_DATA => rx_powertrain_data(p, out),
+        MSG_EATC_SIS_GROUP => rx_siss_status(p, out),
+        MSG_SCBS_CONTROL_STATUS => rx_scbs_control_status(p, out),
+        MSG_RCM_AIRBAG_SEATBELT_STATUS => rx_rcm_airbag_seatbelt_status(p, out),
+        MSG_SMART_BRAKE_SYSTEM_STATUS => rx_smart_brake_system_status(p, out),
+        MSG_BSM_BLIND_SPOT_STATUS => rx_bsm_blind_spot_status(p, out),
+        MSG_REGEN_CONTROL => rx_regen_control(p, out),
+        MSG_PARKING_SENSOR_INFO => rx_parking_sensor_info(p, out),
+        MSG_HUD_TILT_STATUS => rx_hud_tilt_status(p, out),
+        MSG_YAW_RATE_BRAKE_CONTROL => rx_yaw_brake_dynamics(p, out),
+        MSG_EPAS_CONTROL => rx_epas_control(p, out),
+        MSG_TRANS_GEAR_ENGINE_INFO => rx_trans_gear(p, out),
+        MSG_HEC_MULTI_SWITCH_FUEL => rx_fuel_level(p, out),
+        MSG_EATC_ENGINE_INFO => rx_eatc_engine_info(p, out),
+        MSG_TPMS_LAMP_CONTROL => rx_tpms_lamp_control(p, out),
+        MSG_ENGINE_CONF => rx_engine_conf(p, out),
+        MSG_GATEWAY_INFORMATION_1 => rx_gateway_information_1(p, out),
+        MSG_HEC_DISP_CONFIG => rx_hec_disp_config(p, out),
+        MSG_HEC_CUSTOMISED_1 => rx_hec_customised_1(p, out),
+        MSG_RBCM_CUSTOMISED => rx_rbcm_customised(p, out),
+        MSG_SSU_CUSTOMISED => rx_ssu_customised(p, out),
+        MSG_FSC1_CUSTOMISED => rx_fsc1_customised(p, out),
+        MSG_FSC2_CUSTOMISED => rx_fsc2_customised(p, out),
+        MSG_CCM_CUSTOMISED => rx_ccm_customised(p, out),
+        MSG_CLUSTER_WARNINGS => rx_cluster_warnings(p, out),
+        MSG_VBS_READY => rx_vbs_ready(p, out),
+        MSG_IELOOP_BARS => rx_ieloop_bars(p, out),
+        MSG_IELOOP_TOTALS => rx_ieloop_totals(p, out),
+        MSG_TSR_CONTROL => rx_tsr_control(p, out),
+        MSG_CCM_INFORMATION => rx_ccm_information(p, out),
+        MSG_DCDC_CONTROL => rx_dcdc_control(p, out),
+        MSG_PCM_WARNING_STATUS_2 => rx_pcm_warning_status_2(p, out),
+        MSG_POWERTRAIN_WARNINGS => rx_powertrain_warnings(p, out),
+        MSG_SISS_GROUP => rx_siss_group(p, out),
+        MSG_ENGINE_VEHICLE_THROTTLE => rx_engine_throttle(p, out),
+        MSG_BATTERY_SOC => rx_battery_soc(p, out),
+        MSG_HUD_BRIGHTNESS_STATUS => rx_hud_brightness_status(p, out),
+        MSG_FBCM_INFO_GROUP => rx_fbcm_info_group(p, out),
+        MSG_IGNITION_STATUS_5SEC => rx_ignition_timer_5sec(p, out),
+        MSG_PT_BMS_INFO => rx_lateral_accel_dynamics(p, out),
+        MSG_HEC_CUSTOMISED_2 => rx_hec_customised_2(p, out),
+        MSG_IDM_CYL_STATE => rx_idm_cyl_state(p, out),
+        MSG_SMART_KEYLESS_KEY_ID => rx_smart_keyless_key_id(p, out),
+        MSG_HUD_CALIBRATION_STATUS => rx_hud_calibration_status(p, out),
+        MSG_HUD_AUTO_BRIGHT_STATUS => rx_hud_auto_bright_status(p, out),
+        MSG_IELOOP_FLOW => rx_ieloop_flow(p, out),
+        MSG_TAU_STATUS => rx_tau_status(p, out),
+        MSG_RADIO_STATUS => rx_radio_status(p, out),
+        MSG_RADIO_CHANNEL => rx_radio_channel(p, out),
+        MSG_AMP_STATUS_1 => rx_amp_status_1(p, out),
+        MSG_SOUND_SELECT_STATUS => rx_sound_select_status(p, out),
+        MSG_ENTERTAINMENT_MUTE_STATUS => rx_entertainment_mute(p, out),
+        MSG_LAST_MODE_STATUS => rx_last_mode(p, out),
+        MSG_AM_VOL_MGR_STATUS => rx_vol_mgr_status(p, out),
+        _ => {}
     }
-};
+}
 
 /// Stateful Renesas VIP SPI protocol decoder producing board-neutral [`HwBusEvent`]s.
 #[derive(Debug)]
@@ -477,7 +247,6 @@ impl VipLinkState {
             MSG_SYS_HELLO => self.handle_sys_hello(&mut out),
             MSG_HB_REQ => {
                 self.enqueue(VipMessage::new(MSG_HB_RESP, &[]));
-                out.push(HwBusEvent::HeartbeatRequest);
             }
             MSG_CAN_DAY_MODE => {
                 if let Some(&b0) = p.first() {
@@ -491,8 +260,6 @@ impl VipLinkState {
             MSG_HEC_ILLUMINATION_STATUS => self.handle_hec_illumination(p, &mut out),
             MSG_GCC_TELEMETRY => push_gcc_events(p, now_ms, &mut out),
             MSG_HEC_DISP_STATUS => self.hud_0134.observe(p, &mut out),
-            MSG_RADIO_STATUS => rx_radio_status(p, &mut out),
-            MSG_RADIO_CHANNEL => rx_radio_channel(p, &mut out),
             MSG_AMP_STATUS_2 => self.amp_status2.observe(p, &mut out),
             MSG_VOLUME_ROTARY_CW => {
                 self.switches
@@ -515,11 +282,7 @@ impl VipLinkState {
                 self.switches
                     .handle_switch(msg.msg_id, msg.len, p, now_ms, &mut out);
             }
-            other => {
-                if let Ok(idx) = STATELESS_RX_HANDLERS.binary_search_by_key(&other, |h| h.msg_id) {
-                    (STATELESS_RX_HANDLERS[idx].decode)(p, &mut out);
-                }
-            }
+            other => dispatch_stateless_rx(other, p, &mut out),
         }
         out
     }

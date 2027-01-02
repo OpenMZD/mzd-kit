@@ -17,6 +17,28 @@ use mzd_protocol::{
 };
 
 impl WarningController {
+    pub(super) fn seed_body_and_safety_sim_baseline(
+        &mut self,
+        body: BodyLightingWipersEvent,
+        safety: SafetyAdasEvent,
+    ) {
+        let rear_fog = (body.exterior_lamp_mask & EXT_LAMP_REAR_FOG) != 0;
+        self.body_lighting_wipers = body;
+        self.body_sim_source_mask = body.valid_mask;
+        self.rear_fog.from_0122 = (body.valid_mask & BODY_VALID_DOORS) != 0 && rear_fog;
+        self.rear_fog.from_0101 = (body.valid_mask & BODY_VALID_LIGHTS_WIPERS) != 0 && rear_fog;
+        self.body_washer_fluid_sim = body.washer_fluid_level;
+        self.body_brake_fluid_sim = body.brake_fluid_level;
+        self.body_headlight_fault_sim = (body.exterior_lamp_mask & EXT_LAMP_HEADLIGHT_FAULT) != 0;
+        self.body_oil_pressure_sim = body.oil_pressure_warn;
+        self.safety_adas = safety;
+        self.safety_adas_sim_source_mask = safety.valid_mask;
+        self.safety_adas_sim_faults = safety.adas_fault_flags;
+        self.safety_tpms_display_sim = safety.tpms_display;
+        self.safety_tpms_lamp_sim = safety.tpms_lamp;
+        self.safety_tpms_buzzer_sim = safety.tpms_buzzer;
+    }
+
     pub(in super::super) fn on_bus_body_lighting(
         &mut self,
         delta: &BodyLightingWipersEvent,

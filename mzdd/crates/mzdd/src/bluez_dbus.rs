@@ -6,8 +6,8 @@
 //! `/run/dbus/system_bus_socket` / `/var/run/dbus/system_bus_socket`:
 //! - `org.freedesktop.DBus.ObjectManager.GetManagedObjects` (adapter & device enumeration)
 //! - `org.bluez.Adapter1` (`Powered`, `Alias`, `Discoverable`, `Pairable`, `PairableTimeout`,
-//!   `DiscoverableTimeout`, `RemoveDevice`, `StartDiscovery`, `StopDiscovery`)
-//! - `org.bluez.Device1` (`Connect`, `Disconnect`, `Pair`, `Trusted`, `Paired`, `Connected`,
+//!   `DiscoverableTimeout`, `RemoveDevice`)
+//! - `org.bluez.Device1` (`Connect`, `Disconnect`, `Trusted`, `Paired`, `Bonded`, `Connected`,
 //!   `Address`, `Name`)
 //! - `org.bluez.AgentManager1` + `org.bluez.Agent1` (`NoInputNoOutput` headless auto-accept for
 //!   1-tap Wireless CarPlay & iAP2 `AuthorizeService`, plus non-blocking single-in-flight
@@ -25,27 +25,25 @@ pub(crate) mod tests;
 mod transport;
 mod wire;
 
-#[cfg(test)]
-pub use client::BluezDeviceInfo;
-#[cfg(any(target_os = "linux", test))]
-pub use client::{BluezDbusClient, BluezDbusEvent};
 #[cfg(target_os = "linux")]
-pub use transport::{DbusTransport, UnixDbusTransport};
+pub(crate) use client::BluezDbusClient;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) use client::BluezDbusEvent;
 #[cfg(test)]
-pub use wire::{decode_message, encode_message, DbusMessage, DbusValue};
+pub(crate) use wire::{decode_message, encode_message, DbusMessage, DbusValue};
 
 use std::time::Duration;
 
-pub const DBUS_SYSTEM_SOCKET_PATHS: &[&str] = &[
+pub(crate) const DBUS_SYSTEM_SOCKET_PATHS: &[&str] = &[
     "/run/dbus/system_bus_socket",
     "/var/run/dbus/system_bus_socket",
 ];
-pub const BLUEZ_SERVICE: &str = "org.bluez";
-pub const BLUEZ_AGENT_PATH: &str = "/org/mzd/bt_agent";
-pub const BLUEZ_AGENT_CAPABILITY: &str = "NoInputNoOutput";
-pub const DISCOVERABLE_RETRY_BACKOFF_MS: u64 = 400;
-pub const DISCOVERABLE_MAX_RETRIES: u8 = 18;
-pub const ADAPTER_MODE_CALL_TIMEOUT_MS: u64 = 7_000;
+pub(crate) const BLUEZ_SERVICE: &str = "org.bluez";
+pub(crate) const BLUEZ_AGENT_PATH: &str = "/org/mzd/bt_agent";
+pub(crate) const BLUEZ_AGENT_CAPABILITY: &str = "NoInputNoOutput";
+pub(crate) const DISCOVERABLE_RETRY_BACKOFF_MS: u64 = 400;
+pub(crate) const DISCOVERABLE_MAX_RETRIES: u8 = 18;
+pub(crate) const ADAPTER_MODE_CALL_TIMEOUT_MS: u64 = 7_000;
 const DISCOVERABLE_RETRY_WINDOW_MS: u64 = 6_800;
 const DISABLE_MAX_RETRIES: u8 = 12;
 const DISABLE_RETRY_WINDOW_MS: u64 = 5_500;
@@ -81,7 +79,7 @@ const HDR_SENDER: u8 = 7;
 const HDR_SIGNATURE: u8 = 8;
 
 /// Strict `XX:XX:XX:XX:XX:XX` ASCII hex Bluetooth MAC validator.
-pub fn is_valid_bt_mac(mac: &str) -> bool {
+pub(crate) fn is_valid_bt_mac(mac: &str) -> bool {
     let b = mac.as_bytes();
     if b.len() != 17 {
         return false;
@@ -99,7 +97,7 @@ pub fn is_valid_bt_mac(mac: &str) -> bool {
 }
 
 /// Strict BlueZ device object path builder (`<adapter_path>/dev_XX_XX_XX_XX_XX_XX`).
-pub fn device_object_path(adapter_path: &str, mac: &str) -> Option<String> {
+pub(crate) fn device_object_path(adapter_path: &str, mac: &str) -> Option<String> {
     if !is_valid_bt_mac(mac) || !adapter_path.starts_with('/') {
         return None;
     }
@@ -111,7 +109,7 @@ pub fn device_object_path(adapter_path: &str, mac: &str) -> Option<String> {
 }
 
 /// Extract a normalized `XX:XX:XX:XX:XX:XX` MAC from a BlueZ device object path.
-pub fn mac_from_device_path(path: &str) -> Option<String> {
+pub(crate) fn mac_from_device_path(path: &str) -> Option<String> {
     let mac = path
         .rsplit('/')
         .next()?
@@ -122,7 +120,7 @@ pub fn mac_from_device_path(path: &str) -> Option<String> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DbusError {
+pub(crate) enum DbusError {
     Io(String),
     Disconnected,
     Auth(String),
@@ -149,7 +147,7 @@ impl std::fmt::Display for DbusError {
 }
 
 impl DbusError {
-    pub fn is_transport_fatal(&self) -> bool {
+    pub(crate) fn is_transport_fatal(&self) -> bool {
         matches!(self, Self::Disconnected | Self::Io(_) | Self::Protocol(_))
     }
 

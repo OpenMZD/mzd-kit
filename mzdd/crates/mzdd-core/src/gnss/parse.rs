@@ -3,22 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use crate::time::{civil_to_utc_ms, normalize_gps_week_rollover};
 use mzd_protocol::is_valid_gnss_nmea_sentence;
-
-pub(super) fn verify_nmea_checksum(sentence: &str) -> Option<&str> {
-    if !sentence.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
-        return None;
-    }
-    let rest = sentence.strip_prefix('$')?;
-    let (body, hex) = rest.split_once('*')?;
-    if hex.len() != 2 || body.contains('$') || body.contains('*') {
-        return None;
-    }
-    let expected = u8::from_str_radix(hex, 16).ok()?;
-    let actual = body.bytes().fold(0u8, |acc, b| acc ^ b);
-    (actual == expected).then_some(body)
-}
 
 /// Convert NMEA `DDMM.MMMMM` (lat) or `DDDMM.MMMMM` (lon) + hemisphere into `1e-7` degrees.
 pub(super) fn parse_nmea_coord(raw: &str, hemi: &str, is_lat: bool) -> Option<i32> {
@@ -127,39 +112,24 @@ fn civil_from_days(z: i64) -> (i32, u32, u32) {
     (year as i32, m as u32, d as u32)
 }
 
-/// If a valid `$xxRMC` sentence carries a 1024-week rolled-over date (`< rollover_floor_ms`),
-/// rewrite its `DDMMYY` field to the unfolded date and recompute the `*XX` XOR checksum so
-/// downstream consumers receive a consistent modern date.
+/// If a valid `$xxRMC` sentence carries a 1024-week rolled-over date (different from the
+/// unfolded `utc_ms` computed by [`crate::time::NmeaTimeParser`]), rewrite its `DDMMYY` field
+/// and recompute the `*XX` XOR checksum so downstream consumers receive a consistent modern date.
 pub(super) fn normalize_rmc_rollover_sentence(
-    sentence: &str,
-    time_str: &str,
+    body: &str,
     date_str: &str,
-    rollover_floor_ms: i64,
+    unfolded_utc_ms: i64,
 ) -> Option<String> {
-    if date_str.len() != 6 || time_str.len() < 6 {
+    if date_str.len() != 6 {
         return None;
     }
-    let hour: u32 = time_str[0..2].parse().ok()?;
-    let min: u32 = time_str[2..4].parse().ok()?;
-    let sec: u32 = time_str[4..6].parse().ok()?;
-    let day: u32 = date_str[0..2].parse().ok()?;
-    let month: u32 = date_str[2..4].parse().ok()?;
-    let yy: u32 = date_str[4..6].parse().ok()?;
-    let year = if yy >= 80 {
-        1900 + yy as i32
-    } else {
-        2000 + yy as i32
-    };
-    let raw_utc = civil_to_utc_ms(year, month, day, hour, min, sec, 0)?;
-    let unfolded = normalize_gps_week_rollover(raw_utc, rollover_floor_ms);
-    if unfolded == raw_utc {
-        return None;
-    }
-    let days = unfolded.div_euclid(86_400_000);
+    let days = unfolded_utc_ms.div_euclid(86_400_000);
     let (ny, nm, nd) = civil_from_days(days);
     let new_dmy = format!("{nd:02}{nm:02}{:02}", ny.rem_euclid(100));
+    if new_dmy == date_str {
+        return None;
+    }
 
-    let body = verify_nmea_checksum(sentence)?;
     let mut parts: Vec<&str> = body.split(',').collect();
     if parts.len() < 10 {
         return None;

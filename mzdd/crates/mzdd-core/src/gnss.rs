@@ -16,14 +16,14 @@ mod parse;
 #[cfg(test)]
 mod tests;
 
-use crate::time::{NmeaTimeParser, MAZDA_GEN1_GNSS_EPOCH_FLOOR_MS};
+use crate::time::{verify_nmea_checksum, NmeaTimeParser, MAZDA_GEN1_GNSS_EPOCH_FLOOR_MS};
 use mzd_protocol::{
     is_valid_gnss_nmea_sentence, GnssFixObservation, GnssFixQuality, TimeObservation, TimeSource,
     MAX_GNSS_NMEA_SENTENCE_BYTES,
 };
 use parse::{
     normalize_rmc_rollover_sentence, parse_hdop_e2, parse_heading_mdeg, parse_knots_to_cm_s,
-    parse_kph_to_cm_s, parse_meters_to_mm, parse_nmea_coord, verify_nmea_checksum,
+    parse_kph_to_cm_s, parse_meters_to_mm, parse_nmea_coord,
 };
 
 const MAX_RAW_LINE_BYTES: usize = 128;
@@ -40,7 +40,6 @@ pub struct GnssEpoch {
 #[derive(Debug, Clone)]
 pub struct GnssNmeaParser {
     buf: Vec<u8>,
-    rollover_floor_ms: i64,
     time_parser: NmeaTimeParser,
     pending: Option<PendingEpoch>,
 }
@@ -170,7 +169,6 @@ impl GnssNmeaParser {
     pub fn new(rollover_floor_ms: i64) -> Self {
         Self {
             buf: Vec::with_capacity(MAX_RAW_LINE_BYTES),
-            rollover_floor_ms,
             time_parser: NmeaTimeParser::new(rollover_floor_ms),
             pending: None,
         }
@@ -325,7 +323,11 @@ impl GnssNmeaParser {
 
         let time_obs = self.time_parser.parse_sentence(sentence, now_mono_ms);
         let normalized_sentence = if is_active {
-            normalize_rmc_rollover_sentence(sentence, time_str, date_str, self.rollover_floor_ms)
+            time_obs
+                .as_ref()
+                .filter(|obs| obs.valid)
+                .and_then(|obs| obs.utc_ms)
+                .and_then(|utc_ms| normalize_rmc_rollover_sentence(body, date_str, utc_ms))
                 .unwrap_or_else(|| sentence.to_owned())
         } else {
             sentence.to_owned()

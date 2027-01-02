@@ -273,11 +273,16 @@ impl VipCaptureWriter {
         if self.bytes_written.saturating_add(line_len) > self.max_bytes {
             self.cap_reached = true;
             self.dropped_after_cap = self.dropped_after_cap.saturating_add(1);
-            let _ = self.writer.flush();
+            eprintln!(
+                "mzd-vip-capture: byte cap ({} B) reached; stopping capture",
+                self.max_bytes
+            );
+            self.flush();
             return false;
         }
 
-        if self.writer.write_all(self.line_buf.as_bytes()).is_err() {
+        if let Err(e) = self.writer.write_all(self.line_buf.as_bytes()) {
+            eprintln!("mzd-vip-capture: write failed ({e}); stopping capture");
             self.cap_reached = true;
             return false;
         }
@@ -286,13 +291,15 @@ impl VipCaptureWriter {
         // Flush promptly for unthrottled targeted captures and every 16 lines otherwise so
         // short ignition-start captures survive abrupt ACC power-off.
         if bypass || (self.lines_written & 0x0f) == 0 {
-            let _ = self.writer.flush();
+            self.flush();
         }
         true
     }
 
     pub fn flush(&mut self) {
-        let _ = self.writer.flush();
+        if let Err(e) = self.writer.flush() {
+            eprintln!("mzd-vip-capture: flush failed: {e}");
+        }
     }
 
     pub const fn bytes_written(&self) -> u64 {

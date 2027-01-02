@@ -19,11 +19,10 @@ mod tests;
 
 pub use curves::{
     apply_transient_scale_to_pwm, percent_to_stock_pwm, stock_step_to_percent,
-    BacklightTickOutcome, BACKLIGHT_SCALE_MAX_RAMP_MS, BACKLIGHT_SCALE_UNIT,
-    DEFAULT_DAY_BRIGHTNESS, DEFAULT_NIGHT_BRIGHTNESS, DIM_FADE_MS, ILLUMINATION_VEIL_RAMP_MS,
-    LVDS_BRIGHTNESS_MAX, MIN_HW_DUTY, NAV_WAKE_APPROACH_DIST_M, PREWAKE_REVERSE_MIN_PWM,
-    REVERSE_MIN_DAY_PWM, REVERSE_MIN_NIGHT_PWM, STOCK_DAY_CAMERA_CURVE, STOCK_DAY_CURVE,
-    STOCK_NIGHT_CAMERA_CURVE, STOCK_NIGHT_CURVE, WAKE_RAMP_MS,
+    BacklightTickOutcome, BACKLIGHT_SCALE_MAX_RAMP_MS, BACKLIGHT_SCALE_UNIT, DIM_FADE_MS,
+    ILLUMINATION_VEIL_RAMP_MS, LVDS_BRIGHTNESS_MAX, MIN_HW_DUTY, NAV_WAKE_APPROACH_DIST_M,
+    PREWAKE_REVERSE_MIN_PWM, REVERSE_MIN_DAY_PWM, REVERSE_MIN_NIGHT_PWM, STOCK_DAY_CAMERA_CURVE,
+    STOCK_DAY_CURVE, STOCK_NIGHT_CAMERA_CURVE, STOCK_NIGHT_CURVE, WAKE_RAMP_MS,
 };
 pub use power_sleep::{POWER_SLEEP_FADE_MS, POWER_SLEEP_SETTLE_MS};
 
@@ -75,10 +74,6 @@ impl BacklightController {
 
     pub fn effective_night_mode(&self) -> bool {
         self.profile.effective_night_mode()
-    }
-
-    pub fn active_percent_setting(&self) -> u8 {
-        self.profile.active_percent_setting()
     }
 
     pub fn night_policy(&self) -> NightModePolicy {
@@ -169,10 +164,6 @@ impl BacklightController {
         self.blanking.is_off() || (self.stealth_dark && !self.reverse_active)
     }
 
-    pub fn is_reverse_override(&self) -> bool {
-        self.reverse_active
-    }
-
     pub fn dimmer_level(&self) -> u8 {
         self.profile.dimmer_level()
     }
@@ -180,11 +171,6 @@ impl BacklightController {
     /// Instantaneous transient backlight scale in thousandths of a percent (`0..=100_000`).
     pub fn transient_scale_x1000(&self) -> u32 {
         self.profile.transient_scale_x1000()
-    }
-
-    /// Target transient backlight scale percentage (`0..=100`).
-    pub fn transient_scale_target_pct(&self) -> u8 {
-        self.profile.transient_scale_target_pct()
     }
 
     /// True while a graceful ACC-OFF / dark `PowerHold` LVDS fade-out is actively descending

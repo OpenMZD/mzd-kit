@@ -419,18 +419,6 @@ impl MzdRuntimeServer {
         self.poll_sockets_with_sim_hook_at(now_ms, on_yield_drm, &mut noop)
     }
 
-    /// Poll sockets with both a pre-SHM DRM-yield hook and a linearizable pre-ACK hook (used by
-    /// `mzd-vm` to publish `/run/mzd/camera.shm` updates strictly before sending `Ack`).
-    pub fn poll_sockets_with_hooks(
-        &mut self,
-        on_yield_drm: impl FnMut(),
-        on_pre_ack: impl FnMut(&MzdCoreEngine, u64),
-    ) -> EngineStepOutput {
-        let now_ms = self.monotonic_ms();
-        let mut hook = sim_hook::PreAckFnHook(on_pre_ack);
-        self.poll_sockets_with_sim_hook_at(now_ms, on_yield_drm, &mut hook)
-    }
-
     /// Poll sockets with a [`SimCommandHook`] controlling virtual-CMU `SimInject` validation,
     /// post-inject updates, and pre/post-`state.shm` camera synchronization.
     pub fn poll_sockets_with_sim_hook(

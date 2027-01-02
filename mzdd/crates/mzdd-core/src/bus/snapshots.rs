@@ -301,20 +301,6 @@ pub struct MaintBusDelta {
     pub ols_variant: Option<u8>,
 }
 
-impl MaintBusDelta {
-    pub fn is_empty(&self) -> bool {
-        self.oil_deteriorate_raw.is_none()
-            && self.oil_deterioration_warn.is_none()
-            && self.oil_deterioration_active.is_none()
-            && self.oil_deterioration_reset_echo.is_none()
-            && self.oil_level_monitor.is_none()
-            && self.oil_level_sens_warn.is_none()
-            && self.maint_wrench_active.is_none()
-            && self.fuel_type.is_none()
-            && self.ols_variant.is_none()
-    }
-}
-
 /// As-built `0x0123` GCC safety-trim configuration bytes governing multi-year, multi-trim, and
 /// multi-region vehicle safety settings discovery and wire transport selection.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

@@ -55,7 +55,7 @@ impl BrightnessProfile {
     }
 
     #[inline]
-    pub(super) fn active_percent_setting(&self) -> u8 {
+    fn active_percent_setting(&self) -> u8 {
         if self.effective_night_mode() {
             self.night_percent
         } else {
@@ -91,11 +91,6 @@ impl BrightnessProfile {
     #[inline]
     pub(super) fn transient_scale_x1000(&self) -> u32 {
         self.scale.cur_x1000()
-    }
-
-    #[inline]
-    pub(super) fn transient_scale_target_pct(&self) -> u8 {
-        self.scale.target_pct()
     }
 
     #[inline]

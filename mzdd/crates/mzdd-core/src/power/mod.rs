@@ -253,11 +253,6 @@ impl SafeShutdownLatch {
         matches!(self, Self::PendingCrankDebounce { .. })
     }
 
-    #[inline]
-    pub const fn is_confirmed(self) -> bool {
-        matches!(self, Self::Confirmed)
-    }
-
     /// Escalate a pending crank-debounce latch to `Confirmed`, returning `true` if it was pending.
     #[inline]
     pub(crate) fn confirm_if_pending(&mut self) -> bool {

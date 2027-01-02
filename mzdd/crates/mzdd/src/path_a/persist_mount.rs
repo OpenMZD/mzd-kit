@@ -9,8 +9,6 @@ use std::path::Path;
 pub(super) const PATH_A_P4_DEV: &str = "/dev/mmcblk0p4";
 #[cfg(target_os = "linux")]
 const PATH_A_P3_BOOTED_MARKER: &str = "/run/mzd-boot/p3-booted";
-#[cfg(target_os = "linux")]
-const PATH_A_PROBE_MNT: &str = "/run/mzd-boot/p3-probe";
 pub(crate) const PATH_A_PERSIST_MNT: &str = "/mnt/p3-persist";
 #[cfg(target_os = "linux")]
 pub(crate) const PATH_A_PERSIST_ACTIVE_MARKER: &str = "/run/mzd-init/p3-persist-active";
@@ -45,13 +43,12 @@ pub(super) fn is_mzb1_active() -> bool {
     spawn_and_wait_logged(MZD_BOOT_BIN, &args).is_ok()
 }
 
-/// Parse `/proc/mounts` text and verify whether `mount_point` is currently mounted `ext4` (either
-/// `ro` during early async boot promotion or `rw`) from `expected_dev`. Pure cross-platform helper.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) fn proc_mounts_has_ext4(
+fn proc_mounts_has_ext4_mode(
     proc_mounts: &str,
     expected_dev: &str,
     mount_point: &str,
+    require_rw: bool,
 ) -> bool {
     let target = if mount_point.len() > 1 {
         mount_point.trim_end_matches('/')
@@ -63,23 +60,31 @@ pub(crate) fn proc_mounts_has_ext4(
     }
     for line in proc_mounts.lines() {
         let mut fields = line.split_ascii_whitespace();
-        let Some(dev) = fields.next() else {
+        let (Some(dev), Some(mnt), Some(fstype), Some(opts)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
             continue;
         };
-        let Some(mnt) = fields.next() else {
-            continue;
-        };
-        let Some(fstype) = fields.next() else {
-            continue;
-        };
-        let Some(_opts) = fields.next() else {
-            continue;
-        };
-        if dev == expected_dev && mnt == target && fstype == "ext4" {
+        if dev == expected_dev
+            && mnt == target
+            && fstype == "ext4"
+            && (!require_rw || opts.split(',').any(|o| o == "rw"))
+        {
             return true;
         }
     }
     false
+}
+
+/// Parse `/proc/mounts` text and verify whether `mount_point` is currently mounted `ext4` (either
+/// `ro` during early async boot promotion or `rw`) from `expected_dev`. Pure cross-platform helper.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn proc_mounts_has_ext4(
+    proc_mounts: &str,
+    expected_dev: &str,
+    mount_point: &str,
+) -> bool {
+    proc_mounts_has_ext4_mode(proc_mounts, expected_dev, mount_point, false)
 }
 
 /// Parse `/proc/mounts` text and verify whether `mount_point` is currently mounted `ext4` with
@@ -90,56 +95,37 @@ pub(crate) fn proc_mounts_has_ext4_rw(
     expected_dev: &str,
     mount_point: &str,
 ) -> bool {
-    let target = if mount_point.len() > 1 {
-        mount_point.trim_end_matches('/')
-    } else {
-        mount_point
-    };
-    if expected_dev.is_empty() || target.is_empty() {
-        return false;
-    }
-    for line in proc_mounts.lines() {
-        let mut fields = line.split_ascii_whitespace();
-        let Some(dev) = fields.next() else {
-            continue;
-        };
-        let Some(mnt) = fields.next() else {
-            continue;
-        };
-        let Some(fstype) = fields.next() else {
-            continue;
-        };
-        let Some(opts) = fields.next() else {
-            continue;
-        };
-        if dev == expected_dev
-            && mnt == target
-            && fstype == "ext4"
-            && opts.split(',').any(|o| o == "rw")
-        {
-            return true;
-        }
-    }
-    false
+    proc_mounts_has_ext4_mode(proc_mounts, expected_dev, mount_point, true)
 }
 
-/// True when Path A (`mmcblk0p4` two-stage or legacy `mmcblk0p3`) persistence is currently
-/// mounted as `ext4` (either `ro` during early async boot promotion or `rw`) at `/mnt/p3-persist`.
+#[cfg(target_os = "linux")]
+fn is_p3_persist_mounted_mode(require_rw: bool) -> bool {
+    let mnt_ok = std::fs::symlink_metadata(PATH_A_PERSIST_MNT)
+        .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_dir());
+    if !mnt_ok {
+        return false;
+    }
+    let Some(dev) = resolve_active_path_a_dev() else {
+        return false;
+    };
+    std::fs::read_to_string("/proc/mounts")
+        .map(|raw| {
+            if require_rw {
+                proc_mounts_has_ext4_rw(&raw, dev, PATH_A_PERSIST_MNT)
+            } else {
+                proc_mounts_has_ext4(&raw, dev, PATH_A_PERSIST_MNT)
+            }
+        })
+        .unwrap_or(false)
+}
+
+/// True when Two-Stage `mmcblk0p4` persistence is currently mounted as `ext4` (either `ro` during
+/// early async boot promotion or `rw`) at `/mnt/p3-persist`.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn is_p3_persist_mounted() -> bool {
     #[cfg(target_os = "linux")]
     {
-        let mnt_ok = std::fs::symlink_metadata(PATH_A_PERSIST_MNT)
-            .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_dir());
-        if !mnt_ok {
-            return false;
-        }
-        let Some(dev) = resolve_active_path_a_dev() else {
-            return false;
-        };
-        std::fs::read_to_string("/proc/mounts")
-            .map(|raw| proc_mounts_has_ext4(&raw, dev, PATH_A_PERSIST_MNT))
-            .unwrap_or(false)
+        is_p3_persist_mounted_mode(false)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -147,23 +133,12 @@ pub(crate) fn is_p3_persist_mounted() -> bool {
     }
 }
 
-/// True when Path A (`mmcblk0p4` two-stage or legacy `mmcblk0p3`) persistence is currently
-/// mounted read-write at `/mnt/p3-persist`.
+/// True when Two-Stage `mmcblk0p4` persistence is currently mounted read-write at `/mnt/p3-persist`.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn is_p3_persist_mounted_rw() -> bool {
     #[cfg(target_os = "linux")]
     {
-        let mnt_ok = std::fs::symlink_metadata(PATH_A_PERSIST_MNT)
-            .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_dir());
-        if !mnt_ok {
-            return false;
-        }
-        let Some(dev) = resolve_active_path_a_dev() else {
-            return false;
-        };
-        std::fs::read_to_string("/proc/mounts")
-            .map(|raw| proc_mounts_has_ext4_rw(&raw, dev, PATH_A_PERSIST_MNT))
-            .unwrap_or(false)
+        is_p3_persist_mounted_mode(true)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -400,41 +375,12 @@ pub(crate) fn path_a_p4_root_has_os_meta(p4_root: &Path) -> bool {
         .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file())
 }
 
-#[cfg(target_os = "linux")]
-pub(super) fn ensure_non_symlink_mount_dir(mnt_dir: &Path) -> Result<(), String> {
-    if let Some(parent) = mnt_dir.parent() {
-        if let Ok(pm) = std::fs::symlink_metadata(parent) {
-            if pm.file_type().is_symlink() || !pm.file_type().is_dir() {
-                return Err(format!(
-                    "refusing non-directory or symlink {}",
-                    parent.display()
-                ));
-            }
-        } else {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("create {}: {e}", parent.display()))?;
-        }
-    }
-    if let Ok(mm) = std::fs::symlink_metadata(mnt_dir) {
-        if mm.file_type().is_symlink() || !mm.file_type().is_dir() {
-            return Err(format!(
-                "refusing non-directory or symlink {}",
-                mnt_dir.display()
-            ));
-        }
-    } else {
-        std::fs::create_dir(mnt_dir).map_err(|e| format!("create {}: {e}", mnt_dir.display()))?;
-    }
-    Ok(())
-}
-
 pub(crate) fn path_a_p4_has_os_meta() -> bool {
     #[cfg(target_os = "linux")]
     {
-        use std::ffi::CString;
-        let Some(data_dev) = resolve_active_path_a_dev() else {
+        if resolve_active_path_a_dev().is_none() {
             return false;
-        };
+        }
         // Fast 0-ms check when Two-Stage ext4 persistence is live (RO or RW) at `/mnt/p3-persist`.
         if is_p3_persist_mounted() {
             return path_a_p4_root_has_os_meta(Path::new(PATH_A_PERSIST_MNT));
@@ -446,50 +392,8 @@ pub(crate) fn path_a_p4_has_os_meta() -> bool {
             return true;
         }
         // Two-Stage #38: valid MZB1 v2 on boot1 confirms installed Two-Stage even in Try mode.
-        if is_mzb1_active() {
-            return true;
-        }
-        // Live-USB Try mode on a Two-Stage car: briefly mount active data partition strictly
-        // read-only to check for `/mzd-boot/os/meta.toml`, then unconditionally unmount.
-        let mnt_dir = Path::new(PATH_A_PROBE_MNT);
-        if ensure_non_symlink_mount_dir(mnt_dir).is_err() {
-            return false;
-        }
-        let Ok(cdev) = CString::new(data_dev) else {
-            return false;
-        };
-        let Ok(cmnt) = CString::new(PATH_A_PROBE_MNT) else {
-            return false;
-        };
-        let Ok(cfs) = CString::new("ext4") else {
-            return false;
-        };
-        let ro_flags =
-            libc::MS_RDONLY | libc::MS_NOATIME | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
-        let rc = unsafe {
-            libc::mount(
-                cdev.as_ptr(),
-                cmnt.as_ptr(),
-                cfs.as_ptr(),
-                ro_flags,
-                std::ptr::null(),
-            )
-        };
-        if rc != 0 {
-            return false;
-        }
-        struct ProbeMountGuard(CString);
-        impl Drop for ProbeMountGuard {
-            fn drop(&mut self) {
-                unsafe {
-                    if libc::umount2(self.0.as_ptr(), 0) != 0 {
-                        let _ = libc::umount2(self.0.as_ptr(), libc::MNT_DETACH);
-                    }
-                }
-            }
-        }
-        let _guard = ProbeMountGuard(cmnt);
-        path_a_p4_root_has_os_meta(mnt_dir)
+        // Without valid MZB1, Stage 1 cannot honor next-action handoffs anyway.
+        is_mzb1_active()
     }
     #[cfg(not(target_os = "linux"))]
     {

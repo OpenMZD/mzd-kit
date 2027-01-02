@@ -21,19 +21,11 @@ pub struct VerifiedUsbBundle {
     pub id: Option<String>,
     /// Optional `rootfs.tar` SHA-256 hex digest reported by `mzd-boot verify-bundle --json`.
     pub rootfs_tar_sha256: Option<String>,
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub kernel_rel_path: String,
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub dtb_rel_path: String,
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub dtb_sha256: String,
     pub initramfs_rel_path: Option<String>,
     pub initramfs_sha256: Option<String>,
     /// Non-`None` when `mzd-boot verify-bundle --json` reports that the initramfs is live-only
     /// (e.g. gzip/lz4) and cannot be extracted into permanent eMMC OS storage.
     pub initramfs_install_error: Option<String>,
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub cmdline: Option<String>,
 }
 
 /// Cryptographic identity of the currently booted installed OS used to suppress redundant USB
@@ -82,12 +74,11 @@ impl BootedOsIdentity {
         }
         if out.id.is_none() || out.version.is_none() {
             if let Ok(raw) = read_regular_text_bounded(guest_toml_path, 32 * 1024) {
-                let (gid, gver) = parse_guest_toml_id_and_version(&raw);
                 if out.id.is_none() {
-                    out.id = gid;
+                    out.id = crate::bt_worker::parse_guest_toml_field(&raw, "id");
                 }
                 if out.version.is_none() {
-                    out.version = gver;
+                    out.version = crate::bt_worker::parse_guest_toml_field(&raw, "version");
                 }
             }
         }
@@ -145,65 +136,6 @@ fn unquote_simple(raw: &str) -> &str {
     } else {
         trimmed
     }
-}
-
-fn parse_guest_toml_id_and_version(raw: &str) -> (Option<String>, Option<String>) {
-    let mut in_guest = false;
-    let mut id: Option<String> = None;
-    let mut version: Option<String> = None;
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if trimmed.starts_with('[') {
-            let header = trimmed.split('#').next().unwrap_or("").trim();
-            in_guest = header == "[guest]";
-            continue;
-        }
-        if !in_guest {
-            continue;
-        }
-        let Some((key, val)) = trimmed.split_once('=') else {
-            continue;
-        };
-        let key = key.trim();
-        if key != "id" && key != "version" {
-            continue;
-        }
-        let val = val.trim();
-        let extracted = if let Some(rest) = val.strip_prefix('"') {
-            let mut s = String::new();
-            let mut esc = false;
-            for ch in rest.chars() {
-                if esc {
-                    s.push(ch);
-                    esc = false;
-                } else if ch == '\\' {
-                    esc = true;
-                } else if ch == '"' {
-                    break;
-                } else {
-                    s.push(ch);
-                }
-            }
-            s
-        } else if let Some(rest) = val.strip_prefix('\'') {
-            rest.split('\'').next().unwrap_or("").to_owned()
-        } else {
-            val.split('#').next().unwrap_or("").trim().to_owned()
-        };
-        let clean = extracted.trim();
-        if clean.is_empty() {
-            continue;
-        }
-        if key == "id" && id.is_none() {
-            id = Some(clean.to_owned());
-        } else if key == "version" && version.is_none() {
-            version = Some(clean.to_owned());
-        }
-    }
-    (id, version)
 }
 
 /// Invoke `<mzd_boot_bin> verify-bundle --bundle <bundle_path> --json` and parse its output.
@@ -351,18 +283,10 @@ pub fn parse_verify_bundle_json(
             .map(str::trim)
             .filter(|s| is_valid_sha256_hex(s))
             .map(str::to_ascii_lowercase),
-        kernel_rel_path: kernel.rel_path,
-        dtb_rel_path: dtb.rel_path,
-        dtb_sha256: dtb.sha256,
         initramfs_rel_path: initramfs.as_ref().map(|a| a.rel_path.clone()),
         initramfs_sha256: initramfs.map(|a| a.sha256),
         initramfs_install_error: root
             .get_str("initramfs_install_error")
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned),
-        cmdline: root
-            .get_str("cmdline")
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned),

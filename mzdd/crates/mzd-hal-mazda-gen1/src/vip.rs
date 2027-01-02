@@ -70,14 +70,12 @@ pub use warnings::{
     ClusterWarningsFrame,
 };
 pub use wire::{
-    parse_continuation_pid_mask, startup_handshake_messages, AtodCalibration, DoorUnlockRule,
-    VipFrame, VipMessage, VipSpiFramer, VIP_POWERDOWN_HOLD_RELEASE_DELAY_MS,
+    parse_continuation_pid_mask, startup_handshake_messages, AtodCalibration, VipFrame, VipMessage,
+    VipSpiFramer, VIP_POWERDOWN_HOLD_RELEASE_DELAY_MS,
 };
 
 #[cfg(target_os = "linux")]
 pub mod linux {
-    pub use super::linux_spi::{
-        open_gpio_falling_irq, open_gpio_input_file, pread_gpio_bool, probe_acc_on,
-        probe_reverse_gpio, VipSpiBus, WdiKicker,
-    };
+    pub(crate) use super::linux_spi::{open_gpio_input_file, pread_gpio_bool};
+    pub use super::linux_spi::{probe_acc_on, probe_reverse_gpio, VipSpiBus, WdiKicker};
 }

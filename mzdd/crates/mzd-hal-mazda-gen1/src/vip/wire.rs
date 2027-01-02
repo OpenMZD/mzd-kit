@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! 20-byte Renesas VIP SPI wire codec (`VipMessage`, `VipFrame`), continuation PID-mask helpers,
-//! calibrated ATOD battery decoder, door-unlock matcher, and ACK/retry `VipSpiFramer`.
+//! calibrated ATOD battery decoder, and ACK/retry `VipSpiFramer`.
 
 use super::constants::{
     FRAME_ACK, FRAME_IDLE, FRAME_NACK, MSG_ATOD_REQUEST_1, MSG_ATOD_RESPONSE_1, MSG_HB_RESP,
@@ -201,24 +201,6 @@ impl AtodCalibration {
             return None;
         }
         Some(scaled as u16)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DoorUnlockRule {
-    pub msg_id: u16,
-    pub byte_offset: u8,
-    pub mask: u8,
-}
-
-impl DoorUnlockRule {
-    pub fn matches(&self, msg: &VipMessage) -> bool {
-        if msg.msg_id != self.msg_id || self.mask == 0 {
-            return false;
-        }
-        msg.payload_slice()
-            .get(usize::from(self.byte_offset))
-            .is_some_and(|&b| (b & self.mask) != 0)
     }
 }
 

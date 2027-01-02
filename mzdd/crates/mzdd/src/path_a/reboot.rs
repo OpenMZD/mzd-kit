@@ -27,8 +27,7 @@ const REBOOT_WATCHDOG_TIMEOUT_SECS: u32 = 5;
 #[cfg(target_os = "linux")]
 const WDIOC_SETTIMEOUT: libc::c_ulong = 0xC004_5706;
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn unescape_proc_mount_path(raw: &str) -> String {
+pub(crate) fn unescape_proc_mount_path(raw: &str) -> String {
     let bytes = raw.as_bytes();
     let mut out = String::with_capacity(raw.len());
     let mut i = 0;
@@ -197,17 +196,17 @@ pub(super) fn request_path_a_next_action<F: FnMut()>(
     let data_dev = resolve_active_path_a_dev()
         .ok_or_else(|| format!("Two-Stage data partition {PATH_A_P4_DEV} is not present"))?;
 
-    // Two-Stage #38 Stage 1 path: requires valid MZB1 on boot1. Uses atomic `mzd-boot mzb1
-    // set-next-action` (ZERO p4 remount for `menu` & `boot-stock`; writes `p4/mzd-boot/next-action`
-    // + arms `MZB1.next_action = boot-menu` for `confirm-install` / `confirm-restore`).
-    if !is_mzb1_active() {
-        return Err(
-            "MZB1 control block on /dev/mmcblk0boot1 is missing or invalid (legacy non-MZB1 handoff retired)"
-                .to_owned(),
-        );
-    }
+    // Two-Stage #38 Stage 1 path: requires valid MZB1 on boot1. `mzd-boot mzb1 set-next-action`
+    // validates MZB1 itself; check `is_mzb1_active()` beforehand only when writing
+    // `p4/mzd-boot/next-action` so we never touch `p4` without valid MZB1.
     let plan = plan_mzb1_next_action(valid)?;
     if let Some(file_action) = plan.write_data_file_action {
+        if !is_mzb1_active() {
+            return Err(
+                "MZB1 control block on /dev/mmcblk0boot1 is missing or invalid (legacy non-MZB1 handoff retired)"
+                    .to_owned(),
+            );
+        }
         write_next_action_on_data_partition(data_dev, file_action)?;
     }
     let args = vec![
@@ -254,7 +253,7 @@ pub(crate) fn prepare_and_hardware_reboot<F: FnMut()>(
         "lifecycle",
         &format!("reboot_handoff begin reason={reason}"),
     );
-    // 1. Pre-dump final flight recorder into RAM tmpfs & fast-flush `drive-diag.sh` (<= 800 ms,
+    // 1. Pre-dump final flight recorder into RAM tmpfs & fast-flush `mzd-diag` (<= 800 ms,
     //    0 ms when absent/dormant) so zero real-car pre-reboot logs are lost!
     if read_pid_file_safe(Path::new(DRIVE_DIAG_PID_PATH)).is_some()
         && !dump_flight_recorder_to_tmp(flight, Path::new(FLIGHT_RECORDER_TMP_PATH))

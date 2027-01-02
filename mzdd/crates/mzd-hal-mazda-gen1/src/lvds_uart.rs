@@ -29,7 +29,6 @@ mod tests;
 
 #[cfg(target_os = "linux")]
 pub mod linux {
-    pub use super::linux_mmio::read_touch_frame_polled;
     pub use super::linux_uart::LvdsUart;
 }
 
@@ -38,7 +37,6 @@ use mzdd_core::backlight::LVDS_BRIGHTNESS_MAX;
 use std::time::Duration;
 
 pub const LVDS_UART_DEV: &str = "/dev/ttymxc0";
-pub const LVDS_INT_GPIO: u32 = 165; // GPIO6_IO05 (DI_LVDS_INT)
 pub const LVDS_POLL_DEADLINE: Duration = Duration::from_micros(4_500);
 /// Failsafe lift release timeout (ms) when UART polls drop/time out while any touch slot is held.
 pub const LVDS_TOUCH_FAILSAFE_RELEASE_MS: u32 = 250;

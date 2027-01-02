@@ -70,7 +70,7 @@ fn maneuver_mapping_covers_roundabout_clock_face_and_exit_codes() {
         );
     }
 
-    // RoundaboutExit 4-way fallback (RHT, LHT, and legacy Debug string)
+    // RoundaboutExit 4-way fallback (RHT and LHT)
     let exits = [
         ("RoundaboutExit:R:1", 40u8),
         ("RoundaboutExit:R:2", 43),
@@ -80,8 +80,6 @@ fn maneuver_mapping_covers_roundabout_clock_face_and_exit_codes() {
         ("RoundaboutExit:L:2", 55),
         ("RoundaboutExit:L:3", 58),
         ("RoundaboutExit:L:5", 49),
-        ("RoundaboutExit { exit_number: 2 }", 43),
-        ("RoundaboutExit { exit_number: 1 }", 40),
     ];
     for (name, icon) in exits {
         assert_eq!(map_maneuver_to_dir_icon(name), icon, "exit={name}");

@@ -301,7 +301,7 @@ fn open_linux_pty_pair() -> (libc::c_int, String) {
 #[cfg(target_os = "linux")]
 #[test]
 fn poll_reader_uses_single_poll_on_idle_and_reassembles_split_touch_frame() {
-    use super::linux::read_touch_frame_polled;
+    use super::linux_mmio::read_touch_frame_polled;
     let mut fds = [-1 as libc::c_int; 2];
     assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
     let rfd = fds[0];
@@ -533,7 +533,8 @@ fn verify_lvds_pty_sleep_disarm_and_wake(lvds: &mut super::linux::LvdsUart, mast
 #[cfg(target_os = "linux")]
 #[test]
 fn pty_lvds_uart_enforces_cread_gating_vmin1_and_decodes_split_touch_frames() {
-    use super::linux::{read_touch_frame_polled, LvdsUart};
+    use super::linux::LvdsUart;
+    use super::linux_mmio::read_touch_frame_polled;
     use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::io::AsRawFd;
     use std::time::Instant;
@@ -731,11 +732,6 @@ fn pty_lvds_uart_end_to_end_zero_contact_lift_and_stale_timeout_release() {
     unsafe {
         libc::close(master);
     }
-}
-
-#[test]
-fn lvds_int_gpio_matches_imx6_gpio6_io05() {
-    assert_eq!(LVDS_INT_GPIO, (6 - 1) * 32 + 5);
 }
 
 #[cfg(target_os = "linux")]

@@ -1,17 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Background `"mzd-bt"` Linux thread driving BlueZ 5 directly over D-Bus 1.0.
 
-#[path = "intent.rs"]
-mod intent;
 #[cfg(test)]
 #[path = "linux_tests.rs"]
 mod tests;
 
 use crate::bluez_dbus::{
     is_valid_bt_mac, mac_from_device_path, BluezDbusClient, BluezDbusEvent, DbusError,
-    DbusTransport, UnixDbusTransport, DBUS_SYSTEM_SOCKET_PATHS,
+    DBUS_SYSTEM_SOCKET_PATHS,
 };
-use intent::PairingIntent;
 use mzdd_core::engine::{BtBackendUpdate, BtHwCommand};
 use std::io;
 use std::path::Path;
@@ -74,25 +71,26 @@ fn dbus_daemon_installed() -> bool {
         .any(|p| Path::new(p).exists())
 }
 
-struct DbusWorker<F: Fn(BtBackendUpdate), T: DbusTransport = UnixDbusTransport> {
+struct DbusWorker<F: Fn(BtBackendUpdate)> {
     adapter_name: String,
     sync_on_pair_change: bool,
-    apply_mgmt_cod: bool,
     cmd_rx: Receiver<BtHwCommand>,
     stop: Arc<AtomicBool>,
     on_update: F,
-    client: Option<BluezDbusClient<T>>,
+    client: Option<BluezDbusClient>,
     bootstrapped: bool,
     next_connect_at: Instant,
     next_bootstrap_at: Instant,
     backoff_ms: u64,
-    pairing: PairingIntent,
+    pairing_discoverable: bool,
+    pairing_timeout_s: u16,
+    pairing_requested_at: Option<Instant>,
     pending_connect_addr: Option<String>,
     last_unavail_notice_at: Option<Instant>,
     last_bootstrap_warn_at: Option<Instant>,
 }
 
-impl<F: Fn(BtBackendUpdate), T: DbusTransport> DbusWorker<F, T> {
+impl<F: Fn(BtBackendUpdate)> DbusWorker<F> {
     fn new(
         adapter_name: String,
         sync_on_pair_change: bool,
@@ -104,7 +102,6 @@ impl<F: Fn(BtBackendUpdate), T: DbusTransport> DbusWorker<F, T> {
         Self {
             adapter_name,
             sync_on_pair_change,
-            apply_mgmt_cod: true,
             cmd_rx,
             stop,
             on_update,
@@ -113,11 +110,18 @@ impl<F: Fn(BtBackendUpdate), T: DbusTransport> DbusWorker<F, T> {
             next_connect_at: now,
             next_bootstrap_at: now,
             backoff_ms: 250,
-            pairing: PairingIntent::new(),
+            pairing_discoverable: false,
+            pairing_timeout_s: 120,
+            pairing_requested_at: None,
             pending_connect_addr: None,
             last_unavail_notice_at: None,
             last_bootstrap_warn_at: None,
         }
+    }
+
+    fn clear_pairing_intent(&mut self) {
+        self.pairing_discoverable = false;
+        self.pairing_requested_at = None;
     }
 
     fn sync_bluez_persist_now(&self, reason: &str) {
@@ -167,18 +171,19 @@ impl<F: Fn(BtBackendUpdate), T: DbusTransport> DbusWorker<F, T> {
     fn call_client<R>(
         &mut self,
         ctx: &str,
-        f: impl FnOnce(&mut BluezDbusClient<T>) -> Result<R, DbusError>,
-    ) {
+        f: impl FnOnce(&mut BluezDbusClient) -> Result<R, DbusError>,
+    ) -> Result<R, DbusError> {
         if !self.bootstrapped {
-            return;
+            return Err(DbusError::NoAdapter);
         }
-        let res = match self.client.as_mut() {
-            Some(c) => f(c),
-            None => return,
+        let Some(c) = self.client.as_mut() else {
+            return Err(DbusError::Disconnected);
         };
-        if let Err(e) = res {
-            self.on_err(ctx, e);
+        let res = f(c);
+        if let Err(ref e) = res {
+            self.on_err(ctx, e.clone());
         }
+        res
     }
 
     fn clear_pending_connect(&mut self, addr: &str) {
@@ -201,7 +206,12 @@ impl<F: Fn(BtBackendUpdate), T: DbusTransport> DbusWorker<F, T> {
                     discoverable,
                     pairable,
                 } => {
-                    self.pairing.on_adapter_state(discoverable, pairable);
+                    if discoverable && pairable {
+                        self.pairing_requested_at = None;
+                        self.pairing_discoverable = true;
+                    } else if self.pairing_requested_at.is_none() {
+                        self.pairing_discoverable = discoverable;
+                    }
                     self.emit(BtBackendUpdate::AdapterState {
                         discoverable,
                         pairable,
@@ -216,14 +226,14 @@ impl<F: Fn(BtBackendUpdate), T: DbusTransport> DbusWorker<F, T> {
                 BluezDbusEvent::DeviceConnectedChanged { address, connected } => {
                     self.emit(BtBackendUpdate::DeviceConnected { address, connected });
                 }
-                BluezDbusEvent::DeviceConnectFailed { address, .. } => {
+                BluezDbusEvent::DeviceConnectFailed { address } => {
                     self.emit(BtBackendUpdate::DeviceConnected {
                         address,
                         connected: false,
                     });
                 }
                 BluezDbusEvent::DiscoverableFailed(reason) => {
-                    self.pairing.clear();
+                    self.clear_pairing_intent();
                     self.emit(BtBackendUpdate::Fault(Some(reason)));
                     self.emit(BtBackendUpdate::AdapterState {
                         discoverable: false,
@@ -231,7 +241,7 @@ impl<F: Fn(BtBackendUpdate), T: DbusTransport> DbusWorker<F, T> {
                     });
                 }
                 BluezDbusEvent::PairingCleared => self.emit(BtBackendUpdate::Fault(None)),
-                BluezDbusEvent::AgentAuthorized { device_path, .. } => {
+                BluezDbusEvent::AgentAuthorized { device_path } => {
                     // Only flush & emit DeviceAuthorized for ALREADY-paired/bonded devices
                     // (same-phone JustWorksRepairing). Brand-new pairings call
                     // `RequestConfirmation` mid-SSP BEFORE the user taps "Pair" on iPhone and
@@ -296,25 +306,20 @@ impl<F: Fn(BtBackendUpdate), T: DbusTransport> DbusWorker<F, T> {
         // unless a registered UUID carries `svc_hint = 0x20`. Re-register BlueZ's own PnP UUID
         // (`0x1200`) with `svc_hint = 0x20` right after adapter bootstrap so iOS BT Settings
         // discovers `Class: 0x00200408` immediately (0 fake audio UUIDs!).
-        if self.apply_mgmt_cod {
-            let hci_index =
-                mzd_hal_mazda_gen1::linux_hw::hci_index_from_adapter_path(&adapter_path);
-            match mzd_hal_mazda_gen1::linux_hw::ensure_bt_audio_service_class(hci_index) {
-                Ok(cod) => eprintln!(
-                    "mzdd: bluez MGMT Audio service class applied hci{hci_index} cod=0x{cod:06x}"
-                ),
-                Err(err) => {
-                    eprintln!("mzdd: bluez MGMT Audio service class WARN hci{hci_index}: {err}")
-                }
+        let hci_index = mzd_hal_mazda_gen1::linux_hw::hci_index_from_adapter_path(&adapter_path);
+        match mzd_hal_mazda_gen1::linux_hw::ensure_bt_audio_service_class(hci_index) {
+            Ok(cod) => eprintln!(
+                "mzdd: bluez MGMT Audio service class applied hci{hci_index} cod=0x{cod:06x}"
+            ),
+            Err(err) => {
+                eprintln!("mzdd: bluez MGMT Audio service class WARN hci{hci_index}: {err}")
             }
         }
-        if self.pairing.discoverable {
-            let timeout_s = self.pairing.timeout_s;
-            self.call_client("bootstrap_start_pairing", |c| {
+        if self.pairing_discoverable {
+            let timeout_s = self.pairing_timeout_s;
+            let _ = self.call_client("bootstrap_start_pairing", |c| {
                 c.set_discoverable(true, timeout_s)
             });
-        } else if self.pairing.pairable {
-            self.call_client("bootstrap_pairable", |c| c.set_pairable(true));
         }
         // Drain `bootstrap_bluez()`'s initial `AdapterAliasChanged`, `PairedDevicesChanged`, and
         // `AdapterStateChanged` snapshot STRICTLY BEFORE emitting `BtBackendUpdate::Ready(true)`
@@ -335,12 +340,12 @@ impl<F: Fn(BtBackendUpdate), T: DbusTransport> DbusWorker<F, T> {
         let alias = self.adapter_name.clone();
         let res = match self.client.as_mut() {
             Some(c) => {
-                c.set_initial_pairing_intent(self.pairing.discoverable, self.pairing.timeout_s);
+                c.set_initial_pairing_intent(self.pairing_discoverable);
                 c.bootstrap_bluez(&alias)
             }
             None => return,
         };
-        let retry_ms = if self.pairing.requested_at.is_some() {
+        let retry_ms = if self.pairing_requested_at.is_some() {
             150
         } else {
             250
@@ -389,13 +394,13 @@ impl<F: Fn(BtBackendUpdate), T: DbusTransport> DbusWorker<F, T> {
     }
 
     fn check_pending_pairing_timeout(&mut self, now: Instant) {
-        let Some(t0) = self.pairing.requested_at else {
+        let Some(t0) = self.pairing_requested_at else {
             return;
         };
         if self.bootstrapped || now.saturating_duration_since(t0) < PAIRING_BOOTSTRAP_WAIT_MAX {
             return;
         }
-        self.pairing.clear();
+        self.clear_pairing_intent();
         let reason = if self.client.is_none() {
             BT_UNAVAILABLE_FAULT
         } else if self.client.as_ref().and_then(|c| c.adapter()).is_none() {
@@ -412,7 +417,7 @@ impl<F: Fn(BtBackendUpdate), T: DbusTransport> DbusWorker<F, T> {
 
     fn handle_connect_cmd(&mut self, address: String) {
         if self.bootstrapped && self.client.is_some() {
-            self.call_client("connect", |c| c.connect_device(&address));
+            let _ = self.call_client("connect", |c| c.connect_device(&address));
             self.poll_bus();
         } else {
             self.pending_connect_addr = Some(address);
@@ -425,7 +430,9 @@ impl<F: Fn(BtBackendUpdate), T: DbusTransport> DbusWorker<F, T> {
                 // Drain any pre-command D-Bus signals before applying Discoverable=true so
                 // stale Discoverable=false properties cannot race with the new pairing window.
                 self.poll_bus();
-                self.pairing.request(timeout_s, Instant::now());
+                self.pairing_discoverable = true;
+                self.pairing_timeout_s = timeout_s;
+                self.pairing_requested_at = Some(Instant::now());
                 if self.client.is_none() && !dbus_socket_present() && !dbus_daemon_installed() {
                     let should_emit = self
                         .last_unavail_notice_at
@@ -434,7 +441,7 @@ impl<F: Fn(BtBackendUpdate), T: DbusTransport> DbusWorker<F, T> {
                         self.last_unavail_notice_at = Some(Instant::now());
                         eprintln!("mzdd: bluez unavailable (no system_bus_socket/dbus-daemon)");
                     }
-                    self.pairing.clear();
+                    self.clear_pairing_intent();
                     self.emit(BtBackendUpdate::Fault(Some(
                         BT_UNAVAILABLE_FAULT.to_string(),
                     )));
@@ -446,7 +453,8 @@ impl<F: Fn(BtBackendUpdate), T: DbusTransport> DbusWorker<F, T> {
                 }
                 eprintln!("mzdd: bluez start pairing timeout_s={timeout_s}");
                 if self.bootstrapped && self.client.is_some() {
-                    self.call_client("start_pairing", |c| c.set_discoverable(true, timeout_s));
+                    let _ =
+                        self.call_client("start_pairing", |c| c.set_discoverable(true, timeout_s));
                     self.poll_bus();
                 } else {
                     let now = Instant::now();
@@ -456,16 +464,18 @@ impl<F: Fn(BtBackendUpdate), T: DbusTransport> DbusWorker<F, T> {
             }
             BtHwCommand::CancelPairing => {
                 eprintln!("mzdd: bluez cancel pairing");
-                self.pairing.clear();
-                self.call_client("cancel_pairing", |c| c.set_discoverable(false, 0));
+                self.clear_pairing_intent();
+                let _ = self.call_client("cancel_pairing", |c| c.set_discoverable(false, 0));
                 self.poll_bus();
             }
             BtHwCommand::RespondSsp { address, accepted } => {
-                if accepted && is_valid_bt_mac(&address) {
-                    self.call_client("respond_ssp", |c| c.set_device_trusted(&address, true));
-                    if self.bootstrapped {
-                        self.sync_bluez_persist_now("respond_ssp_trusted");
-                    }
+                if accepted
+                    && is_valid_bt_mac(&address)
+                    && self
+                        .call_client("respond_ssp", |c| c.set_device_trusted(&address, true))
+                        .is_ok()
+                {
+                    self.sync_bluez_persist_now("respond_ssp_trusted");
                 }
             }
             BtHwCommand::Connect { address } => {
@@ -477,35 +487,45 @@ impl<F: Fn(BtBackendUpdate), T: DbusTransport> DbusWorker<F, T> {
             BtHwCommand::Disconnect { address } => {
                 self.clear_pending_connect(&address);
                 if is_valid_bt_mac(&address) {
-                    self.call_client("disconnect", |c| c.disconnect_device(&address));
+                    let _ = self.call_client("disconnect", |c| c.disconnect_device(&address));
                 }
             }
             BtHwCommand::Forget { address } => {
                 self.clear_pending_connect(&address);
-                if is_valid_bt_mac(&address) {
-                    self.call_client("forget", |c| c.forget_device(&address));
-                    if self.bootstrapped {
-                        self.sync_bluez_persist_now("forget_device");
-                    }
+                if is_valid_bt_mac(&address)
+                    && self
+                        .call_client("forget", |c| c.forget_device(&address))
+                        .is_ok()
+                {
+                    self.sync_bluez_persist_now("forget_device");
                 }
             }
             BtHwCommand::ClearAll => {
                 eprintln!("mzdd: bluez clear all paired devices");
-                self.pairing.clear();
+                self.clear_pairing_intent();
                 self.pending_connect_addr = None;
-                if self.bootstrapped {
-                    self.call_client("clear_all_discoverable", |c| c.set_discoverable(false, 0));
-                    self.call_client("clear_all_remove", |c| c.remove_all_devices());
-                    self.sync_bluez_persist_now("clear_all_devices");
+                if !self.bootstrapped {
+                    self.emit(BtBackendUpdate::Fault(Some(
+                        BT_ADAPTER_NOT_READY_FAULT.to_string(),
+                    )));
+                    return;
                 }
-                self.emit(BtBackendUpdate::Devices(Vec::new()));
-                self.emit(BtBackendUpdate::Fault(None));
+                let _ =
+                    self.call_client("clear_all_discoverable", |c| c.set_discoverable(false, 0));
+                match self.call_client("clear_all_remove", BluezDbusClient::remove_all_devices) {
+                    Ok(_) => {
+                        self.sync_bluez_persist_now("clear_all_devices");
+                        self.emit(BtBackendUpdate::Devices(Vec::new()));
+                        self.emit(BtBackendUpdate::Fault(None));
+                    }
+                    Err(e) => {
+                        self.emit(BtBackendUpdate::Fault(Some(e.to_string())));
+                    }
+                }
             }
         }
     }
-}
 
-impl<F: Fn(BtBackendUpdate)> DbusWorker<F, UnixDbusTransport> {
     fn connect_and_bootstrap(&mut self, now: Instant) {
         if self.client.is_none() && now >= self.next_connect_at {
             if dbus_socket_present() {
@@ -541,7 +561,7 @@ impl<F: Fn(BtBackendUpdate)> DbusWorker<F, UnixDbusTransport> {
                 .is_some_and(BluezDbusClient::has_active_mode_op)
             {
                 5
-            } else if self.client.is_some() || self.pairing.requested_at.is_some() {
+            } else if self.client.is_some() || self.pairing_requested_at.is_some() {
                 25
             } else {
                 200

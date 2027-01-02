@@ -236,22 +236,8 @@ pub fn select_idle_wifi_stas_to_evict_excluding(
         .collect()
 }
 
-/// Backwards-compatible wrapper with an empty protected-MAC set.
-pub fn select_idle_wifi_stas_to_evict(
-    stations: &[WifiStationInfo],
-    idle_threshold_ms: u64,
-    active_ceiling_ms: u64,
-) -> Vec<String> {
-    select_idle_wifi_stas_to_evict_excluding(
-        stations,
-        idle_threshold_ms,
-        active_ceiling_ms,
-        &BTreeSet::new(),
-    )
-}
-
 /// Select every associated local AP STA except peers in `protected_macs` (active `:80`/`:22` TCP).
-pub fn select_all_non_service_wifi_stas_to_evict(
+pub(super) fn select_all_non_service_wifi_stas_to_evict(
     stations: &[WifiStationInfo],
     protected_macs: &BTreeSet<String>,
 ) -> Vec<String> {
