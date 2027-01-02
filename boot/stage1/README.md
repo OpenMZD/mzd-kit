@@ -1,6 +1,6 @@
 # mzd-boot Stage 1 SPL (Mazda Connect Gen-1 i.MX6Q)
 
-Reproducible, stripped mainline **U-Boot `v2025.01`** Stage 1 bootloader for the two-stage `mzd-boot` architecture ([Issue #38](https://github.com/aeharding/mzd-kit/issues/38)).
+Reproducible, stripped mainline **U-Boot `v2025.01`** Stage 1 bootloader for the two-stage `mzd-boot` architecture ([Issue #38](https://github.com/OpenMZD/mzd-kit/issues/38)).
 
 Stage 1 resides in `/dev/ffx00` as a tiny (`< 96 KiB`) position-independent ARM32 `zImage`-compatible binary loaded directly by Mazda's SPI-NOR IBC `1.68.21` (cutting ~600–900 ms off IBC FlashFX NAND load time compared to a ~12 MiB Linux Stage 2 payload in `/dev/ffx00`), then hands off straight to the configured custom OS slot, preserved factory Stock `3.0.35`, or the updatable Stage 2 Boot Menu / Recovery environment on `mmcblk0p3`.
 
@@ -51,16 +51,16 @@ Stage 1 enforces defense-in-depth at three layers:
 
 1. **Compile-time `.config` locks:** `CONFIG_EXT4_WRITE=n`, `CONFIG_SPI_FLASH=n`, `CONFIG_MTD=n`, `CONFIG_NAND=n`, `CONFIG_MXC_OCOTP=n`, `CONFIG_NO_NET=y`, `CONFIG_USB=n`, `CONFIG_VIDEO=n`, `CONFIG_PINCTRL=n`, `CONFIG_CMDLINE=n`.
 2. **Driver-level write fence (`patches/0003-mmc-write-fence-boot1-mzb1-only.patch`):** Disables `mmc_berase` completely and rejects every `mmc_bwrite` call unless `block_dev->hwpart == 2 && blkcnt == 1 && (start == 1 || start == 5)`.
-3. **Automated build gates (`bsp/scripts/build-stage1-uboot.sh`):** Audits `.config`, `nm` symbol table (zero NOR/NAND/MTD/OCOTP/ext4-write/erase/USB/net symbols), `readelf -r` (`R_ARM_RELATIVE` only), `<= 96 KiB` size ceiling, `MZD1` CRC-32s, and dual-address QEMU `sabrelite` PIC smoke tests.
+3. **Automated build gates (`cargo xtask build-stage1`):** Audits `.config`, ELF symbol table via `goblin` (zero NOR/NAND/MTD/OCOTP/ext4-write/erase/USB/net symbols), `R_ARM_RELATIVE`-only PIC relocations, `<= 96 KiB` size ceiling, `MZD1` CRC-32s, C11 `mzb1_v2_test.c` parity, and dual-address QEMU `sabrelite` PIC smoke tests.
 
 ## Building & Verifying
 
 ```bash
 # Reproducible Docker build + all 4 Zero-Brick gates + dual-address QEMU PIC smoke
-./bsp/scripts/build-stage1-uboot.sh --qemu-smoke
+cargo xtask build-stage1 --qemu-smoke
 
 # Or reuse an already-downloaded u-boot-2025.01.tar.gz tarball offline
-./bsp/scripts/build-stage1-uboot.sh \
+cargo xtask build-stage1 \
   --tarball /path/to/u-boot-2025.01.tar.gz \
   --out ./build/stage1-uboot \
   --qemu-smoke

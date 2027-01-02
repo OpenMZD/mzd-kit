@@ -2028,7 +2028,7 @@
           data-lb-title="Amber OS"
           data-lb-pill="Real · mzd-vm 2D CPU"
           data-lb-pill-cls="real"
-          data-lb-desc="Prompt: &ldquo;Clone OpenMZD/mzd-kit and read docs/BUILD_AN_OS.md. Build me a minimalist dark-amber car OS in Rust for my Gen-1 Mazda with a large clock, Commander-knob volume &amp; FM tuner, and automatic backup camera safety. Test it locally in mzd-vm, verify it passes mzd-check, and pack a Live-USB folder I can copy onto a FAT32 thumb drive.&rdquo;"
+          data-lb-desc="Prompt: &ldquo;Clone OpenMZD/mzd-kit and read docs/BUILD_AN_OS.md. Build me a minimalist dark-amber car OS in Rust for my Gen-1 Mazda with a large clock, Commander-knob volume &amp; FM tuner, and automatic backup camera safety. Test it locally in mzd-vm, verify it passes mzd-check, and pack a single-file .mzd bundle and universal -usb.zip I can unzip onto a FAT32 thumb drive.&rdquo;"
           data-lb-meta="Model: Antigravity CLI · Gemini Neon | Pure 2D CPU (mzd-display default-features = false) · 0 source digs · 0 Pass-1 errors · 1.2 MiB ARMv7 ELF (max_glibc=2.30) · mzd-check elf/manifest/package/live + mzd-pack verify PASS">
           <div class="mini-bezel">
             <div class="mini-screen">
@@ -2195,10 +2195,10 @@
         <div class="prompt-box">
           <div class="code-head">
             <span>Paste into Claude Code, Codex, or Antigravity</span>
-            <button class="prompt-copy-btn" type="button" data-copy data-copy-text="Clone OpenMZD/mzd-kit and read docs/BUILD_AN_OS.md. Build me a minimalist dark-amber car OS in Rust for my Gen-1 Mazda with a large clock, Commander-knob volume &amp; FM tuner, and automatic backup camera safety. Test it locally in mzd-vm, verify it passes mzd-check, and pack a Live-USB folder I can copy onto a FAT32 thumb drive.">Copy prompt</button>
+            <button class="prompt-copy-btn" type="button" data-copy data-copy-text="Clone OpenMZD/mzd-kit and read docs/BUILD_AN_OS.md. Build me a minimalist dark-amber car OS in Rust for my Gen-1 Mazda with a large clock, Commander-knob volume &amp; FM tuner, and automatic backup camera safety. Test it locally in mzd-vm, verify it passes mzd-check, and pack a single-file .mzd bundle and universal -usb.zip I can unzip onto a FAT32 thumb drive.">Copy prompt</button>
           </div>
           <p class="prompt-body">
-            &ldquo;Clone <code>OpenMZD/mzd-kit</code> and read <code>docs/BUILD_AN_OS.md</code>. Build me a minimalist dark-amber car OS in Rust for my Gen-1 Mazda with a large clock, Commander-knob volume &amp; FM tuner, and automatic backup camera safety. Test it locally in <code>mzd-vm</code>, verify it passes <code>mzd-check</code>, and pack a Live-USB folder I can copy onto a FAT32 thumb drive.&rdquo;
+            &ldquo;Clone <code>OpenMZD/mzd-kit</code> and read <code>docs/BUILD_AN_OS.md</code>. Build me a minimalist dark-amber car OS in Rust for my Gen-1 Mazda with a large clock, Commander-knob volume &amp; FM tuner, and automatic backup camera safety. Test it locally in <code>mzd-vm</code>, verify it passes <code>mzd-check</code>, and pack a single-file <code>.mzd</code> bundle and universal <code>-usb.zip</code> I can unzip onto a FAT32 thumb drive.&rdquo;
           </p>
         </div>
       </div>
@@ -2213,9 +2213,12 @@
 cargo run --release --bin mzd-vm -- run -- /bin/sh -c \
   <span class="c-str">'cargo run --release --quiet --bin mzd-check -- live --test-sim-interlocks'</span>
 
-<span class="c-com"># 2. Pack your app onto a regular FAT32 USB stick (under a second, zero kernel build)</span>
+<span class="c-com"># 2. Pack a single-file .mzd bundle and universal FAT32 -usb.zip (under a second, zero kernel build)</span>
 cargo run --release --bin mzd-pack -- pack \
-  --guest mzd-guest.toml --lock mzd-kit.lock --base mzd-kit-base.tar.zst --out dist/live-usb</pre>
+  --guest mzd-guest.toml --lock mzd-kit.lock --base mzd-kit-base.tar.zst --out dist/my-os.mzd
+cargo run --release --bin mzd-pack -- extract-bootstrap --base mzd-kit-base.tar.zst --out dist/mzd-bootstrap
+cargo run --release --bin mzd-bootstrap -- stage-usb \
+  --bin dist/mzd-bootstrap --bundle dist/my-os.mzd --out dist/my-os-usb.zip</pre>
         </div>
       </div>
     </section>
@@ -2267,7 +2270,7 @@ cargo run --release --bin mzd-pack -- pack \
         <div class="journey-step">
           <span class="journey-pct">02 &middot; INSTALL</span>
           <h4>Install (~3.15&nbsp;s cold boot)</h4>
-          <p>First install passes 4 Storage Guards (<code>&ge; 11.0 V</code>) and carves RO Stage&nbsp;2 (<code>p3</code>) + <code>p4:/mzd-boot/os/</code> once (<code>5m 44s</code> NA); later atomic updates take ~10&ndash;25&nbsp;s with 0 Mazda <code>p1</code>/NAND writes.</p>
+          <p>First install passes 4 Storage Guards (<code>&ge; 11.0 V</code>) + <code>relrs</code> dry-run check, shrinks <code>p1</code> in place off a read-only USB stick, and carves RO Stage&nbsp;2 (<code>p3</code>) + <code>p4:/mzd-boot/os/</code> once (<code>~1 min</code> / <code>53.4 s</code> HW11 NA); later atomic updates take ~10&ndash;25&nbsp;s with 0 Mazda <code>p1</code>/NAND writes.</p>
         </div>
         <div class="journey-step">
           <span class="journey-pct">03 &middot; RECOVER</span>
@@ -2277,7 +2280,7 @@ cargo run --release --bin mzd-pack -- pack \
         <div class="journey-step finish">
           <span class="journey-pct">04 &middot; SWITCH / RESTORE</span>
           <h4>Switch or Restore Factory</h4>
-          <p>Atomic <code>os.next &rarr; os</code> swap in ~10&ndash;25&nbsp;s, or plug in any ordinary 3&nbsp;GB USB (<code>5m 39s</code> NA, zero laptop) to restore 0-byte-diff bone-stock Mazda Connect.</p>
+          <p>Atomic <code>os.next &rarr; os</code> swap in ~10&ndash;25&nbsp;s, or run Zero-USB <strong>Restore Factory</strong> (<code>~40 s</code> / <code>37.1 s</code> HW11 NA, no USB or laptop) to restore 0-byte-diff bone-stock Mazda Connect.</p>
         </div>
       </div>
 
@@ -2341,10 +2344,10 @@ cargo run --release --bin mzd-pack -- pack \
               <td>Sector 0 restored <strong>first</strong>; tail back to <code>0xFE</code></td>
             </tr>
             <tr>
-              <td><strong>Mazda Connect startup script</strong><br><span style="color:#93a3b8;font-size:12px;"><code>/jci/scripts/</code> (one-time Try-from-USB hook)</span></td>
-              <td><span class="fp-rev">1 isolated block in <code>stage_1.sh</code> + hook + <code>.orig</code></span></td>
+              <td><strong>Mazda Connect startup script</strong><br><span style="color:#93a3b8;font-size:12px;"><code>/jci/scripts/</code> (zero-mutation USB bootstrapper)</span></td>
               <td><span class="fp-zero">0 bytes changed</span></td>
-              <td>Byte-exact <code>.orig</code> restored; hook deleted</td>
+              <td><span class="fp-zero">0 bytes changed</span></td>
+              <td>Never touched</td>
             </tr>
           </tbody>
         </table>
@@ -2370,11 +2373,11 @@ cargo run --release --bin mzd-pack -- pack \
         </div>
         <div class="benefit-card">
           <h3>Live USB hotplug: First Install (<code>~1 min</code>) &amp; ~10&ndash;25&nbsp;s Atomic Swaps</h3>
-          <p>First-time install passes all 4 read-only Storage Guards (<code>&ge; 11.0 V</code>) + a read-only <code>relrs</code> dry-run check, shrinks <code>p1</code> in place via CoW off a <strong>read-only</strong> USB stick, and creates <code>p3</code>/<code>p4</code> once in <strong><code>~1 min</code></strong> across NA/4A/EU (zero 3&nbsp;GB scratch). Later single-slot updates stage into <code>os.next/</code> and perform a power-cut-safe atomic swap in <strong>~10&ndash;25&nbsp;s</strong> with <strong>0 Mazda <code>p1</code> / NAND writes</strong>, auto-restarting into your new OS in <code>3 s</code>.</p>
+          <p>First-time install passes all 4 read-only Storage Guards (<code>&ge; 11.0 V</code>) + a read-only <code>relrs</code> dry-run check, shrinks <code>p1</code> in place via CoW off a <strong>read-only</strong> USB stick (<code>&ge; 256 MiB</code> free, zero scratch writes), and creates <code>p3</code>/<code>p4</code> once in <strong><code>~1 min</code></strong> (<code>53.4 s</code> measured HW11 NA; projected across 4A/EU). Later single-slot updates stage into <code>os.next/</code> and perform a power-cut-safe atomic swap in <strong>~10&ndash;25&nbsp;s</strong> with <strong>0 Mazda <code>p1</code> / NAND writes</strong>, auto-restarting into your new OS in <code>3 s</code>.</p>
         </div>
         <div class="benefit-card">
           <h3>Zero-USB Restore Factory (<code>~40 s</code>, 0-byte diff)</h3>
-          <p><strong>Never use Restore Factory just to update or switch: just plug in the new USB drive. It swaps cleanly in seconds without touching Mazda&rsquo;s storage.</strong> When selling the car, select <strong>Restore Factory</strong> (<strong>no USB drive or laptop needed</strong>, <code>&ge; 11.0 V</code>): <code>mzd-boot</code> restores <code>/dev/ffx00</code> Sector&nbsp;0 first (<code>&lt; 5 ms</code>), restores the factory 2-part MBR, grows <code>p1</code> back in place via <code>relrs</code> CoW, scrubs tail &amp; <code>boot1</code> in <strong><code>~40 s</code></strong>, and restarts straight into 100% bone-stock Mazda Connect.</p>
+          <p><strong>Never use Restore Factory just to update or switch: just plug in the new USB drive. It swaps cleanly in seconds without touching Mazda&rsquo;s storage.</strong> When selling the car, select <strong>Restore Factory</strong> (<strong>no USB drive or laptop needed</strong>, <code>&ge; 11.0 V</code>): <code>mzd-boot</code> restores <code>/dev/ffx00</code> Sector&nbsp;0 first (<code>&lt; 5 ms</code> atomic commit), restores the factory 2-part MBR, grows <code>p1</code> back in place via <code>relrs</code> CoW (<code>0.287 s</code>), scrubs tail &amp; <code>boot1</code> in <strong><code>~40 s</code></strong> (<code>37.1 s</code> measured HW11 NA), and restarts straight into 100% bone-stock Mazda Connect.</p>
         </div>
       </div>
 
@@ -3063,7 +3066,7 @@ cargo run --release --bin mzd-pack -- pack \
                 <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" data-from-cap="car-data-and-settings" title="Open PROTOCOL_V1 §6.15 (0x0022) in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
-            <article class="cap-card" data-status="sim" data-search="car data &amp; settings clock, gps time &amp; gnss fix simulator only simulator only receive normalized gps fixes, bounded nmea sentences, and separate time readings from gps, the hardware clock, and the car, and set the linux system clock directly as root. strap-aware t=0 gnss gpio init (legacy teseo ii and wcp u-blox neo-m8l) and read-only uart3 nmea wiring are active; live sky-antenna fix, wcp silicon verification, and rtc retention await car confirmation. normalized `evttimeobservation` (`0x0014`) + `evtgnssfix` (`0x0017`, 48 b + opt `tlv_nmea_sentence` `0x0019`) from `/dev/ttymxc2` (`&amp;uart3`, `115200 8n1`, strictly `o_rdonly`) + `config_rtc_drv_snvs=y` + opt-in `evtvehicleclock` (`0x0025`, 16 b, `guest_cap_extended_telemetry`) exposing bcm `0x0123 0xc000` `globalrealtime` (`0.1 s/lsb` deciseconds) + `pwmdeextern_d_actl` and `0x0123 0xbf00` `ig_ontimer` (`1 s/lsb`) with optional guest-side `globalrealtimeanchor` offline utc reconstruction (gen-1 has no cluster wall-clock protocol). runtime `t=0` strap-aware init (`bsp/mazda-gen1/init/lib-boot-fast.sh`) reads `gpio-115`/`gpio-135` to drive `gpio-83`/`gpio-161` for both legacy st teseo ii and wcp u-blox `neo-m8l` without static dts hogs (`docs/board_bus_map.md` §2; live wcp silicon confirmation pending; vip `0x005b`/`0x005a` intentionally not transmitted). car → os">
+            <article class="cap-card" data-status="sim" data-search="car data &amp; settings clock, gps time &amp; gnss fix simulator only simulator only receive normalized gps fixes, bounded nmea sentences, and separate time readings from gps, the hardware clock, and the car, and set the linux system clock directly as root. strap-aware t=0 gnss gpio init (legacy teseo ii and wcp u-blox neo-m8l) and read-only uart3 nmea wiring are active; live sky-antenna fix, wcp silicon verification, and rtc retention await car confirmation. normalized `evttimeobservation` (`0x0014`) + `evtgnssfix` (`0x0017`, 48 b + opt `tlv_nmea_sentence` `0x0019`) from `/dev/ttymxc2` (`&amp;uart3`, `115200 8n1`, strictly `o_rdonly`) + `config_rtc_drv_snvs=y` + opt-in `evtvehicleclock` (`0x0025`, 16 b, `guest_cap_extended_telemetry`) exposing bcm `0x0123 0xc000` `globalrealtime` (`0.1 s/lsb` deciseconds) + `pwmdeextern_d_actl` and `0x0123 0xbf00` `ig_ontimer` (`1 s/lsb`) with optional guest-side `globalrealtimeanchor` offline utc reconstruction (gen-1 has no cluster wall-clock protocol). runtime `t=0` strap-aware init (`mzd-init` `bsp/daemons/mzd-init/src/hardware.rs`) reads `gpio-115`/`gpio-135` to drive `gpio-83`/`gpio-161` for both legacy st teseo ii and wcp u-blox `neo-m8l` without static dts hogs (`docs/board_bus_map.md` §2; live wcp silicon confirmation pending; vip `0x005b`/`0x005a` intentionally not transmitted). car → os">
               <div class="cap-card-meta">
                 <span class="cap-badge dot-sim" title="Simulator only"><span class="cap-dot" aria-hidden="true"></span>Simulator only</span>
                 <span class="cap-dir-chip" title="Event sent from the car to your OS">Car → OS</span>
@@ -3073,7 +3076,7 @@ cargo run --release --bin mzd-pack -- pack \
               <div class="cap-card-foot">
                 <details class="cap-tech">
                   <summary>Technical details</summary>
-                  <p class="cap-tech-body">Normalized <code>EvtTimeObservation</code> (<code>0x0014</code>) + <code>EvtGnssFix</code> (<code>0x0017</code>, 48 B + opt <code>TLV_NMEA_SENTENCE</code> <code>0x0019</code>) from <code>/dev/ttymxc2</code> (<code>&amp;uart3</code>, <code>115200 8N1</code>, strictly <code>O_RDONLY</code>) + <code>CONFIG_RTC_DRV_SNVS=y</code> + opt-in <code>EvtVehicleClock</code> (<code>0x0025</code>, 16 B, <code>GUEST_CAP_EXTENDED_TELEMETRY</code>) exposing BCM <code>0x0123 0xC000</code> <code>GlobalRealTime</code> (<code>0.1 s/LSB</code> deciseconds) + <code>pwMdeExtern_D_Actl</code> and <code>0x0123 0xBF00</code> <code>ig_OnTimer</code> (<code>1 s/LSB</code>) with optional Guest-side <code>GlobalRealTimeAnchor</code> offline UTC reconstruction (Gen-1 has no cluster wall-clock protocol). Runtime <code>T=0</code> strap-aware init (<code>bsp/mazda-gen1/init/lib-boot-fast.sh</code>) reads <code>gpio-115</code>/<code>gpio-135</code> to drive <code>gpio-83</code>/<code>gpio-161</code> for both Legacy ST Teseo II and WCP u-blox <code>NEO-M8L</code> without static DTS hogs (<code>docs/BOARD_BUS_MAP.md</code> §2; live WCP silicon confirmation pending; VIP <code>0x005B</code>/<code>0x005A</code> intentionally not transmitted).</p>
+                  <p class="cap-tech-body">Normalized <code>EvtTimeObservation</code> (<code>0x0014</code>) + <code>EvtGnssFix</code> (<code>0x0017</code>, 48 B + opt <code>TLV_NMEA_SENTENCE</code> <code>0x0019</code>) from <code>/dev/ttymxc2</code> (<code>&amp;uart3</code>, <code>115200 8N1</code>, strictly <code>O_RDONLY</code>) + <code>CONFIG_RTC_DRV_SNVS=y</code> + opt-in <code>EvtVehicleClock</code> (<code>0x0025</code>, 16 B, <code>GUEST_CAP_EXTENDED_TELEMETRY</code>) exposing BCM <code>0x0123 0xC000</code> <code>GlobalRealTime</code> (<code>0.1 s/LSB</code> deciseconds) + <code>pwMdeExtern_D_Actl</code> and <code>0x0123 0xBF00</code> <code>ig_OnTimer</code> (<code>1 s/LSB</code>) with optional Guest-side <code>GlobalRealTimeAnchor</code> offline UTC reconstruction (Gen-1 has no cluster wall-clock protocol). Runtime <code>T=0</code> strap-aware init (<code>mzd-init</code> <code>bsp/daemons/mzd-init/src/hardware.rs</code>) reads <code>gpio-115</code>/<code>gpio-135</code> to drive <code>gpio-83</code>/<code>gpio-161</code> for both Legacy ST Teseo II and WCP u-blox <code>NEO-M8L</code> without static DTS hogs (<code>docs/BOARD_BUS_MAP.md</code> §2; live WCP silicon confirmation pending; VIP <code>0x005B</code>/<code>0x005A</code> intentionally not transmitted).</p>
                 </details>
                 <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" data-from-cap="car-data-and-settings" title="Open PROTOCOL_V1 §6.2 &amp; §6.8 (0x0014/0x0017/0x0025) in API Reference">Wire spec &rarr;</a>
               </div>
@@ -3701,13 +3704,13 @@ cargo run --release --bin mzd-pack -- pack \
               </tr>
               <tr>
                 <td><strong>SPI-NOR Bootloader</strong></td>
-                <td><span class="badge b-green">PROVEN</span> <strong><code>IBS 1.68.10</code></strong> (<code>mtd0</code>) + <strong><code>IBC 1.68.21</code></strong> (<code>mtd2/3</code>)<br><span style="color:var(--dim);font-size:12px;">Also SHA-256 bit-identical in 4A ADR <code>74.00.333A</code> <code>.up</code></span></td>
-                <td><span class="badge b-amber">FAIL-CLOSED</span> Unrecognized SPI-NOR bootloader hashes are rejected cleanly with 0 writes</td>
+                <td><span class="badge b-green">PROVEN</span> <strong><code>IBS 1.68.10</code></strong> (<code>mtd0</code>) + <strong><code>IBC 1.68.21</code></strong> (<code>mtd2/3</code>) + <strong><code>IBC 1.68.17</code></strong> (<code>70.00.367A</code> allowlisted)<br><span style="color:var(--dim);font-size:12px;"><code>IBC 1.68.21</code> SHA-256 bit-identical in NA/EU <code>74.00.324A</code> &amp; 4A ADR <code>74.00.333A</code> <code>.up</code></span></td>
+                <td><span class="badge b-amber">FAIL-CLOSED</span> Unrecognized SPI-NOR bootloader hashes or <code>mtd1[0] != 0xff</code> are rejected cleanly with 0 writes</td>
               </tr>
               <tr>
                 <td><strong>Stock Firmware &amp; Region</strong></td>
-                <td><span class="badge b-green">PROVEN</span> <strong>NA <code>74.00.324A</code></strong> (<code>~878 MiB</code> <code>p1</code>)</td>
-                <td><span class="badge b-amber">COMMUNITY</span> <strong>EU</strong> (<code>~2,437 MiB</code> <code>p1</code>), <strong>4A ADR</strong> (<code>~1,979 MiB</code> <code>p1</code>), <strong>JP</strong> trims; older <code>70.00.xxx</code> / <code>v55&ndash;v59</code> branches</td>
+                <td><span class="badge b-green">PROVEN</span> <strong>NA <code>74.00.324A</code></strong> (<code>877 MiB</code> <code>p1</code>)</td>
+                <td><span class="badge b-amber">COMMUNITY</span> <strong>EU <code>74.00.324A</code></strong> (<code>2,413 MiB</code> <code>p1</code>), <strong>4A ADR <code>74.00.333A</code></strong> (<code>1,979 MiB</code> <code>p1</code>), &amp; late <code>70.00.367A</code> (older <code>v55</code>/<code>v59</code>/early <code>v70</code> refused calmly with 0 writes &mdash; update to <code>v74</code> first)</td>
               </tr>
               <tr>
                 <td><strong>Display &amp; GMSL</strong></td>
@@ -3741,8 +3744,8 @@ cargo run --release --bin mzd-pack -- pack \
             <p>Live-USB Try writes 0 internal bytes; Stage&nbsp;2 runs install/rescue/Restore on the car&rsquo;s <em>own native</em> Stock <code>3.0.35</code> kernel + car-specific backups in RO <code>p3:/mzd-boot/factory/</code>.</p>
           </div>
           <div class="card">
-            <h4><span class="badge b-purple">MITIGATION</span> Strict Cryptographic USB Gate</h4>
-            <p><code>mzd-pack verify --strict-consumer</code> audits <code>SHA256SUMS</code>, <code>MZD1 abi_ver &ge; 2</code>, zero bench flags in TOML &amp; raw DTB, inner Stage&nbsp;2/slot static ARMv7 ELF ABI + firmware, <code>cprxd</code> BlueZ-DBus, and retired-key bans.</p>
+            <h4><span class="badge b-purple">MITIGATION</span> Strict Cryptographic Bundle Gate</h4>
+            <p><code>mzd-pack verify --strict-consumer</code> audits <code>.mzd</code> <code>manifest.toml</code> schema v2 <code>[files]</code> SHA-256s, <code>MZD1 abi_ver &ge; 2</code>, zero bench flags in TOML &amp; raw DTB, inner Stage&nbsp;2/slot static ARMv7 ELF ABI + firmware, <code>cprxd</code> BlueZ-DBus, and retired-key bans.</p>
           </div>
         </div>
 
@@ -3762,7 +3765,7 @@ cargo run --release --bin mzd-pack -- pack \
             <tbody>
               <tr>
                 <td><strong>NA</strong> <code>74.00.324A</code></td>
-                <td class="num">~878 MiB</td>
+                <td class="num">877 MiB</td>
                 <td class="num">1,195 MiB <span style="color:var(--green);">(+317)</span></td>
                 <td class="num">572 MiB <em>(0 B)</em></td>
                 <td class="num">16 MiB <em>(RO)</em></td>
@@ -3770,7 +3773,7 @@ cargo run --release --bin mzd-pack -- pack \
               </tr>
               <tr>
                 <td><strong>4A ADR</strong> <code>74.00.333A</code></td>
-                <td class="num">~1,979 MiB</td>
+                <td class="num">1,979 MiB</td>
                 <td class="num">2,351 MiB <span style="color:var(--green);">(+373)</span></td>
                 <td class="num">572 MiB <em>(0 B)</em></td>
                 <td class="num">16 MiB <em>(RO)</em></td>
@@ -3778,7 +3781,7 @@ cargo run --release --bin mzd-pack -- pack \
               </tr>
               <tr>
                 <td><strong>EU</strong> <code>74.00.324A</code></td>
-                <td class="num">~2,437 MiB</td>
+                <td class="num">2,413 MiB</td>
                 <td class="num">2,651 MiB <span style="color:var(--green);">(+214)</span></td>
                 <td class="num">572 MiB <em>(0 B)</em></td>
                 <td class="num">16 MiB <em>(RO)</em></td>
@@ -3824,14 +3827,14 @@ cargo run --release --bin mzd-pack -- pack \
             </thead>
             <tbody>
               <tr>
+                <td><strong>End-to-End Stage&nbsp;2 <code>relrs</code> Install &amp; Zero-USB Restore (<code>#115</code>)</strong></td>
+                <td>Full 3-stage HW11 proof: Stage&nbsp;2 update &rarr; Zero-USB <code>INV-05</code> Restore Factory &rarr; fresh Bone-Stock Install via consumer <code>-usb.zip</code></td>
+                <td><span class="badge b-green">PASS</span> Zero-USB Restore <strong><code>37.1 s</code></strong> (<code>0.287 s</code> <code>relrs</code> grow; 9/9 <code>mtd0..8</code>, full <code>21.85 MiB</code> <code>/dev/ffx00</code>, MBR, <code>boot0</code>/<code>boot1</code> 0-byte-diff) &middot; Fresh Install <strong><code>53.4 s</code></strong> (<code>0.336 s</code> shrink, 0 USB writes) &middot; Stock <code>fsck.relfs -V:3</code> PASS on both <code>3,180</code> &amp; <code>1,196 MiB</code> <code>p1</code> (<code>1,184/1,184</code> files 0 diffs)</td>
+              </tr>
+              <tr>
                 <td><strong>Zero-Write Boot &amp; Mesa <code>24.0.9</code> Tmpfs Shaders (<code>f379433</code>&ndash;<code>c6e9484</code>)</strong></td>
                 <td>Cold 12&nbsp;V IBC &rarr; Stage&nbsp;1 (<code>mzb_w = 0</code>) &rarr; RO <code>p4</code> &rarr; zero-fork <code>/tmp/mesa-shader-cache</code> staging &rarr; first painted Guest frame</td>
                 <td><span class="badge b-green">PASS</span> <strong><code>3.15 s</code></strong> live cold boot &middot; <strong><code>mzb_w = 0</code></strong> (0 <code>boot1</code> writes) &middot; <strong>0 eMMC shader writes on Boot #2+</strong></td>
-              </tr>
-              <tr>
-                <td><strong>Direct Stage&nbsp;2 Install (<code>17c31ca</code>)</strong></td>
-                <td>Zero-manual cold-boot Stock popup (<code>T+48.72 s</code>) &rarr; direct 1-hop Pure-Stock-<code>3.0.35</code> Stage&nbsp;2 installing NA <code>877 MiB</code> <code>p1</code> + <code>p3</code> + <code>p4</code> + <code>77.11 KiB</code> Stage&nbsp;1</td>
-                <td><span class="badge b-green">PASS</span> <strong><code>5m 43.7s</code></strong> (<code>343.70 s</code>) total &middot; <strong><code>1.85 s</code></strong> Stage&nbsp;1 flash (<strong><code>19.2&times;</code></strong> faster than retired <code>35.55 s</code>) &middot; <strong>0&nbsp;ms snow</strong> &middot; <code>verify-consumer-stick.sh</code> <strong>29/29 + 2/2 PASS</strong></td>
               </tr>
               <tr>
                 <td><strong>Cold Boot, <code>0010</code> RO &amp; Dual-Boot Stock</strong></td>
@@ -3839,21 +3842,16 @@ cargo run --release --bin mzd-pack -- pack \
                 <td><span class="badge b-green">PASS</span> Stage&nbsp;1 &rarr; OS <strong><code>1.483 s</code></strong> (<code>59.5 fps</code>) &middot; <strong>4/4</strong> <code>0010</code> RO writes blocked (<code>MBR_PRE == MBR_POST</code>) &middot; <code>p4</code> <code>16 s</code> cut survived &middot; Stage&nbsp;1 &rarr; Stock <strong><code>691.64 ms</code></strong> (<code>21.58 MiB/s</code> DDR52, <code>1,184/1,184</code> files)</td>
               </tr>
               <tr>
-                <td><strong>7.0&nbsp;s Post-MBR Cut &rarr; Resume &rarr; Revert</strong></td>
-                <td>Hard DPS-150 <strong><code>0.000 W</code> &times; <code>16.0 s</code></strong> cut at <code>+134.62 s</code> (<strong><code>7.0 s</code></strong> into <code>p1</code> restore, inside Stock <code>vfat</code>&rsquo;s 30&nbsp;s cache window) &rarr; USB Resume &rarr; Restore Factory</td>
-                <td><span class="badge b-green">PASS</span> <code>journal.toml</code> (<code>install_mbr_patched</code>) + <code>920.5 MB</code> backup 100% intact &middot; <strong>Attempt #1 Resume PASS</strong> in <strong><code>3m 50.5s</code></strong> (<code>230.50 s</code>, <code>2.06 s</code> Stage&nbsp;1 flash, <strong>0&nbsp;ms snow</strong>) &middot; Restore Factory in <strong><code>5m 38.7s</code></strong> (<code>338.71 s</code>) &rarr; <strong><code>BONE_STOCK_FLASH_EXACT_MATCH=3/3</code></strong></td>
-              </tr>
-              <tr>
-                <td><strong>Earlier Power-Cut FI Campaigns (<code>#35</code>)</strong></td>
-                <td>Hard <code>0.000 W</code> cuts across backup, post-MBR split, and restore stages</td>
-                <td><span class="badge b-green">PASS</span> Caught &amp; fixed <code>440e3ae</code>; <strong>14/14</strong> cryptographic 0-byte-diff Restore Factory (<code>5m 48s</code> NA)</td>
+                <td><strong>Historical Pre-<code>relrs</code> Power-Cut FI &amp; 0-Byte Baseline (<code>#35</code>, <code>#90</code>)</strong></td>
+                <td>Controlled DPS-150 hard <strong><code>0.000 W</code></strong> cuts mid-install/restore + full 0-byte-diff Restore Factory baseline (pre-<code>relrs</code> USB-tarball flow, <code>mzd-pack verify --strict-consumer</code>)</td>
+                <td><span class="badge b-green">PASS</span> Verified 0-byte-diff across 9/9 <code>mtd0..8</code>, full <code>21.85 MiB</code> <code>/dev/ffx00</code>, MBR, <code>boot0</code>/<code>boot1</code>, &amp; <code>1,184/1,184</code> files (<code>#90</code>); caught Stock <code>vfat</code> cache window, motivating zero-USB-write <code>relrs</code> above</td>
               </tr>
             </tbody>
           </table>
         </div>
 
         <div class="callout" style="margin-top:18px;">
-          <strong>Full step-by-step recovery &amp; engineering docs:</strong> Read <a href="https://github.com/OpenMZD/mzd-kit/blob/main/docs/SAFETY_AND_RELIABILITY.md" target="_blank" rel="noopener"><strong><code>docs/SAFETY_AND_RELIABILITY.md</code></strong></a> for the complete engineering report and <a href="https://github.com/OpenMZD/mzd-kit/blob/main/docs/FACTORY_RECOVERY.md" target="_blank" rel="noopener"><strong><code>docs/FACTORY_RECOVERY.md</code></strong></a> for all 3 user recovery paths (including official Mazda <code>.up</code> firmware recovery).
+          <strong>Honest verification status &amp; recovery docs:</strong> Offline loopback RelFS crash/retry idempotency is verified in CI (<code>cargo test --workspace</code>), while live DPS-150 mid-write <code>relrs</code> power-cut FI, live unmodified <code>.up</code> runs, and live EU/4A/<code>70.00.367A</code> silicon runs remain pending. Read <a href="https://github.com/OpenMZD/mzd-kit/blob/main/docs/SAFETY_AND_RELIABILITY.md" target="_blank" rel="noopener"><strong><code>docs/SAFETY_AND_RELIABILITY.md</code></strong></a> for the complete engineering report and <a href="https://github.com/OpenMZD/mzd-kit/blob/main/docs/FACTORY_RECOVERY.md" target="_blank" rel="noopener"><strong><code>docs/FACTORY_RECOVERY.md</code></strong></a> for all 3 user recovery paths (including official Mazda <code>.up</code> firmware recovery).
         </div>
       </section>
     </main>
@@ -4601,7 +4599,7 @@ hal.send_cmd(<span class="c-num">3</span>, <span class="c-kw">true</span>, HalCo
         <div class="grid-2">
           <div class="card">
             <h4><span class="badge b-cyan">TRY OR INSTALL</span> USB Try &amp; ~3.15&nbsp;s Two-Stage <code>p3</code>/<code>p4</code> Install</h4>
-            <p>Try from a FAT32 USB stick (zero internal writes), or install <code>~77 KiB</code> Stage&nbsp;1 <code>mzd-boot</code> (<code>MZB1 v2</code>, <code>1.85 s</code> flash, <code>mzb_w = 0</code> steady-state) + <code>16 MiB</code> kernel-RO Stage&nbsp;2 (<code>p3</code>) + single-slot <code>p4:/mzd-boot/os/</code> with atomic <code>os.next &rarr; os</code> updates (<code>3.15 s</code> cold boot with Mesa <code>24.0.9</code> tmpfs shader cache; <code>~10&ndash;25 s</code> updates, <code>5m 44s</code> NA first install).</p>
+            <p>Try from a FAT32 USB stick (zero internal writes), or install <code>~77 KiB</code> Stage&nbsp;1 <code>mzd-boot</code> (<code>MZB1 v2</code>, <code>1.85 s</code> flash, <code>mzb_w = 0</code> steady-state) + <code>16 MiB</code> kernel-RO Stage&nbsp;2 (<code>p3</code>) + single-slot <code>p4:/mzd-boot/os/</code> with atomic <code>os.next &rarr; os</code> updates (<code>3.15 s</code> cold boot with Mesa <code>24.0.9</code> tmpfs shader cache; <code>~10&ndash;25 s</code> updates, <code>~1 min</code> / <code>53.4 s</code> HW11 NA <code>relrs</code> first install).</p>
           </div>
           <div class="card">
             <h4><span class="badge b-green">PERMANENT</span> Factory Boot Chip, Fuses, <code>p1</code>/<code>p2</code> &amp; <code>p3</code> Locked RO</h4>

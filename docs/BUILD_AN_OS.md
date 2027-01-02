@@ -215,7 +215,7 @@ If the binary is missing, both tools fail closed, list every exact path tried, a
 
 ---
 
-## 4. Packaging Loop (Live-USB & Dual-Boot)
+## 4. Packaging Loop (Single-File `.mzd` & Universal `-usb.zip`)
 
 Zero Linux kernel compiles required: download the latest prebuilt `mzd-kit-base-*.tar.zst` from [GitHub Releases](https://github.com/OpenMZD/mzd-kit/releases/latest) (and optional `cprxd-layer-*.tar.zst` from [`OpenMZD/cprxd` Releases](https://github.com/OpenMZD/cprxd/releases/latest)) and pack in under a second.
 
@@ -241,8 +241,12 @@ mzd-pack pack \
   --binary target/armv7-unknown-linux-gnueabihf/release/<your-guest> \
   --out dist/<your-guest>.mzd
 
-# 3. Verify the packed `.mzd` OS bundle (or package a universal `-usb.zip` via `mzd-bootstrap stage-usb --bundle`)
+# 3. Verify the packed `.mzd` OS bundle
 mzd-pack verify --bundle dist/<your-guest>.mzd
+
+# 4. (Optional) Package a universal extract-to-FAT32-USB-root `-usb.zip` (works on Stock Mazda Connect & upgrades)
+mzd-pack extract-bootstrap --base mzd-kit-base-0.5.2.tar.zst --out dist/mzd-bootstrap
+mzd-bootstrap stage-usb --bin dist/mzd-bootstrap --bundle dist/<your-guest>.mzd --out dist/<your-guest>-usb.zip
 ```
 
 > **Sidecar manifests (`etc/mzd/services.d/<sidecar>.toml`):** Head-unit-agnostic sidecar layers such as `cprxd-layer-*.tar.zst` ship only the daemon binary (zero board-specific init hooks). Guests own their declarative `etc/mzd/services.d/<sidecar>.toml` service manifests via `[guest] rootfs` (see [`bsp/mazda-gen1/layers/cprxd/etc/mzd/services.d/cprxd.toml`](../bsp/mazda-gen1/layers/cprxd/etc/mzd/services.d/cprxd.toml) for the Mazda Gen-1 `cprxd` reference), and `mzd-pack verify --strict-consumer` fails closed if a `cprxd` binary is packed without a valid `etc/mzd/services.d/cprxd.toml`.
@@ -281,7 +285,7 @@ Generated directly from `mzd_pack::manifest::GUEST_TOML_SCHEMA` and drift-checke
 | `[[layers]]` | `optional` | `bool` | No | If `true`, packing succeeds when the layer is absent from `mzd-kit.lock` (default `false`). |
 <!-- generated:mzd-guest-toml-schema:end -->
 
-- **Try from USB:** Copy `dist/live-usb/` onto a FAT32 thumb drive and plug into your Mazda; 0 bytes changed on Mazda's permanent factory bootloader chip, factory **Mazda Connect**, or internal eMMC; unplug anytime to return to **Mazda Connect** (see [`docs/ONBOARDING.md`](ONBOARDING.md) for the one-time reversible bootstrap hook and `--uninstall-mode` 0-byte-diff removal).
+- **Try from USB:** Unzip `dist/<your-guest>-usb.zip` directly to the root of a FAT32 thumb drive (`>= 256 MiB` free) and plug into your Mazda; **0 bytes changed** on Mazda's permanent factory bootloader chip, factory **Mazda Connect** (including `/jci/scripts/`), or internal eMMC; unplug anytime to return to **Mazda Connect** (see [`docs/ONBOARDING.md`](ONBOARDING.md)).
 - **Install (`~3.15 s` Two-Stage daily driver):** Tiny bare-metal Stage 1 `mzd-boot` (`~77 KiB`, `MZB1 v2`, `mzb_w = 0` steady-state) lives alone in unused `/dev/ffx00` tail flash, kernel-RO Stage 2 + your car's Stock backups live in `16 MiB` `mmcblk0p3`, and your single installed OS lives in `p4:/mzd-boot/os/` (mounted `ro` at runtime with Mesa `24.0.9` tmpfs shader cache; **`0` eMMC shader writes on Boot #2+**). First-time install passes all 4 upfront read-only Storage Guards (`>= 11.0 V`) + a read-only `relrs` dry-run check, shrinks `p1` in place via CoW (`relrs`) off a read-only USB stick, and creates `p3`/`p4` once in **`~1 min`** across NA/4A/EU; subsequent updates take **`~10–25 s`** via atomic `os.next → os` swap with `0` Mazda `p1` / NAND writes, 3-strike trial fallback to Stage 2 / Stock, **Hold `Back`** Commander-only recovery, physical `★` default toggle, `3 s` auto-restart on `Install Complete`, and Zero-USB **`~40 s`** 0-byte-diff **Restore Factory** ([`docs/MZD_BOOT_GUIDE.md`](MZD_BOOT_GUIDE.md), [`docs/ONBOARDING.md`](ONBOARDING.md#story-4-switch-or-sell-the-car-0-byte-diff-restore-factory)).
 
 ### Regional `mmcblk0p4` Space Budget (Design for `<= 192 MiB`)
@@ -301,10 +305,10 @@ Installed OSes share the internal `3.75 GiB` eMMC with regional Mazda Connect vo
 
 ## 5. Flight Recorder & Debugging on Real Hardware
 
-Drop an empty `MZD_DRIVE_DIAG` file on your FAT32 Live-USB / `CMUBOOT` thumb drive to arm the zero-secret USB Flight Recorder (`drive-diag.sh`):
+Drop an empty `MZD_DRIVE_DIAG` file on your FAT32 USB drive or writable dash SD card to arm the zero-secret Flight Recorder (`mzd-diag`):
 
 - **Automatic Guest stdout/stderr:** Your Guest's stdout/stderr is supervised and saved as `logs/mzd-guest.log` (alongside `mzdd.log`, `cprxd.log`, `v4l2_cam.log`, `vpu-daemon.log`, and `dmesg.txt`).
-- **Custom structured Guest logs:** Write `.log`, `.jsonl`, or `.txt` files into `$MZD_GUEST_LOG_DIR` (`/tmp/mzd-guest-logs`, up to 16 regular non-symlink files, 4 MiB each); `drive-diag.sh` sweeps them into `logs/guest/`.
+- **Custom structured Guest logs:** Write `.log`, `.jsonl`, or `.txt` files into `$MZD_GUEST_LOG_DIR` (`/tmp/mzd-guest-logs`, up to 16 regular non-symlink files, 4 MiB each); `mzd-diag` sweeps them into `logs/guest/`.
 - **Hardware / Reverse / VIP trace:** `mzdd`'s 64 KiB flight recorder is dumped via `mzdctl diag` into `logs/mzdd-flight-recorder.txt` on every flush (startup, Reverse edge, crash, periodic, and shutdown).
 - **Pull-USB-and-debug:** Unplug the thumb drive after any drive and hand `mzd-drive-logs/latest/` (or `mzd-drive-logs/boot-<NNN>/`) straight to an AI coding agent, with zero SSH or serial cable required.
 

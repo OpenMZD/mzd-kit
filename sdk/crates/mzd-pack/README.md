@@ -30,8 +30,12 @@ mzd-pack pack --guest mzd-guest.toml --lock mzd-kit.lock \
   --binary target/armv7-unknown-linux-gnueabihf/release/<your-guest> \
   --out dist/<your-guest>.mzd
 
-# 3. Verify the `.mzd` bundle (or wrap into a universal `-usb.zip` with `mzd-bootstrap stage-usb --bundle`)
+# 3. Verify the `.mzd` bundle
 mzd-pack verify --bundle dist/<your-guest>.mzd
+
+# 4. (Optional) Build a universal FAT32 `-usb.zip` (first-time Stock install, Try Once, and upgrades)
+mzd-pack extract-bootstrap --base mzd-kit-base-0.5.2.tar.zst --out dist/mzd-bootstrap
+mzd-bootstrap stage-usb --bin dist/mzd-bootstrap --bundle dist/<your-guest>.mzd --out dist/<your-guest>-usb.zip
 ```
 
 ## Safety & Versioning

@@ -12,7 +12,7 @@
 - `mzd-boot-kexec`, `mzd-boot-menu`, `mzd-carrier` (Stock Linux 3.0.35 static musl carrier), and `mzd-option-a2-ffx00` (atomic `/dev/ffx00` Stage 1 + Pure-Stock-`3.0.35` Stage 2 orchestrator) use only minimal standard crates (`libc`, `zip`, `flate2`, `ruzstd`, `serde`, `toml`, `crc32fast`, `thiserror`) and never touch `/run/mzd/*` or any Layer-1/Layer-2 daemon.
 - `mzd-bootstrap` + `boot/crates/mzd-bootstrap/assets/tweaks.sh` (6-line POSIX `/bin/sh` trampoline) know only the single-file `.mzd` OS bundle boundary and invoke `mzd_carrier` in-process (zero Stock rootfs writes).
 
-This boundary is mechanically enforced by `scripts/check-safety-invariants.sh` (`[12/20]`).
+This boundary is mechanically enforced by `cargo test -p xtask` (`xtask/src/invariants_test.rs`).
 
 ---
 
@@ -69,7 +69,7 @@ mzd-pack verify --strict-consumer --bundle /path/to/my-os.mzd
 
 1. **Zero-Write Try Mode Execution:** `mzd-carrier boot --bundle <FILE.mzd>` verifies the `.mzd` manifest and payload SHA-256 digests read-only, stages `zImage` + `board.dtb` + optional `initramfs` in RAM, and invokes `kexec` without writing to internal flash or USB state files.
 2. **Automatic Fall-Through to Stock:** If SHA-256 verification fails or the USB/SD drive is removed, `mzd-carrier` exits cleanly (`10..15`) and Stock Mazda Connect boots untouched.
-3. **FMVSS 111 Reverse Deferral (`exit 13`):** When `defer_on_reverse = true` and Reverse gear is engaged, `mzd-carrier` / `mzd-boot live-usb-boot` exits `13`; `mzd-bootstrap-hook.sh` yields immediately to Stock's backup camera and auto-retries once Reverse stays clear for 2 consecutive reads.
+3. **FMVSS 111 Reverse Deferral (`exit 13`):** When `defer_on_reverse = true` and Reverse gear is engaged, `mzd-carrier` / `mzd-bootstrap` exits `13` and yields immediately to Stock's backup camera without touching internal flash.
 4. **Headless Escape Hatches:**
    - Pull the Live USB/SD drive -> immediate 100% Stock Mazda Connect boot.
    - Hold Commander **Back** (`escape_hatch = "hold-back"`) or touch `/tmp/mzd-escape-hatch` -> skips kexec for the current boot.
@@ -105,7 +105,7 @@ Reverting a Mazda Connect Gen-1 head unit to **100% bit-exact factory stock (0 b
 
 | Mode | Footprint Touched | Trigger (Zero Guest-OS Dependence) | Atomic 0-Byte-Diff Restoration |
 | --- | --- | --- | --- |
-| **Mode A (Live USB + `mzd-bootstrap`)** | `/jci/scripts/stage_1.sh` isolated marker block + `/jci/scripts/mzd-bootstrap-hook.sh` + `.mzd-boot-orig` backup (zero raw flash / eMMC partition writes) | Pull USB/SD (immediate Stock boot), then insert FAT32 Uninstall USB (`build-usb-bootstrapper.sh --uninstall-mode` -> 0-byte `UNINSTALL_MZD_BOOTSTRAP`; legacy `UNINSTALL_GREENLIGHT_BOOTSTRAP` also honored) or run `mzd-bootstrap.sh uninstall` | Strips `# BEGIN MZD-BOOT BOOTSTRAP` (and any legacy `# BEGIN GREENLIGHT BOOTSTRAP` / `# BEGIN GREENLIGHT CARRIER HOOK` blocks), removes hook + backup files, and restores `/jci/scripts/stage_1.sh` **0 bytes different** from factory backup (preserving co-resident Open Connect / AIO edits if present). |
+| **Mode A (USB Try Once via `mzd-bootstrap`)** | **0 bytes written** to internal flash, eMMC, or Stock `/jci/scripts/` (runs purely from FAT32 USB via the 6-line `tweaks.sh` trampoline + static ARMv7 `mzd-bootstrap`) | Pull the USB drive (immediate 100% bone-stock Mazda Connect boot) | Nothing to revert on internal storage — unplugging the USB stick leaves **0 bytes different** across every chip and partition. |
 | **Mode B (Two-Stage `mzd-boot` + 4-Part `p3`/`p4`)** | `/dev/ffx00` Sector 0 + dynamic unused tail (`~77 KiB` Stage 1), `mmcblk0boot1` (`MZB1 v2` + `MZF1`), `mmcblk0p1` shrunk slack + `p3` (`16 MiB` RO Stage 2) + `p4` (`512–1,968 MiB` OS sandbox); `p2`, SPI-NOR, `OCOTP`, `/dev/ffx01`, and Stock `/dev/ffx00` kernel window **0 bytes changed** | **Hold `Back` while booting** (or Settings `Boot Options…` / `Restore Factory` → instant Stage 2 on kernel-RO `p3`; **zero USB drive required**, calibrated VIP `>= 11.0 V`) | Loads verified factory MBR + factory Sector 0 (preserving live valid `FactoryStock` if post-`.up`) into RAM, restores `/dev/ffx00` Sector 0 **ONLY first** (`< 5 ms`, so IBC immediately boots native Stock independent of `p3`/`p4`), restores exact `512 B` factory MBR (`p1` expanded, `p3`/`p4` removed, `p2` untouched), grows `p1` in place via `relrs` CoW back to exact factory size (`backing_size_bytes == master.volume_bytes()`), then refills `/dev/ffx00` tail past live Stock window to `0xFE` and scrubs `mmcblk0boot1` to recorded factory fill (`PARTITION_ACCESS=0`) → **0 bytes different** across every chip. |
 
 ---
