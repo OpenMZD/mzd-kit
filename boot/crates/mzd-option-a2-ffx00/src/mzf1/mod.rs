@@ -30,7 +30,9 @@
 mod boot1_io;
 mod ops;
 
-pub use boot1_io::{restore_emmc_user_area_if_linux, validate_boot1_target_path};
+pub use boot1_io::{
+    EmmcUserAreaGuard, restore_emmc_user_area_if_linux, validate_boot1_target_path,
+};
 pub use ops::{
     ensure_mzf1_anchor, read_mzf1_anchor, refresh_mzf1_anchor_from_live_stock,
     resolve_factory_sector0_with_fallback, scrub_boot1_to_factory_fill,

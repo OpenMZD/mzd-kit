@@ -21,7 +21,7 @@ Story 4 · Switch or Restore Factory ──►  ~10–25 s atomic OS swap, or 0-
 - **Mazda6** (2016–2021) · **CX-3** (2016–2021) · **CX-5** (2016–2020) · **CX-9** (2016–2020)
 - **MX-5 Miata** (2016–2023) · **Mazda2 / Scion iA / Toyota Yaris iA** (2016–2020)
 - **Not supported:** Newer Gen-2 widescreen `8.8″ / 10.25″` systems (2019+ Mazda3, CX-30, CX-50, 2021+ CX-5/CX-9, 2024+ MX-5).
-- **Zero-serial factory firmware support:** Bone-stock **`74.00.324A` / `74.x`** (and `70.00.367A`) across NA, EU, and 4A ADR via the zero-serial USB bootstrapper. Before loading `oc_kexec_jump.ko`, `mzd-bootstrap` verifies Stock `3.0.35` kernel compatibility and the read-only `mtd0..mtd3` SPI-NOR allowlist — older `v55`/`v59`/early `v70` head units are refused cleanly with **0 writes** and prompted to update Mazda Connect to `74.00.324A` first.
+- **Zero-serial factory firmware support:** Bone-stock **v74 (`74.00.324A` / `74.00.333A`)** (and `70.00.367A`) across NA, EU, and 4A ADR via the zero-serial USB bootstrapper. Before loading `oc_kexec_jump.ko`, `mzd-bootstrap` verifies Stock `3.0.35` kernel compatibility and the read-only `mtd0..mtd3` SPI-NOR allowlist — older `v55`/`v59`/early `v70` head units are refused cleanly with **0 writes** and prompted to update Mazda Connect to v74 (`74.00.324A` / `74.00.333A`) first.
 
 ---
 

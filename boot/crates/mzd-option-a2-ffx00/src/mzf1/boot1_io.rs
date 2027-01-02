@@ -277,61 +277,78 @@ pub(super) fn flush_blkdev_cache(file: &File, _is_block: bool) {
     let _ = file.sync_all();
 }
 
-/// On Linux hardware, perform a strictly read-only `BLKFLSBUF` + 512-byte read from `/dev/mmcblk0`
-/// offset 0 so `mmc_blk_part_switch()` unconditionally restores `EXT_CSD[179] PARTITION_ACCESS = 0`
-/// (User Data Area) before rebooting into Stock Linux `3.0.35` (Zero-Brick Invariant #6).
-#[cfg(target_os = "linux")]
-pub fn restore_emmc_user_area_if_linux(is_hardware_block: bool) -> Result<(), OptionA2Error> {
-    if !is_hardware_block {
-        return Ok(());
-    }
-    let switched = mzd_boot_kexec::kexec::switch_emmc_to_user_area(Path::new("/dev/mmcblk0"))
-        .map_err(|e| {
-            OptionA2Error::Io(format!(
-                "restore eMMC EXT_CSD[179] PARTITION_ACCESS=0 via /dev/mmcblk0: {e}"
-            ))
-        })?;
+/// Default eMMC User Data Area block device used to restore `EXT_CSD[179] PARTITION_ACCESS = 0`.
+pub const DEFAULT_EMMC_USER_DEV: &str = "/dev/mmcblk0";
+
+/// Perform a strictly read-only `BLKFLSBUF` + 512-byte read on `emmc_user_dev` so
+/// `mmc_blk_part_switch()` unconditionally restores `EXT_CSD[179] PARTITION_ACCESS = 0`
+/// (User Data Area) before returning to Stock Linux `3.0.35` (Zero-Brick Invariant #6).
+pub fn restore_emmc_user_area_dev(emmc_user_dev: &Path) -> Result<(), OptionA2Error> {
+    let switched = mzd_boot_kexec::kexec::switch_emmc_to_user_area(emmc_user_dev).map_err(|e| {
+        OptionA2Error::Io(format!(
+            "restore eMMC EXT_CSD[179] PARTITION_ACCESS=0 via {}: {e}",
+            emmc_user_dev.display()
+        ))
+    })?;
     if !switched {
-        return Err(OptionA2Error::Io(
-            "restore eMMC EXT_CSD[179] PARTITION_ACCESS=0 failed: /dev/mmcblk0 missing".to_string(),
-        ));
+        return Err(OptionA2Error::Io(format!(
+            "restore eMMC EXT_CSD[179] PARTITION_ACCESS=0 failed: {} missing",
+            emmc_user_dev.display()
+        )));
     }
     Ok(())
 }
 
-#[cfg(not(target_os = "linux"))]
-pub fn restore_emmc_user_area_if_linux(_is_hardware_block: bool) -> Result<(), OptionA2Error> {
-    Ok(())
+/// On Linux hardware (`is_hardware_block == true`), restore eMMC `EXT_CSD[179] PARTITION_ACCESS = 0`
+/// via `/dev/mmcblk0`. No-op for offline regular-file images or non-Linux hosts.
+pub fn restore_emmc_user_area_if_linux(is_hardware_block: bool) -> Result<(), OptionA2Error> {
+    if cfg!(target_os = "linux") && is_hardware_block {
+        restore_emmc_user_area_dev(Path::new(DEFAULT_EMMC_USER_DEV))
+    } else {
+        Ok(())
+    }
 }
 
 /// RAII guard guaranteeing `EXT_CSD[179] PARTITION_ACCESS = 0` is restored on EVERY exit path
-/// (including error returns and unwinds) after accessing hardware `/dev/mmcblk0boot1`.
-/// Call [`Self::restore_now`] on normal exit paths to propagate failures loudly.
-pub(super) struct EmmcUserAreaGuard {
-    active: bool,
+/// (including error returns and unwinds) after accessing `/dev/mmcblk0boot1` (Zero-Brick
+/// Invariant #6). Call [`Self::restore_now`] on normal exit paths to propagate failures loudly.
+pub struct EmmcUserAreaGuard<'a> {
+    dev: Option<&'a Path>,
 }
 
-impl EmmcUserAreaGuard {
-    pub(super) fn arm(is_hardware_block: bool) -> Self {
-        Self {
-            active: is_hardware_block,
+impl<'a> EmmcUserAreaGuard<'a> {
+    /// Arm for an explicit eMMC user-area device path (`Some(dev)` restores unconditionally on
+    /// `restore_now` / drop; `None` is a no-op).
+    pub const fn for_dev(dev: Option<&'a Path>) -> Self {
+        Self { dev }
+    }
+
+    /// Arm for hardware `/dev/mmcblk0` on Linux when `is_hardware_block` is true.
+    pub fn arm_hardware(is_hardware_block: bool) -> Self {
+        if cfg!(target_os = "linux") && is_hardware_block {
+            Self {
+                dev: Some(Path::new(DEFAULT_EMMC_USER_DEV)),
+            }
+        } else {
+            Self { dev: None }
         }
     }
 
-    pub(super) fn restore_now(mut self) -> Result<(), OptionA2Error> {
-        let was_active = self.active;
-        self.active = false;
-        restore_emmc_user_area_if_linux(was_active)
+    /// Restore eMMC user area immediately and propagate any failure loudly.
+    pub fn restore_now(mut self) -> Result<(), OptionA2Error> {
+        match self.dev.take() {
+            Some(dev) => restore_emmc_user_area_dev(dev),
+            None => Ok(()),
+        }
     }
 }
 
-impl Drop for EmmcUserAreaGuard {
+impl Drop for EmmcUserAreaGuard<'_> {
     fn drop(&mut self) {
-        if self.active {
-            self.active = false;
-            if let Err(e) = restore_emmc_user_area_if_linux(true) {
-                eprintln!("MZF1_EMMC_USER_AREA_RESTORE_WARN: {e}");
-            }
+        if let Some(dev) = self.dev.take()
+            && let Err(e) = restore_emmc_user_area_dev(dev)
+        {
+            eprintln!("MZF1_EMMC_USER_AREA_RESTORE_WARN: {e}");
         }
     }
 }

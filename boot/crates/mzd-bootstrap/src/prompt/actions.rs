@@ -33,7 +33,7 @@ use mzd_carrier::stager::{
 };
 use mzd_carrier::vip_keepalive::VipHeartbeatGuard;
 use mzd_carrier::{BootOutcome, FallthroughReason, execute_boot};
-use option_a2_ffx00::mzf1::read_mzf1_anchor;
+use option_a2_ffx00::mzf1::{EmmcUserAreaGuard, read_mzf1_anchor};
 use option_a2_ffx00::{probe_ffx00_size_bytes, validate_factory_sector0_for_total};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -41,7 +41,7 @@ use std::sync::{Arc, Mutex};
 
 const STOCK_KERNEL_UPDATE_TITLE: &str = "Mazda Connect update required";
 const STOCK_KERNEL_UPDATE_MSG: &str =
-    "Update Mazda Connect to 74.00.324A first — no changes were made.";
+    "Update Mazda Connect to v74 (74.00.324A / 74.00.333A) first — no changes were made.";
 const BOOTLOADER_REFUSED_TITLE: &str = "Unsupported Mazda bootloader";
 const BOOTLOADER_REFUSED_MSG: &str =
     "This car's factory bootloader is not recognized — no changes were made.";
@@ -425,49 +425,6 @@ pub(crate) fn read_dynamic_stock_toob_snapshot(
         .map_err(|e| anyhow::anyhow!("extract Stock TOOB snapshot: {e}"))
 }
 
-/// RAII unwind fallback restoring eMMC `EXT_CSD[179] PARTITION_ACCESS = 0` (user area) after
-/// any `/dev/mmcblk0boot1` read (Zero-Brick Invariant #6). Call [`Self::restore_now`] on the
-/// normal return path to propagate restore failures loudly; `Drop` handles unwinds only.
-struct EmmcUserAreaGuard<'a>(Option<&'a Path>);
-
-impl EmmcUserAreaGuard<'_> {
-    fn restore_now(mut self) -> Result<()> {
-        if let Some(dev) = self.0.take() {
-            let switched = switch_emmc_to_user_area(dev).map_err(|e| {
-                anyhow::anyhow!(
-                    "restore eMMC user area ({}) after boot1 read: {e}",
-                    dev.display()
-                )
-            })?;
-            if !switched {
-                bail!(
-                    "restore eMMC user area ({}) after boot1 read: device missing",
-                    dev.display()
-                );
-            }
-        }
-        Ok(())
-    }
-}
-
-impl Drop for EmmcUserAreaGuard<'_> {
-    fn drop(&mut self) {
-        if let Some(dev) = self.0.take() {
-            match switch_emmc_to_user_area(dev) {
-                Ok(true) => {}
-                Ok(false) => eprintln!(
-                    "mzd-bootstrap: WARN: restore eMMC user area ({}) on unwind: device missing",
-                    dev.display()
-                ),
-                Err(e) => eprintln!(
-                    "mzd-bootstrap: WARN: restore eMMC user area ({}) on unwind failed: {e}",
-                    dev.display()
-                ),
-            }
-        }
-    }
-}
-
 /// Recover a canonically validated 512 B factory Stock Sector 0 from USB recovery backup
 /// or the mirrored A/B `MZF1` anchor on `boot1` via `mzd-option-a2-ffx00`.
 pub(crate) fn recover_factory_sector0(
@@ -488,13 +445,15 @@ pub(crate) fn recover_factory_sector0(
             return Ok(Some(arr));
         }
     }
-    let emmc_restore = EmmcUserAreaGuard(emmc_user_dev);
+    let emmc_restore = EmmcUserAreaGuard::for_dev(emmc_user_dev);
     let recovered = read_mzf1_anchor(boot1_dev)
         .ok()
         .flatten()
         .map(|load| load.anchor.factory_sector0)
         .filter(|s0| validate_factory_sector0_for_total(s0, total_sectors).is_ok());
-    emmc_restore.restore_now()?;
+    emmc_restore
+        .restore_now()
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
     Ok(recovered)
 }
 
