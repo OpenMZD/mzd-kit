@@ -87,15 +87,15 @@ pub fn probe_boot1_state(boot1_path: Option<&Path>, allow_regular_file: bool) ->
     if all_zero || all_ff {
         return Boot1ProbeState::Blank;
     }
-    if crate::mzf1::read_mzb1_guarded(path, allow_regular_file)
-        .ok()
-        .flatten()
-        .is_some()
-    {
-        return Boot1ProbeState::HasMzb1;
+    match crate::mzf1::read_mzb1_guarded(path, allow_regular_file) {
+        Ok(Some(_)) => return Boot1ProbeState::HasMzb1,
+        Ok(None) => {}
+        Err(e) => eprintln!("STAGE2_PROBE_BOOT1_MZB1_WARN: {}: {e}", path.display()),
     }
-    if crate::mzf1::read_mzf1_anchor(path).ok().flatten().is_some() {
-        return Boot1ProbeState::HasFactoryAnchor;
+    match crate::mzf1::read_mzf1_anchor(path) {
+        Ok(Some(_)) => return Boot1ProbeState::HasFactoryAnchor,
+        Ok(None) => {}
+        Err(e) => eprintln!("STAGE2_PROBE_BOOT1_MZF1_WARN: {}: {e}", path.display()),
     }
     Boot1ProbeState::UnknownNonZero { first4 }
 }

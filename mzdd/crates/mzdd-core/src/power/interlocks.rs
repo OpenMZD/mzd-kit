@@ -4,7 +4,7 @@
 
 use super::{SafeShutdownLatch, GPIO106_DEBOUNCE_SAMPLES, MAX_STOCK_FFX00_BACKUP_BYTES};
 use mzd_protocol::{CarKey, InterlockBlock};
-use std::fs::{self, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::Read;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
@@ -264,7 +264,14 @@ pub fn verify_stock_backup(path: &Path) -> bool {
     const STOCK_TAIL_GUARD_SECTORS: u32 = 5;
     const FFX00_MAX_SAFE_END_SECTORS: u32 = 262_144 - 64;
 
-    let Ok(meta) = fs::symlink_metadata(path) else {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    let Ok(mut file) = opts.open(path) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
         return false;
     };
     let len = meta.len();
@@ -274,14 +281,6 @@ pub fn verify_stock_backup(path: &Path) -> bool {
     {
         return false;
     }
-
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
-    let Ok(mut file) = opts.open(path) else {
-        return false;
-    };
     let mut s0 = [0u8; 512];
     if file.read_exact(&mut s0).is_err() {
         return false;

@@ -339,23 +339,90 @@ fn linux_platform_glk2_rejects_high_64bit_vaddr_without_v1_fallback() {
     let plan = plan_staged_payload_from_slices(&kernel_bytes, &dtb_bytes).unwrap();
     let prepared = prepare_cached_stage_payload(kernel_bytes, &dtb_bytes, &plan).unwrap();
 
+    // Provide a compatible synthetic kallsyms so this test exercises the post-gate
+    // 64-bit host pointer / undersized backing check rather than short-circuiting on the ABI gate.
+    let proc_dir = out.path().join("proc");
+    fs::create_dir_all(&proc_dir).unwrap();
+    fs::write(
+        proc_dir.join("kallsyms"),
+        concat!(
+            "80350534 T printk\n",
+            "8004f3e4 T __arm_ioremap\n",
+            "8004f174 T __iounmap\n",
+            "801adf10 T __copy_from_user\n",
+            "8004c3a4 T smp_send_stop\n",
+            "8004f0d8 T setup_mm_for_reboot\n",
+            "800509cc T v7_flush_kern_cache_all\n",
+            "80051374 T l2x0_flush_all\n",
+            "80051324 T l2x0_disable\n",
+        ),
+    )
+    .unwrap();
+
     // Undersized regular backing file (< HDR_MAP_BYTES) or 64-bit host pointer fails cleanly!
     let tiny_backing = out.path().join("too-small-dev-mem.bin");
     fs::write(&tiny_backing, [0u8; 4096]).unwrap();
     let mut plat_tiny = LinuxPlatform::new(PlatformConfig {
         dev_mem_path: tiny_backing,
         dev_mem_phys_offset: 0,
+        proc_dir,
         ..PlatformConfig::default()
     });
-    let res = plat_tiny.stage_kernel_cached_v2(prepared, &plan);
-    assert!(
-        matches!(
-            res,
-            Err(PlatformError::UnsupportedHost(_)) | Err(PlatformError::KernelStaging(_))
+    match plat_tiny.stage_kernel_cached_v2(prepared, &plan) {
+        Err(PlatformError::UnsupportedHost(_)) => {}
+        Err(PlatformError::KernelStaging(msg)) => {
+            assert!(
+                !msg.contains("Stock kernel ABI gate"),
+                "expected post-gate rejection, got ABI gate error: {msg}"
+            );
+        }
+        other => panic!(
+            "expected fail-closed GLK2 rejection on undersized backing or 64-bit host (after ABI gate), got {other:?}"
         ),
-        "expected fail-closed GLK2 rejection on undersized backing or 64-bit host, got {res:?}"
-    );
+    }
     assert_eq!(HDR_MAP_BYTES, 8192);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_platform_glk2_refuses_incompatible_kallsyms_with_zero_dev_mem_writes() {
+    use mzd_carrier::platform::{ChainloadPlatform, LinuxPlatform, PlatformConfig};
+    use mzd_carrier::stager::{
+        HDR_MAP_BYTES, plan_staged_payload_from_slices, prepare_cached_stage_payload,
+    };
+
+    let out = TempDir::new("linux-glk2-kallsyms-gate");
+    let kernel_bytes = synthetic_zimage_with_end_header(8192, b"");
+    let dtb_bytes = synthetic_dtb_bytes(b"LINUX-GLK2-KALLSYMS");
+    let plan = plan_staged_payload_from_slices(&kernel_bytes, &dtb_bytes).unwrap();
+    let prepared = prepare_cached_stage_payload(kernel_bytes, &dtb_bytes, &plan).unwrap();
+
+    let dev_mem_backing = out.path().join("dev-mem-8k.bin");
+    let sentinel = vec![0xA5u8; HDR_MAP_BYTES];
+    fs::write(&dev_mem_backing, &sentinel).unwrap();
+
+    let proc_dir = out.path().join("proc");
+    fs::create_dir_all(&proc_dir).unwrap();
+    fs::write(proc_dir.join("kallsyms"), "80340000 T printk\n").unwrap();
+
+    let mut plat = LinuxPlatform::new(PlatformConfig {
+        dev_mem_path: dev_mem_backing.clone(),
+        dev_mem_phys_offset: 0,
+        proc_dir,
+        ..PlatformConfig::default()
+    });
+    let err = plat
+        .stage_kernel_cached_v2(prepared, &plan)
+        .expect_err("incompatible kallsyms must fail closed before /dev/mem mapping");
+    assert!(
+        matches!(&err, PlatformError::KernelStaging(msg) if msg.contains("Stock kernel ABI gate")),
+        "expected Stock kernel ABI gate error, got {err:?}"
+    );
+    assert_eq!(
+        fs::read(&dev_mem_backing).unwrap(),
+        sentinel,
+        "dev_mem_path must have 0 bytes modified when Stock kernel ABI gate refuses"
+    );
 }
 
 fn assert_external_initramfs_staged_payload(

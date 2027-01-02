@@ -30,6 +30,7 @@
 mod boot1_io;
 mod ops;
 
+pub(crate) use boot1_io::finish_with_emmc_restore;
 pub use boot1_io::{
     EmmcUserAreaGuard, read_mzb1_guarded, restore_emmc_user_area_if_linux, update_mzb1_guarded,
     validate_boot1_target_path, write_mzb1_guarded,

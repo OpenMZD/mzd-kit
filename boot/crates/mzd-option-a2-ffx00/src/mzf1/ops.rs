@@ -491,15 +491,14 @@ pub fn scrub_boot1_to_factory_fill(
     // a torn post-.up refresh (`Slot A = new, Slot B = old`) whenever both decoded slots agree!
     let (fill_byte, dry_run_sha) = {
         let ro_file = ro_file;
-        let detected_fill = decode_mzf1_slots_from_file(&ro_file, boot1_path)
-            .ok()
-            .and_then(|(a, b)| match (a, b) {
-                (Some(aa), Some(bb)) if aa.boot1_factory_fill == bb.boot1_factory_fill => {
-                    Some(aa.boot1_factory_fill)
-                }
-                (Some(a), None) | (None, Some(a)) => Some(a.boot1_factory_fill),
-                _ => None,
-            });
+        let (slot_a, slot_b) = decode_mzf1_slots_from_file(&ro_file, boot1_path)?;
+        let detected_fill = match (slot_a, slot_b) {
+            (Some(aa), Some(bb)) if aa.boot1_factory_fill == bb.boot1_factory_fill => {
+                Some(aa.boot1_factory_fill)
+            }
+            (Some(a), None) | (None, Some(a)) => Some(a.boot1_factory_fill),
+            _ => None,
+        };
         let fill_byte = fill_override.or(detected_fill).unwrap_or(0x00);
         if fill_byte != 0x00 && fill_byte != 0xff {
             return Err(OptionA2Error::InvalidInput(format!(

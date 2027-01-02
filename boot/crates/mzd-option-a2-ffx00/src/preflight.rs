@@ -65,14 +65,17 @@ pub fn verify_boot1_clean_canvas(
     boot1_path: &Path,
     allow_existing_mzd_boot: bool,
 ) -> Result<(u64, Boot1CanvasState), OptionA2Error> {
-    let (total, all_zero, all_ff, first4, is_block) = {
-        let mut file = open_ro_nofollow(boot1_path)?;
-        let is_block = file
-            .metadata()
-            .map(|m| m.file_type().is_block_device())
-            .unwrap_or(false);
-        let _emmc_guard = crate::mzf1::EmmcUserAreaGuard::arm_hardware(is_block);
+    let file = open_ro_nofollow(boot1_path)?;
+    let is_block = file
+        .metadata()
+        .map(|m| m.file_type().is_block_device())
+        .unwrap_or(false);
+    let emmc_guard = crate::mzf1::EmmcUserAreaGuard::arm_hardware(is_block);
 
+    // Move `file` into the inner closure so it unconditionally closes BEFORE `emmc_guard`
+    // restores `EXT_CSD[179] = 0`, even on early read/cap errors.
+    let scan_res: Result<(u64, bool, bool, [u8; 4]), OptionA2Error> = (move || {
+        let mut file = file;
         // Heap-allocated to stay well inside Stock Linux 3.0.35's 128 KiB `RLIMIT_STACK`.
         let mut buf = vec![0u8; 65_536];
         let mut total: u64 = 0;
@@ -107,10 +110,10 @@ pub fn verify_boot1_clean_canvas(
                 )));
             }
         }
-        drop(file);
-        _emmc_guard.restore_now()?;
-        (total, all_zero, all_ff, first4, is_block)
-    };
+        Ok((total, all_zero, all_ff, first4))
+    })();
+    let (total, all_zero, all_ff, first4) =
+        crate::mzf1::finish_with_emmc_restore(scan_res, emmc_guard)?;
 
     if total < MIN_BOOT1_BYTES {
         return Err(OptionA2Error::SafetyInterlock(format!(

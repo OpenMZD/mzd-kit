@@ -353,7 +353,7 @@ impl Drop for EmmcUserAreaGuard<'_> {
     }
 }
 
-fn finish_with_emmc_restore<T>(
+pub(crate) fn finish_with_emmc_restore<T>(
     res: Result<T, OptionA2Error>,
     emmc_guard: EmmcUserAreaGuard<'_>,
 ) -> Result<T, OptionA2Error> {
@@ -367,13 +367,18 @@ fn finish_with_emmc_restore<T>(
     }
 }
 
+fn is_hardware_boot1_target(boot1_path: &Path) -> bool {
+    boot1_path == Path::new(DEFAULT_BOOT1_DEVICE)
+        || std::fs::symlink_metadata(boot1_path).is_ok_and(|m| m.file_type().is_block_device())
+}
+
 /// Guarded `MZB1 v2` read on `boot1` guaranteeing `EXT_CSD[179] PARTITION_ACCESS = 0` restoration
 /// on both normal return and error paths (Zero-Brick Invariant #6).
 pub fn read_mzb1_guarded(
     boot1_path: &Path,
     allow_regular_file: bool,
 ) -> Result<Option<mzd_boot_layout::mzb1::Mzb1Arbitration>, OptionA2Error> {
-    let emmc_guard = EmmcUserAreaGuard::arm_hardware(!allow_regular_file);
+    let emmc_guard = EmmcUserAreaGuard::arm_hardware(is_hardware_boot1_target(boot1_path));
     let res = mzd_boot_layout::mzb1_io::read_mzb1_from_boot1(boot1_path, allow_regular_file)
         .map_err(OptionA2Error::Io);
     finish_with_emmc_restore(res, emmc_guard)
@@ -386,7 +391,7 @@ pub fn write_mzb1_guarded(
     block: &mzd_boot_layout::mzb1::Mzb1ControlBlock,
     allow_regular_file: bool,
 ) -> Result<mzd_boot_layout::mzb1::Mzb1Arbitration, OptionA2Error> {
-    let emmc_guard = EmmcUserAreaGuard::arm_hardware(!allow_regular_file);
+    let emmc_guard = EmmcUserAreaGuard::arm_hardware(is_hardware_boot1_target(boot1_path));
     let res =
         mzd_boot_layout::mzb1_io::write_mzb1_atomic_to_boot1(boot1_path, block, allow_regular_file)
             .map_err(OptionA2Error::Io);
@@ -406,7 +411,7 @@ where
         &mzd_boot_layout::mzb1::Mzb1ControlBlock,
     ) -> Result<mzd_boot_layout::mzb1::Mzb1ControlBlock, String>,
 {
-    let emmc_guard = EmmcUserAreaGuard::arm_hardware(!allow_regular_file);
+    let emmc_guard = EmmcUserAreaGuard::arm_hardware(is_hardware_boot1_target(boot1_path));
     let res = mzd_boot_layout::mzb1_io::update_mzb1_atomic_on_boot1(
         boot1_path,
         allow_regular_file,
