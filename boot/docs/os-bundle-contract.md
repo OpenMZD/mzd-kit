@@ -12,7 +12,7 @@
 - `mzd-boot-kexec`, `mzd-boot-menu`, `mzd-carrier` (Stock Linux 3.0.35 static musl carrier), and `mzd-option-a2-ffx00` (atomic `/dev/ffx00` Stage 1 + Pure-Stock-`3.0.35` Stage 2 orchestrator) use only minimal standard crates (`libc`, `zip`, `flate2`, `ruzstd`, `serde`, `toml`, `crc32fast`, `thiserror`) and never touch `/run/mzd/*` or any Layer-1/Layer-2 daemon.
 - `mzd-bootstrap` + `boot/crates/mzd-bootstrap/assets/tweaks.sh` (6-line POSIX `/bin/sh` trampoline) know only the single-file `.mzd` OS bundle boundary and invoke `mzd_carrier` in-process (zero Stock rootfs writes).
 
-This boundary is mechanically enforced by `cargo test -p xtask` (`xtask/src/invariants_test.rs`).
+This boundary is enforced via Cargo workspace dependency graphs (`boot/` crates never depend on `mzdd`, `libmzd`, `mzd-protocol`, or `mzd-pack`), `#![forbid(unsafe_code)]` on `mzd-boot-layout` and `mzd-boot-cli`, `cargo publish --dry-run` dependency-closure checks in CI, and code review.
 
 ---
 

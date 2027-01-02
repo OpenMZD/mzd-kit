@@ -71,7 +71,7 @@ mzd-hal-mazda-gen1 = { path = "../mzd-kit/mzdd/crates/mzd-hal-mazda-gen1" }
 | `mzd_hal_mazda_gen1::core` | Re-export of board-agnostic `mzdd-core` (`MzdCoreEngine`, `DualSourceReverse`, `AudioController`, `BacklightController`, `PowerSupervisor`, `TunerController`, `RdsDecoder`, `TimeSourceRegistry`) | Portable |
 | `mzd_hal_mazda_gen1::protocol` | Re-export of `mzd-protocol` (`HalEvent`, `PowertrainTelemetry`, `MzdInputEvent`, `StateSnapshot`, C-ABI constants & timing ceilings) | Portable |
 
-> **Architectural Decoupling (Safety Gate `[12/20]`):** `mzdd-core`, `mzd-vm`, and all `sdk/*` crates never depend on `mzd-hal-mazda-gen1`. Dependency arrows strictly point `mzd-hal-mazda-gen1 -> mzdd-core -> mzd-protocol`.
+> **Architectural Decoupling (Cargo dependency graph):** `mzdd-core`, `mzd-vm`, and all `sdk/*` crates never depend on `mzd-hal-mazda-gen1`. Dependency arrows strictly point `mzd-hal-mazda-gen1 -> mzdd-core -> mzd-protocol`.
 
 ---
 

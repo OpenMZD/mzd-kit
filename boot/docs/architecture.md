@@ -96,9 +96,9 @@ Factory `mmcblk0p1` (`/tmp/mnt/resources`) holds Nuance voice recognition/TTS pa
 
 | Region | Measured `p1` Used | Shrunk `p1` (Free Kept) | `p2` (`data_persist`) | `p3` (Stage 2 RO) | `p4` Total (Single OS + `os.next/` Staging + `persist/`) |
 | --- | ---: | ---: | ---: | ---: | --- |
-| **NA** (`74.00.324A`) | `877 MiB` | `1,195 MiB` (`+317 MiB`) | `572 MiB` *(0 B)* | `16 MiB` *(RO)* | **`1,968 MiB`** (up to `792 MiB` OS + staging + `256 MiB` persist) |
+| **NA** (`74.00.324A`) | `877 MiB` | `1,195 MiB` (`+318 MiB`) | `572 MiB` *(0 B)* | `16 MiB` *(RO)* | **`1,968 MiB`** (up to `792 MiB` OS + staging + `256 MiB` persist) |
 | **4A ADR** (`74.00.333A`) | `1,979 MiB` | `2,351 MiB` (`+373 MiB`) | `572 MiB` *(0 B)* | `16 MiB` *(RO)* | **`812 MiB`** (up to `302 MiB` OS + staging + `151 MiB` persist) |
-| **EU** (`74.00.324A`) | `2,413 MiB` | `2,651 MiB` (`+214 MiB`) | `572 MiB` *(0 B)* | `16 MiB` *(RO)* | **`512 MiB`** (up to **`192 MiB`** OS + staging + `89 MiB` persist) |
+| **EU** (`74.00.324A`) | `2,413 MiB` | `2,651 MiB` (`+238 MiB`) | `572 MiB` *(0 B)* | `16 MiB` *(RO)* | **`512 MiB`** (up to **`192 MiB`** OS + staging + `89 MiB` persist) |
 
 `mzd-boot-layout::two_stage_mbr::plan_two_stage_install()` aligns `p3` (`16 MiB` = `32,768` sectors) and `p4` to `4 MiB` (`8,192`-sector) boundaries strictly inside the tail reclaimed from `p1`, leaving `p2` (`16..=1,171,967`) and `p1`'s start sector (`1,171,968`) bit-for-bit untouched.
 

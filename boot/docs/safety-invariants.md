@@ -42,8 +42,10 @@ Every invariant below is **fail-closed**: if any precondition cannot be verified
 - Stock's `/dev/ffx00` active kernel/cmdline/initrd sectors (`1..stock_end`) are never overwritten during install or update.
 
 ## INV-08: Clean-Room & Public-Repo Hygiene
-- Enforced automatically by `cargo test -p xtask` (`xtask/src/invariants_test.rs`) and `cargo xtask docs --check`:
-  - Zero MTD/SPI-NOR/OCOTP write primitives.
+- **CI-enforced automatically (`cargo test -p xtask`, `cargo test --workspace`, `cargo xtask docs --check`, and `cargo xtask build-base` / `build-stage1`):**
+  - DTS/Kconfig/Stage-1 MTD, SPI-NOR, NAND, and OCOTP write locks plus runtime forbidden-device guards.
+  - Zero host `.sh`/`.py` scripts in git, `MZB1 v2` C11 parity, `slot-init` sanitizer tests, `MIT-Kenatia.txt` parity, and doc link/anchor/hygiene checks.
+- **Code-review and pre-publish enforced:**
   - Zero proprietary blobs or `.up`/`.ko`/`.bin` dumps in git.
   - Zero private LAN/VPN IPs, local lab hostnames, personal home directory paths, or internal agent identifiers.
   - Zero references to proprietary OEM branding/logo assets.

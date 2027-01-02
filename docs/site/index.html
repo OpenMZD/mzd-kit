@@ -2028,7 +2028,7 @@
           data-lb-title="Amber OS"
           data-lb-pill="Real · mzd-vm 2D CPU"
           data-lb-pill-cls="real"
-          data-lb-desc="Prompt: &ldquo;Clone OpenMZD/mzd-kit and read docs/BUILD_AN_OS.md. Build me a minimalist dark-amber car OS in Rust for my Gen-1 Mazda with a large clock, Commander-knob volume &amp; FM tuner, and automatic backup camera safety. Test it locally in mzd-vm, verify it passes mzd-check, and pack a single-file .mzd bundle and universal -usb.zip I can unzip onto a FAT32 thumb drive.&rdquo;"
+          data-lb-desc="Prompt: &ldquo;Clone OpenMZD/mzd-kit and read docs/BUILD_AN_OS.md. Build me a minimalist dark-amber car OS in Rust for my Gen-1 Mazda with a large clock, Commander-knob volume &amp; FM tuner, and automatic backup camera safety. Test it locally in mzd-vm, verify it passes mzd-check, and pack a Live-USB folder I can copy onto a FAT32 thumb drive.&rdquo;"
           data-lb-meta="Model: Antigravity CLI · Gemini Neon | Pure 2D CPU (mzd-display default-features = false) · 0 source digs · 0 Pass-1 errors · 1.2 MiB ARMv7 ELF (max_glibc=2.30) · mzd-check elf/manifest/package/live + mzd-pack verify PASS">
           <div class="mini-bezel">
             <div class="mini-screen">
@@ -2316,7 +2316,7 @@ cargo run --release --bin mzd-bootstrap -- stage-usb \
             <tr>
               <td><strong>Mazda Connect voice/media &amp; partition table</strong><br><span style="color:#93a3b8;font-size:12px;">eMMC <code>p1</code> + 512 B MBR (kernel hard-RO during driving)</span></td>
               <td><span class="fp-zero">0 bytes changed</span></td>
-              <td><span class="fp-rev">Unused slack reclaimed once; 100% SHA-256 verified</span> <span style="color:#93a3b8;font-size:12px;">(+214&ndash;373 MiB free kept)</span></td>
+              <td><span class="fp-rev">Unused slack reclaimed once in place via <code>relrs</code> CoW; strict <code>1:1</code> verified</span> <span style="color:#93a3b8;font-size:12px;">(+238&ndash;373 MiB free kept)</span></td>
               <td>Exact 512 B factory MBR &amp; full <code>p1</code> restored</td>
             </tr>
             <tr>
@@ -3448,7 +3448,7 @@ cargo run --release --bin mzd-bootstrap -- stage-usb \
       <div class="sidebar-foot">
         Two-Stage <code>MZB1 v2</code><br>
         4 Storage Guards &middot; <code>&ge;11.0V</code><br>
-        20/20 CI safety gates
+        Rust CI &amp; <code>xtask</code> gates
       </div>
     </aside>
 
@@ -3646,9 +3646,9 @@ cargo run --release --bin mzd-bootstrap -- stage-usb \
             </p>
           </div>
           <div class="card">
-            <h4><span class="badge b-cyan">STAGE 1 U-BOOT v2</span> Compile-Time, <code>nm</code> &amp; Runtime Locks</h4>
+            <h4><span class="badge b-cyan">STAGE 1 U-BOOT v2</span> Compile-Time, <code>goblin</code> &amp; Runtime Locks</h4>
             <p>
-              Mainline U-Boot <code>v2025.01</code> (<code>STAGE1_SEMVER=2.0.0</code>, <code>ABI=2</code>, <code>ARCH_DMA_MINALIGN</code> guarded) enforces a 4-gate build audit (<code>.config</code> locks, ELF <code>nm</code> forbidden-symbol regex, C11 <code>mzb1_v2_test.c</code> 12-case truth table &amp; CRC <code>0xDCDC286A</code>, <code>R_ARM_RELATIVE</code>-only PIC, <code>&le; 96 KiB</code> cap + dual-address QEMU smoke) plus a <strong>double-fenced runtime write barrier</strong>: <code>mzb1_write_sector()</code> AND patch <code>0003</code> disable <code>mmc_berase</code> and reject every <code>mmc_bwrite</code> unless <code>hwpart == 2 &amp;&amp; blkcnt == 1 &amp;&amp; lba &isin; {1, 5}</code>.
+              Mainline U-Boot <code>v2025.01</code> (<code>STAGE1_SEMVER=2.0.0</code>, <code>ABI=2</code>, <code>ARCH_DMA_MINALIGN</code> guarded) enforces a 4-gate build audit (<code>.config</code> locks, ELF <code>goblin</code> forbidden-symbol regex, C11 <code>mzb1_v2_test.c</code> 12-case truth table &amp; CRC <code>0xDCDC286A</code>, <code>R_ARM_RELATIVE</code>-only PIC, <code>&le; 96 KiB</code> cap + dual-address QEMU smoke) plus a <strong>double-fenced runtime write barrier</strong>: <code>mzb1_write_sector()</code> AND patch <code>0003</code> disable <code>mmc_berase</code> and reject every <code>mmc_bwrite</code> unless <code>hwpart == 2 &amp;&amp; blkcnt == 1 &amp;&amp; lba &isin; {1, 5}</code>.
             </p>
             <div class="lock-chips" aria-label="Disabled Stage 1 Kconfig hardware locks">
               <span class="lock-chip off">CONFIG_NAND=n</span>
@@ -3657,7 +3657,7 @@ cargo run --release --bin mzd-bootstrap -- stage-usb \
               <span class="lock-chip off">CONFIG_MXC_OCOTP=n</span>
               <span class="lock-chip off">CONFIG_EXT4_WRITE=n</span>
               <span class="lock-chip off">CONFIG_MMC_HW_PARTITIONING=n</span>
-              <span class="lock-chip ok">nm + MZB1 v2 gate: PASS</span>
+              <span class="lock-chip ok">goblin + MZB1 v2 gate: PASS</span>
             </div>
           </div>
           <div class="card">
@@ -3704,8 +3704,8 @@ cargo run --release --bin mzd-bootstrap -- stage-usb \
               </tr>
               <tr>
                 <td><strong>SPI-NOR Bootloader</strong></td>
-                <td><span class="badge b-green">PROVEN</span> <strong><code>IBS 1.68.10</code></strong> (<code>mtd0</code>) + <strong><code>IBC 1.68.21</code></strong> (<code>mtd2/3</code>) + <strong><code>IBC 1.68.17</code></strong> (<code>70.00.367A</code> allowlisted)<br><span style="color:var(--dim);font-size:12px;"><code>IBC 1.68.21</code> SHA-256 bit-identical in NA/EU <code>74.00.324A</code> &amp; 4A ADR <code>74.00.333A</code> <code>.up</code></span></td>
-                <td><span class="badge b-amber">FAIL-CLOSED</span> Unrecognized SPI-NOR bootloader hashes or <code>mtd1[0] != 0xff</code> are rejected cleanly with 0 writes</td>
+                <td><span class="badge b-green">PROVEN</span> <strong><code>IBS 1.68.10</code></strong> (<code>mtd0</code>) + <strong><code>IBC 1.68.21</code></strong> (<code>mtd2/3</code>)<br><span style="color:var(--dim);font-size:12px;"><code>IBC 1.68.21</code> SHA-256 bit-identical in NA/EU <code>74.00.324A</code> &amp; 4A ADR <code>74.00.333A</code> <code>.up</code></span></td>
+                <td><span class="badge b-amber">COMMUNITY / FAIL-CLOSED</span> <strong><code>IBC 1.68.17</code></strong> (<code>70.00.367A</code>, disassembly-verified &amp; allowlisted, awaiting live silicon); unrecognized SPI-NOR bootloader hashes or <code>mtd1[0] != 0xff</code> are rejected cleanly with 0 writes</td>
               </tr>
               <tr>
                 <td><strong>Stock Firmware &amp; Region</strong></td>
@@ -3766,7 +3766,7 @@ cargo run --release --bin mzd-bootstrap -- stage-usb \
               <tr>
                 <td><strong>NA</strong> <code>74.00.324A</code></td>
                 <td class="num">877 MiB</td>
-                <td class="num">1,195 MiB <span style="color:var(--green);">(+317)</span></td>
+                <td class="num">1,195 MiB <span style="color:var(--green);">(+318)</span></td>
                 <td class="num">572 MiB <em>(0 B)</em></td>
                 <td class="num">16 MiB <em>(RO)</em></td>
                 <td class="num">1,968 MiB <span style="color:var(--dim);">(&le;792 OS + 256 persist)</span></td>
@@ -3782,7 +3782,7 @@ cargo run --release --bin mzd-bootstrap -- stage-usb \
               <tr>
                 <td><strong>EU</strong> <code>74.00.324A</code></td>
                 <td class="num">2,413 MiB</td>
-                <td class="num">2,651 MiB <span style="color:var(--green);">(+214)</span></td>
+                <td class="num">2,651 MiB <span style="color:var(--green);">(+238)</span></td>
                 <td class="num">572 MiB <em>(0 B)</em></td>
                 <td class="num">16 MiB <em>(RO)</em></td>
                 <td class="num">512 MiB <span style="color:var(--dim);">(&le;192 OS + 89 persist)</span></td>
@@ -3802,8 +3802,8 @@ cargo run --release --bin mzd-bootstrap -- stage-usb \
         <h3>Real Hardware Bugs Caught &amp; Fixed Before Release</h3>
         <div class="grid-3">
           <div class="card">
-            <h4><span class="badge b-amber">CAUGHT &amp; FIXED</span> <code>3.0.35</code> VFAT 30&nbsp;s Flush Gap</h4>
-            <p>Hard <code>0.000 W</code> cut right after MBR write proved Stock <code>vfat</code> <code>fsync(dir_fd)</code> leaves renamed journal entries dirty for up to 30&nbsp;s. Fixed permanently via mandatory <code>sync(2) + fsync(blkdev)</code> across all 15 checkpoints (<code>440e3ae</code>).</p>
+            <h4><span class="badge b-amber">PRE-<code>relrs</code> FINDING</span> <code>3.0.35</code> VFAT 30&nbsp;s Flush Gap</h4>
+            <p>Pre-<code>relrs</code> hard <code>0.000 W</code> cuts proved Stock <code>vfat</code> <code>fsync(dir_fd)</code> leaves FAT32 metadata dirty for up to 30&nbsp;s. Fixed first via <code>sync(2) + fsync(blkdev)</code> (<code>440e3ae</code>), then eliminated completely by replacing USB RelFS backup/restore with in-place <code>relrs</code> CoW resize (<code>#115</code>, zero USB writes).</p>
           </div>
           <div class="card">
             <h4><span class="badge b-amber">CAUGHT &amp; FIXED</span> Warm-Stock LVDS HDCP Snow</h4>

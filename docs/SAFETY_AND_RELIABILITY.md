@@ -130,7 +130,7 @@ In [`bsp/mazda-gen1/patches/0010-mmc-block-mazda-boot1-only-rw.patch`](../bsp/ma
 | `mmcblk0boot1` (`>= 512 KiB` boot-control & factory anchor) | **Writable (`MZB1 v2` / `MZF1`)** | Verified `EXT_CSD_PART_CONFIG_ACC_BOOT0 + 1`; `PARTITION_ACCESS = 0` unconditionally restored on shutdown |
 | `mmcblk0boot0`, `mmcblk0rpmb`, `mmcblk0p5+` | **Hard-RO / Unallocated** | `boot0` locked RO; `rpmb` skipped during disk allocation |
 | `BLKROSET(0)`, `MMC_IOC_CMD`, `MMC_IOC_MULTI_CMD`, `power_ro_lock` | **Blocked (`-EROFS` / `-EPERM`)** | Prevents `root` from clearing `BD_READ_ONLY` or issuing raw eMMC `CMD24`/`CMD25`/`CMD38` bypass ioctls |
-| SPI-NOR (`&ecspi1`), eFuses (`&ocotp`), raw NAND | **Physically absent from kernel** | Disabled in DTS + `CONFIG_MTD=n`, `CONFIG_NVMEM=n` (verified by CI Gates `[2/20]`, `[8/20]`, and `[9/20]`) |
+| SPI-NOR (`&ecspi1`), eFuses (`&ocotp`), raw NAND | **Physically absent from kernel** | Disabled in DTS + `CONFIG_MTD=n`, `CONFIG_NVMEM=n` (verified by `cargo test -p xtask` DTS/Kconfig invariant tests and `cargo xtask build-base` compiled-DTB/Kconfig audits) |
 
 Patch `0010` also issues a warm-`kexec` `CMD0 GO_IDLE_STATE` reset in `drivers/mmc/core/mmc.c` and restores `PARTITION_ACCESS = 0` in `mmc_blk_shutdown` so warm transitions back into Stock Linux `3.0.35` always re-enumerate the internal eMMC cleanly.
 
@@ -151,7 +151,7 @@ Stage 1 (`boot/stage1/`, pinned mainline U-Boot `v2025.01`, `STAGE1_SEMVER = 2.0
 
 ### 2.3 Layer 3: Single-Slot `MZB1 v2`, Zero-Write Steady-State Boots & Escape Hatches
 
-All mutable boot-control state lives exclusively in **`MZB1 v2`** (`boot/stage1/board/mazda/cmu_gen1/mzb1.h` ↔ `boot/crates/mzd-boot-layout/src/mzb1.rs`, `schema_ver = 2`, `STAGE1_ABI_VERSION = 2`) (`boot-state.toml`, `GLC1`, and dual A/B slot directories are completely retired (`0826c53`, `48049d1`, `14fbdea`). `MZB1 v2` is a 512-byte packed struct protected by a trailing IEEE 802.3 CRC-32 (`0xDCDC286A` golden vector) and strictly monotonic 64-bit `seq`, ping-ponged across **two disjoint sectors on `mmcblk0boot1`**: sector `1` (`0x0200`) and sector `5` (`0x0A00`)) strictly non-overlapping with mirrored `MZF1` factory anchors (`2..3`/`6..7`). Every update writes the *opposite* sector, so a power cut mid-write leaves the previous CRC-valid sector completely intact.
+All mutable boot-control state lives exclusively in **`MZB1 v2`** (`boot/stage1/board/mazda/cmu_gen1/mzb1.h` ↔ `boot/crates/mzd-boot-layout/src/mzb1/mod.rs`, `schema_ver = 2`, `STAGE1_ABI_VERSION = 2`) (`boot-state.toml`, `GLC1`, and dual A/B slot directories are completely retired (`0826c53`, `48049d1`, `14fbdea`). `MZB1 v2` is a 512-byte packed struct protected by a trailing IEEE 802.3 CRC-32 (`0xDCDC286A` golden vector) and strictly monotonic 64-bit `seq`, ping-ponged across **two disjoint sectors on `mmcblk0boot1`**: sector `1` (`0x0200`) and sector `5` (`0x0A00`)) strictly non-overlapping with mirrored `MZF1` factory anchors (`2..3`/`6..7`). Every update writes the *opposite* sector, so a power cut mid-write leaves the previous CRC-valid sector completely intact.
 
 At every cold boot, Stage 1 evaluates hardware and `MZB1 v2` in strict fail-safe priority order:
 
@@ -181,7 +181,7 @@ We are strictly transparent about what has been verified on live silicon versus 
 | **Vehicle & Model Year** | **2016 Mazda3 (NA)**: live bench CMU + real-car drives | `2014–2018` other Mazda3 trims; `Mazda6 (2016–2021)`, `CX-3 (2016–2021)`, `CX-5 (2016–2020)`, `CX-9 (2016–2020)`, `MX-5 Miata (2016–2023)`, `Mazda2 / Scion iA (2016–2020)` |
 | **CMU Board Revision & SoC** | **`HW11`** board, Freescale/NXP **i.MX6Q** (fused dual-core, `cpu0`/`cpu1`) | Earlier Gen-1 board revisions (**`HW09`**, **`HW10`**) and late-run Gen-1 revisions |
 | **Internal eMMC Silicon** | **Toshiba `MMC04G`** 4 GB eMMC (`7,684,096` sectors = `3,752 MiB`, `21.58–28.2 MiB/s` DDR52 in Stage 1) | Non-Toshiba 4 GB eMMC parts (e.g., Micron / Samsung / SK Hynix variants if fitted across model years) |
-| **SPI-NOR Bootloader (`mtd0..3`)** | **`IBS 1.68.10`** (`mtd0`) + **`IBC 1.68.21`** (`mtd2`/`mtd3`, live-verified on NA `74.00.324A` and bit-identical in 4A ADR `74.00.333A` / EU `74.00.324A`) + **`IBC 1.68.17`** (`mtd2`/`mtd3`, allowlisted from EU `70.00.367A` with identical FlashFX/TOOB reader and `0x10008000` Linux jump) | Older or alternate SPI-NOR bootloader builds (preflight allowlist **fails closed** rather than guessing!) |
+| **SPI-NOR Bootloader (`mtd0..3`)** | **`IBS 1.68.10`** (`mtd0`) + **`IBC 1.68.21`** (`mtd2`/`mtd3`, live-verified on NA `74.00.324A` and bit-identical in 4A ADR `74.00.333A` / EU `74.00.324A`) | **`IBC 1.68.17`** (`mtd2`/`mtd3`, disassembly-verified & allowlisted from EU `70.00.367A` with identical FlashFX/TOOB reader and `0x10008000` Linux jump, awaiting live silicon); older or alternate SPI-NOR bootloader builds (preflight allowlist **fails closed** with 0 writes rather than guessing!) |
 | **Stock Firmware Branch & Region** | **NA `74.00.324A`** (`877 MiB` `mmcblk0p1` RelFS) | **EU `74.00.324A`** (`2,413 MiB` `p1`), **4A ADR `74.00.333A`** (`1,979 MiB` `p1`), and **late `70.00.367A`** (`IBC 1.68.17` allowlisted + `/proc/kallsyms` verified, awaiting live-region hardware runs). Older `v55`/`v59`/early `v70` head units are **calmly refused with 0 bytes written** (update Mazda Connect to `v74` first). |
 | **Display & GMSL Bridge** | **`MAX9259` + `MAX9264`** 7″ `800×480` LVDS + `GPIO148` (`LVDS Powerdown`) hardware reset | Alternate panel/touch-controller revisions across `HW09`/`HW10` or MX-5/CX-9 trims |
 | **Not Supported (Different Hardware)** | - | **Gen-2 widescreen Mazda Connect** (`8.8″`/`10.25″`: `2019+` Mazda3, CX-30, CX-50, `2021+` CX-5/CX-9, `2024+` MX-5) |
@@ -205,9 +205,9 @@ Rather than hoping unseen firmware trims or hardware revisions look like a North
 
    | Regional Firmware Profile | Measured Stock `p1` Used | Shrunk `p1` (Kept Free) | `p2` (`data_persist`) | `p3` (Stage 2 RO) | `p4` (Single-Slot `os/` + `os.next/` Staging + `persist/`) |
    | --- | --- | --- | --- | --- | --- |
-   | **NA** (`74.00.324A`, bench-verified) | `877 MiB` | `1,195 MiB` (`+317 MiB` free) | `572 MiB` *(untouched)* | `16 MiB` *(hard-RO)* | `1,968 MiB` (up to `792 MiB` OS + atomic `os.next/` headroom + `256 MiB` persist) |
+   | **NA** (`74.00.324A`, bench-verified) | `877 MiB` | `1,195 MiB` (`+318 MiB` free) | `572 MiB` *(untouched)* | `16 MiB` *(hard-RO)* | `1,968 MiB` (up to `792 MiB` OS + atomic `os.next/` headroom + `256 MiB` persist) |
    | **4A ADR** (`74.00.333A`, layout-verified) | `1,979 MiB` | `2,351 MiB` (`+373 MiB` free) | `572 MiB` *(untouched)* | `16 MiB` *(hard-RO)* | `812 MiB` (up to `302 MiB` OS + atomic `os.next/` headroom + `151 MiB` persist) |
-   | **EU** (`74.00.324A`, layout-verified) | `2,413 MiB` | `2,651 MiB` (`+214 MiB` free) | `572 MiB` *(untouched)* | `16 MiB` *(hard-RO)* | `512 MiB` (up to **`192 MiB`** OS + atomic `os.next/` headroom + `89 MiB` persist) |
+   | **EU** (`74.00.324A`, layout-verified) | `2,413 MiB` | `2,651 MiB` (`+238 MiB` free) | `572 MiB` *(untouched)* | `16 MiB` *(hard-RO)* | `512 MiB` (up to **`192 MiB`** OS + atomic `os.next/` headroom + `89 MiB` persist) |
 
    *(OS authors targeting worldwide Gen-1 compatibility should keep their installed OS `<= 192 MiB` so both live `os/` and atomic-update staging `os.next/` fit cleanly on EU units as well as NA/4A.)*
 
