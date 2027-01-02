@@ -21,6 +21,7 @@ fn real_hardware_engine_rejects_sim_inject_fail_closed() {
     assert!(!eng.snapshot(100).is_reverse());
 }
 
+#[cfg(feature = "sim")]
 #[test]
 fn crash_proof_drm_failover_activates_on_guest_disconnect_in_reverse_and_yields_on_claim() {
     let rev = Arc::new(DualSourceReverse::new());
@@ -690,6 +691,7 @@ fn usb_bundle_uncooperative_guest_timeout_is_strictly_non_lethal() {
         .all(|e| !matches!(e, HalEvent::YieldDrmMaster { .. })));
 }
 
+#[cfg(feature = "sim")]
 #[test]
 fn guest_cap_boot_ui_zero_interference_and_usb_update_modes() {
     let rev = Arc::new(DualSourceReverse::new());
@@ -922,6 +924,7 @@ fn early_boot_back_evicts_uncooperative_guest_and_retired_back_nav_never_reboots
     ));
 }
 
+#[cfg(feature = "sim")]
 #[test]
 fn live_usb_flag_suppresses_usb_bundle_detection_and_enables_reboot_stock() {
     let mut eng = MzdCoreEngine::new(
@@ -1597,6 +1600,7 @@ fn lifecycle_request_merge_into_enforces_strict_precedence_and_usb_tiebreak() {
     );
 }
 
+#[cfg(feature = "sim")]
 #[test]
 fn apply_staged_interlock_matrix_passes_without_usb_and_fails_closed() {
     let make_engine = |path_a_installed: bool, live_usb: bool| {

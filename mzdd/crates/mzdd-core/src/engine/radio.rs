@@ -112,7 +112,7 @@ impl MzdCoreEngine {
     pub fn enable_live_fm(&mut self) -> bool {
         self.tuner.bus_tx_enabled = self.cfg.boot.live_usb
             && self.cfg.bose_amp
-            && !self.cfg.allow_sim_inject
+            && !self.allow_sim_inject()
             && self.cfg.region == VehicleRegion::NorthAmerica;
         self.tuner.bus_tx_enabled
     }
@@ -146,7 +146,7 @@ impl MzdCoreEngine {
     }
 
     pub(super) fn tuner_state_event(&self) -> HalEvent {
-        let state = if self.live_fm_enabled() || self.cfg.allow_sim_inject {
+        let state = if self.live_fm_enabled() || self.allow_sim_inject() {
             self.fm_phase.state()
         } else {
             TunerState::Unavailable
@@ -200,7 +200,7 @@ impl MzdCoreEngine {
                 return err_ack(AckStatus::InvalidValue, "invalid radio frequency");
             }
         }
-        if !self.cfg.allow_sim_inject {
+        if !self.allow_sim_inject() {
             if !self.live_fm_enabled() {
                 return err_ack(AckStatus::DisabledByPolicy, "native FM disabled");
             }
@@ -255,7 +255,7 @@ impl MzdCoreEngine {
             };
             self.set_fm_phase(FmPhase::Tuning(request), out);
             ok_ack("FM request queued, awaiting tuner status", false)
-        } else if self.cfg.allow_sim_inject {
+        } else if self.allow_sim_inject() {
             out.hal_events.push(self.tuner.to_hal_event());
             self.set_fm_phase(FmPhase::Tuned, out);
             ok_ack(
@@ -293,7 +293,7 @@ impl MzdCoreEngine {
     }
 
     pub(super) fn release_tuner(&mut self, now_ms: u64, out: &mut EngineStepOutput) -> HalAck {
-        if self.cfg.allow_sim_inject {
+        if self.allow_sim_inject() {
             self.forget_station(out);
             self.set_fm_phase(FmPhase::Released, out);
             return ok_ack("simulated tuner released", false);

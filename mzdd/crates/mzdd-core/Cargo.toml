@@ -12,6 +12,10 @@ description = "Board-agnostic deterministic Layer-1 engine and binary IPC server
 keywords = ["automotive", "embedded", "ipc", "hal", "mazda"]
 categories = ["embedded", "hardware-support", "os::linux-apis"]
 
+[features]
+default = []
+sim = []
+
 [dependencies]
 mzd-protocol = { path = "../../../sdk/crates/mzd-protocol", version = "0.6.0" }
 thiserror.workspace = true

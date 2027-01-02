@@ -17,6 +17,7 @@ use mzd_protocol::{AudioStream, HalEvent, VolumeEventOrigin};
 pub(super) struct AudioSyncState {
     amp_trim_logged: bool,
     deferred_amp_status1: Option<AmpStatus1Snapshot>,
+    #[cfg(feature = "sim")]
     sim_tau_present: Option<bool>,
     last_emitted_output_ready: bool,
 }
@@ -27,11 +28,13 @@ impl AudioSyncState {
         self.deferred_amp_status1 = None;
     }
 
+    #[cfg(feature = "sim")]
     #[inline]
     pub(super) const fn sim_tau_present(&self) -> Option<bool> {
         self.sim_tau_present
     }
 
+    #[cfg(feature = "sim")]
     #[inline]
     pub(super) fn set_sim_tau_present(&mut self, present: bool) {
         self.sim_tau_present = Some(present);

@@ -141,10 +141,12 @@ impl WarningDebounceBank {
             || self.body_oil_pressure.is_pending()
     }
 
+    #[cfg(feature = "sim")]
     pub(super) fn clear_vehicle_warnings(&mut self) {
         self.vehicle_warnings = [WarningDebounceSlot::default(); 29];
     }
 
+    #[cfg(feature = "sim")]
     pub(super) fn clear_safety_adas(&mut self) {
         self.safety_adas_faults = [WarningDebounceSlot::default(); 7];
         self.safety_tpms_display = WarningDebounceSlot::default();
@@ -152,6 +154,7 @@ impl WarningDebounceBank {
         self.safety_tpms_buzzer = WarningDebounceSlot::default();
     }
 
+    #[cfg(feature = "sim")]
     pub(super) fn clear_body_faults(&mut self) {
         self.body_washer_fluid = WarningDebounceSlot::default();
         self.body_brake_fluid = WarningDebounceSlot::default();

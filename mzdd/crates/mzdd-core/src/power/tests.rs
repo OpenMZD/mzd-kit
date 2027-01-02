@@ -734,6 +734,7 @@ fn quiesce_flush_only_arms_on_acc_off_and_retract_preserves_original_deadline() 
     assert!(!lv.awaiting_quiesce_flush());
 }
 
+#[cfg(feature = "sim")]
 #[test]
 fn sim_door_unlock_allows_acc_off_quiescing_and_powering_down() {
     let sim_cfg = PowerConfig {
@@ -792,6 +793,7 @@ fn sim_door_unlock_allows_acc_off_quiescing_and_powering_down() {
     assert!(pd.is_power_hold_active());
 }
 
+#[cfg(feature = "sim")]
 #[test]
 fn sim_door_unlock_rejects_power_hold_low_voltage_safe_shutdown_and_deferred_reverse() {
     let sim_cfg = PowerConfig {

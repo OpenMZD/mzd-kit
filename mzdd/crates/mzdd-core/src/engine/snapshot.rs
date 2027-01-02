@@ -47,7 +47,7 @@ impl MzdCoreEngine {
             display: [800, 480],
             has_backup_camera: self.cfg.hw.has_backup_camera,
             has_carplay: true,
-            has_tuner: self.cfg.allow_sim_inject || self.live_fm_enabled(),
+            has_tuner: self.allow_sim_inject() || self.live_fm_enabled(),
             has_hud: self.hud.has_hud_hello(self.oem.policy.hud_support),
             hud_support: self.oem.policy.hud_support,
             hud_live_tx_enabled: self.oem.policy.hud_live_tx,
@@ -224,7 +224,7 @@ impl MzdCoreEngine {
     pub(super) fn interlock_inputs(&self, now_ms: u64) -> InterlockInputs {
         let vip_alive = self.telem.is_vip_alive(now_ms);
         let battery_safe = self.power.is_battery_fresh_and_safe(now_ms)
-            || (self.cfg.allow_sim_inject
+            || (self.allow_sim_inject()
                 && self
                     .power
                     .battery_mv()

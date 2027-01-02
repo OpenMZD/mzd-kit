@@ -6,7 +6,9 @@ use super::super::BT_PAIRING_CONFIRM_TIMEOUT_MS;
 use super::session::{PairingSession, RadioCoexController};
 use super::{BluetoothController, BtAvailability};
 use crate::flight::FlightRecorder;
-use mzd_protocol::{AckStatus, BluetoothDevice, BtPairingEndReason, HalAck, HalEvent};
+#[cfg(feature = "sim")]
+use mzd_protocol::BluetoothDevice;
+use mzd_protocol::{AckStatus, BtPairingEndReason, HalAck, HalEvent};
 
 impl BluetoothController {
     fn require_worker(
@@ -42,7 +44,7 @@ impl BluetoothController {
             return ack;
         }
         let had_fault = self.fault.take().is_some();
-        if self.sim_mode {
+        if self.is_sim_mode() {
             // Simulator mode (`mzd-vm` / `mzd-conformance`) has no live BlueZ daemon.
             self.discoverable = true;
             self.pairable = true;
@@ -97,7 +99,7 @@ impl BluetoothController {
         self.pairable = false;
         // In hardware mode, do not optimistically wipe an active fault before BlueZ confirms
         // `CancelPairing` succeeded on a powered adapter (`PairingCleared -> Fault(None)`).
-        if self.sim_mode {
+        if self.is_sim_mode() {
             self.fault = None;
         }
         coex.sync(
@@ -132,9 +134,12 @@ impl BluetoothController {
         }
         out.bt_commands
             .push(BtHwCommand::RespondSsp { address, accepted });
-        if let Some((addr, name, _)) = self.ssp_active.take() {
+        if let Some((_addr, _name, _)) = self.ssp_active.take() {
+            #[cfg(feature = "sim")]
             let mut bonded_ev = None;
+            #[cfg(feature = "sim")]
             if self.sim_mode && accepted {
+                let (addr, name) = (_addr, _name);
                 let norm = addr.trim().to_ascii_uppercase();
                 if let Some(existing) = self
                     .devices
@@ -171,6 +176,7 @@ impl BluetoothController {
             }
             out.hal_events.push(HalEvent::BtSspCleared);
             out.hal_events.push(self.to_hal_event());
+            #[cfg(feature = "sim")]
             if let Some(ev) = bonded_ev {
                 out.hal_events.push(ev);
             }
@@ -194,7 +200,7 @@ impl BluetoothController {
         out.bt_commands.push(BtHwCommand::Connect {
             address: address.clone(),
         });
-        if self.sim_mode {
+        if self.is_sim_mode() {
             for d in &mut self.devices {
                 d.connected = d.address.eq_ignore_ascii_case(&address);
                 d.connecting = false;

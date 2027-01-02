@@ -306,6 +306,7 @@ impl PowerSupervisor {
     }
 
     /// Clear cached battery sample in simulator mode (`SimInject::BatteryMv { mv: 0 }`).
+    #[cfg(feature = "sim")]
     pub fn clear_battery_for_sim(&mut self) {
         self.battery.clear_for_sim();
     }
@@ -315,6 +316,7 @@ impl PowerSupervisor {
     /// When `instant_acc_off` is `true` (virtual CMU profile), falling ACC outside Reverse and
     /// `PowerHold` enters `Quiescing(AccOff)` immediately without the `3 s` physical starter-crank
     /// ride-through delay, while preserving FMVSS 111 Reverse power hold and `PowerHold` semantics.
+    #[cfg(feature = "sim")]
     pub fn on_sim_acc_changed(
         &mut self,
         on: bool,
@@ -566,6 +568,7 @@ impl PowerSupervisor {
     /// `PoweringDown(AccOff)` while preserving duplicate-`PreWake`, `PowerHold`, `LowVoltage`,
     /// `SafeShutdown`, deferred-shutdown, and low-battery rejections. Real hardware
     /// (`virtual_cmu_profile == false`) never invokes this path.
+    #[cfg(feature = "sim")]
     pub(crate) fn on_sim_door_unlock(&mut self, now_ms: u64) -> Vec<PowerAction> {
         let sim_eligible = matches!(
             self.lifecycle,

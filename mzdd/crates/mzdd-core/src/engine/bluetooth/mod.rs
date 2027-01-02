@@ -27,6 +27,7 @@ enum BtAvailability {
 /// [`PairingSession`] lifecycle.
 pub(super) struct BluetoothController {
     adapter_name: String,
+    #[cfg(feature = "sim")]
     sim_mode: bool,
     availability: BtAvailability,
     discoverable: bool,
@@ -38,27 +39,44 @@ pub(super) struct BluetoothController {
 }
 
 impl BluetoothController {
-    pub(super) fn new(raw_name: &str, sim_mode: bool) -> Self {
+    pub(super) fn new(raw_name: &str, #[allow(unused_variables)] sim_mode: bool) -> Self {
         let trimmed = raw_name.trim();
         let adapter_name = if trimmed.is_empty() {
             DEFAULT_BT_ADAPTER_NAME.to_string()
         } else {
             trimmed.to_string()
         };
+        #[cfg(feature = "sim")]
+        let availability = if sim_mode {
+            BtAvailability::Ready
+        } else {
+            BtAvailability::Bootstrapping
+        };
+        #[cfg(not(feature = "sim"))]
+        let availability = BtAvailability::Bootstrapping;
         Self {
             adapter_name,
+            #[cfg(feature = "sim")]
             sim_mode,
-            availability: if sim_mode {
-                BtAvailability::Ready
-            } else {
-                BtAvailability::Bootstrapping
-            },
+            availability,
             discoverable: false,
             pairable: false,
             session: PairingSession::Idle,
             devices: Vec::new(),
             fault: None,
             ssp_active: None,
+        }
+    }
+
+    #[inline]
+    pub(super) const fn is_sim_mode(&self) -> bool {
+        #[cfg(feature = "sim")]
+        {
+            self.sim_mode
+        }
+        #[cfg(not(feature = "sim"))]
+        {
+            false
         }
     }
 
@@ -110,6 +128,7 @@ impl BluetoothController {
         }
     }
 
+    #[cfg(feature = "sim")]
     pub(super) fn sim_set_devices(
         &mut self,
         devices: Vec<BluetoothDevice>,
@@ -142,6 +161,7 @@ impl BluetoothController {
         }
     }
 
+    #[cfg(feature = "sim")]
     pub(super) fn sim_inject_ssp(
         &mut self,
         address: String,

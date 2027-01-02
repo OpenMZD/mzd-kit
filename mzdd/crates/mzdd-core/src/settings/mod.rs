@@ -18,6 +18,7 @@ mod controller;
 mod hud_persist;
 mod rx;
 mod safety_trim;
+#[cfg(feature = "sim")]
 mod sim_defaults;
 #[cfg(test)]
 mod tests;

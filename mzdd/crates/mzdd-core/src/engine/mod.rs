@@ -14,6 +14,7 @@ mod input;
 mod oem_lifecycle;
 mod power_sync;
 mod radio;
+#[cfg(feature = "sim")]
 mod sim_inject;
 mod snapshot;
 mod state;
@@ -22,6 +23,7 @@ mod tick;
 mod types;
 mod usb_prompt;
 mod vip_diag;
+#[cfg(feature = "sim")]
 mod virtual_cmu;
 mod warnings;
 

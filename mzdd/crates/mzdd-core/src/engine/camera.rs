@@ -79,6 +79,7 @@ impl CameraController {
     }
 
     /// Apply a simulator-injected camera signal snapshot.
+    #[cfg(feature = "sim")]
     pub(super) fn on_sim_signal(
         &mut self,
         signal: CameraSignalState,

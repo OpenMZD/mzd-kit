@@ -416,6 +416,7 @@ fn bt_same_phone_repairing_emits_fresh_event_without_closing_discoverable() {
     assert_eq!(auth_out2.hal_events.len(), 1);
 }
 
+#[cfg(feature = "sim")]
 #[test]
 fn bt_ready_tracks_bluez_bootstrap_fault_and_disconnect_deterministically() {
     // Hardware mode (`allow_sim_inject = false`) MUST boot with `bt_ready = false` until
@@ -837,6 +838,7 @@ fn bt_pairing_edge_events_suppress_cold_boot_and_emit_bond_repair_and_end_reason
         .any(|e| matches!(e, HalEvent::BtPairingEnded { .. })));
 }
 
+#[cfg(feature = "sim")]
 #[test]
 fn bt_pairing_ended_distinguishes_cancelled_timed_out_fault_and_sim_ssp_bond() {
     let mut eng = MzdCoreEngine::new(EngineConfig::default(), Arc::new(DualSourceReverse::new()));
@@ -1202,6 +1204,7 @@ fn bt_forget_and_clear_all_stale_idle_devices_never_fabricate_bonded_event() {
     );
 }
 
+#[cfg(feature = "sim")]
 #[test]
 fn sim_inject_bt_ssp_tracks_ssp_active_and_bonds_on_respond_ssp() {
     let mut sim = MzdCoreEngine::new(

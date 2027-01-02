@@ -447,17 +447,24 @@ impl MzdCoreEngine {
 
     fn handle_sim_inject_cmd(
         &mut self,
-        inj: mzd_protocol::SimInject,
-        now_ms: u64,
-        out: &mut EngineStepOutput,
+        #[allow(unused_variables)] inj: mzd_protocol::SimInject,
+        #[allow(unused_variables)] now_ms: u64,
+        #[allow(unused_variables)] out: &mut EngineStepOutput,
     ) -> HalAck {
-        if !self.cfg.allow_sim_inject {
-            err_ack(AckStatus::Unsupported, "sim_inject disabled on hardware")
-        } else {
-            match self.apply_sim_inject(inj, now_ms, out) {
-                Ok(()) => ok_ack("sim injected", false),
-                Err(ack) => ack,
+        #[cfg(feature = "sim")]
+        {
+            if !self.cfg.allow_sim_inject {
+                err_ack(AckStatus::Unsupported, "sim_inject disabled on hardware")
+            } else {
+                match self.apply_sim_inject(inj, now_ms, out) {
+                    Ok(()) => ok_ack("sim injected", false),
+                    Err(ack) => ack,
+                }
             }
+        }
+        #[cfg(not(feature = "sim"))]
+        {
+            err_ack(AckStatus::Unsupported, "sim_inject disabled on hardware")
         }
     }
 

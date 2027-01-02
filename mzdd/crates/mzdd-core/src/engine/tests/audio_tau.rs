@@ -2171,6 +2171,7 @@ fn audio_output_ready_rides_through_crank_drops_on_sleep_and_blocks_acc_off_reve
     assert!(audio_ready_edges(&stray).is_empty());
 }
 
+#[cfg(feature = "sim")]
 #[test]
 fn virtual_cmu_audio_output_ready_seed_power_lifecycle_and_sim_inject() {
     let mut vm = MzdCoreEngine::new_virtual_cmu(std::path::Path::new("/tmp/mzd-vm-aor-test"), true);
