@@ -715,3 +715,151 @@ fn rejects_mzd_bundle_zip_symlinks_traversal_and_missing_manifest() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn verifies_mzd_bundle_on_128kib_stack_and_rejects_missing_declared_entry() {
+    let dir = temp_dir("mzd-bundle-stack-and-missing");
+    let zimage = fake_zimage(4096);
+    let dtb = minimal_dtb("console=ttymxc1,115200");
+    let newc = b"07070100000000000081A40000000000000000000000010000000000000000000000000000000000000000000000000000000B00000000TRAILER!!!\0\0\0\0";
+    let manifest_toml = format!(
+        "schema = 2\nname = \"Demo\"\nboard = \"mazda-gen1-imx6q\"\n[files]\n\
+         \"os/zImage\" = \"{}\"\n\"os/board.dtb\" = \"{}\"\n\"os/initramfs.cpio\" = \"{}\"\n",
+        Sha256::hash_bytes(&zimage).to_hex(),
+        Sha256::hash_bytes(&dtb).to_hex(),
+        Sha256::hash_bytes(newc).to_hex(),
+    );
+
+    // P1 regression: Deflated + Stored verification succeeds on a strict 128 KiB thread stack.
+    let stack_mzd = dir.join("stack-128k.mzd");
+    {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+        use zip::{CompressionMethod, ZipWriter};
+
+        let mut zw = ZipWriter::new(fs::File::create(&stack_mzd).unwrap());
+        let defl = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        zw.start_file("README.txt", defl).unwrap();
+        zw.write_all(BUNDLE_README_TEXT.as_bytes()).unwrap();
+        zw.start_file("manifest.toml", defl).unwrap();
+        zw.write_all(manifest_toml.as_bytes()).unwrap();
+        zw.start_file("os/zImage", stored).unwrap();
+        zw.write_all(&zimage).unwrap();
+        zw.start_file("os/board.dtb", defl).unwrap();
+        zw.write_all(&dtb).unwrap();
+        zw.start_file("os/initramfs.cpio", defl).unwrap();
+        zw.write_all(newc).unwrap();
+        zw.finish().unwrap();
+    }
+    let stack_path = stack_mzd.clone();
+    std::thread::Builder::new()
+        .name("mzd-128k-stack".to_string())
+        .stack_size(128 * 1024)
+        .spawn(move || verify_mzd_bundle(&stack_path))
+        .unwrap()
+        .join()
+        .unwrap()
+        .expect("verify_mzd_bundle must fit cleanly inside 128 KiB stack");
+
+    // P2 regression: MzdBundleReader::open / read_mzd_bundle_manifest fail closed if declared [files] entry is missing.
+    let missing_entry = dir.join("missing-dtb.mzd");
+    write_test_zip(
+        &missing_entry,
+        &[
+            ("manifest.toml", manifest_toml.as_bytes(), 0o100_644),
+            ("os/zImage", &zimage, 0o100_644),
+            ("os/initramfs.cpio", newc, 0o100_644),
+        ],
+    );
+    let err = read_mzd_bundle_manifest(&missing_entry)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("missing declared entry"), "got: {err}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rejects_schema_v2_cpio_extension_magic_mismatches() {
+    let dir = temp_dir("mzd-bundle-v2-magic");
+    let zimage = fake_zimage(4096);
+    let dtb = minimal_dtb("console=ttymxc1,115200");
+    let newc = b"07070100000000000081A40000000000000000000000010000000000000000000000000000000000000000000000000000000B00000000TRAILER!!!\0\0\0\0";
+    let gz = [
+        0x1fu8, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x03, 0x00, 0x00, 0x00, 0x00,
+        0x00,
+    ];
+    let loader = mzd_boot_layout::mzd1::build_synthetic_mzd1_image(2, 1, 0, 2, &[0xEA; 64]);
+
+    let bad_ir_toml = format!(
+        "schema = 2\nname = \"Demo\"\nboard = \"mazda-gen1-imx6q\"\n[files]\n\
+         \"os/zImage\" = \"{}\"\n\"os/board.dtb\" = \"{}\"\n\"os/initramfs.cpio.zst\" = \"{}\"\n",
+        Sha256::hash_bytes(&zimage).to_hex(),
+        Sha256::hash_bytes(&dtb).to_hex(),
+        Sha256::hash_bytes(newc).to_hex(),
+    );
+    let bad_ir = dir.join("bad-ir-ext.mzd");
+    write_test_zip(
+        &bad_ir,
+        &[
+            ("manifest.toml", bad_ir_toml.as_bytes(), 0o100_644),
+            ("os/zImage", &zimage, 0o100_644),
+            ("os/board.dtb", &dtb, 0o100_644),
+            ("os/initramfs.cpio.zst", newc, 0o100_644),
+        ],
+    );
+    assert!(verify_mzd_bundle(&bad_ir)
+        .unwrap_err()
+        .to_string()
+        .contains("does not match declared extension"));
+
+    let bad_rec_toml = format!(
+        "schema = 2\nname = \"Demo\"\nboard = \"mazda-gen1-imx6q\"\n[files]\n\
+         \"os/zImage\" = \"{}\"\n\"os/board.dtb\" = \"{}\"\n\
+         \"boot/loader.bin\" = \"{}\"\n\"boot/recovery.cpio.gz\" = \"{}\"\n",
+        Sha256::hash_bytes(&zimage).to_hex(),
+        Sha256::hash_bytes(&dtb).to_hex(),
+        Sha256::hash_bytes(&loader).to_hex(),
+        Sha256::hash_bytes(newc).to_hex(),
+    );
+    let bad_rec = dir.join("bad-rec-ext.mzd");
+    write_test_zip(
+        &bad_rec,
+        &[
+            ("manifest.toml", bad_rec_toml.as_bytes(), 0o100_644),
+            ("os/zImage", &zimage, 0o100_644),
+            ("os/board.dtb", &dtb, 0o100_644),
+            ("boot/loader.bin", &loader, 0o100_644),
+            ("boot/recovery.cpio.gz", newc, 0o100_644),
+        ],
+    );
+    assert!(verify_mzd_bundle(&bad_rec)
+        .unwrap_err()
+        .to_string()
+        .contains("does not match declared extension"));
+
+    let bad_ei_toml = format!(
+        "schema = 2\nname = \"Demo\"\nboard = \"mazda-gen1-imx6q\"\n[files]\n\
+         \"os/zImage\" = \"{}\"\n\"os/board.dtb\" = \"{}\"\n\"boot/early-init.cpio.lz4\" = \"{}\"\n",
+        Sha256::hash_bytes(&zimage).to_hex(),
+        Sha256::hash_bytes(&dtb).to_hex(),
+        Sha256::hash_bytes(&gz).to_hex(),
+    );
+    let bad_ei = dir.join("bad-ei-ext.mzd");
+    write_test_zip(
+        &bad_ei,
+        &[
+            ("manifest.toml", bad_ei_toml.as_bytes(), 0o100_644),
+            ("os/zImage", &zimage, 0o100_644),
+            ("os/board.dtb", &dtb, 0o100_644),
+            ("boot/early-init.cpio.lz4", &gz, 0o100_644),
+        ],
+    );
+    assert!(verify_mzd_bundle(&bad_ei)
+        .unwrap_err()
+        .to_string()
+        .contains("does not match declared extension"));
+
+    let _ = fs::remove_dir_all(&dir);
+}

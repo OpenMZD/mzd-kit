@@ -5,7 +5,7 @@
 
 use super::{KexecError, MAX_LINUX_DTB_BYTES, MAX_LINUX_INITRD_BYTES};
 use crate::fdt::read_chosen_bootargs;
-use crate::manifest::{parse_manifest, LiveUsbManifest, MAX_MANIFEST_BYTES};
+use crate::manifest::{parse_manifest, LiveUsbManifest, MANIFEST_SCHEMA_V2, MAX_MANIFEST_BYTES};
 use crate::sha256::{Digest, Sha256};
 use crate::toob::{
     read_regular_bounded, read_regular_bounded_cancellable,
@@ -303,7 +303,23 @@ struct OptionalArtifactSpec<'a> {
     expected: Option<&'a Digest>,
     max_bytes: u64,
     magic_check: InitramfsMagicCheck,
+    match_v2_ext: bool,
     retain: bool,
+}
+
+fn expected_v2_cpio_format(rel: &Path) -> Option<mzd_boot_layout::SlotInitramfsFormat> {
+    let s = rel.to_str()?;
+    if s.ends_with(".cpio.zst") {
+        Some(mzd_boot_layout::SlotInitramfsFormat::Zstd)
+    } else if s.ends_with(".cpio.gz") {
+        Some(mzd_boot_layout::SlotInitramfsFormat::Gzip)
+    } else if s.ends_with(".cpio.lz4") {
+        Some(mzd_boot_layout::SlotInitramfsFormat::Lz4Legacy)
+    } else if s.ends_with(".cpio") {
+        Some(mzd_boot_layout::SlotInitramfsFormat::NewcCpio)
+    } else {
+        None
+    }
 }
 
 struct VerifiedStage1Artifact {
@@ -402,6 +418,17 @@ fn verify_optional_artifact(
                     rel.display()
                 )));
             }
+        }
+    }
+    if spec.match_v2_ext {
+        let expected_fmt = expected_v2_cpio_format(rel);
+        let actual_fmt = mzd_boot_layout::SlotInitramfsFormat::classify_magic(prefix_slice);
+        if expected_fmt.is_none() || actual_fmt != expected_fmt {
+            return Err(KexecError::InvalidInput(format!(
+                "{} {} payload magic ({actual_fmt:?}) does not match declared extension ({expected_fmt:?})",
+                spec.label,
+                rel.display()
+            )));
         }
     }
     Ok(VerifiedOptionalArtifact {
@@ -648,6 +675,7 @@ pub(super) fn verify_bundle_from_source(
     if cancel.load(Ordering::Relaxed) {
         return Err(KexecError::Cancelled);
     }
+    let is_v2 = manifest.schema == MANIFEST_SCHEMA_V2;
     let kexec_mod = verify_optional_artifact(
         src,
         OptionalArtifactSpec {
@@ -656,6 +684,7 @@ pub(super) fn verify_bundle_from_source(
             expected: manifest.kexec_module_sha256.as_ref(),
             max_bytes: MAX_KEXEC_MODULE_BYTES,
             magic_check: InitramfsMagicCheck::None,
+            match_v2_ext: false,
             retain: false,
         },
         cancel,
@@ -670,6 +699,7 @@ pub(super) fn verify_bundle_from_source(
             expected: manifest.initramfs_sha256.as_ref(),
             max_bytes: MAX_LINUX_INITRD_BYTES as u64,
             magic_check: InitramfsMagicCheck::None,
+            match_v2_ext: is_v2,
             retain: retain_initramfs,
         },
         cancel,
@@ -688,6 +718,7 @@ pub(super) fn verify_bundle_from_source(
             expected: manifest.stage2_overlay_sha256.as_ref(),
             max_bytes: MAX_STAGE2_OVERLAY_BYTES,
             magic_check: InitramfsMagicCheck::StockCompatible,
+            match_v2_ext: is_v2,
             retain: retain_strict_extras,
         },
         cancel,
@@ -700,6 +731,7 @@ pub(super) fn verify_bundle_from_source(
             expected: manifest.slot_initramfs_sha256.as_ref(),
             max_bytes: MAX_LINUX_INITRD_BYTES as u64,
             magic_check: InitramfsMagicCheck::ModernAllowed,
+            match_v2_ext: is_v2,
             retain: retain_strict_extras,
         },
         cancel,

@@ -149,7 +149,7 @@ where
             )));
         }
     }
-    let mut chunk = [0u8; 64 * 1024];
+    let mut chunk = vec![0u8; 64 * 1024];
     let mut total = 0u64;
     loop {
         let Some(n) = read_chunk_retry_eintr(&mut entry, &mut chunk, cancel)
@@ -161,9 +161,9 @@ where
             break;
         }
         total = total.saturating_add(n as u64);
-        if total > max_bytes {
+        if total > expected_size {
             return Err(KexecError::InvalidInput(format!(
-                "ZIP entry `{label}` exceeds cap {max_bytes} bytes"
+                "ZIP entry `{label}` stream exceeded declared size {expected_size} bytes"
             )));
         }
         on_chunk(&chunk[..n]);
@@ -249,12 +249,20 @@ impl MzdBundleReader {
         let manifest = parse_bundle_manifest(&text).map_err(|e| {
             KexecError::InvalidInput(format!("invalid {BUNDLE_MANIFEST_FILENAME}: {e}"))
         })?;
-        // Fail closed if any regular ZIP entry outside README.txt / manifest.toml is omitted from [files].
+        // Fail closed if any declared [files] entry is missing or any extra ZIP entry is unlisted.
         let declared: Vec<&str> = manifest
             .payloads()
             .into_iter()
             .map(|(_, rel, _)| rel.as_str())
             .collect();
+        for rel in &declared {
+            if !entries.contains_key(*rel) {
+                return Err(KexecError::InvalidInput(format!(
+                    ".mzd bundle {} missing declared entry `{rel}`",
+                    path.display()
+                )));
+            }
+        }
         for name in entries.keys() {
             if name != BUNDLE_MANIFEST_FILENAME
                 && name != BUNDLE_README_FILENAME
