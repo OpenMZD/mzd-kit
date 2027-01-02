@@ -4,10 +4,11 @@
 
 use mzd_boot_layout::mzd1::MZD1_CAPS_DEFAULT;
 use mzd_pack::{
-    BaseBundleOptions, PackExtras, PackOptions, SlotInitramfsOptions, Stage1PackOptions,
-    decode_initramfs_stream, pack_base_bundle, pack_guest_with_extras, pack_layer_tarball,
-    pack_slot_initramfs, pack_stage1_bin, pack_stage2_overlay, parse_all_newc_entries,
-    verify_mzd_bundle_file_strict, verify_stage1_bin, write_lock_for_bundle_and_layers,
+    BOOTSTRAP_BIN_TAR_PATH, BaseBundleOptions, PackExtras, PackOptions, SlotInitramfsOptions,
+    Stage1PackOptions, decode_initramfs_stream, extract_bootstrap_from_base, pack_base_bundle,
+    pack_guest_with_extras, pack_layer_tarball, pack_slot_initramfs, pack_stage1_bin,
+    pack_stage2_overlay, parse_all_newc_entries, verify_mzd_bundle_file_strict, verify_stage1_bin,
+    write_lock_for_bundle_and_layers,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -249,6 +250,9 @@ fn build_synthetic_two_stage_base_bundle(root: &Path) -> PathBuf {
     )
     .unwrap();
 
+    let bootstrap_bin = root.join("mzd-bootstrap");
+    fs::write(&bootstrap_bin, make_static_arm32_elf(768)).unwrap();
+
     let base_bundle = root.join("mzd-kit-base-0.4.9.tar.zst");
     pack_base_bundle(&BaseBundleOptions {
         kit_version: "0.4.9".to_string(),
@@ -260,6 +264,7 @@ fn build_synthetic_two_stage_base_bundle(root: &Path) -> PathBuf {
         stage1_bin: Some(s1_out),
         stage2_overlay: Some(ov_out),
         slot_initramfs: Some(slot_lz4),
+        bootstrap_bin: Some(bootstrap_bin),
         proprietary_firmware_included: true,
         out_bundle: base_bundle.clone(),
     })
@@ -509,5 +514,213 @@ fn strict_consumer_rejects_lobotomized_cprxd_and_zip_symlink_dest() {
         assert!(
             mzd_pack::archive::write_entries_to_zip(&[("os/zImage", b"x")], &sym_dest).is_err()
         );
+    }
+}
+
+#[test]
+fn base_bundle_packs_and_extracts_verified_bootstrap_bin() {
+    let tmp = TempDir::new("bootstrap-extract");
+    let base_bundle = build_synthetic_two_stage_base_bundle(tmp.path());
+    let expected_bs = fs::read(tmp.path().join("mzd-bootstrap")).unwrap();
+
+    // Verify manifest.json records bootstrap_bin at bootstrap/mzd-bootstrap with mode 0755.
+    let raw = fs::read(&base_bundle).unwrap();
+    let files = mzd_pack::archive::parse_tarball_files_bytes(&raw).unwrap();
+    assert_eq!(
+        files["mzd-kit-base-0.4.9/bootstrap/mzd-bootstrap"].mode,
+        0o755
+    );
+    let manifest_text =
+        std::str::from_utf8(&files["mzd-kit-base-0.4.9/manifest.json"].data).unwrap();
+    let manifest: serde_json::Value = serde_json::from_str(manifest_text).unwrap();
+    assert_eq!(
+        manifest["components"]["bootstrap_bin"]["path"],
+        BOOTSTRAP_BIN_TAR_PATH
+    );
+
+    // CLI `mzd-pack extract-bootstrap --base <tar.zst> --out <path>` extracts + chmods 0755.
+    let pack_bin = env!("CARGO_BIN_EXE_mzd-pack");
+    let extracted = tmp.path().join("nested/out/mzd-bootstrap");
+    let out = Command::new(pack_bin)
+        .args([
+            "extract-bootstrap",
+            "--base",
+            base_bundle.to_str().unwrap(),
+            "--out",
+            extracted.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "extract-bootstrap failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("MZD_BOOTSTRAP_EXTRACT_OK:"),
+        "stdout: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(fs::read(&extracted).unwrap(), expected_bs);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = fs::metadata(&extracted).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755);
+    }
+
+    // Atomic overwrite of an existing regular file succeeds cleanly.
+    fs::write(&extracted, b"stale").unwrap();
+    let rep = extract_bootstrap_from_base(&base_bundle, &extracted).unwrap();
+    assert_eq!(rep.bytes, expected_bs.len());
+    assert_eq!(fs::read(&extracted).unwrap(), expected_bs);
+
+    // pack_base_bundle rejects a dynamically linked ARM32 ELF as bootstrap_bin.
+    let bad_dyn_bs = tmp.path().join("bad-dyn-bootstrap");
+    fs::write(&bad_dyn_bs, make_cprxd_arm32_elf(false, false)).unwrap();
+    let bad_bundle_err = pack_base_bundle(&BaseBundleOptions {
+        kit_version: "0.4.9".to_string(),
+        profile: "sd-only".to_string(),
+        zimage: tmp.path().join("zImage"),
+        dtb: tmp.path().join("imx6q-mazda-cmu-fastboot.dtb"),
+        initramfs: tmp.path().join("initramfs-hw11-fastboot.cpio.zst"),
+        kexec_ko: None,
+        stage1_bin: None,
+        stage2_overlay: None,
+        slot_initramfs: None,
+        bootstrap_bin: Some(bad_dyn_bs),
+        proprietary_firmware_included: false,
+        out_bundle: tmp.path().join("should-not-exist.tar.zst"),
+    })
+    .unwrap_err();
+    assert!(
+        bad_bundle_err.to_string().contains("DT_NEEDED"),
+        "expected static ELF rejection, got: {bad_bundle_err}"
+    );
+    assert!(!tmp.path().join("should-not-exist.tar.zst").exists());
+
+    // Base bundle without bootstrap/mzd-bootstrap fails closed.
+    let no_bs_bundle = tmp.path().join("mzd-kit-base-0.5.2.tar.zst");
+    pack_base_bundle(&BaseBundleOptions {
+        kit_version: "0.5.2".to_string(),
+        profile: "sd-only".to_string(),
+        zimage: tmp.path().join("zImage"),
+        dtb: tmp.path().join("imx6q-mazda-cmu-fastboot.dtb"),
+        initramfs: tmp.path().join("initramfs-hw11-fastboot.cpio.zst"),
+        kexec_ko: None,
+        stage1_bin: None,
+        stage2_overlay: None,
+        slot_initramfs: None,
+        bootstrap_bin: None,
+        proprietary_firmware_included: false,
+        out_bundle: no_bs_bundle.clone(),
+    })
+    .unwrap();
+    let missing_out = tmp.path().join("missing-bs");
+    assert!(extract_bootstrap_from_base(&no_bs_bundle, &missing_out).is_err());
+    assert!(!missing_out.exists());
+}
+
+#[test]
+fn extract_bootstrap_fails_closed_on_tampered_unlisted_dynamic_or_symlink() {
+    let tmp = TempDir::new("bootstrap-neg");
+    let base_bundle = build_synthetic_two_stage_base_bundle(tmp.path());
+    let raw = fs::read(&base_bundle).unwrap();
+    let entries = mzd_pack::archive::parse_base_tarball_bytes(&raw).unwrap();
+
+    let write_custom_base = |name: &str, map: &BTreeMap<String, Vec<u8>>| -> PathBuf {
+        let inputs: Vec<(String, u32, &[u8])> = map
+            .iter()
+            .map(|(k, v)| (k.clone(), 0o644u32, v.as_slice()))
+            .collect();
+        let tar = mzd_pack::archive::build_deterministic_tar(&inputs).unwrap();
+        let zst = mzd_pack::archive::compress_zstd(&tar, 3, None).unwrap();
+        let p = tmp.path().join(name);
+        fs::write(&p, zst).unwrap();
+        p
+    };
+
+    // 1. Tampered bootstrap/mzd-bootstrap fails SHA256SUMS verification.
+    let mut tampered = entries.clone();
+    tampered
+        .get_mut("mzd-kit-base-0.4.9/bootstrap/mzd-bootstrap")
+        .unwrap()[100] ^= 0xFF;
+    let tampered_tar = write_custom_base("tampered.tar.zst", &tampered);
+    let tampered_out = tmp.path().join("tampered-bs");
+    let err = extract_bootstrap_from_base(&tampered_tar, &tampered_out).unwrap_err();
+    assert!(err.to_string().contains("SHA-256 mismatch"), "got: {err}");
+    assert!(!tampered_out.exists());
+
+    // 2. bootstrap/mzd-bootstrap present in tar but omitted from SHA256SUMS fails closed.
+    let mut unlisted = entries.clone();
+    let sums_str = std::str::from_utf8(&unlisted["mzd-kit-base-0.4.9/SHA256SUMS"]).unwrap();
+    let filtered_sums: String = sums_str
+        .lines()
+        .filter(|l| !l.ends_with("  bootstrap/mzd-bootstrap"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    unlisted.insert(
+        "mzd-kit-base-0.4.9/SHA256SUMS".to_string(),
+        filtered_sums.into_bytes(),
+    );
+    let unlisted_tar = write_custom_base("unlisted.tar.zst", &unlisted);
+    let unlisted_out = tmp.path().join("unlisted-bs");
+    let err = extract_bootstrap_from_base(&unlisted_tar, &unlisted_out).unwrap_err();
+    assert!(err.to_string().contains("SHA256SUMS"), "got: {err}");
+    assert!(!unlisted_out.exists());
+
+    // 2b. Any unlisted non-bootstrap entry in the base tarball also fails closed (1:1 SHA256SUMS).
+    let mut extra_unlisted = entries.clone();
+    extra_unlisted.insert(
+        "mzd-kit-base-0.4.9/extra/unlisted.bin".to_string(),
+        b"rogue".to_vec(),
+    );
+    let extra_tar = write_custom_base("extra-unlisted.tar.zst", &extra_unlisted);
+    let extra_out = tmp.path().join("extra-unlisted-bs");
+    let err = extract_bootstrap_from_base(&extra_tar, &extra_out).unwrap_err();
+    assert!(
+        err.to_string().contains("extra/unlisted.bin") && err.to_string().contains("SHA256SUMS"),
+        "got: {err}"
+    );
+    assert!(!extra_out.exists());
+
+    // 3. Valid SHA256SUMS for a dynamic ELF still fails goblin verify_static_arm32_elf.
+    let mut dyn_map = entries;
+    let dyn_elf = make_cprxd_arm32_elf(false, false);
+    let dyn_sha = mzd_boot_kexec::sha256::Sha256::hash_bytes(&dyn_elf).to_hex();
+    let sums_str = std::str::from_utf8(&dyn_map["mzd-kit-base-0.4.9/SHA256SUMS"]).unwrap();
+    let replaced_sums: String = sums_str
+        .lines()
+        .map(|l| {
+            if l.ends_with("  bootstrap/mzd-bootstrap") {
+                format!("{dyn_sha}  bootstrap/mzd-bootstrap\n")
+            } else {
+                format!("{l}\n")
+            }
+        })
+        .collect();
+    dyn_map.insert(
+        "mzd-kit-base-0.4.9/bootstrap/mzd-bootstrap".to_string(),
+        dyn_elf,
+    );
+    dyn_map.insert(
+        "mzd-kit-base-0.4.9/SHA256SUMS".to_string(),
+        replaced_sums.into_bytes(),
+    );
+    let dyn_tar = write_custom_base("dyn-bs.tar.zst", &dyn_map);
+    let dyn_out = tmp.path().join("dyn-bs");
+    let err = extract_bootstrap_from_base(&dyn_tar, &dyn_out).unwrap_err();
+    assert!(err.to_string().contains("DT_NEEDED"), "got: {err}");
+    assert!(!dyn_out.exists());
+
+    // 4. Symlink destination refuses write and leaves symlink target untouched.
+    #[cfg(unix)]
+    {
+        let decoy = tmp.path().join("decoy-target");
+        fs::write(&decoy, b"untouched").unwrap();
+        let sym = tmp.path().join("sym-bs");
+        std::os::unix::fs::symlink(&decoy, &sym).unwrap();
+        assert!(extract_bootstrap_from_base(&base_bundle, &sym).is_err());
+        assert_eq!(fs::read(&decoy).unwrap(), b"untouched");
     }
 }

@@ -124,6 +124,8 @@ jobs:
           -p mzd-display
           -p mzd-boot-menu
           -p mzd-option-a2-ffx00
+          -p mzd-carrier
+          -p mzd-bootstrap
           -p mzd-pack
           -p mzd-check
           -p mzd-vm

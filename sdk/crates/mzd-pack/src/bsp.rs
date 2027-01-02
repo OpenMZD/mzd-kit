@@ -950,6 +950,10 @@ pub fn pack_slot_initramfs(opts: &SlotInitramfsOptions) -> Result<ArtifactReport
     emit_slot_cpio_and_compress(&files, &symlinks, &opts.out_path)
 }
 
+/// Normalized tar path inside `mzd-kit-base-<ver>.tar.*` for the static ARMv7 musl
+/// `mzd-bootstrap` binary.
+pub const BOOTSTRAP_BIN_TAR_PATH: &str = "bootstrap/mzd-bootstrap";
+
 /// Options for packing a reproducible `mzd-kit-base-<ver>.tar.{zst,gz,}` bundle.
 #[derive(Debug, Clone)]
 pub struct BaseBundleOptions {
@@ -962,6 +966,7 @@ pub struct BaseBundleOptions {
     pub stage1_bin: Option<PathBuf>,
     pub stage2_overlay: Option<PathBuf>,
     pub slot_initramfs: Option<PathBuf>,
+    pub bootstrap_bin: Option<PathBuf>,
     pub proprietary_firmware_included: bool,
     pub out_bundle: PathBuf,
 }
@@ -1013,6 +1018,8 @@ fn add_base_component(
         parse_and_verify_mzd1(&data).map_err(|e| {
             PackError::Integrity(format!("stage1_bin failed MZD1 verification: {e}"))
         })?;
+    } else if key == "bootstrap_bin" {
+        verify_static_arm32_elf(&data, BOOTSTRAP_BIN_TAR_PATH)?;
     }
     let digest = sha256_hex(&data);
     components.insert(
@@ -1058,7 +1065,14 @@ fn write_base_bundle_archive(
     let prefix = format!("mzd-kit-base-{}", opts.kit_version);
     let tar_inputs: Vec<(String, u32, &[u8])> = raw_entries
         .iter()
-        .map(|(rel, data)| (format!("{prefix}/{rel}"), 0o644u32, data.as_slice()))
+        .map(|(rel, data)| {
+            let mode = if rel == BOOTSTRAP_BIN_TAR_PATH {
+                0o755u32
+            } else {
+                0o644u32
+            };
+            (format!("{prefix}/{rel}"), mode, data.as_slice())
+        })
         .collect();
     let tar_bytes = build_deterministic_tar(&tar_inputs)?;
 
@@ -1176,6 +1190,16 @@ pub fn pack_base_bundle(opts: &BaseBundleOptions) -> Result<ArtifactReport, Pack
             format!("stage2/{}", file_basename(si)?),
             si,
             MAX_SLOT_INITRAMFS_BYTES,
+            &mut components,
+            &mut raw_entries,
+        )?;
+    }
+    if let Some(ref bs) = opts.bootstrap_bin {
+        add_base_component(
+            "bootstrap_bin",
+            BOOTSTRAP_BIN_TAR_PATH.to_string(),
+            bs,
+            16 * 1024 * 1024,
             &mut components,
             &mut raw_entries,
         )?;

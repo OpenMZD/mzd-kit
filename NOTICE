@@ -6,7 +6,7 @@ the GNU General Public License v3.0 or later (GPL-3.0-or-later). See LICENSE.
 Third-Party Components
 ----------------------
 
-1. Zero-Serial 74.00.324A+ USB Bootstrap Mechanism (boot/usb-bootstrapper/)
+1. Zero-Serial 74.00.324A+ USB Bootstrap Mechanism (boot/crates/mzd-bootstrap/assets/)
    Adapted from mazda-cmu150-wcp-mod (Kenatia) by Loc Le Van.
    Licensed under the MIT License; full text in LICENSES/MIT-Kenatia.txt.
 

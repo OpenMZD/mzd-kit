@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Base bundle (`mzd-kit-base-*.tar.*`) SHA-256 verification, extraction, and lockfile generation.
 
-use crate::archive::{self, parse_base_tarball_bytes};
+use crate::archive::{self, parse_base_tarball_bytes, write_file_atomic};
+use crate::bsp::{ArtifactReport, BOOTSTRAP_BIN_TAR_PATH, verify_static_arm32_elf};
 use crate::compat::{
     BaseManifestMeta, CompatCheckInput, CompatWarning, check_compatibility,
     infer_kit_version_from_prefix, parse_base_manifest_json, tool_semver,
@@ -9,7 +10,7 @@ use crate::compat::{
 use crate::manifest::{KitLock, LockedLayer, format_kit_lock, parse_kit_lock, validate_guest_id};
 use crate::{PackError, read_regular_no_symlink, sha256_bytes, write_file_strict};
 use mzd_boot_kexec::sha256::Digest;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 pub(crate) struct ExtractedBase {
@@ -56,7 +57,7 @@ fn verify_base_sha256sums(normalized: &BTreeMap<String, Vec<u8>>) -> Result<(), 
         .ok_or_else(|| PackError::Integrity("base bundle missing SHA256SUMS".to_string()))?;
     let sums_text = std::str::from_utf8(sums_bytes)
         .map_err(|_| PackError::Integrity("base bundle SHA256SUMS is not UTF-8".to_string()))?;
-    let mut checked_entries = 0usize;
+    let mut verified = BTreeSet::new();
     for raw_line in sums_text.lines() {
         let line = raw_line.trim();
         if line.is_empty() {
@@ -65,9 +66,19 @@ fn verify_base_sha256sums(normalized: &BTreeMap<String, Vec<u8>>) -> Result<(), 
         let (hex, rel) = line
             .split_once("  ")
             .ok_or_else(|| PackError::Integrity(format!("malformed SHA256SUMS line `{line}`")))?;
+        if rel == "SHA256SUMS" {
+            return Err(PackError::Integrity(
+                "base bundle SHA256SUMS must not self-reference SHA256SUMS".to_string(),
+            ));
+        }
         let expected = Digest::from_hex(hex).map_err(|_| {
             PackError::Integrity(format!("invalid SHA-256 hex in SHA256SUMS: `{hex}`"))
         })?;
+        if !verified.insert(rel.to_string()) {
+            return Err(PackError::Integrity(format!(
+                "duplicate SHA256SUMS entry `{rel}` in base bundle"
+            )));
+        }
         let payload = normalized.get(rel).ok_or_else(|| {
             PackError::Integrity(format!("SHA256SUMS entry `{rel}` missing from base bundle"))
         })?;
@@ -77,14 +88,56 @@ fn verify_base_sha256sums(normalized: &BTreeMap<String, Vec<u8>>) -> Result<(), 
                 "base bundle component `{rel}` SHA-256 mismatch"
             )));
         }
-        checked_entries += 1;
     }
-    if checked_entries < 3 {
+    if verified.len() < 3 {
         return Err(PackError::Integrity(
             "base bundle SHA256SUMS verified fewer than 3 components".to_string(),
         ));
     }
+    for rel in normalized.keys() {
+        if rel != "SHA256SUMS" && !verified.contains(rel) {
+            return Err(PackError::Integrity(format!(
+                "base bundle entry `{rel}` is not covered by SHA256SUMS"
+            )));
+        }
+    }
     Ok(())
+}
+
+struct VerifiedBaseTarball {
+    entries: BTreeMap<String, Vec<u8>>,
+    inferred_prefix_ver: Option<String>,
+}
+
+fn normalize_and_verify_base_tarball(raw_bundle: &[u8]) -> Result<VerifiedBaseTarball, PackError> {
+    let entries = parse_base_tarball_bytes(raw_bundle)?;
+
+    // Strip leading single root folder `mzd-kit-base-<ver>/` consistently.
+    let mut normalized: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut inferred_prefix_ver: Option<String> = None;
+    for (k, v) in entries {
+        let stripped = match k.split_once('/') {
+            Some((root, rest)) if !rest.is_empty() => {
+                if inferred_prefix_ver.is_none() {
+                    inferred_prefix_ver = infer_kit_version_from_prefix(root);
+                }
+                rest.to_string()
+            }
+            _ => k,
+        };
+        if normalized.insert(stripped.clone(), v).is_some() {
+            return Err(PackError::Integrity(format!(
+                "duplicate normalized base entry `{stripped}`"
+            )));
+        }
+    }
+
+    // Fail-closed 1:1 verification of SHA256SUMS inside the base bundle.
+    verify_base_sha256sums(&normalized)?;
+    Ok(VerifiedBaseTarball {
+        entries: normalized,
+        inferred_prefix_ver,
+    })
 }
 
 fn take_optional_component<F>(
@@ -111,7 +164,7 @@ pub(crate) fn extract_and_verify_base(
     lock: &KitLock,
 ) -> Result<ExtractedBase, PackError> {
     // Verify lock SHA-256 BEFORE decompressing or parsing a single untrusted byte (zero TOCTOU).
-    let raw_bundle = read_regular_no_symlink(bundle_path, 128 * 1024 * 1024)?;
+    let raw_bundle = read_regular_no_symlink(bundle_path, archive::MAX_BASE_TAR_BYTES)?;
     let actual_sha = sha256_bytes(&raw_bundle);
     if actual_sha != lock.base_sha256 {
         return Err(PackError::Integrity(format!(
@@ -121,27 +174,10 @@ pub(crate) fn extract_and_verify_base(
             actual_sha.to_hex()
         )));
     }
-    let entries = parse_base_tarball_bytes(&raw_bundle)?;
-
-    // Strip leading single root folder `mzd-kit-base-<ver>/` consistently.
-    let mut normalized: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    let mut inferred_prefix_ver: Option<String> = None;
-    for (k, v) in entries {
-        let stripped = match k.split_once('/') {
-            Some((root, rest)) if !rest.is_empty() => {
-                if inferred_prefix_ver.is_none() {
-                    inferred_prefix_ver = infer_kit_version_from_prefix(root);
-                }
-                rest.to_string()
-            }
-            _ => k,
-        };
-        if normalized.insert(stripped.clone(), v).is_some() {
-            return Err(PackError::Integrity(format!(
-                "duplicate normalized base entry `{stripped}`"
-            )));
-        }
-    }
+    let VerifiedBaseTarball {
+        entries: mut normalized,
+        inferred_prefix_ver,
+    } = normalize_and_verify_base_tarball(&raw_bundle)?;
 
     let mut base_meta = normalized
         .get("manifest.json")
@@ -152,8 +188,9 @@ pub(crate) fn extract_and_verify_base(
         base_meta.kit_version = inferred_prefix_ver;
     }
 
-    // Fail-closed verification of SHA256SUMS inside the base bundle.
-    verify_base_sha256sums(&normalized)?;
+    // `bootstrap/mzd-bootstrap` (present in mzd-kit-base >= 0.6.0) is verified by SHA256SUMS above
+    // and intentionally excluded from `.mzd` OS bundles; use `extract_bootstrap_from_base`.
+    let _ = normalized.remove(BOOTSTRAP_BIN_TAR_PATH);
 
     let zimage = normalized
         .remove("zImage")
@@ -203,6 +240,32 @@ pub(crate) fn extract_and_verify_base(
         stage2_overlay,
         slot_initramfs,
         base_meta,
+    })
+}
+
+/// Extract and fail-closed verify the static ARMv7 musl `bootstrap/mzd-bootstrap` binary from a
+/// `mzd-kit-base-<ver>.tar.{zst,gz,}` bundle, writing it atomically with mode `0755` on Unix.
+pub fn extract_bootstrap_from_base(
+    base_bundle: &Path,
+    out_path: &Path,
+) -> Result<ArtifactReport, PackError> {
+    let raw_bundle = read_regular_no_symlink(base_bundle, archive::MAX_BASE_TAR_BYTES)?;
+    let verified = normalize_and_verify_base_tarball(&raw_bundle)?;
+    let bytes = verified
+        .entries
+        .get(BOOTSTRAP_BIN_TAR_PATH)
+        .ok_or_else(|| {
+            PackError::Integrity(format!(
+                "base bundle missing `{BOOTSTRAP_BIN_TAR_PATH}` (requires mzd-kit-base >= 0.6.0)"
+            ))
+        })?;
+    verify_static_arm32_elf(bytes, BOOTSTRAP_BIN_TAR_PATH)?;
+    write_file_atomic(out_path, bytes, 0o755)?;
+    Ok(ArtifactReport {
+        out_path: out_path.to_path_buf(),
+        bytes: bytes.len(),
+        raw_bytes: None,
+        sha256: sha256_bytes(bytes).to_hex(),
     })
 }
 

@@ -23,8 +23,8 @@ use std::process::{Command, Stdio};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, DateTime, ZipWriter};
 
-const TWEAKS_TRAMPOLINE: &str = include_str!("../../../usb-bootstrapper/tweaks.sh");
-const KENATIA_LICENSE: &str = include_str!("../../../../LICENSES/MIT-Kenatia.txt");
+const TWEAKS_TRAMPOLINE: &str = include_str!("../assets/tweaks.sh");
+const KENATIA_LICENSE: &str = include_str!("../assets/MIT-Kenatia.txt");
 
 /// MIT-licensed Kenatia zero-serial 74.00.324A+ `jci-autoupdate` `.up` trigger filename
 /// (165 chars; strict N=1 USB partition match invoking our 6-line `tweaks.sh` trampoline).
@@ -94,6 +94,9 @@ pub struct StageUsbArgs {
     /// Destination universal extract-to-USB-root `-usb.zip` archive path.
     #[arg(long)]
     pub out: Option<PathBuf>,
+    /// Plant an empty `MZD_DRIVE_DIAG` sentinel file at USB root to enable drive diagnostics.
+    #[arg(long)]
+    pub diag: bool,
 }
 
 struct TrampolineCleanupGuard(Option<PathBuf>);
@@ -403,6 +406,14 @@ pub fn run_stage_usb(args: &StageUsbArgs) -> Result<()> {
             source: StagedSource::FilePath(bpath),
         });
     }
+    if args.diag {
+        entries.push(StagedEntry {
+            rel: "MZD_DRIVE_DIAG".to_string(),
+            exec: false,
+            stored: false,
+            source: StagedSource::Bytes(b""),
+        });
+    }
     entries.sort_by(|a, b| a.rel.cmp(&b.rel));
 
     if let Some(stage) = &args.out_dir {
@@ -621,16 +632,19 @@ mod tests {
             bundle: Some(mzd.clone()),
             out_dir: Some(usb.clone()),
             out: Some(zip1.clone()),
+            diag: false,
         })?;
         run_stage_usb(&StageUsbArgs {
             bin: fake_bin.clone(),
             bundle: Some(mzd.clone()),
             out_dir: None,
             out: Some(zip2.clone()),
+            diag: false,
         })?;
         assert_eq!(fs::read(&zip1)?, fs::read(&zip2)?);
         assert!(usb.join("INSTALL.txt").is_file());
         assert!(!usb.join("README.txt").exists());
+        assert!(!usb.join("MZD_DRIVE_DIAG").exists());
         assert!(usb.join("demo-1.0.0.mzd").is_file());
 
         // Re-running `stage-usb --bundle <dir>/os.mzd --out-dir <dir>` MUST NOT self-truncate!
@@ -640,6 +654,7 @@ mod tests {
             bundle: Some(usb.join("demo-1.0.0.mzd")),
             out_dir: Some(usb.clone()),
             out: None,
+            diag: false,
         })?;
         assert_eq!(fs::read(usb.join("demo-1.0.0.mzd"))?, expected_mzd_bytes);
 
@@ -656,6 +671,7 @@ mod tests {
         assert!(za.by_name("tweaks.sh").is_ok());
         assert!(za.by_name("jci-autoupdate").is_ok());
         assert!(za.by_name(V74_UP_TRIGGER).is_ok());
+        assert!(za.by_name("MZD_DRIVE_DIAG").is_err());
 
         // Corrupt .mzd must fail stage-usb closed before writing --out.
         let bad_mzd = dir.join("bad.mzd");
@@ -667,6 +683,7 @@ mod tests {
                 bundle: Some(bad_mzd),
                 out_dir: None,
                 out: Some(bad_out.clone()),
+                diag: false,
             })
             .is_err()
         );
@@ -700,6 +717,68 @@ mod tests {
         );
         assert!(!cmu.join("jci/scripts/mzd-bootstrap").exists());
         assert!(usb.join("mzd-bootstrap-install.log").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn stage_usb_diag_flag_plants_empty_sentinel_deterministically() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("mzd-bs-diag-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+        let fake_bin = dir.join("arm-bin");
+        fs::write(&fake_bin, b"\x7fELFfake-arm-bootstrap")?;
+
+        let usb = dir.join("usb-diag");
+        fs::create_dir_all(&usb)?;
+        let zip1 = dir.join("diag-1.zip");
+        let zip2 = dir.join("diag-2.zip");
+        run_stage_usb(&StageUsbArgs {
+            bin: fake_bin.clone(),
+            bundle: None,
+            out_dir: Some(usb.clone()),
+            out: Some(zip1.clone()),
+            diag: true,
+        })?;
+        run_stage_usb(&StageUsbArgs {
+            bin: fake_bin.clone(),
+            bundle: None,
+            out_dir: None,
+            out: Some(zip2.clone()),
+            diag: true,
+        })?;
+        assert_eq!(fs::read(&zip1)?, fs::read(&zip2)?);
+
+        let sentinel = usb.join("MZD_DRIVE_DIAG");
+        assert!(is_regular_non_symlink(&sentinel));
+        assert_eq!(fs::read(&sentinel)?, b"");
+
+        let mut za = zip::ZipArchive::new(File::open(&zip1)?)?;
+        let mut entry = za.by_name("MZD_DRIVE_DIAG")?;
+        let mut buf = Vec::new();
+        entry.read_to_end(&mut buf)?;
+        assert!(buf.is_empty());
+
+        #[cfg(unix)]
+        {
+            let sym_usb = dir.join("usb-diag-sym");
+            fs::create_dir_all(&sym_usb)?;
+            let decoy = dir.join("decoy");
+            fs::write(&decoy, b"keep")?;
+            std::os::unix::fs::symlink(&decoy, sym_usb.join("MZD_DRIVE_DIAG"))?;
+            assert!(
+                run_stage_usb(&StageUsbArgs {
+                    bin: fake_bin,
+                    bundle: None,
+                    out_dir: Some(sym_usb),
+                    out: None,
+                    diag: true,
+                })
+                .is_err()
+            );
+            assert_eq!(fs::read(&decoy)?, b"keep");
+        }
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())

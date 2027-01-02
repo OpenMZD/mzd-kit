@@ -8,9 +8,9 @@ use mzd_boot_layout::mzd1::{MZD1_CAPS_DEFAULT, MZD1_STAGE1_BUDGET_BYTES};
 use mzd_pack::manifest::parse_kit_lock;
 use mzd_pack::{
     BaseBundleOptions, PackExtras, PackOptions, SlotInitramfsOptions, Stage1PackOptions,
-    check_lock_bundle_compatibility, pack_base_bundle, pack_guest_with_extras, pack_layer_tarball,
-    pack_slot_initramfs, pack_stage1_bin, pack_stage2_overlay,
-    verify_mzd_bundle_file_with_required_files, verify_stage1_bin,
+    check_lock_bundle_compatibility, extract_bootstrap_from_base, pack_base_bundle,
+    pack_guest_with_extras, pack_layer_tarball, pack_slot_initramfs, pack_stage1_bin,
+    pack_stage2_overlay, verify_mzd_bundle_file_with_required_files, verify_stage1_bin,
     write_lock_for_bundle_and_layers,
 };
 use serde::Serialize;
@@ -48,6 +48,8 @@ enum Cmd {
     SlotInitramfs(SlotInitramfsArgs),
     /// Pack reproducible mzd-kit-base-<ver>.tar.{zst,gz,} bundle
     BaseBundle(BaseBundleArgs),
+    /// Extract and verify static ARMv7 bootstrap/mzd-bootstrap from mzd-kit-base-<ver>.tar.*
+    ExtractBootstrap(ExtractBootstrapArgs),
     /// Pack a deterministic composable sidecar layer tarball
     Layer(LayerArgs),
 }
@@ -206,7 +208,19 @@ struct BaseBundleArgs {
     #[arg(long)]
     slot_initramfs: Option<PathBuf>,
     #[arg(long)]
+    bootstrap_bin: Option<PathBuf>,
+    #[arg(long)]
     allow_no_proprietary_firmware: bool,
+    #[arg(long)]
+    out: PathBuf,
+}
+
+#[derive(Args)]
+struct ExtractBootstrapArgs {
+    /// Path to mzd-kit-base-<ver>.tar.{zst,gz,} bundle
+    #[arg(long)]
+    base: PathBuf,
+    /// Destination path for the extracted static ARMv7 mzd-bootstrap executable
     #[arg(long)]
     out: PathBuf,
 }
@@ -556,9 +570,14 @@ fn main() -> ExitCode {
                 stage1_bin: a.stage1_bin,
                 stage2_overlay: a.stage2_overlay,
                 slot_initramfs: a.slot_initramfs,
+                bootstrap_bin: a.bootstrap_bin,
                 proprietary_firmware_included: !a.allow_no_proprietary_firmware,
                 out_bundle: a.out,
             }),
+        ),
+        Cmd::ExtractBootstrap(a) => print_artifact_result(
+            "MZD_BOOTSTRAP_EXTRACT",
+            extract_bootstrap_from_base(&a.base, &a.out),
         ),
         Cmd::Layer(a) => print_artifact_result(
             "MZD_LAYER",

@@ -392,6 +392,7 @@ jobs:
             -p mzd-boot-layout -p mzd-protocol -p mzdd-core \
             -p mzd-boot-kexec -p mzd-dmabuf-egl -p mzd-display \
             -p mzd-boot-menu -p mzd-option-a2-ffx00 \
+            -p mzd-carrier -p mzd-bootstrap \
             -p mzd-pack -p mzd-check -p mzd-vm
 
   build-reproducible:
@@ -673,7 +674,7 @@ jobs:
             if [ "$PASS_ID" = "1" ] && [ "$NO_PROP_FW" = "0" ]; then
               zstd -dc "${DIST_DIR}/mzd-kit-base-${RELEASE_VERSION}.tar.zst" \
                 | tar -xOf - "mzd-kit-base-${RELEASE_VERSION}/manifest.json" \
-                | jq -e '.components | has("stage1_bin") and has("stage2_overlay") and (.slot_initramfs.path | endswith(".cpio.lz4"))' >/dev/null
+                | jq -e '.components | has("stage1_bin") and has("stage2_overlay") and has("bootstrap_bin") and (.bootstrap_bin.path == "bootstrap/mzd-bootstrap") and (.slot_initramfs.path | endswith(".cpio.lz4"))' >/dev/null
             fi
           elif [ "$PROFILE" = "sd-only" ]; then
             mkdir -p "${PASS_DIR}/kernel-sd-only"
@@ -692,6 +693,12 @@ jobs:
               ${fw_args[@]+"${fw_args[@]}"} \
               --emit-base-tarball "${DIST_DIR}/mzd-kit-base-${RELEASE_VERSION}-sd-only.tar.zst")
             sudo rm -rf -- "${PASS_DIR}/kernel-sd-only"
+
+            if [ "$PASS_ID" = "1" ]; then
+              zstd -dc "${DIST_DIR}/mzd-kit-base-${RELEASE_VERSION}-sd-only.tar.zst" \
+                | tar -xOf - "mzd-kit-base-${RELEASE_VERSION}/manifest.json" \
+                | jq -e '.components | has("bootstrap_bin") and (.bootstrap_bin.path == "bootstrap/mzd-bootstrap")' >/dev/null
+            fi
           else
             echo "ERROR: unknown build profile: '${PROFILE}'" >&2
             exit 1
@@ -844,8 +851,8 @@ jobs:
           Reproducible, zero-brick, GPL-3.0-or-later **mzd-kit ${RELEASE_TAG}** base release for **Gen-1 Mazda Connect** (i.MX6Q, Vivante GC2000, Linux ${LINUX_VERSION}).
 
           ### Verified Release Assets
-          - \`${FB_NAME}\` (${FB_BYTES} bytes: canonical \`fastboot-emmc-boot1\` Two-Stage + Live-USB bundle: Linux ${LINUX_VERSION} LZ4 \`zImage\`, hard-RO guarded \`imx6q-mazda-cmu-fastboot.dtb\`, deterministic Zstd-19 CarPlay-free initramfs with \`mzdd\`, \`mzd-cam\`, \`mzd-vpu\`, \`mzd-boot\`, \`mzdctl\`, plus Two-Stage \`mzd-stage1.bin\` \`v2.0.0\` \`MZB1 v2\`, \`stage2-overlay\`, and \`slot-initramfs\`)
-          - \`${SD_NAME}\` (${SD_BYTES} bytes: strict \`sd-only\` bundle with internal eMMC \`&usdhc3\` permanently disabled)
+          - \`${FB_NAME}\` (${FB_BYTES} bytes: canonical \`fastboot-emmc-boot1\` Two-Stage + Live-USB bundle: Linux ${LINUX_VERSION} LZ4 \`zImage\`, hard-RO guarded \`imx6q-mazda-cmu-fastboot.dtb\`, deterministic Zstd-19 CarPlay-free initramfs with \`mzdd\`, \`mzd-cam\`, \`mzd-vpu\`, \`mzd-boot\`, \`mzdctl\`, static ARMv7 musl \`bootstrap/mzd-bootstrap\`, plus Two-Stage \`mzd-stage1.bin\` \`v2.0.0\` \`MZB1 v2\`, \`stage2-overlay\`, and \`slot-initramfs\`)
+          - \`${SD_NAME}\` (${SD_BYTES} bytes: strict \`sd-only\` bundle with internal eMMC \`&usdhc3\` permanently disabled and static ARMv7 musl \`bootstrap/mzd-bootstrap\`)
           - \`SHA256SUMS\`
 
           ### Reproducibility Attestation
@@ -905,4 +912,5 @@ jobs:
             -p mzd-boot-layout -p mzd-protocol -p mzdd-core \
             -p mzd-boot-kexec -p mzd-dmabuf-egl -p mzd-display \
             -p mzd-boot-menu -p mzd-option-a2-ffx00 \
+            -p mzd-carrier -p mzd-bootstrap \
             -p mzd-pack -p mzd-check -p mzd-vm

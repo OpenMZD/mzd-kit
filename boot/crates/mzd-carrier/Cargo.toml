@@ -5,7 +5,11 @@ edition = "2024"
 license.workspace = true
 repository.workspace = true
 rust-version = "1.88"
+homepage = "https://openmzd.github.io/mzd-kit/"
+readme = "README.md"
 description = "Zero-brick Stock Linux 3.0.35 OS-agnostic carrier chainloader (mzd-carrier), GLK2 stager, kexec-stock & bt-addr for Mazda Connect Gen-1"
+keywords = ["mazda", "automotive", "bootloader", "kexec", "embedded"]
+categories = ["embedded", "hardware-support", "os::linux-apis"]
 
 [lib]
 name = "mzd_carrier"
@@ -17,12 +21,12 @@ path = "src/main.rs"
 
 [dependencies]
 libc.workspace = true
-mzd-boot-kexec = { path = "../mzd-boot-kexec" }
+mzd-boot-kexec = { path = "../mzd-boot-kexec", version = "0.5.2" }
 thiserror.workspace = true
 
 [dev-dependencies]
 crc32fast.workspace = true
-mzd-option-a2-ffx00 = { path = "../mzd-option-a2-ffx00" }
+mzd-option-a2-ffx00 = { path = "../mzd-option-a2-ffx00", version = "0.5.2" }
 
 [lints]
 workspace = true
