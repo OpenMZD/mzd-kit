@@ -189,6 +189,11 @@ impl ReactorCtx {
         // so a mid-remount GPIO wake or Reverse edge never races behind `PowerdownReady` / `PowerHold(0)`.
         if self.hw_wake_or_reverse_pending() {
             self.retract_pending_powerdown(agg, "release_deferred gpio_edge_during_storage=true");
+        } else if agg.bus_tx.contains(&HwBusCommand::PowerdownReady) {
+            self.server
+                .engine
+                .power
+                .mark_powerdown_signaled_at(self.server.monotonic_ms());
         }
     }
 

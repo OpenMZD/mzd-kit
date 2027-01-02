@@ -269,6 +269,20 @@ impl PowerSupervisor {
         }
     }
 
+    /// Re-anchor the post-`0x0051='1'` hold-release timer to the fresh monotonic timestamp right
+    /// after the synchronous storage barrier completes (just before `0x0051='1'` flushes to the
+    /// VIP SPI worker), guaranteeing a true `>= POWERDOWN_HOLD_RELEASE_DELAY_MS` (`100 ms`) wire
+    /// gap between `0x0051='1'` and `0x0043='0'` even when `syncfs` + RO remount takes `> 100 ms`.
+    pub fn mark_powerdown_signaled_at(&mut self, now_ms: u64) {
+        if let PowerLifecycle::AwaitingCanSleep {
+            powerdown_signaled_at_ms: Some(ref mut t_sig),
+            ..
+        } = self.lifecycle
+        {
+            *t_sig = now_ms;
+        }
+    }
+
     pub fn on_guest_powerdown_ready(&mut self, now_ms: u64) -> Vec<PowerAction> {
         self.on_guest_powerdown_ready_checked(now_ms, false)
             .unwrap_or_default()

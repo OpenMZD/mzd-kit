@@ -1299,3 +1299,36 @@ fn reverse_during_powering_down_clears_powerdown_ready_reasserts_hold_and_resume
     );
     assert_eq!(p.power_phase(), PowerPhase::PoweringDown);
 }
+
+#[test]
+fn mark_powerdown_signaled_at_reanchors_100ms_wire_gap_after_storage_barrier() {
+    let q0 = 1_000 + ACC_OFF_DEBOUNCE_MS;
+    let mut p = PowerSupervisor::new(PowerConfig::default());
+    let _ = p.on_gpio106_acc(false, 1_000, false);
+    let _ = p.tick(q0, false);
+    let _ = p.on_public_can_status(PUBLIC_CAN_STATE_SLEEP, q0 + 10, false);
+    assert_eq!(
+        p.on_guest_powerdown_ready_checked(q0 + 20, false).unwrap(),
+        vec![PowerAction::SignalPowerdownReady]
+    );
+
+    // Simulate a 1,000 ms synchronous storage barrier before `0x0051='1'` flushes to SPI.
+    let t_flushed = q0 + 1_020;
+    p.mark_powerdown_signaled_at(t_flushed);
+    assert_eq!(
+        p.quiesce_deadline_ms(),
+        Some(t_flushed + POWERDOWN_HOLD_RELEASE_DELAY_MS)
+    );
+    assert!(p
+        .tick(t_flushed + POWERDOWN_HOLD_RELEASE_DELAY_MS - 1, false)
+        .is_empty());
+    assert_eq!(
+        p.tick(t_flushed + POWERDOWN_HOLD_RELEASE_DELAY_MS, false),
+        vec![PowerAction::SetPowerHold(false)]
+    );
+    assert_eq!(p.power_phase(), PowerPhase::PoweringDown);
+
+    // No-op once PoweringDown has already been entered.
+    p.mark_powerdown_signaled_at(t_flushed + 5_000);
+    assert_eq!(p.power_phase(), PowerPhase::PoweringDown);
+}
