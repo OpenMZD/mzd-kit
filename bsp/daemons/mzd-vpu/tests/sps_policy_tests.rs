@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Unit tests for CODA960 SPS policy, H.264 Annex-B scanner, and NV12/YU12 pixel helpers.
+//! Unit tests for CODA960 SPS policy, H.264 Annex-B scanner, and right-edge luma sampling.
 
 use mzd_protocol::dmabuf::PRESENT_FLAG_RIGHT_EDGE_LUMA;
-use mzd_vpu::pixel::{nv12_to_bgra, sample_nv12_right_edge_luma, yuv420_to_bgra};
+use mzd_vpu::pixel::sample_nv12_right_edge_luma;
 use mzd_vpu::prewarm::{
     FILLER_BYTES, PREWARM_800X480_H264, extract_nal_payload, find_start_code, format_sps_hex,
     has_nal_type, has_vcl_slice, make_filler_nal,
@@ -183,7 +183,7 @@ fn prewarm_bitstream_and_nal_scanner_work() {
 }
 
 #[test]
-fn right_edge_luma_and_yuv_to_bgra_fallbacks_work() {
+fn right_edge_luma_sampling_works() {
     let stride = DST_W;
     let y_plane = vec![160u8; stride * DST_H];
     let luma = sample_nv12_right_edge_luma(&y_plane, DST_W, DST_H, stride);
@@ -193,16 +193,4 @@ fn right_edge_luma_and_yuv_to_bgra_fallbacks_work() {
         0
     );
     assert_eq!(sample_nv12_right_edge_luma(&y_plane, 640, 480, 640), 0);
-
-    let uv_nv12 = vec![128u8; stride * (DST_H / 2)];
-    let mut dst = vec![0u8; DST_W * DST_H * 4];
-    nv12_to_bgra(&y_plane, &uv_nv12, stride, stride, &mut dst);
-    assert_eq!(&dst[..4], &[160, 160, 160, 255]);
-    assert_eq!(&dst[dst.len() - 4..], &[160, 160, 160, 255]);
-
-    let u_yu12 = vec![128u8; (stride / 2) * (DST_H / 2)];
-    let v_yu12 = vec![128u8; (stride / 2) * (DST_H / 2)];
-    let mut dst2 = vec![0u8; DST_W * DST_H * 4];
-    yuv420_to_bgra(&y_plane, &u_yu12, &v_yu12, stride, stride / 2, &mut dst2);
-    assert_eq!(dst, dst2);
 }

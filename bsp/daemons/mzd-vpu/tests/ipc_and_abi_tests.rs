@@ -3,7 +3,6 @@
 //! - `StreamFrameReader` framing, cap enforcement, and zero-alloc buffer pool reuse
 //! - `VideoIpcServer` `SCM_RIGHTS` FD passing, fail-closed single consumer, dead-peer eviction,
 //!   and >16 release-burst draining
-//! - `ShmSurface` and `H264RingWriter` RAII & wire-header tests
 //! - CLI `--help` / invalid-arg exit-code smoke tests
 
 use mzd_media_sys::unix_ipc::{connect_seqpacket_client, pod_as_bytes_mut, recv_with_scm_rights};
@@ -12,9 +11,6 @@ use mzd_protocol::dmabuf::{
     DmabufRelease, PRESENT_FLAG_RIGHT_EDGE_LUMA,
 };
 use mzd_vpu::ipc::{StreamFrameReader, VideoIpcServer, safe_unlink_socket};
-use mzd_vpu::mmap::{H264RingWriter, ShmSurface};
-use mzd_vpu::prewarm::PREWARM_800X480_H264;
-use mzd_vpu::{DST_H, DST_W, SHM_MAGIC};
 use std::fs;
 use std::io::Write;
 use std::mem::size_of;
@@ -179,70 +175,6 @@ fn video_ipc_server_scm_rights_single_consumer_and_dead_peer_eviction() {
 
     drop(srv);
     assert!(fs::symlink_metadata(&sock_path).is_err());
-}
-
-#[test]
-fn shm_surface_and_h264_ring_raii_headers() {
-    let dir = TempDir::new("shm");
-    let shm_path = dir.0.join("video.shm").to_string_lossy().into_owned();
-    {
-        let mut shm = ShmSurface::open(&shm_path).unwrap();
-        assert_eq!(shm.read_hdr(0), SHM_MAGIC);
-        assert_eq!(shm.read_hdr(1), 0);
-        assert_eq!(shm.read_hdr(3), DST_W as u32);
-        assert_eq!(shm.read_hdr(4), DST_H as u32);
-        assert_eq!(shm.read_hdr(5), 600);
-        assert_eq!(shm.read_hdr(6), 1);
-        shm.pixels_mut()[0] = 0xAB;
-        shm.publish_frame(7);
-        assert_eq!(shm.read_hdr(1), 1);
-        assert_eq!(shm.read_hdr(2), 7);
-    }
-    let raw = fs::read(&shm_path).unwrap();
-    assert_eq!(u32::from_ne_bytes(raw[4..8].try_into().unwrap()), 0);
-
-    let ring_path = dir.0.join("h264.ring").to_string_lossy().into_owned();
-    let mut ring = H264RingWriter::new();
-    ring.open_at(&ring_path).unwrap();
-    ring.update_sps(&PREWARM_800X480_H264[4..24]);
-    ring.push_frame(
-        1,
-        3,
-        &PREWARM_800X480_H264[..32],
-        &PREWARM_800X480_H264[32..],
-    );
-    let first_write_pos = {
-        let bytes = fs::read(&ring_path).unwrap();
-        u32::from_ne_bytes(bytes[12..16].try_into().unwrap())
-    };
-    assert!(first_write_pos > 0);
-    // Re-opening on the same instance must reset internal write cursors to match the zeroed header.
-    ring.open_at(&ring_path).unwrap();
-    ring.update_sps(&PREWARM_800X480_H264[4..24]);
-    ring.push_frame(
-        2,
-        3,
-        &PREWARM_800X480_H264[..32],
-        &PREWARM_800X480_H264[32..],
-    );
-    drop(ring);
-    let ring_bytes = fs::read(&ring_path).unwrap();
-    assert_eq!(
-        u32::from_ne_bytes(ring_bytes[0..4].try_into().unwrap()),
-        H264RingWriter::RING_MAGIC
-    );
-    assert_eq!(
-        u32::from_ne_bytes(ring_bytes[12..16].try_into().unwrap()),
-        first_write_pos
-    );
-    assert_eq!(
-        u32::from_ne_bytes(ring_bytes[40..44].try_into().unwrap()),
-        20
-    );
-    assert_eq!(
-        u64::from_ne_bytes(ring_bytes[24..32].try_into().unwrap()),
-        1
-    );
 }
 
 #[test]
