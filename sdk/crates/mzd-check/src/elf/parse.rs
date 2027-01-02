@@ -2,13 +2,10 @@
 //! ELF32 ARMv7 parsing and ABI rule auditors for `mzd-check elf`, backed by `goblin`.
 
 use super::{ElfCheckReport, GlibcVersion};
-use goblin::container::{Container, Ctx, Endian};
 use goblin::elf::Elf;
 use goblin::elf::header::{EM_ARM, ET_DYN, ET_EXEC};
 use goblin::elf::program_header::{PF_R, PF_W, PF_X, PT_DYNAMIC, PT_GNU_STACK, PT_INTERP};
-use goblin::elf::section_header::{
-    SHN_UNDEF, SHT_DYNAMIC, SHT_DYNSYM, SHT_GNU_VERNEED, SHT_SYMTAB,
-};
+use goblin::elf::section_header::SHN_UNDEF;
 use goblin::elf::sym::Symtab;
 use goblin::strtab::Strtab;
 
@@ -16,20 +13,9 @@ const EF_ARM_EABIMASK: u32 = 0xFF00_0000;
 const EF_ARM_EABI_VER5: u32 = 0x0500_0000;
 const EF_ARM_ABI_FLOAT_HARD: u32 = 0x0000_0400;
 const SHT_ARM_ATTRIBUTES: u32 = 0x7000_0003;
-const DT_NEEDED: u32 = 1;
-
-fn read_u16(b: &[u8], off: usize) -> Option<u16> {
-    Some(u16::from_le_bytes(b.get(off..off + 2)?.try_into().ok()?))
-}
 
 fn read_u32(b: &[u8], off: usize) -> Option<u32> {
     Some(u32::from_le_bytes(b.get(off..off + 4)?.try_into().ok()?))
-}
-
-fn read_cstr(table: &[u8], off: usize) -> Option<&str> {
-    let slice = table.get(off..)?;
-    let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
-    std::str::from_utf8(&slice[..end]).ok()
 }
 
 fn read_uleb128(data: &[u8], pos: &mut usize) -> Option<u64> {
@@ -47,18 +33,6 @@ fn read_uleb128(data: &[u8], pos: &mut usize) -> Option<u64> {
             return None;
         }
     }
-}
-
-fn parse_glibc_version(sym: &str) -> Option<GlibcVersion> {
-    let rest = sym.strip_prefix("GLIBC_")?;
-    let mut parts = rest.split('.');
-    let major = parts.next()?.parse::<u32>().ok()?;
-    let minor = parts.next()?.parse::<u32>().ok()?;
-    let patch = match parts.next() {
-        Some(p) => p.parse::<u32>().ok()?,
-        None => 0,
-    };
-    Some(GlibcVersion(major, minor, patch))
 }
 
 fn is_banned_x11_lib(lib: &str) -> bool {
@@ -96,7 +70,7 @@ fn record_needed_lib(lib: &str, report: &mut ElfCheckReport) {
 }
 
 fn record_glibc_name(name: &str, max_glibc: GlibcVersion, report: &mut ElfCheckReport) {
-    let Some(ver) = parse_glibc_version(name) else {
+    let Some(ver) = name.strip_prefix("GLIBC_").and_then(|v| v.parse().ok()) else {
         return;
     };
     if report.max_glibc_found.is_none_or(|cur| ver > cur) {
@@ -145,68 +119,14 @@ pub(super) fn parse_arm_elf<'a>(bytes: &'a [u8], report: &mut ElfCheckReport) ->
 }
 
 pub(super) fn audit_dynamic_and_verneed(
-    bytes: &[u8],
     elf: &Elf<'_>,
     max_glibc: GlibcVersion,
     report: &mut ElfCheckReport,
 ) {
-    if elf.dynamic.is_some() {
-        for lib in &elf.libraries {
-            record_needed_lib(lib, report);
-        }
-    } else {
-        for sh in &elf.section_headers {
-            if sh.sh_type != SHT_DYNAMIC {
-                continue;
-            }
-            let Some(sec_bytes) = sh.file_range().and_then(|r| bytes.get(r)) else {
-                continue;
-            };
-            let Some(strtab) = elf
-                .section_headers
-                .get(sh.sh_link as usize)
-                .and_then(|s| s.file_range())
-                .and_then(|r| bytes.get(r))
-            else {
-                continue;
-            };
-            let mut pos = 0usize;
-            while pos + 8 <= sec_bytes.len() {
-                let d_tag = read_u32(sec_bytes, pos).unwrap_or(0);
-                let d_val = read_u32(sec_bytes, pos + 4).unwrap_or(0) as usize;
-                pos += 8;
-                if d_tag == 0 {
-                    break;
-                }
-                if d_tag == DT_NEEDED
-                    && let Some(lib) = read_cstr(strtab, d_val)
-                {
-                    record_needed_lib(lib, report);
-                }
-            }
-        }
+    for lib in &elf.libraries {
+        record_needed_lib(lib, report);
     }
-
-    let mut scanned_verneed_sec = false;
-    for sh in &elf.section_headers {
-        if sh.sh_type != SHT_GNU_VERNEED {
-            continue;
-        }
-        let Some(sec_bytes) = sh.file_range().and_then(|r| bytes.get(r)) else {
-            continue;
-        };
-        let Some(strtab) = elf
-            .section_headers
-            .get(sh.sh_link as usize)
-            .and_then(|s| s.file_range())
-            .and_then(|r| bytes.get(r))
-        else {
-            continue;
-        };
-        scanned_verneed_sec = true;
-        audit_verneed_section(sec_bytes, strtab, max_glibc, report);
-    }
-    if !scanned_verneed_sec && let Some(ref verneed) = elf.verneed {
+    if let Some(ref verneed) = elf.verneed {
         for file in verneed.iter() {
             for aux in file.iter() {
                 if let Some(name) = elf.dynstrtab.get_at(aux.vna_name) {
@@ -214,39 +134,6 @@ pub(super) fn audit_dynamic_and_verneed(
                 }
             }
         }
-    }
-}
-
-fn audit_verneed_section(
-    sec_bytes: &[u8],
-    strtab: &[u8],
-    max_glibc: GlibcVersion,
-    report: &mut ElfCheckReport,
-) {
-    let mut vn_pos = 0usize;
-    while vn_pos + 16 <= sec_bytes.len() {
-        let vn_cnt = read_u16(sec_bytes, vn_pos + 2).unwrap_or(0) as usize;
-        let vn_aux = read_u32(sec_bytes, vn_pos + 8).unwrap_or(0) as usize;
-        let vn_next = read_u32(sec_bytes, vn_pos + 12).unwrap_or(0) as usize;
-        let mut aux_pos = vn_pos.saturating_add(vn_aux);
-        for _ in 0..vn_cnt {
-            if aux_pos + 16 > sec_bytes.len() {
-                break;
-            }
-            let vna_name = read_u32(sec_bytes, aux_pos + 8).unwrap_or(0) as usize;
-            let vna_next = read_u32(sec_bytes, aux_pos + 12).unwrap_or(0) as usize;
-            if let Some(name) = read_cstr(strtab, vna_name) {
-                record_glibc_name(name, max_glibc, report);
-            }
-            if vna_next == 0 {
-                break;
-            }
-            aux_pos = aux_pos.saturating_add(vna_next);
-        }
-        if vn_next == 0 {
-            break;
-        }
-        vn_pos = vn_pos.saturating_add(vn_next);
     }
 }
 
@@ -269,32 +156,14 @@ pub(super) fn audit_symbols_and_arm_attrs(
     elf: &Elf<'_>,
     report: &mut ElfCheckReport,
 ) {
-    let ctx = Ctx::new(Container::Little, Endian::Little);
-    let mut scanned_sym_sec = false;
+    audit_symtab(&elf.dynsyms, &elf.dynstrtab, report);
+    audit_symtab(&elf.syms, &elf.strtab, report);
     for sh in &elf.section_headers {
-        if sh.sh_type == SHT_DYNSYM || sh.sh_type == SHT_SYMTAB {
-            let Some(str_sh) = elf.section_headers.get(sh.sh_link as usize) else {
-                continue;
-            };
-            let entsize = (sh.sh_entsize as usize).max(16);
-            let count = (sh.sh_size as usize) / entsize;
-            if let (Ok(syms), Ok(strtab)) = (
-                Symtab::parse(bytes, sh.sh_offset as usize, count, ctx),
-                Strtab::parse(bytes, str_sh.sh_offset as usize, str_sh.sh_size as usize, 0),
-            ) {
-                scanned_sym_sec = true;
-                audit_symtab(&syms, &strtab, report);
-            }
-        }
         if sh.sh_type == SHT_ARM_ATTRIBUTES
             && let Some(sec_bytes) = sh.file_range().and_then(|r| bytes.get(r))
         {
             parse_arm_attributes(sec_bytes, report);
         }
-    }
-    if !scanned_sym_sec {
-        audit_symtab(&elf.dynsyms, &elf.dynstrtab, report);
-        audit_symtab(&elf.syms, &elf.strtab, report);
     }
     validate_arm_attributes(report);
 }
@@ -470,38 +339,12 @@ fn validate_arm_attributes(report: &mut ElfCheckReport) {
     }
 }
 
-fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
-    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
-}
-
-fn banned_device_needles(layer1_daemon: bool) -> Vec<(String, Vec<u8>)> {
-    let dev = b"/dev/";
-    let guest_specs: &[(&str, &[u8])] = &[
-        ("raw SPI device", b"spidev"),
-        ("raw MTD flash device", b"mtd"),
-        ("raw eMMC block device", b"mmcblk"),
-        ("raw FlashFX partition", b"ffx00"),
-        ("raw physical memory", b"mem\0"),
-        ("hardcoded DRM card index", b"dri/card0"),
-    ];
-    let layer1_specs: &[(&str, &[u8])] = &[
-        ("forbidden SPI-NOR bus spidev0", b"spidev0"),
-        ("hardcoded DRM card index", b"dri/card0"),
-    ];
-    let specs = if layer1_daemon {
-        layer1_specs
-    } else {
-        guest_specs
-    };
-    specs
-        .iter()
-        .map(|(label, suffix)| {
-            let mut v = Vec::with_capacity(dev.len() + suffix.len());
-            v.extend_from_slice(dev);
-            v.extend_from_slice(suffix);
-            ((*label).to_string(), v)
-        })
-        .collect()
+fn contains_dev_path(haystack: &[u8], suffix: &[u8]) -> bool {
+    const DEV: &[u8] = b"/dev/";
+    let total = DEV.len() + suffix.len();
+    haystack
+        .windows(total)
+        .any(|w| &w[..DEV.len()] == DEV && &w[DEV.len()..] == suffix)
 }
 
 pub(super) fn audit_banned_hardware_paths(
@@ -509,13 +352,25 @@ pub(super) fn audit_banned_hardware_paths(
     layer1_daemon: bool,
     report: &mut ElfCheckReport,
 ) {
-    for (label, needle) in banned_device_needles(layer1_daemon) {
-        if contains_subslice(bytes, &needle) {
-            let scope = if layer1_daemon {
-                "Layer-1 daemon binary"
-            } else {
-                "Layer-2 guest binary"
-            };
+    const GUEST_SPECS: &[(&str, &[u8])] = &[
+        ("raw SPI device", b"spidev"),
+        ("raw MTD flash device", b"mtd"),
+        ("raw eMMC block device", b"mmcblk"),
+        ("raw FlashFX partition", b"ffx00"),
+        ("raw physical memory", b"mem\0"),
+        ("hardcoded DRM card index", b"dri/card0"),
+    ];
+    const LAYER1_SPECS: &[(&str, &[u8])] = &[
+        ("forbidden SPI-NOR bus spidev0", b"spidev0"),
+        ("hardcoded DRM card index", b"dri/card0"),
+    ];
+    let (specs, scope) = if layer1_daemon {
+        (LAYER1_SPECS, "Layer-1 daemon binary")
+    } else {
+        (GUEST_SPECS, "Layer-2 guest binary")
+    };
+    for &(label, suffix) in specs {
+        if contains_dev_path(bytes, suffix) {
             report.violations.push(format!(
                 "banned raw hardware path ({label}) embedded in {scope}"
             ));

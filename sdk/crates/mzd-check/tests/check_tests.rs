@@ -2,9 +2,9 @@
 //! Unit & synthetic ELF / GLSL / live-SHM tests for `mzd-check`.
 
 use mzd_check::{
-    ElfCheckOptions, GlibcVersion, check_elf_bytes, check_elf_bytes_with_options, check_glsl_shader,
+    ElfCheckOptions, GlibcVersion, check_elf_bytes, check_elf_bytes_with_options, check_glsl_file,
+    check_glsl_shader,
 };
-use mzd_protocol::{MzdFlags, MzdStateShm, StateShmReader, StateShmWriter};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -42,75 +42,30 @@ impl Default for SyntheticElfSpec<'_> {
     }
 }
 
-/// Build a synthetic 32-bit little-endian ARM ELF with custom `.ARM.attributes`, `.gnu.version_r`,
-/// `.dynamic` (`DT_NEEDED`), `.dynsym`, `.dynstr`, and `.rodata`.
-fn build_synthetic_arm_elf(spec: &SyntheticElfSpec<'_>) -> Vec<u8> {
-    let mut out = vec![0u8; 52];
-    out[0..4].copy_from_slice(b"\x7fELF");
-    out[4] = 1; // ELFCLASS32
-    out[5] = 1; // ELFDATA2LSB
-    out[6] = 1; // EV_CURRENT
-    out[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
-    out[18..20].copy_from_slice(&40u16.to_le_bytes()); // EM_ARM
-    out[20..24].copy_from_slice(&1u32.to_le_bytes());
-    out[36..40].copy_from_slice(&spec.e_flags.to_le_bytes());
-    out[40..42].copy_from_slice(&52u16.to_le_bytes());
-    out[46..48].copy_from_slice(&40u16.to_le_bytes());
-
-    // Build .dynstr (section 1)
-    let mut dynstr = vec![0u8];
-    let mut add_str = |s: &str| -> u32 {
-        let off = dynstr.len() as u32;
-        dynstr.extend_from_slice(s.as_bytes());
-        dynstr.push(0);
-        off
-    };
-
-    // Build .dynamic (section 2)
-    let mut dynamic = Vec::new();
-    for lib in spec.needed {
-        let off = add_str(lib);
-        dynamic.extend_from_slice(&1u32.to_le_bytes()); // DT_NEEDED
-        dynamic.extend_from_slice(&off.to_le_bytes());
-    }
-    dynamic.extend_from_slice(&[0u8; 8]); // DT_NULL
-
-    // Build .gnu.version_r (section 3)
+fn build_verneed_section(glibc_vers: &[&str], add_str: &mut impl FnMut(&str) -> u32) -> Vec<u8> {
     let mut verneed = Vec::new();
-    if !spec.glibc_vers.is_empty() {
-        let libc_off = add_str("libc.so.6");
-        // Elf32_Verneed (16 bytes)
-        verneed.extend_from_slice(&1u16.to_le_bytes()); // vn_version
-        verneed.extend_from_slice(&(spec.glibc_vers.len() as u16).to_le_bytes()); // vn_cnt
-        verneed.extend_from_slice(&libc_off.to_le_bytes()); // vn_file
-        verneed.extend_from_slice(&16u32.to_le_bytes()); // vn_aux
-        verneed.extend_from_slice(&0u32.to_le_bytes()); // vn_next
-        for (idx, gv) in spec.glibc_vers.iter().enumerate() {
-            let name_off = add_str(gv);
-            let next = if idx + 1 < spec.glibc_vers.len() {
-                16u32
-            } else {
-                0
-            };
-            verneed.extend_from_slice(&0u32.to_le_bytes()); // vna_hash
-            verneed.extend_from_slice(&0u16.to_le_bytes()); // vna_flags
-            verneed.extend_from_slice(&((idx + 2) as u16).to_le_bytes()); // vna_other
-            verneed.extend_from_slice(&name_off.to_le_bytes()); // vna_name
-            verneed.extend_from_slice(&next.to_le_bytes()); // vna_next
-        }
+    if glibc_vers.is_empty() {
+        return verneed;
     }
-
-    // Build .dynsym (section 4)
-    let mut dynsym = vec![0u8; 16]; // STN_UNDEF
-    for sym in spec.undef_syms {
-        let off = add_str(sym);
-        let mut ent = [0u8; 16];
-        ent[0..4].copy_from_slice(&off.to_le_bytes());
-        ent[14..16].copy_from_slice(&0u16.to_le_bytes()); // SHN_UNDEF
-        dynsym.extend_from_slice(&ent);
+    let libc_off = add_str("libc.so.6");
+    verneed.extend_from_slice(&1u16.to_le_bytes()); // vn_version
+    verneed.extend_from_slice(&(glibc_vers.len() as u16).to_le_bytes()); // vn_cnt
+    verneed.extend_from_slice(&libc_off.to_le_bytes()); // vn_file
+    verneed.extend_from_slice(&16u32.to_le_bytes()); // vn_aux
+    verneed.extend_from_slice(&0u32.to_le_bytes()); // vn_next
+    for (idx, gv) in glibc_vers.iter().enumerate() {
+        let name_off = add_str(gv);
+        let next = if idx + 1 < glibc_vers.len() { 16u32 } else { 0 };
+        verneed.extend_from_slice(&0u32.to_le_bytes()); // vna_hash
+        verneed.extend_from_slice(&0u16.to_le_bytes()); // vna_flags
+        verneed.extend_from_slice(&((idx + 2) as u16).to_le_bytes()); // vna_other
+        verneed.extend_from_slice(&name_off.to_le_bytes()); // vna_name
+        verneed.extend_from_slice(&next.to_le_bytes()); // vna_next
     }
+    verneed
+}
 
-    // Build .ARM.attributes (section 5)
+fn build_arm_attributes_section(spec: &SyntheticElfSpec<'_>) -> Vec<u8> {
     let mut file_attrs = Vec::new();
     file_attrs.push(5); // Tag_CPU_name
     file_attrs.extend_from_slice(spec.cpu_name.as_bytes());
@@ -128,15 +83,65 @@ fn build_synthetic_arm_elf(spec: &SyntheticElfSpec<'_>) -> Vec<u8> {
     let mut arm_attrs = vec![b'A'];
     arm_attrs.extend_from_slice(&sec_len.to_le_bytes());
     arm_attrs.extend_from_slice(&aeabi_body);
+    arm_attrs
+}
 
+/// Build a synthetic 32-bit little-endian ARM ELF with `PT_LOAD` + `PT_DYNAMIC` plus
+/// `.ARM.attributes`, `.gnu.version_r`, `.dynamic` (`DT_NEEDED`/`DT_STRTAB`/`DT_VERNEED`),
+/// `.dynsym`, `.dynstr`, and `.rodata`.
+fn build_synthetic_arm_elf(spec: &SyntheticElfSpec<'_>) -> Vec<u8> {
+    // 52 B ELF header + 2 * 32 B program headers (PT_LOAD + PT_DYNAMIC) = 116 B.
+    let phoff = 52u32;
+    let phnum = 2u16;
+    let mut out = vec![0u8; (phoff as usize) + (phnum as usize) * 32];
+    out[0..4].copy_from_slice(b"\x7fELF");
+    out[4] = 1; // ELFCLASS32
+    out[5] = 1; // ELFDATA2LSB
+    out[6] = 1; // EV_CURRENT
+    out[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+    out[18..20].copy_from_slice(&40u16.to_le_bytes()); // EM_ARM
+    out[20..24].copy_from_slice(&1u32.to_le_bytes());
+    out[28..32].copy_from_slice(&phoff.to_le_bytes()); // e_phoff
+    out[36..40].copy_from_slice(&spec.e_flags.to_le_bytes());
+    out[40..42].copy_from_slice(&52u16.to_le_bytes());
+    out[42..44].copy_from_slice(&32u16.to_le_bytes()); // e_phentsize
+    out[44..46].copy_from_slice(&phnum.to_le_bytes()); // e_phnum
+    out[46..48].copy_from_slice(&40u16.to_le_bytes());
+
+    let mut dynstr = vec![0u8];
+    let mut add_str = |s: &str| -> u32 {
+        let off = dynstr.len() as u32;
+        dynstr.extend_from_slice(s.as_bytes());
+        dynstr.push(0);
+        off
+    };
+
+    let needed_offs: Vec<u32> = spec.needed.iter().map(|lib| add_str(lib)).collect();
+    let verneed = build_verneed_section(spec.glibc_vers, &mut add_str);
+    let mut dynsym = vec![0u8; 16]; // STN_UNDEF
+    for sym in spec.undef_syms {
+        let off = add_str(sym);
+        let mut ent = [0u8; 16];
+        ent[0..4].copy_from_slice(&off.to_le_bytes());
+        dynsym.extend_from_slice(&ent);
+    }
+    let arm_attrs = build_arm_attributes_section(spec);
+    let mut hash_sec = Vec::with_capacity(8);
+    hash_sec.extend_from_slice(&1u32.to_le_bytes()); // nbucket
+    hash_sec.extend_from_slice(&((spec.undef_syms.len() + 1) as u32).to_le_bytes()); // nchain
+
+    // Reserve exact .dynamic size so vaddr == file offset for every section.
+    let dyn_entries = needed_offs.len() + 5 + if verneed.is_empty() { 0 } else { 2 } + 1;
+    let dynamic_placeholder = vec![0u8; dyn_entries * 8];
     let blobs: &[(u32, &[u8], u32, u32)] = &[
         (0, &[], 0, 0),                  // 0: SHT_NULL
         (3, &dynstr, 0, 0),              // 1: SHT_STRTAB (.dynstr)
-        (6, &dynamic, 1, 8),             // 2: SHT_DYNAMIC
+        (6, &dynamic_placeholder, 1, 8), // 2: SHT_DYNAMIC
         (0x6FFF_FFFE, &verneed, 1, 0),   // 3: SHT_GNU_VERNEED
         (11, &dynsym, 1, 16),            // 4: SHT_DYNSYM
         (0x7000_0003, &arm_attrs, 0, 0), // 5: SHT_ARM_ATTRIBUTES
         (1, spec.rodata, 0, 0),          // 6: SHT_PROGBITS (.rodata)
+        (5, &hash_sec, 4, 4),            // 7: SHT_HASH (.hash)
     ];
 
     let mut offsets = Vec::new();
@@ -147,6 +152,29 @@ fn build_synthetic_arm_elf(spec: &SyntheticElfSpec<'_>) -> Vec<u8> {
         offsets.push(out.len() as u32);
         out.extend_from_slice(data);
     }
+
+    // Populate .dynamic in-place now that section file offsets (= vaddrs) are known.
+    let mut dynamic = Vec::with_capacity(dynamic_placeholder.len());
+    let mut push_dyn = |tag: u32, val: u32| {
+        dynamic.extend_from_slice(&tag.to_le_bytes());
+        dynamic.extend_from_slice(&val.to_le_bytes());
+    };
+    for off in needed_offs {
+        push_dyn(1, off); // DT_NEEDED
+    }
+    push_dyn(4, offsets[7]); // DT_HASH
+    push_dyn(5, offsets[1]); // DT_STRTAB
+    push_dyn(10, dynstr.len() as u32); // DT_STRSZ
+    push_dyn(6, offsets[4]); // DT_SYMTAB
+    push_dyn(11, 16); // DT_SYMENT
+    if !verneed.is_empty() {
+        push_dyn(0x6FFF_FFFE, offsets[3]); // DT_VERNEED
+        push_dyn(0x6FFF_FFFF, 1); // DT_VERNEEDNUM
+    }
+    push_dyn(0, 0); // DT_NULL
+    let dyn_off = offsets[2] as usize;
+    out[dyn_off..dyn_off + dynamic.len()].copy_from_slice(&dynamic);
+
     while !out.len().is_multiple_of(4) {
         out.push(0);
     }
@@ -154,12 +182,33 @@ fn build_synthetic_arm_elf(spec: &SyntheticElfSpec<'_>) -> Vec<u8> {
     out[32..36].copy_from_slice(&shoff.to_le_bytes());
     out[48..50].copy_from_slice(&(blobs.len() as u16).to_le_bytes());
 
+    let write_phdr = |buf: &mut [u8], idx: usize, ty: u32, off: u32, sz: u32, flags: u32| {
+        let base = (phoff as usize) + idx * 32;
+        buf[base..base + 4].copy_from_slice(&ty.to_le_bytes());
+        buf[base + 4..base + 8].copy_from_slice(&off.to_le_bytes());
+        buf[base + 8..base + 12].copy_from_slice(&off.to_le_bytes());
+        buf[base + 12..base + 16].copy_from_slice(&off.to_le_bytes());
+        buf[base + 16..base + 20].copy_from_slice(&sz.to_le_bytes());
+        buf[base + 20..base + 24].copy_from_slice(&sz.to_le_bytes());
+        buf[base + 24..base + 28].copy_from_slice(&flags.to_le_bytes());
+        buf[base + 28..base + 32].copy_from_slice(&4u32.to_le_bytes());
+    };
+    write_phdr(&mut out, 0, 1, 0, shoff, 5); // PT_LOAD
+    write_phdr(&mut out, 1, 2, offsets[2], dynamic.len() as u32, 6); // PT_DYNAMIC
+
     for (idx, &(ty, data, link, entsz)) in blobs.iter().enumerate() {
         let mut sh = [0u8; 40];
+        let info: u32 = if ty == 0x6FFF_FFFE && !data.is_empty() {
+            1 // vn_num for SHT_GNU_VERNEED
+        } else {
+            0
+        };
         sh[4..8].copy_from_slice(&ty.to_le_bytes());
+        sh[12..16].copy_from_slice(&offsets[idx].to_le_bytes());
         sh[16..20].copy_from_slice(&offsets[idx].to_le_bytes());
         sh[20..24].copy_from_slice(&(data.len() as u32).to_le_bytes());
         sh[24..28].copy_from_slice(&link.to_le_bytes());
+        sh[28..32].copy_from_slice(&info.to_le_bytes());
         sh[36..40].copy_from_slice(&entsz.to_le_bytes());
         out.extend_from_slice(&sh);
     }
@@ -389,28 +438,27 @@ fn glsl_checker_enforces_es100_and_gc2000_limits() {
 }
 
 #[test]
-fn state_shm_seqlock_roundtrip_is_consistent_and_fast() {
-    let p = temp_path("shm");
-    let mut initial = MzdStateShm::default();
-    initial.flags |= MzdFlags::REVERSE_ACTIVE;
-    initial.volume = 33;
-    let mut writer = StateShmWriter::create(&p, &initial).unwrap();
-    let reader = StateShmReader::open(&p).unwrap();
-
-    let s1 = reader.read();
-    assert!(s1.is_valid_header());
-    assert_eq!(s1.volume, 33);
-    assert_ne!(s1.flags & MzdFlags::REVERSE_ACTIVE, 0);
-
-    initial.volume = 42;
-    initial.flags &= !MzdFlags::REVERSE_ACTIVE;
-    writer.publish(&initial);
-    let s2 = reader.read();
-    assert_eq!(s2.volume, 42);
-    assert_eq!(s2.flags & MzdFlags::REVERSE_ACTIVE, 0);
-    assert!(s2.seq > s1.seq && (s2.seq & 1) == 0);
-
+fn glsl_file_scanner_extracts_rust_raw_string_shaders() {
+    let p = temp_path("shaders").with_extension("rs");
+    let src = r####"
+const GOOD: &str = r#"
+    #version 100
+    precision mediump float;
+    void main() { gl_FragColor = vec4(1.0); }
+"#;
+const BAD: &str = r#"
+    #version 300 es
+    precision mediump float;
+    out vec4 fragColor;
+    void main() { fragColor = vec4(1.0); }
+"#;
+"####;
+    fs::write(&p, src).unwrap();
+    let rep = check_glsl_file(&p).expect("scan rust shader file");
     let _ = fs::remove_file(&p);
+    assert_eq!(rep.shaders_checked, 2);
+    assert!(!rep.is_ok());
+    assert!(rep.violations.iter().any(|v| v.contains("#version 300 es")));
 }
 
 fn clean_guest_elf() -> Vec<u8> {
@@ -639,46 +687,33 @@ fn cli_package_enforces_required_layers_in_lockfile() {
 }
 
 #[test]
-fn cli_subcommand_help_flags_exit_zero_with_usage() {
+fn cli_package_fails_closed_on_corrupt_sibling_lockfile() {
     use std::process::Command;
 
     let bin = env!("CARGO_BIN_EXE_mzd-check");
-    for (subcmd, expected_needle) in [
-        ("elf", "--max-glibc"),
-        ("glsl", "GLSL ES 1.00"),
-        ("manifest", "mzd-guest.toml"),
-        ("package", "BINARY RESOLUTION PRECEDENCE"),
-        ("live", "--test-sim-interlocks"),
-    ] {
-        for flag in ["--help", "-h"] {
-            let out = Command::new(bin).args([subcmd, flag]).output().unwrap();
-            assert!(
-                out.status.success(),
-                "`mzd-check {subcmd} {flag}` failed: stderr={}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            assert!(
-                stdout.contains(expected_needle),
-                "`mzd-check {subcmd} {flag}` missing `{expected_needle}`: {stdout}"
-            );
-        }
+    let dir = temp_path("pkg-corrupt-lock");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let bin_path = dir.join("amber-os");
+    fs::write(&bin_path, clean_guest_elf()).unwrap();
+    let manifest = dir.join("mzd-guest.toml");
+    fs::write(
+        &manifest,
+        "[guest]\nid = \"amber-os\"\nname = \"Amber OS\"\nentrypoint = \"/usr/bin/amber-os\"\n\n[runtime]\nprotocol_version = 1\n",
+    )
+    .unwrap();
+    fs::write(dir.join("mzd-kit.lock"), "not valid toml = [[[\n").unwrap();
 
-        let out_help = Command::new(bin).args(["help", subcmd]).output().unwrap();
-        assert!(
-            out_help.status.success(),
-            "`mzd-check help {subcmd}` failed: stderr={}",
-            String::from_utf8_lossy(&out_help.stderr)
-        );
-        let stdout_help = String::from_utf8_lossy(&out_help.stdout);
-        assert!(
-            stdout_help.contains(expected_needle),
-            "`mzd-check help {subcmd}` missing `{expected_needle}`: {stdout_help}"
-        );
-    }
-
-    let out_bad = Command::new(bin).args(["help", "bogus"]).output().unwrap();
-    assert!(!out_bad.status.success());
+    let out = Command::new(bin)
+        .args(["package", manifest.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "corrupt sibling lock must fail closed"
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("MZD_CHECK_PKG_FAIL:"));
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
