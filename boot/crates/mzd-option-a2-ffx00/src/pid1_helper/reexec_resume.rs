@@ -3,8 +3,8 @@
 //!
 //! Written strictly to tmpfs immediately before an in-place Stage 2 `execve` (after the user
 //! confirms a verified USB Install/Upgrade or when `next-action = apply-staged-update` finds a
-//! newer `/mzd-boot` inside `staged-update/stage2-overlay.cpio.gz`). Unlinked immediately upon
-//! consumption by the re-execed PID 1 so a crash or power cut can never boot-loop.
+//! newer `/mzd-boot` inside `boot/recovery.cpio.*` of `staged-update.mzd`). Unlinked immediately
+//! upon consumption by the re-execed PID 1 so a crash or power cut can never boot-loop.
 
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};

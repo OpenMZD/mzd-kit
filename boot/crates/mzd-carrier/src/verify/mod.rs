@@ -148,6 +148,12 @@ pub enum VerifyError {
         expected: Digest,
         actual: Digest,
     },
+    #[error("failed to open OS bundle {}: {source}", path.display())]
+    BundleOpen {
+        path: PathBuf,
+        #[source]
+        source: KexecError,
+    },
     #[error("bundle verification failed for `{kind}` at {}: {source}", path.display())]
     Bundle {
         kind: PayloadKind,
@@ -312,12 +318,6 @@ fn load_and_verify_mzd_entry(
     }
     let size_bytes = buf.len() as u64;
     let actual = Sha256::hash_bytes(&buf);
-    if size_bytes == 0 {
-        return Err(VerifyError::EmptyPayload {
-            kind,
-            rel_path: rel.as_str().to_string(),
-        });
-    }
     if !actual.ct_eq(&expected) {
         return Err(VerifyError::HashMismatch {
             kind,
@@ -384,8 +384,7 @@ pub(crate) fn verify_mzd_streaming_from_reader(
 pub fn verify_mzd_streaming(
     mzd_path: &Path,
 ) -> Result<(BootManifest, VerificationReport), VerifyError> {
-    let mut reader = MzdBundleReader::open(mzd_path).map_err(|source| VerifyError::Bundle {
-        kind: PayloadKind::Kernel,
+    let mut reader = MzdBundleReader::open(mzd_path).map_err(|source| VerifyError::BundleOpen {
         path: mzd_path.to_path_buf(),
         source,
     })?;
@@ -477,8 +476,7 @@ pub(crate) fn verify_and_load_mzd_boot_payloads_from_reader(
 pub fn verify_and_load_mzd_boot_payloads(
     mzd_path: &Path,
 ) -> Result<(BootManifest, VerifiedBootPayloads), VerifyError> {
-    let mut reader = MzdBundleReader::open(mzd_path).map_err(|source| VerifyError::Bundle {
-        kind: PayloadKind::Kernel,
+    let mut reader = MzdBundleReader::open(mzd_path).map_err(|source| VerifyError::BundleOpen {
         path: mzd_path.to_path_buf(),
         source,
     })?;

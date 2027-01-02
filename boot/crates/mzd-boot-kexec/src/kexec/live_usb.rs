@@ -224,8 +224,8 @@ pub fn unescape_proc_mounts_field(raw: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Verify and load all artifacts referenced by `cmu-boot.toml` inside `usb_root`, returning
-/// either a Stock escape trigger, `skip-once`, or verified `(manifest, zimage, dtb, initramfs)`.
+/// Result of inspecting a mounted USB drive for Stock escape triggers, `skip-once`, or a
+/// verified `.mzd` OS bundle (`manifest`, `zImage`, `dtb`, optional `initramfs`).
 pub(super) enum InspectedUsb {
     NotLiveUsb,
     BootStockMarker,

@@ -465,7 +465,19 @@ fn with_entry_reader_streams_and_enforces_size_caps() {
     let mut reader = MzdBundleReader::open(&mzd).unwrap();
     let (streamed, declared) = reader
         .with_entry_reader("os/zImage", 8192, |r, sz| -> Result<_, KexecError> {
-            let mut out = Vec::new();
+            assert_eq!(
+                r.read(&mut []).map_err(|e| KexecError::Io(e.to_string()))?,
+                0
+            );
+            let mut prefix = [0u8; 64];
+            r.read_exact(&mut prefix)
+                .map_err(|e| KexecError::Io(e.to_string()))?;
+            // Zero-length read mid-stream must honor std::io::Read and not trigger UnexpectedEof.
+            assert_eq!(
+                r.read(&mut []).map_err(|e| KexecError::Io(e.to_string()))?,
+                0
+            );
+            let mut out = prefix.to_vec();
             r.read_to_end(&mut out)
                 .map_err(|e| KexecError::Io(e.to_string()))?;
             Ok((out, sz))

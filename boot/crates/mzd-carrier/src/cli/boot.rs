@@ -9,8 +9,8 @@ use mzd_carrier::platform::{
 };
 use mzd_carrier::stager::{GLKX_FLAG_IBC_COLD_GPIO, GLKX_FLAG_IBC_EMU, IbcEmuMode};
 use mzd_carrier::{
-    BootOutcome, DryRunOutcome, dry_run, execute_boot, load_state, request_skip_once, settle_boot,
-    verify_mzd_streaming,
+    BootOutcome, DryRunOutcome, VerifyError, dry_run, execute_boot, load_state, request_skip_once,
+    settle_boot, verify_mzd_streaming,
 };
 use std::path::{Path, PathBuf};
 
@@ -148,6 +148,10 @@ pub(crate) fn cmd_verify(args: &[String]) -> i32 {
 
     let (manifest, report) = match verify_mzd_streaming(&parsed.bundle_path) {
         Ok(v) => v,
+        Err(e @ VerifyError::BundleOpen { .. }) => {
+            eprintln!("VERIFY_FAIL [MANIFEST_INVALID]: {e}");
+            return 10;
+        }
         Err(e) => {
             eprintln!("VERIFY_FAIL [INTEGRITY_FAILED]: {e}");
             return 11;

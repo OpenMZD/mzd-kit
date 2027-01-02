@@ -355,11 +355,12 @@ fn rollback_after_execve_failure(
     }
 }
 
-/// Event-driven self-reexec: when an already-verified USB bundle or `p4:/mzd-boot/staged-update/`
-/// carries a `stage2-overlay.cpio.gz` whose `/mzd-boot` SHA-256 differs from `/proc/self/exe`,
-/// hold VIP keepalive across overlay TOCTOU verify + staging, persist the RAM diag ring +
-/// `/run/mzd-boot-resume.toml` to tmpfs, blank LVDS cleanly dark, unmount filesystems, stop VIP
-/// keepalive right after a fresh heartbeat, and `execve` in place as PID 1.
+/// Event-driven self-reexec: when an already-verified USB `.mzd` bundle or
+/// `p4:/mzd-boot/staged-update.mzd` carries a `boot/recovery.cpio.*` whose `/mzd-boot` SHA-256
+/// differs from `/proc/self/exe`, hold VIP keepalive across recovery TOCTOU verify + staging,
+/// persist the RAM diag ring + `/run/mzd-boot-resume.toml` to tmpfs, blank LVDS cleanly dark,
+/// unmount filesystems, stop VIP keepalive right after a fresh heartbeat, and `execve` in place
+/// as PID 1.
 pub(super) fn maybe_reexec_from_bundle(
     hw: &mut LinuxStage2Hardware,
     req: &SelfReexecRequest<'_>,

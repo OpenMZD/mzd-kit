@@ -427,7 +427,7 @@ fn end_to_end_cli_verify_dry_run_settle_and_tamper_detection() {
     assert_eq!(dry_missing.status.code(), Some(13));
     assert!(String::from_utf8_lossy(&dry_missing.stderr).contains("REVERSE_PROBE_FAILED"));
 
-    // 7. Missing `.mzd` file cleanly falls through with exit 10!
+    // 7. Missing `.mzd` file cleanly falls through with exit 10 in engine `execute_boot`.
     let mut mock = MockPlatform::default();
     let missing_out = execute_boot(&fix.boot_dir().join("missing.mzd"), "", &mut mock);
     assert!(matches!(
@@ -435,6 +435,49 @@ fn end_to_end_cli_verify_dry_run_settle_and_tamper_detection() {
         BootOutcome::FallthroughToStock { ref reason } if reason.exit_code() == 10
     ));
     assert!(mock.events.is_empty());
+}
+
+#[test]
+fn cli_verify_exits_10_on_bundle_open_and_11_on_integrity_failure() {
+    let bin = env!("CARGO_BIN_EXE_mzd-carrier");
+    let dir = TempDir::new("cli-verify-exit-codes");
+
+    let missing_mzd = dir.path().join("missing.mzd");
+    let verify_missing = Command::new(bin)
+        .args(["verify", "--bundle", missing_mzd.to_str().unwrap()])
+        .output()
+        .expect("run verify on missing .mzd");
+    assert_eq!(verify_missing.status.code(), Some(10));
+    assert!(
+        String::from_utf8_lossy(&verify_missing.stderr).contains("VERIFY_FAIL [MANIFEST_INVALID]")
+    );
+
+    let bad_zip = dir.path().join("corrupt.mzd");
+    fs::write(&bad_zip, b"not-a-zip").unwrap();
+    let verify_bad_zip = Command::new(bin)
+        .args(["verify", "--bundle", bad_zip.to_str().unwrap()])
+        .output()
+        .expect("run verify on corrupt .mzd");
+    assert_eq!(verify_bad_zip.status.code(), Some(10));
+    assert!(
+        String::from_utf8_lossy(&verify_bad_zip.stderr).contains("VERIFY_FAIL [MANIFEST_INVALID]")
+    );
+
+    let ko = synthetic_kexec_bytes(b"KO");
+    let kern = synthetic_zimage_bytes(b"KERN");
+    let dtb = synthetic_dtb_bytes(b"DTB");
+    let tampered_mzd = dir.path().join("tampered.mzd");
+    let mut bad_spec = MzdFixtureSpec::new("Tampered CLI", Some(&ko), &kern, &dtb, None);
+    bad_spec.kernel_sha_override = Some(Digest([0xbb; 32]));
+    write_test_mzd_bundle(&tampered_mzd, &bad_spec);
+    let verify_tampered = Command::new(bin)
+        .args(["verify", "--bundle", tampered_mzd.to_str().unwrap()])
+        .output()
+        .expect("run verify on tampered .mzd");
+    assert_eq!(verify_tampered.status.code(), Some(11));
+    assert!(
+        String::from_utf8_lossy(&verify_tampered.stderr).contains("VERIFY_FAIL [INTEGRITY_FAILED]")
+    );
 }
 
 #[test]

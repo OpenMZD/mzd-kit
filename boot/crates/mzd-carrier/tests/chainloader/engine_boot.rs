@@ -589,7 +589,7 @@ fn symlink_state_stale_tmp_symlink_and_symlink_mzd_are_handled_safely() {
     symlink(&fix.bundle_path, &link).unwrap();
     assert!(matches!(
         verify_mzd_streaming(&link),
-        Err(VerifyError::Bundle { .. })
+        Err(VerifyError::BundleOpen { .. })
     ));
 }
 

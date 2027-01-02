@@ -199,6 +199,9 @@ struct BoundedZipEntryReader<'a> {
 
 impl Read for BoundedZipEntryReader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
         let n = self.inner.read(buf)?;
         if n == 0 {
             if self.read_bytes != self.expected_size {
