@@ -319,15 +319,14 @@ where
     ensure_persist_dirs(&opts.p4_dir)?;
     let _ = recover_interrupted_os_swap(&opts.p4_dir)?;
 
-    let (os_meta, rootfs_tree_sha) = stage_os_from_mzd_with_progress(
+    let (os_meta, rootfs_archive_sha) = stage_os_from_mzd_with_progress(
         &mut reader,
         &opts.p4_dir,
         OS_NEXT_DIR_REL_PATH,
         boot_payloads.mzd_boot_version.as_deref(),
         StageProgressRange {
             extract_start: 2,
-            extract_end: 72,
-            verify_end: 80,
+            extract_end: 80,
             boot_start: 80,
             boot_end: 91,
         },
@@ -409,7 +408,7 @@ where
     on_progress(PathAProgressPhase::Done, 100);
     Ok(SingleSlotUpdateReport {
         os_meta,
-        rootfs_sha256: rootfs_tree_sha.to_string(),
+        rootfs_sha256: rootfs_archive_sha.to_string(),
         mzd_boot_flash,
         default_os: DefaultOs::Custom,
     })

@@ -60,8 +60,6 @@ PLATFORM OPTIONS (dry-run / boot):
   --reverse-active-low      Treat GPIO '0' as Reverse engaged (Mazda Gen-1 default)
   --escape-flag <PATH>      Additional flag file path that triggers `hold-back` escape hatch
   --quiesce-mount <PATH>    Mountpoint to remount RO before kexec (default: /tmp/mnt/data_persist)
-  --ibc-emu                 Gate 2A RAM emulation: emulate IBC 1.68.21 @ 0x10008000 + ATAGS + SCTLR
-  --ibc-cold-gpio           Gate 2A: with --ibc-emu, also reset Stock-vs-IBC diff GPIOs before jump
   --extra-cmdline <STR>     Append extra bootargs token(s) to staged DTB /chosen/bootargs in RAM
 
 FALLTHROUGH EXIT CODES (boot / dry-run):

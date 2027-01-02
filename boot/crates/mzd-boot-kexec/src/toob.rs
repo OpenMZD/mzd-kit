@@ -58,10 +58,6 @@ pub(crate) const O_CLOEXEC_FLAG: i32 = 0o2_000_000;
 #[cfg(target_os = "macos")]
 pub(crate) const O_CLOEXEC_FLAG: i32 = 0x0100_0000;
 
-/// Architecture-exact `O_NONBLOCK` constant (zero external crates).
-#[cfg(target_os = "linux")]
-pub(crate) const O_NONBLOCK_FLAG: i32 = 0o4000;
-
 /// Errors from read-only TOOB extraction, MBR parsing, or bootloader preflight.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]

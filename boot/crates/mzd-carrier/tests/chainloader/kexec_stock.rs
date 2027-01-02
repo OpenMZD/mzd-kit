@@ -563,10 +563,9 @@ fn assert_sp1h_via_module_mock_handoff_and_rollback(
 fn glkx_flag_stock_pid1_sp1h_layout_flags_and_via_kexec_module_handoff() {
     use mzd_carrier::{
         DEFAULT_STOCK_ATAG_REVISION, DEFAULT_STOCK_MACH_TYPE, DEFAULT_STOCK_MEM_SIZE_BYTES,
-        GLKX_FLAG_IBC_COLD_GPIO, GLKX_FLAG_IBC_EMU, GLKX_FLAG_INPLACE_BOOT, GLKX_FLAG_STOCK_PID1,
-        GLKX_STOCK_PID1_ABI_MARKER, GLKX_V2_ABI_MARKER, MAX_STOCK_PID1_PAYLOAD_BYTES,
-        SP1H_ZIMAGE_OFF, StockKexecInputs, ZIMAGE_MAGIC, plan_stock_kexec,
-        prepare_stock_pid1_stage_payload, validate_glk2_flags,
+        GLKX_FLAG_INPLACE_BOOT, GLKX_FLAG_STOCK_PID1, GLKX_STOCK_PID1_ABI_MARKER,
+        GLKX_V2_ABI_MARKER, MAX_STOCK_PID1_PAYLOAD_BYTES, SP1H_ZIMAGE_OFF, StockKexecInputs,
+        ZIMAGE_MAGIC, plan_stock_kexec, prepare_stock_pid1_stage_payload, validate_glk2_flags,
     };
 
     // 1. Flag mutual exclusion & size bounds match oc_kexec_jump.c fail-closed rules.
@@ -579,15 +578,8 @@ fn glkx_flag_stock_pid1_sp1h_layout_flags_and_via_kexec_module_handoff() {
         "STOCK_PID1 + INPLACE_BOOT must be rejected"
     );
     assert!(
-        validate_glk2_flags(GLKX_FLAG_STOCK_PID1 | GLKX_FLAG_IBC_EMU, 8192).is_err(),
-        "STOCK_PID1 + IBC_EMU must be rejected"
-    );
-    assert!(
-        validate_glk2_flags(
-            GLKX_FLAG_STOCK_PID1 | GLKX_FLAG_IBC_EMU | GLKX_FLAG_IBC_COLD_GPIO,
-            8192
-        )
-        .is_err()
+        validate_glk2_flags(0x0000_0002, 8192).is_err(),
+        "retired/unknown GLK2 flag bits must be rejected"
     );
 
     // 2. Build a realistic Stock 3.0.35 zImage + Stage 2 initrd plan and assemble SP1H buffer.

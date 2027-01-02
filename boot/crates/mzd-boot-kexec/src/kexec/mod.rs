@@ -1,17 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Linux ARMv7 `SYS_kexec_load` planner, hardware-quiesce shim, Stock escape,
-//! and Fast USB Live-CD Dev Boot override engine.
+//! Linux ARMv7 `SYS_kexec_load` planner, hardware-quiesce shim, and
+//! Fast USB Live-CD Dev Boot override engine.
 //!
 //! Zero internal flash writes occur in this module. The only `unsafe` blocks are
 //! strictly confined to `#[cfg(target_os = "linux")]` syscall boundaries in
-//! `linux_ffi` and `usb_scan` for:
+//! `linux_ffi` and `lvds` for:
 //! - `SYS_kexec_load` and `SYS_reboot(LINUX_REBOOT_CMD_KEXEC)`
 //! - `sync()`
-//! - read-only `ioctl(BLKFLSBUF)` (eMMC `PARTITION_ACCESS=0` cache-drop read),
-//!   `ioctl(TCGETS/TCSETS)` + `write()` (LVDS PWM=0 blanking), and
-//!   `ioctl(EVIOCGKEY)` (Commander Back button escape hatch)
-//! - strictly read-only removable USB `mount(MS_RDONLY|MS_NOSUID|MS_NODEV|MS_NOEXEC)`
-//!   and `umount2()`.
+//! - read-only `ioctl(BLKFLSBUF)` (eMMC `PARTITION_ACCESS=0` cache-drop read)
+//! - `ioctl(TCGETS/TCSETS)` + `write()` (LVDS PWM=0 blanking + HDCP-off disarm)
 
 mod bundle;
 mod linux_ffi;
@@ -22,36 +19,31 @@ mod planner;
 mod shim;
 #[cfg(test)]
 mod tests;
-mod usb_scan;
 
-pub use bundle::{
-    ensure_internal_fastboot_cmdline, validate_install_initramfs_magic, RetainedBundlePayloads,
-    VerifiedBundleReport,
-};
+pub use bundle::{validate_install_initramfs_magic, RetainedBundlePayloads, VerifiedBundleReport};
 #[cfg(not(target_os = "linux"))]
 pub use linux_ffi::HostStubKexecTransport;
 #[cfg(target_os = "linux")]
 pub use linux_ffi::LinuxKexecTransport;
 pub use linux_ffi::{native_kexec_transport, switch_emmc_to_user_area};
 pub use live_usb::{
-    cmdline_has_token, is_escape_hatch_triggered, is_removable_usb_block_name, parse_gpio_value,
-    probe_reverse_engaged, run_live_usb_override, unescape_proc_mounts_field, usb_parent_disk_name,
-};
-pub use lvds::{
-    blank_lvds_backlight_best_effort, discover_pids_by_comm, is_pid_fully_stopped_or_gone,
-    parse_proc_stat_state, proc_pid_comm_matches, run_lvds_pre_kexec_disarm,
-    LVDS_BACKLIGHT_BLANK_CMD, LVDS_DESER_HDCP_OFF_CMD, LVDS_PRE_KEXEC_FRAME_GAP_MS,
-    LVDS_PRE_KEXEC_HDCP_OFF_PASSES, LVDS_SER_HDCP_OFF_CMD, STOCK_LVDS_SERVICE_COMM,
+    cmdline_has_token, parse_gpio_value, probe_reverse_engaged, run_live_usb_override,
 };
 #[cfg(target_os = "linux")]
 pub use lvds::{blank_lvds_backlight_with_stopped_count, LvdsServicePauseGuard};
+pub use lvds::{
+    discover_pids_by_comm, is_pid_fully_stopped_or_gone, parse_proc_stat_state,
+    proc_pid_comm_matches, run_lvds_pre_kexec_disarm, LVDS_BACKLIGHT_BLANK_CMD,
+    LVDS_DESER_HDCP_OFF_CMD, LVDS_PRE_KEXEC_FRAME_GAP_MS, LVDS_PRE_KEXEC_HDCP_OFF_PASSES,
+    LVDS_SER_HDCP_OFF_CMD, STOCK_LVDS_SERVICE_COMM,
+};
 pub use mzd_bundle::{
     discover_mzd_bundles_in_dir, is_mzd_bundle_path, read_mzd_bundle_manifest, verify_mzd_bundle,
     verify_mzd_bundle_cancellable, MzdBundleReader, BUNDLE_README_TEXT, MAX_DISCOVERED_MZD_BUNDLES,
 };
 pub use planner::{
-    align_up_page, plan_linux_kexec, plan_stock_kexec, plan_stock_kexec_from_toob_file,
-    plan_stock_kexec_with_inputs, validate_kexec_segments, StockKexecInputs,
+    align_up_page, plan_linux_kexec, plan_stock_kexec, plan_stock_kexec_with_inputs,
+    validate_kexec_segments, StockKexecInputs,
 };
 pub use shim::{build_arm_kexec_shim, build_ibc_atags_page, ARM_SHIM_BYTES};
 
@@ -119,8 +111,6 @@ pub const MAX_STOCK_CMDLINE_BYTES: usize = 1024;
 /// Kernel command-line loop guard appended to every Live-USB kexec'd kernel.
 pub const LIVE_USB_CMDLINE_GUARD: &str = "mzd_boot.live_usb=1";
 
-/// Default path to preserved Stock `ffx00` backup inside the internal OS image.
-pub const DEFAULT_STOCK_TOOB_PATH: &str = "/lib/stock/ffx00-stock.bin";
 /// Default internal eMMC user-area device node for `PARTITION_ACCESS=0` restore.
 pub const DEFAULT_EMMC_USER_DEV: &str = "/dev/mmcblk0";
 
@@ -193,26 +183,14 @@ pub struct KexecPlan {
 /// Options controlling [`run_live_usb_override`].
 #[derive(Debug, Clone)]
 pub struct LiveUsbOptions {
-    /// Explicit single `.mzd` OS bundle file (takes precedence over `usb_dir` and `scan_dev`).
+    /// Explicit single `.mzd` OS bundle file.
     pub bundle: Option<PathBuf>,
-    /// Explicit mounted USB directory (skips block-device scanning when set).
-    pub usb_dir: Option<PathBuf>,
-    /// Scan removable `/dev/sd[a-z][0-9]*` block devices when `usb_dir` is `None`.
-    pub scan_dev: bool,
-    /// Maximum polling time in milliseconds while waiting for a USB stick to enumerate.
-    pub poll_ms: u64,
     /// Path to `/proc/cmdline` (injectable for deterministic tests).
     pub cmdline_path: PathBuf,
-    /// Path to preserved Stock `ffx00` backup image for `boot-stock` / `hold-back` escape.
-    pub stock_toob_path: PathBuf,
     /// Optional explicit Reverse GPIO path (injectable for tests).
     pub reverse_gpio_path: Option<PathBuf>,
     /// Optional explicit Reverse GPIO polarity override.
     pub reverse_active_low: Option<bool>,
-    /// Optional extra escape-hatch flag paths (for testing `hold-back`).
-    pub extra_escape_flags: Vec<PathBuf>,
-    /// Probe `/dev/input/event*` via `EVIOCGKEY` on Linux for Commander Back button.
-    pub probe_evdev: bool,
     /// Stage & validate everything without calling `SYS_kexec_load` or `reboot`.
     pub dry_run: bool,
     /// Call `SYS_kexec_load` without calling `reboot(KEXEC)` (for diagnostics).
@@ -223,15 +201,9 @@ impl Default for LiveUsbOptions {
     fn default() -> Self {
         Self {
             bundle: None,
-            usb_dir: None,
-            scan_dev: false,
-            poll_ms: 0,
             cmdline_path: PathBuf::from("/proc/cmdline"),
-            stock_toob_path: PathBuf::from(DEFAULT_STOCK_TOOB_PATH),
             reverse_gpio_path: None,
             reverse_active_low: None,
-            extra_escape_flags: Vec::new(),
-            probe_evdev: true,
             dry_run: false,
             load_only: false,
         }
@@ -243,19 +215,8 @@ impl Default for LiveUsbOptions {
 pub enum LiveUsbOutcome {
     /// Already booted from a Live-USB kernel (`mzd_boot.live_usb=1` present) — no-op.
     AlreadyLiveUsb,
-    /// No valid Live-USB stick found within the poll window — continue normal internal boot.
-    NoUsbFound,
-    /// USB stick contains `skip-once` marker — skipped Live-USB boot cleanly.
-    SkippedOnce { source: String },
     /// Reverse gear is engaged (`defer_on_reverse = true`) — refused kexec to protect camera.
     DeferredOnReverse { source: String },
-    /// Escape hatch (`hold-back` or USB `boot-stock`) planned/executed Stock 3.0.35 kexec.
-    StockEscape {
-        reason: String,
-        plan: Box<KexecPlan>,
-    },
-    /// Escape hatch asserted, but no Stock `ffx00` backup image was present — refused Live-USB.
-    EscapeWithoutStock { reason: String },
     /// Validated Live-USB kexec plan ready (returned on `dry_run`, `load_only`, or mock transport).
     LiveUsbReady {
         source: String,

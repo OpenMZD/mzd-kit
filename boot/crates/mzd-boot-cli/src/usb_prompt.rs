@@ -4,18 +4,23 @@
 #![forbid(unsafe_code)]
 
 use crate::{
-    print_usage, read_installed_os_name_and_version, require_str, resolve_stock_toob_default,
-    version_badge, CmdResult,
+    print_usage, read_installed_os_name_and_version, require_str, version_badge, CmdResult,
 };
-use mzd_boot_kexec::kexec::{verify_mzd_bundle, DEFAULT_STOCK_TOOB_PATH};
-use mzd_boot_menu::hw_linux::{
-    build_usb_bundle_info_from_report, run_hosted_usb_prompt, HostedPromptConfig,
-};
+use mzd_boot_kexec::kexec::MzdBundleReader;
+use mzd_boot_menu::hw_linux::{run_hosted_usb_prompt, HostedPromptConfig};
 use mzd_boot_menu::png::write_xrgb8888_png;
 use mzd_boot_menu::render::{render_menu, Canvas, SCREEN_H, SCREEN_W};
-use mzd_boot_menu::state::{sanitize_os_label, sanitize_os_version, MenuState, DEFAULT_USB_NAME};
+use mzd_boot_menu::state::{
+    sanitize_os_label, sanitize_os_version, MenuState, UsbBundleInfo, DEFAULT_USB_NAME,
+};
 use std::path::PathBuf;
 use std::process::ExitCode;
+
+#[derive(Clone, Copy)]
+enum InstallOption {
+    Denied,
+    Allowed,
+}
 
 struct UsbPromptCliArgs {
     bundle: Option<PathBuf>,
@@ -26,9 +31,8 @@ struct UsbPromptCliArgs {
     os_ver_arg: Option<String>,
     installed_name_arg: Option<String>,
     installed_ver_arg: Option<String>,
-    stock_toob: PathBuf,
     drm_device: Option<PathBuf>,
-    allow_install_override: Option<bool>,
+    install_opt: InstallOption,
     dump_png: Option<PathBuf>,
     show_help: bool,
 }
@@ -43,9 +47,8 @@ fn parse_usb_prompt_args(args: &[String]) -> Result<UsbPromptCliArgs, String> {
         os_ver_arg: None,
         installed_name_arg: None,
         installed_ver_arg: None,
-        stock_toob: PathBuf::from(DEFAULT_STOCK_TOOB_PATH),
         drm_device: None,
-        allow_install_override: None,
+        install_opt: InstallOption::Denied,
         dump_png: None,
         show_help: false,
     };
@@ -87,21 +90,17 @@ fn parse_usb_prompt_args(args: &[String]) -> Result<UsbPromptCliArgs, String> {
                     Some(require_str("--installed-version", args.get(i + 1))?.to_string());
                 i += 2;
             }
-            "--stock-toob" => {
-                parsed.stock_toob = PathBuf::from(require_str("--stock-toob", args.get(i + 1))?);
-                i += 2;
-            }
             "--drm-device" => {
                 parsed.drm_device =
                     Some(PathBuf::from(require_str("--drm-device", args.get(i + 1))?));
                 i += 2;
             }
             "--allow-install" => {
-                parsed.allow_install_override = Some(true);
+                parsed.install_opt = InstallOption::Allowed;
                 i += 1;
             }
             "--no-install" => {
-                parsed.allow_install_override = Some(false);
+                parsed.install_opt = InstallOption::Denied;
                 i += 1;
             }
             "--dump-png" => {
@@ -128,25 +127,43 @@ pub(crate) fn run_usb_prompt(args: &[String]) -> Result<CmdResult, String> {
     let bundle_path = parsed
         .bundle
         .ok_or_else(|| "usb-prompt requires --bundle <FILE.mzd>".to_string())?;
-    let report = verify_mzd_bundle(&bundle_path).map_err(|e| e.to_string())?;
+    // Open & validate `.mzd` ZIP structure + `manifest.toml` schema v2 in < 1 ms without
+    // re-hashing 30–64 MiB of payload bytes over USB 2.0 (`mzdd` already ran `verify-bundle`
+    // before spawning `usb-prompt`, and `live-usb-boot` / Stage 2 re-verify before execution).
+    let reader = MzdBundleReader::open(&bundle_path).map_err(|e| e.to_string())?;
+    let manifest = reader.manifest();
     let (installed_name, installed_version) = read_installed_os_name_and_version(
         parsed.installed_name_arg.as_deref(),
         parsed.installed_ver_arg.as_deref(),
     );
-    let stock_toob = resolve_stock_toob_default(&parsed.stock_toob);
-    let allow_install = parsed
-        .allow_install_override
-        .unwrap_or_else(|| stock_toob.is_file());
-    let mut usb = build_usb_bundle_info_from_report(bundle_path, report);
-    if let Some(ref name_arg) = parsed.os_name_arg {
-        usb.name = sanitize_os_label(Some(name_arg.as_str()), DEFAULT_USB_NAME);
-    }
-    if let Some(ref ver_arg) = parsed.os_ver_arg {
-        usb.version = sanitize_os_version(Some(ver_arg.as_str()));
-    }
+    let usb = UsbBundleInfo {
+        bundle_path,
+        id: manifest.id.clone(),
+        name: parsed.os_name_arg.as_deref().map_or_else(
+            || manifest.name.clone(),
+            |name| sanitize_os_label(Some(name), DEFAULT_USB_NAME),
+        ),
+        version: parsed.os_ver_arg.as_deref().map_or_else(
+            || manifest.version.clone(),
+            |v| sanitize_os_version(Some(v)),
+        ),
+        kernel_sha256: manifest.sha256.kernel.to_hex(),
+        dtb_sha256: manifest.sha256.dtb.to_hex(),
+        initramfs_sha256: manifest.sha256.initramfs.map(|d| d.to_hex()),
+        two_stage: None,
+        cmdline: manifest.cmdline.clone(),
+        bundled_mzd_boot_sha256: manifest.sha256.stage1_bin.map(|d| d.to_hex()),
+        bundled_mzd_boot_version: manifest.mzd_boot_version.clone(),
+        install_tips: manifest.install_tips.clone(),
+        rootfs_install_error: None,
+    };
 
-    let mut state =
-        MenuState::new_parked_popup(version_badge(), Some(&installed_name), usb, allow_install);
+    let mut state = MenuState::new_parked_popup(
+        version_badge(),
+        Some(&installed_name),
+        usb,
+        matches!(parsed.install_opt, InstallOption::Allowed),
+    );
     state.installed_version = installed_version;
 
     if let Some(png_path) = parsed.dump_png {

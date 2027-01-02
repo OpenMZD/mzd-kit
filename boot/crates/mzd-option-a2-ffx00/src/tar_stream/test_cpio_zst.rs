@@ -5,10 +5,7 @@
 #![forbid(unsafe_code)]
 
 use super::cpio_zst::extract_cpio_zst_with_limits;
-use super::{
-    TarWritebackMode, extract_cpio_zst_to_dir_with_writeback, hash_os_rootfs_tree,
-    verify_cpio_zst_file,
-};
+use super::{TarWritebackMode, extract_cpio_zst_to_dir_with_writeback, verify_cpio_zst_file};
 use crate::cpio::{
     CPIO_MODE_DIR, CPIO_MODE_REG_EXEC, CPIO_MODE_REG_RO, CpioEntry, append_newc_entry,
     build_newc_archive, concat_pad_len,
@@ -408,8 +405,20 @@ fn multi_frame_zero_gap_zstd_and_hardlinks_extract_and_verify() {
     assert!(progress_points.windows(2).all(|w| w[0].0 <= w[1].0));
 
     assert_extracted_hardlinks_and_overlays(&dst, &dri_payload);
-    let tree = hash_os_rootfs_tree(&dst, |_, _| {}).unwrap();
-    assert_eq!(tree.file_count, 10);
+    fn count_regular_files(dir: &Path) -> usize {
+        let mut n = 0;
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let ft = entry.file_type().unwrap();
+            if ft.is_dir() {
+                n += count_regular_files(&entry.path());
+            } else if ft.is_file() {
+                n += 1;
+            }
+        }
+        n
+    }
+    assert_eq!(count_regular_files(&dst), 10);
 }
 
 #[test]

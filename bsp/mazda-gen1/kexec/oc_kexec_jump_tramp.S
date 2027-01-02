@@ -7,9 +7,9 @@
  *   - IRQs & FIQs disabled (cpsid if)
  *   - L1 & PL310 L2 caches flushed and disabled
  *   - r0 = payload_src  (0x38000000)
- *   - r1 = payload_dst  (0x38000000 inplace | 0x10008000 IBC_EMU | 0x12000000 legacy)
+ *   - r1 = payload_dst  (0x38000000 inplace | 0x10008000 STOCK_PID1 | 0x12000000 legacy)
  *   - r2 = payload_size (bytes, rounded up to 32-byte multiple)
- *   - r3 = flags        (bit 0: INPLACE_BOOT, bit 1: IBC_EMU, bit 2: IBC_COLD_GPIO, bit 3: STOCK_PID1)
+ *   - r3 = flags        (bit 0: INPLACE_BOOT, bit 3: STOCK_PID1)
  */
 	.syntax unified
 	.arm
@@ -80,28 +80,6 @@ oc_kexec_tramp_start:
 	dsb
 	isb
 
-	/* If GLKX_FLAG_IBC_EMU (bit 1) is set, write exact IBC 1.68.21 2-entry ATAGS
-	 * to physical 0x10000100 and emit UART2 breadcrumb 'I' before 'C\r\n'. */
-	tst	r12, #0x02
-	beq	4f
-
-	adr	r0, ibc_emu_atags
-	ldr	r1, =0x10000100
-	adr	r2, ibc_emu_atags_end
-8:	cmp	r0, r2
-	bhs	9f
-	ldr	r3, [r0], #4
-	str	r3, [r1], #4
-	b	8b
-9:	dsb
-	isb
-
-10:	ldr	r3, [r7, #0xb4]
-	tst	r3, #0x10
-	bne	10b
-	mov	r3, #'I'
-	str	r3, [r7, #0x40]
-
 	/* UART2 breadcrumb "C\r\n" — proves copy complete, jumping to Linux 7! */
 4:	ldr	r3, [r7, #0xb4]
 	tst	r3, #0x10
@@ -132,10 +110,6 @@ oc_kexec_tramp_start:
 	movw	r3, #0xffff		/* USR1/USR2: W1C all sticky flags */
 	str	r3, [r7, #0x94]
 	str	r3, [r7, #0x98]
-
-	/* Check GLKX_FLAG_IBC_EMU (bit 1): emulate exact IBC 1.68.21 handoff! */
-	tst	r12, #0x02
-	bne	ibc_emu_jump
 
 	/* Standard ARM Linux boot protocol for CONFIG_ARM_APPENDED_DTB=y:
 	 *   r0 = 0
@@ -170,42 +144,7 @@ oc_kexec_tramp_start:
 11:
 	bx	r5
 
-ibc_emu_jump:
-	/* Emulate IBC 1.68.21 pre-jump cache state (0x00912858/70 inverted tst/bne quirk):
-	 * ICIALLU + BPIALL + DSB + ISB, then SCTLR.M=0, SCTLR.C=1 (bit 2), SCTLR.I=1 (bit 12).
-	 * Jump to 0x10008000 with r0=0, r1=0x0efd (3837), r2=0x10000100 (ATAGS). */
-	mov	r0, #0
-	mcr	p15, 0, r0, c7, c5, 0	/* ICIALLU */
-	mcr	p15, 0, r0, c7, c5, 6	/* BPIALL */
-	dsb
-	isb
-	mrc	p15, 0, r3, c1, c0, 0
-	bic	r3, r3, #0x0001		/* ensure SCTLR.M = 0 */
-	orr	r3, r3, #0x1000		/* set SCTLR.I (bit 12) */
-	orr	r3, r3, #0x0004		/* set SCTLR.C (bit 2) */
-	mcr	p15, 0, r3, c1, c0, 0
-	dsb
-	isb
-
-	mov	r0, #0
-	movw	r1, #0x0efd		/* MACH_TYPE_MX6Q_ARM2 (3837) */
-	ldr	r2, =0x10000100		/* IBC ATAGS physical base */
-	bx	r5
-
 	.ltorg
-
-	/* Exact IBC 1.68.21 ATAGS emitted for a 2-entry TOOB (type=0 + type=2, no type=1/3). */
-	.balign 4
-ibc_emu_atags:
-	.word	5, 0x54410001, 0, 0x00001000, 0		/* ATAG_CORE */
-	.word	3, 0x54410007, 0x00063000		/* ATAG_REVISION (i.MX6Q) */
-	.word	4, 0x54410002, 0x40000000, 0x10000000	/* ATAG_MEM (1 GiB @ 0x10000000) */
-	.word	5, 0x54410004, 0, 0x00001000, 0		/* ATAG_RAMDISK */
-	.word	4, 0x54420005, 0, 0			/* ATAG_INITRD2 (start=0, size=0) */
-	.word	10, 0x54410009				/* ATAG_CMDLINE (2 header + 8 str words) */
-	.ascii	"1.68.21 ibs=1.68.10 BOOTSEL=1\0\0\0"	/* 32 bytes exact */
-	.word	0, 0					/* ATAG_NONE */
-ibc_emu_atags_end:
 
 stock_pid1_jump:
 	/* Stage 2 (#37): Direct Stock 3.0.35 -> Stock 3.0.35 PID-1 handoff from SP1H Page-0 buffer.

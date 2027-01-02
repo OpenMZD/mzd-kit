@@ -19,10 +19,9 @@
 
 use crate::mbr::{ceil_div_u128, decode_mbr_entry, encode_mbr_entry, validate_part_bounds};
 use crate::{
-    compute_slot_budget, parse_factory_mbr_sector, required_relfs_p1_bytes, target_relfs_p1_bytes,
-    DiskGeometry, FactoryMbrLayout, LayoutError, MbrPartition, ShrinkPolicy, SlotBudget,
-    MBR_ENTRY_SIZE, MBR_SIGNATURE, MBR_SIG_OFFSET, MBR_TABLE_OFFSET, MBR_TYPE_LINUX, MIB,
-    SECTORS_PER_MIB, SECTOR_SIZE,
+    parse_factory_mbr_sector, required_relfs_p1_bytes, target_relfs_p1_bytes, DiskGeometry,
+    FactoryMbrLayout, LayoutError, MbrPartition, ShrinkPolicy, MBR_ENTRY_SIZE, MBR_SIGNATURE,
+    MBR_SIG_OFFSET, MBR_TABLE_OFFSET, MBR_TYPE_LINUX, MIB, SECTORS_PER_MIB, SECTOR_SIZE,
 };
 
 /// Partition alignment boundary for two-stage `p3` and `p4` (`4 MiB` = `8,192` 512-byte sectors).
@@ -62,8 +61,6 @@ pub struct TwoStageInstallPlan {
     pub used_p1_bytes: u64,
     pub required_p1_bytes: u64,
     pub p1_headroom_bytes: u64,
-    /// Symmetric A/B slot + shared persistent state budget inside `mmcblk0p4`.
-    pub slot_budget: SlotBudget,
 }
 
 /// Verified factory-revert plan proving 100% bit-exact restoration from 4-partition to factory
@@ -92,7 +89,7 @@ fn align_down(val: u64, align: u64) -> u64 {
 
 /// Apply the generous Stock update cushion (`relfs_target_cushion_mib`) when space allows,
 /// clamping gracefully toward `relfs_safety_margin_mib` only if needed to preserve `16 MiB` p3
-/// AND `p4 >= min_p3_mib` satisfying `compute_slot_budget`.
+/// AND `p4 >= min_p3_mib`.
 fn choose_aligned_p3_start(
     factory: &FactoryMbrLayout,
     used_p1_bytes: u64,
@@ -118,18 +115,7 @@ fn choose_aligned_p3_start(
     let max_p3_start_raw = p4_end_sector
         .saturating_sub(min_p4_sectors_needed)
         .saturating_sub(STAGE2_P3_SECTORS);
-    let mut max_p3_start = align_down(max_p3_start_raw, align).max(min_p3_start);
-    while max_p3_start > min_p3_start {
-        let cand_p4_start = max_p3_start.saturating_add(STAGE2_P3_SECTORS);
-        if cand_p4_start < p4_end_sector {
-            let cand_p4_mib = ((p4_end_sector - cand_p4_start) * factory.disk.sector_size) / MIB;
-            if cand_p4_mib >= policy.min_p3_mib && compute_slot_budget(cand_p4_mib, policy).is_ok()
-            {
-                break;
-            }
-        }
-        max_p3_start = max_p3_start.saturating_sub(align).max(min_p3_start);
-    }
+    let max_p3_start = align_down(max_p3_start_raw, align).max(min_p3_start);
 
     Ok(target_p3_start.clamp(min_p3_start, max_p3_start))
 }
@@ -216,7 +202,6 @@ pub fn plan_two_stage_install(
     let p4_sectors = p4_end_sector
         .checked_sub(p4_start_sector)
         .ok_or(LayoutError::InvariantViolation("p4_start exceeds p4_end"))?;
-    let p4_mib = (p4_sectors * factory.disk.sector_size) / MIB;
 
     let new_p1 = MbrPartition {
         index: 1,
@@ -245,7 +230,6 @@ pub fn plan_two_stage_install(
         },
     };
 
-    let slot_budget = compute_slot_budget(p4_mib, policy)?;
     let new_p1_bytes = new_p1.size_bytes(factory.disk.sector_size)?;
     let p1_headroom_bytes =
         new_p1_bytes
@@ -260,7 +244,6 @@ pub fn plan_two_stage_install(
         used_p1_bytes,
         required_p1_bytes,
         p1_headroom_bytes,
-        slot_budget,
     };
     verify_two_stage_install_invariants(&plan, policy)?;
     Ok(plan)
@@ -354,11 +337,6 @@ pub fn verify_two_stage_install_invariants(
             "installed p4 smaller than policy minimum OS partition size",
         ));
     }
-    if p4_mib != plan.slot_budget.p3_total_mib {
-        return Err(LayoutError::InvariantViolation(
-            "slot_budget total does not match installed p4 size",
-        ));
-    }
 
     let recomputed_required = required_relfs_p1_bytes(plan.used_p1_bytes, policy)?;
     if plan.required_p1_bytes != recomputed_required {
@@ -381,14 +359,6 @@ pub fn verify_two_stage_install_invariants(
     if plan.p1_headroom_bytes != expected_headroom {
         return Err(LayoutError::InvariantViolation(
             "plan.p1_headroom_bytes mismatch",
-        ));
-    }
-    if plan.slot_budget.slot_a_mib != plan.slot_budget.slot_b_mib
-        || plan.slot_budget.slot_a_mib < policy.min_slot_mib
-        || plan.slot_budget.persist_mib < policy.min_persist_mib
-    {
-        return Err(LayoutError::InvariantViolation(
-            "p4 slot budget violated A/B symmetry or minimums",
         ));
     }
     Ok(())
@@ -704,7 +674,6 @@ mod tests {
             assert_eq!(plan.installed.p4.start_sector % TWO_STAGE_ALIGN_SECTORS, 0);
             assert!(plan.installed.p4.end_sector().unwrap() <= HARDWARE_EMMC_TOTAL_SECTORS);
             assert!(plan.installed.p4.size_mib(SECTOR_SIZE).unwrap() >= policy.min_p3_mib);
-            assert_eq!(plan.slot_budget.slot_a_mib, plan.slot_budget.slot_b_mib);
         }
     }
 

@@ -4,10 +4,9 @@
 
 #![forbid(unsafe_code)]
 
-use super::rootfs_io::PipelinedSha256;
-use super::{BUF_IO_CAPACITY, SHA256_POOL_SLOTS};
+use super::BUF_IO_CAPACITY;
 use crate::OptionA2Error;
-use crate::sha256::Digest;
+use crate::sha256::{Digest, Sha256};
 use std::cell::Cell;
 use std::io::{self, BufReader, Read};
 
@@ -48,7 +47,7 @@ impl<'a, F: FnMut(u64, u64)> ProgressTracker<'a, F> {
 
 struct HashingRawReader<R: Read> {
     inner: R,
-    hasher: PipelinedSha256,
+    hasher: Sha256,
     hashed_bytes: u64,
 }
 
@@ -56,15 +55,13 @@ impl<R: Read> HashingRawReader<R> {
     fn new(inner: R) -> Self {
         Self {
             inner,
-            hasher: PipelinedSha256::new(SHA256_POOL_SLOTS),
+            hasher: Sha256::new(),
             hashed_bytes: 0,
         }
     }
 
     fn finalize(self) -> Result<(Digest, u64), OptionA2Error> {
-        let total = self.hashed_bytes;
-        let digest = self.hasher.finalize()?;
-        Ok((digest, total))
+        Ok((self.hasher.finalize(), self.hashed_bytes))
     }
 }
 
@@ -72,9 +69,7 @@ impl<R: Read> Read for HashingRawReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = self.inner.read(buf)?;
         if n > 0 {
-            self.hasher
-                .update(&buf[..n])
-                .map_err(|e| io::Error::other(e.to_string()))?;
+            self.hasher.update(&buf[..n]);
             self.hashed_bytes = self.hashed_bytes.saturating_add(n as u64);
         }
         Ok(n)

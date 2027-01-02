@@ -51,10 +51,7 @@ typedef void (*setup_mm_fn)(char mode);
 #define PHYS_SDMA        0x020ec000u
 #define PHYS_ECSPI2      0x0200c000u /* Renesas VIP MCU SPI bus ONLY (never ECSPI1 0x02008000 SPI-NOR!) */
 #define PHYS_USB         0x02184000u
-#define PHYS_GPIO1       0x0209c000u
-#define PHYS_GPIO3       0x020a4000u
 #define PHYS_GPIO4       0x020a8000u
-#define PHYS_GPIO5       0x020ac000u
 
 /* Stock 74.00.324A mem_types[] verified directly from live ffx00 kernel binary:
  *   [0] MT_DEVICE        : prot_pte=0x0653 prot_sect=0x10402 dom=2 (Device/uncached)
@@ -65,11 +62,8 @@ typedef void (*setup_mm_fn)(char mode);
 #define GLK2_MAGIC              0x474c4b32u /* "GLK2" (cached __copy_from_user) */
 #define GLK2_HDR_XOR_MASK       0xa5a55a5au
 #define GLKX_FLAG_INPLACE_BOOT  0x00000001u /* Jump directly to 0x38000000 (0 ms copy) */
-#define GLKX_FLAG_IBC_EMU       0x00000002u /* Gate 2A: emulate IBC 1.68.21 @ 0x10008000 + ATAGS + SCTLR */
-#define GLKX_FLAG_IBC_COLD_GPIO 0x00000004u /* Gate 2A: also reset Stock-vs-IBC diff GPIOs (requires IBC_EMU) */
 #define GLKX_FLAG_STOCK_PID1    0x00000008u /* Stage 2 (#37): direct Stock 3.0.35 -> Stock 3.0.35 PID-1 jump */
-#define GLKX_FLAGS_ALLOWED \
-    (GLKX_FLAG_INPLACE_BOOT | GLKX_FLAG_IBC_EMU | GLKX_FLAG_IBC_COLD_GPIO | GLKX_FLAG_STOCK_PID1)
+#define GLKX_FLAGS_ALLOWED      (GLKX_FLAG_INPLACE_BOOT | GLKX_FLAG_STOCK_PID1)
 #define ZIMAGE_MAGIC            0x016f2818u
 #define SP1H_MAGIC              0x53503148u /* "SP1H" Stock PID-1 Page-0 handoff descriptor */
 #define SP1H_HDR_XOR_MASK       0x5a5aa5a5u
@@ -78,7 +72,6 @@ typedef void (*setup_mm_fn)(char mode);
 #define SP1H_ZIMAGE_OFF         0x1000u
 #define ATAG_CORE_MAGIC         0x54410001u
 #define MAX_PAYLOAD             (64u * 1024u * 1024u)
-#define MAX_IBC_EMU_PAYLOAD     (32u * 1024u * 1024u) /* 0x10008000 + 32 MiB << 0x37ff0000 */
 #define MAX_STOCK_PID1_PAYLOAD  (40u * 1024u * 1024u) /* 4 KiB SP1H/ATAGS + <=8 MiB zImage + <=32 MiB initrd */
 #define MAX_STOCK_ZIMAGE_BYTES  (0x10800000u - 0x10008000u)
 #define MAX_STOCK_INITRD_BYTES  (32u * 1024u * 1024u)
@@ -223,13 +216,10 @@ int init_module(void) {
         GLK2_HDR_XOR_MASK;
     int want_stock_pid1 = (flags & GLKX_FLAG_STOCK_PID1) != 0u;
     int bad_flags = ((flags & ~GLKX_FLAGS_ALLOWED) != 0u) ||
-                    (((flags & GLKX_FLAG_INPLACE_BOOT) != 0u) && ((flags & GLKX_FLAG_IBC_EMU) != 0u)) ||
-                    (((flags & GLKX_FLAG_IBC_COLD_GPIO) != 0u) && ((flags & GLKX_FLAG_IBC_EMU) == 0u)) ||
                     (want_stock_pid1 && (flags != GLKX_FLAG_STOCK_PID1));
-    int bad_ibc_size = ((flags & GLKX_FLAG_IBC_EMU) != 0u) && (pay_aligned > MAX_IBC_EMU_PAYLOAD);
     int bad_sp1_size = want_stock_pid1 &&
                        (pay_aligned < (SP1H_ZIMAGE_OFF + 48u) || pay_aligned > MAX_STOCK_PID1_PAYLOAD);
-    if (hdr_check != expect_check || bad_flags || bad_ibc_size || bad_sp1_size ||
+    if (hdr_check != expect_check || bad_flags || bad_sp1_size ||
         user_vaddr == 0u || (user_vaddr & 3u) != 0u || user_vaddr >= USER_VADDR_LIMIT ||
         pay_aligned > (USER_VADDR_LIMIT - user_vaddr)) {
         kprintk(
@@ -377,24 +367,10 @@ int init_module(void) {
     volatile uint32_t *ecspi2 = (volatile uint32_t *)KSYM_ARM_IOREMAP(PHYS_ECSPI2, 4096u, MT_DEVICE);
     volatile uint32_t *usb = (volatile uint32_t *)KSYM_ARM_IOREMAP(PHYS_USB, 4096u, MT_DEVICE);
     volatile uint32_t *gpio4 = (volatile uint32_t *)KSYM_ARM_IOREMAP(PHYS_GPIO4, 4096u, MT_DEVICE);
-    int want_cold_gpio = (flags & GLKX_FLAG_IBC_COLD_GPIO) != 0u;
-    volatile uint32_t *gpio1 = want_cold_gpio
-        ? (volatile uint32_t *)KSYM_ARM_IOREMAP(PHYS_GPIO1, 4096u, MT_DEVICE)
-        : NULL;
-    volatile uint32_t *gpio3 = want_cold_gpio
-        ? (volatile uint32_t *)KSYM_ARM_IOREMAP(PHYS_GPIO3, 4096u, MT_DEVICE)
-        : NULL;
-    volatile uint32_t *gpio5 = want_cold_gpio
-        ? (volatile uint32_t *)KSYM_ARM_IOREMAP(PHYS_GPIO5, 4096u, MT_DEVICE)
-        : NULL;
-    if (!uart2 || !src || !gpc || !ccm || !anatop || !wdog1 || !sdma || !ecspi2 || !usb || !gpio4 ||
-        (want_cold_gpio && (!gpio1 || !gpio3 || !gpio5))) {
+    if (!uart2 || !src || !gpc || !ccm || !anatop || !wdog1 || !sdma || !ecspi2 || !usb || !gpio4) {
         kprintk("oc_kexec_jump: critical MMIO ioremap failed, aborting safely\n");
         hdr[0] = 0u;
         __asm__ volatile("dsb" ::: "memory");
-        if (gpio5) KSYM_IOUNMAP(gpio5);
-        if (gpio3) KSYM_IOUNMAP(gpio3);
-        if (gpio1) KSYM_IOUNMAP(gpio1);
         if (gpio4) KSYM_IOUNMAP(gpio4);
         if (usb) KSYM_IOUNMAP(usb);
         if (ecspi2) KSYM_IOUNMAP(ecspi2);
@@ -417,9 +393,6 @@ int init_module(void) {
                 cpu_id);
         hdr[0] = 0u;
         __asm__ volatile("dsb" ::: "memory");
-        if (gpio5) KSYM_IOUNMAP(gpio5);
-        if (gpio3) KSYM_IOUNMAP(gpio3);
-        if (gpio1) KSYM_IOUNMAP(gpio1);
         KSYM_IOUNMAP(gpio4);
         KSYM_IOUNMAP(usb);
         KSYM_IOUNMAP(ecspi2);
@@ -520,27 +493,6 @@ int init_module(void) {
     if (gpio4) {
         gpio4[0] &= ~(1u << 25);
     }
-    if (want_cold_gpio && gpio1 && gpio3 && gpio4 && gpio5) {
-        /* Emulate exact IBC 1.68.21 cold GPIO state before handing off to Linux 7 (Gate 2A #46):
-         *  - GPIO1_IO16 (i2css_reset):    GDIR=1, DR=0 (Apple MFi 2.0C held in reset)
-         *  - GPIO5_IO06 (DO_CODEC_RESET): GDIR=1, DR=0 (TI TLV320AIC310x held in hardware reset)
-         *  - GPIO5_IO20 (DO_LVDS_PWRDWN): GDIR=1, DR=0 (MAX9259 LVDS serializer PWDNB LOW)
-         *  - GPIO4_IO10 (DI_ACC_SENSE):   GDIR=1, DR=0 (IBC table 0x009266ec drives LOW!)
-         *  - GPIO4_IO16 (DO_BT_EN):       GDIR=1, DR=0 (TI WL1285Q BT held in reset)
-         *  - GPIO3_IO20 (DO_WDI):         GDIR=1, DR=0 (watchdog kick pin low)
-         *  - GPIO3_IO23 (DO_WDI_DISABLE): GDIR=1, DR=1 (IBC 0x00913708 disables ext WDI) */
-        gpio1[0] &= ~(1u << 16);
-        gpio1[1] |= (1u << 16);
-        gpio5[0] &= ~((1u << 6) | (1u << 20));
-        gpio5[1] |= (1u << 6) | (1u << 20);
-        gpio4[0] &= ~((1u << 10) | (1u << 16));
-        gpio4[1] |= (1u << 10) | (1u << 16);
-        gpio3[0] &= ~(1u << 20);
-        gpio3[0] |= (1u << 23);
-        gpio3[1] |= (1u << 20) | (1u << 23);
-        __asm__ volatile("dsb" ::: "memory");
-        uart2_putc_mapped(uart2, 'G');
-    }
     uart2_putc_mapped(uart2, '1');
 
     KSYM_SETUP_MM_FOR_REBOOT(0);
@@ -557,9 +509,7 @@ int init_module(void) {
 
     uint32_t jump_dst = (flags & GLKX_FLAG_INPLACE_BOOT)
         ? PHYS_STAGING
-        : (((flags & (GLKX_FLAG_IBC_EMU | GLKX_FLAG_STOCK_PID1)) != 0u)
-               ? PHYS_IBC_ZIMAGE
-               : PHYS_ZIMAGE);
+        : (want_stock_pid1 ? PHYS_IBC_ZIMAGE : PHYS_ZIMAGE);
     register uint32_t r0 __asm__("r0") = PHYS_STAGING;
     register uint32_t r1 __asm__("r1") = jump_dst;
     register uint32_t r2 __asm__("r2") = pay_aligned;
@@ -605,8 +555,6 @@ __attribute__((section(".modinfo"), used))
 static const char modinfo_depends[] = "depends=";
 __attribute__((section(".modinfo"), used))
 static const char modinfo_glkx_abi[] = "glkx_abi=v2_cached";
-__attribute__((section(".modinfo"), used))
-static const char modinfo_glkx_ibc_emu[] = "glkx_ibc_emu=1";
 __attribute__((section(".modinfo"), used))
 static const char modinfo_glkx_dtb_r2[] = "glkx_dtb_r2=1";
 __attribute__((section(".modinfo"), used))

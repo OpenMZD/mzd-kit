@@ -10,8 +10,7 @@ use mzd_init::hardware::{
 use mzd_init::mounts::{stage_mesa_shader_cache, sync_mesa_shader_cache};
 use mzd_init::services::{GuestManifest, ServiceManifest, TemplateVars};
 use mzd_init::supervisor::{
-    Supervisor, SupervisorCmd, create_wakeup_channel, next_backoff_secs,
-    record_crash_and_check_rescue, rotate_log_if_needed,
+    Supervisor, SupervisorCmd, create_wakeup_channel, next_backoff_secs, rotate_log_if_needed,
 };
 use mzd_init::util::{BootCmdline, CmdlineOverride, is_exec, validate_posix_tz};
 use std::fs;
@@ -244,22 +243,10 @@ fn sidecar_toml_wait_for_and_quarantine() {
 }
 
 #[test]
-fn supervisor_backoff_rotation_and_crash_rescue() {
+fn supervisor_backoff_and_log_rotation() {
     assert_eq!(next_backoff_secs(1, Duration::from_secs(2)), 2);
     assert_eq!(next_backoff_secs(8, Duration::from_secs(2)), 15);
     assert_eq!(next_backoff_secs(15, Duration::from_secs(30)), 1);
-
-    let now = Instant::now();
-    let mut crashes = Vec::new();
-    assert!(!record_crash_and_check_rescue(&mut crashes, now));
-    assert!(!record_crash_and_check_rescue(
-        &mut crashes,
-        now + Duration::from_secs(5)
-    ));
-    assert!(record_crash_and_check_rescue(
-        &mut crashes,
-        now + Duration::from_secs(10)
-    ));
 
     let d = tmp_dir("sup");
     let log = d.join("svc.log");
@@ -274,8 +261,7 @@ fn supervisor_shutdown_cmd_exits_run_loop_promptly() {
     let (handle, rx, wake_rd, wake_wr) = create_wakeup_channel();
     let t0 = Instant::now();
     let jh = std::thread::spawn(move || {
-        Supervisor::new(PathBuf::from("/proc"), PathBuf::from("/bin/mzd-boot"))
-            .run_loop(rx, wake_rd, wake_wr, false);
+        Supervisor::new(PathBuf::from("/proc")).run_loop(rx, wake_rd, wake_wr, false);
     });
     handle.send(SupervisorCmd::Shutdown);
     jh.join().expect("supervisor run_loop must return cleanly");

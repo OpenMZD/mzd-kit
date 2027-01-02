@@ -15,7 +15,7 @@ use super::{
 };
 use crate::manifest::EscapeHatch;
 use crate::stager::{
-    AlignedStagePayload, GLKX_FLAG_STOCK_PID1, HDR_MAP_BYTES, IbcEmuMode, PreparedCachedPayload,
+    AlignedStagePayload, GLKX_FLAG_STOCK_PID1, HDR_MAP_BYTES, PreparedCachedPayload,
     StagedPayloadPlan, StagedSummary, USER_VADDR_LIMIT_32, clear_handoff_header,
     resolve_glk2_flags, write_glk2_handoff_header_with_flags,
 };
@@ -305,17 +305,10 @@ impl ChainloadPlatform for LinuxPlatform {
             HDR_MAP_BYTES,
         )?;
         self.staged_in_ram = true;
-        if prepared.stock_pid1 && self.cfg.ibc_emu_mode.is_enabled() {
-            clear_handoff_header(&mut mapped);
-            self.staged_in_ram = false;
-            return Err(PlatformError::KernelStaging(
-                "GLKX_FLAG_STOCK_PID1 is mutually exclusive with IBC emulation".to_string(),
-            ));
-        }
         let flags = if prepared.stock_pid1 {
             GLKX_FLAG_STOCK_PID1
         } else {
-            resolve_glk2_flags(prepared.in_place_boot, self.cfg.ibc_emu_mode)
+            resolve_glk2_flags(prepared.in_place_boot)
         };
         let summary = write_glk2_handoff_header_with_flags(
             &mut mapped,
@@ -429,10 +422,6 @@ impl ChainloadPlatform for LinuxPlatform {
             )));
         }
         Ok(())
-    }
-
-    fn ibc_emu_mode(&self) -> IbcEmuMode {
-        self.cfg.ibc_emu_mode
     }
 
     fn extra_cmdline(&self) -> Option<&str> {

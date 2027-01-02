@@ -47,7 +47,6 @@ pub use payloads::{
     p3_stage2_overlay_matches_sha256, recover_interrupted_os_swap, sanitize_two_stage_slot_cmdline,
 };
 pub use progress::{PathAProgressPhase, ProgressEmitKind, ProgressEmitThrottle};
-pub use staging::stage_two_stage_p3_factory_files;
 pub use uninstall::execute_path_a_uninstall;
 pub use update::{
     Stage1UpdateOptions, Stage2OverlayRefresh, execute_single_slot_update,

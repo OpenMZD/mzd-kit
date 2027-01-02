@@ -19,7 +19,6 @@ use mzd_carrier::{BootOutcome, FallthroughReason, execute_boot};
 use std::collections::VecDeque;
 use std::fs;
 use std::path::PathBuf;
-use std::process::Command;
 
 #[test]
 fn staged_kexec_end_to_end_verifies_glkx_header_fnv1a_and_appended_dtb() {
@@ -483,29 +482,14 @@ fn assert_external_initramfs_staged_payload(
 
 fn assert_external_initramfs_fail_closed_cases(
     out_dir: &std::path::Path,
-    bundle_path: &std::path::Path,
     kexec_bytes: &[u8],
     kernel_bytes: &[u8],
     dtb_bytes: &[u8],
     initramfs_bytes: &[u8],
 ) {
-    use mzd_carrier::IbcEmuMode;
     use mzd_carrier::sha256::Digest;
 
-    // 2. --ibc-emu with external initramfs MUST fail closed BEFORE quiescing storage!
-    let mut mock_ibc = MockPlatform {
-        ibc_emu_mode: IbcEmuMode::Standard,
-        ..MockPlatform::default()
-    };
-    let ibc_out = execute_boot(bundle_path, "", &mut mock_ibc);
-    assert!(matches!(
-        ibc_out,
-        BootOutcome::FallthroughToStock {
-            reason: FallthroughReason::KernelStagingFailed(ref msg)
-        } if msg.contains("external manifest.initramfs")
-    ));
-
-    // 3. Tampered or empty initramfs MUST fail closed in execute_boot too!
+    // Tampered or empty initramfs MUST fail closed in execute_boot too!
     let bad_bundle = out_dir.join("bad-ir.mzd");
     let mut bad_spec = MzdFixtureSpec::new(
         "TamperedIR",
@@ -558,8 +542,7 @@ fn assert_external_initramfs_fail_closed_cases(
 #[test]
 fn staged_execute_boot_verifies_and_stages_external_initramfs_in_glk2() {
     use mzd_carrier::{
-        GLKX_DTB_R2_ABI_MARKER, GLKX_IBC_EMU_ABI_MARKER, PHYS_LEGACY_ZIMAGE, PHYS_STAGING,
-        module_supports_glk2_dtb_r2,
+        GLKX_DTB_R2_ABI_MARKER, PHYS_LEGACY_ZIMAGE, PHYS_STAGING, module_supports_glk2_dtb_r2,
     };
 
     for (in_place_flag, expected_load_base) in [
@@ -574,7 +557,6 @@ fn staged_execute_boot_verifies_and_stages_external_initramfs_in_glk2() {
 
         let mut kexec_bytes = synthetic_glk2_jump_module_bytes(b"JUMP-EXT-IR");
         kexec_bytes.extend_from_slice(GLKX_DTB_R2_ABI_MARKER);
-        kexec_bytes.extend_from_slice(GLKX_IBC_EMU_ABI_MARKER);
         assert!(module_supports_glk2_dtb_r2(&kexec_bytes));
 
         let kernel_bytes = synthetic_zimage_with_end_header(8192, b"");
@@ -625,7 +607,6 @@ fn staged_execute_boot_verifies_and_stages_external_initramfs_in_glk2() {
 
         assert_external_initramfs_fail_closed_cases(
             out.path(),
-            &bundle_path,
             &kexec_bytes,
             &kernel_bytes,
             &dtb_bytes,
@@ -978,179 +959,28 @@ fn glk2_cached_staging_rollback_clears_header_and_unpins_payload() {
     assert!(plat2.events.contains(&PlatformEvent::RestoreStorage));
 }
 
-fn assert_ibc_emu_flag_validation_and_descriptor() {
+#[test]
+fn glk2_flags_validation_accepts_inplace_and_rejects_unknown_bits() {
     use mzd_carrier::{
-        GLKX_FLAG_IBC_COLD_GPIO, GLKX_FLAG_IBC_EMU, GLKX_FLAG_INPLACE_BOOT, IbcEmuMode,
-        MAX_IBC_EMU_PAYLOAD_BYTES, StageError, StagedPayloadPlan, compute_glk2_header_check,
-        resolve_glk2_flags, validate_glk2_flags, write_glk2_handoff_header_with_flags,
+        GLKX_FLAG_INPLACE_BOOT, StageError, resolve_glk2_flags, validate_glk2_flags,
     };
 
-    assert_eq!(
-        resolve_glk2_flags(true, IbcEmuMode::Disabled),
-        GLKX_FLAG_INPLACE_BOOT
-    );
-    assert_eq!(resolve_glk2_flags(false, IbcEmuMode::Disabled), 0);
-    // IBC emulation strictly clears INPLACE_BOOT even when DTB supports in-place!
-    assert_eq!(
-        resolve_glk2_flags(true, IbcEmuMode::Standard),
-        GLKX_FLAG_IBC_EMU
-    );
-    assert_eq!(
-        resolve_glk2_flags(true, IbcEmuMode::ColdGpio),
-        GLKX_FLAG_IBC_EMU | GLKX_FLAG_IBC_COLD_GPIO
-    );
-
-    assert!(validate_glk2_flags(GLKX_FLAG_IBC_EMU, 17 * 1024 * 1024).is_ok());
-    assert!(
-        validate_glk2_flags(
-            GLKX_FLAG_IBC_EMU | GLKX_FLAG_IBC_COLD_GPIO,
-            17 * 1024 * 1024
-        )
-        .is_ok()
-    );
+    assert_eq!(resolve_glk2_flags(true), GLKX_FLAG_INPLACE_BOOT);
+    assert_eq!(resolve_glk2_flags(false), 0);
+    assert!(validate_glk2_flags(0, 4096).is_ok());
+    assert!(validate_glk2_flags(GLKX_FLAG_INPLACE_BOOT, 4096).is_ok());
     assert!(matches!(
-        validate_glk2_flags(GLKX_FLAG_INPLACE_BOOT | GLKX_FLAG_IBC_EMU, 4096),
+        validate_glk2_flags(0x02, 4096),
         Err(StageError::IntegrityMismatch(_))
     ));
     assert!(matches!(
-        validate_glk2_flags(GLKX_FLAG_IBC_COLD_GPIO, 4096),
+        validate_glk2_flags(0x04, 4096),
         Err(StageError::IntegrityMismatch(_))
     ));
     assert!(matches!(
         validate_glk2_flags(0x80, 4096),
         Err(StageError::IntegrityMismatch(_))
     ));
-    assert!(matches!(
-        validate_glk2_flags(GLKX_FLAG_IBC_EMU, MAX_IBC_EMU_PAYLOAD_BYTES + 32),
-        Err(StageError::InvalidSize { .. })
-    ));
-
-    // Direct descriptor write with IBC_EMU | IBC_COLD_GPIO
-    let mut region = MockStagingRegion::for_header();
-    let plan = StagedPayloadPlan {
-        kernel_staged_len: 4096,
-        kernel_file_len: 4096,
-        replaced_embedded_dtb: false,
-        dtb_len: 64,
-        initrd_offset: None,
-        initrd_len: 0,
-        payload_bytes: 4160,
-        payload_aligned_bytes: 4160,
-    };
-    let summary = write_glk2_handoff_header_with_flags(
-        &mut region,
-        &plan,
-        0x1234_5678,
-        0x1000_4000,
-        GLKX_FLAG_IBC_EMU | GLKX_FLAG_IBC_COLD_GPIO,
-        4242,
-    )
-    .expect("write IBC_EMU descriptor");
-    assert!(!summary.in_place_boot);
-    assert_eq!(summary.flags, GLKX_FLAG_IBC_EMU | GLKX_FLAG_IBC_COLD_GPIO);
-    let hdr = region.header_v2();
-    assert_eq!(hdr[0], GLK2_MAGIC);
-    assert_eq!(hdr[5], GLKX_FLAG_IBC_EMU | GLKX_FLAG_IBC_COLD_GPIO);
-    assert_eq!(
-        hdr[7],
-        compute_glk2_header_check([hdr[0], hdr[1], hdr[2], hdr[3], hdr[4], hdr[5], hdr[6]])
-    );
-}
-
-fn write_ibc_emu_bundle(
-    dir: &std::path::Path,
-    filename: &str,
-    name: &str,
-    ko: &[u8],
-    zimg: &[u8],
-    dtb: &[u8],
-) -> PathBuf {
-    let path = dir.join(filename);
-    write_test_mzd_bundle(&path, &MzdFixtureSpec::new(name, Some(ko), zimg, dtb, None));
-    path
-}
-
-#[test]
-fn ibc_emu_glk2_flags_validation_and_module_capability_gate() {
-    use mzd_carrier::{
-        GLKX_FLAG_IBC_COLD_GPIO, GLKX_FLAG_IBC_EMU, GLKX_IBC_EMU_ABI_MARKER, GLKX_V2_ABI_MARKER,
-        IbcEmuMode, module_supports_ibc_emu,
-    };
-
-    assert_ibc_emu_flag_validation_and_descriptor();
-
-    let mut old_ko = b"\x7fELF\x01\x01\x01\x00".to_vec();
-    old_ko.extend_from_slice(GLKX_V2_ABI_MARKER);
-    assert!(!module_supports_ibc_emu(&old_ko));
-
-    let zimg = synthetic_zimage_with_end_header(4096, &[]);
-    let dtb = build_synthetic_fdt_v17(true, false, false);
-    let old_dir = TempDir::new("ibc-emu-old-ko");
-    let old_bundle = write_ibc_emu_bundle(
-        old_dir.path(),
-        "old-ko.mzd",
-        "IBC Emu Old KO",
-        &old_ko,
-        &zimg,
-        &dtb,
-    );
-
-    let mut plat_old = MockPlatform {
-        ibc_emu_mode: IbcEmuMode::Standard,
-        ..MockPlatform::default()
-    };
-    let out_old = execute_boot(&old_bundle, "", &mut plat_old);
-    assert!(matches!(
-        out_old,
-        BootOutcome::FallthroughToStock {
-            reason: FallthroughReason::KernelStagingFailed(ref msg)
-        } if msg.contains("glkx_ibc_emu=1")
-    ));
-    assert!(!old_dir.path().join("cmu-boot.state").exists());
-    assert!(plat_old.last_kexec_bytes.is_none());
-
-    let mut new_ko = old_ko;
-    new_ko.extend_from_slice(GLKX_IBC_EMU_ABI_MARKER);
-    assert!(module_supports_ibc_emu(&new_ko));
-    let new_bundle = write_ibc_emu_bundle(
-        old_dir.path(),
-        "new-ko.mzd",
-        "IBC Emu New KO",
-        &new_ko,
-        &zimg,
-        &dtb,
-    );
-
-    let mut plat_new = MockPlatform {
-        ibc_emu_mode: IbcEmuMode::ColdGpio,
-        ..MockPlatform::default()
-    };
-    let out_new = execute_boot(&new_bundle, "", &mut plat_new);
-    match out_new {
-        BootOutcome::Chainloaded {
-            staged_summary: Some(st),
-            ..
-        } => {
-            assert!(!st.in_place_boot, "IBC_EMU must override INPLACE_BOOT");
-            assert_eq!(st.flags, GLKX_FLAG_IBC_EMU | GLKX_FLAG_IBC_COLD_GPIO);
-        }
-        other => panic!("expected Chainloaded with IBC_EMU summary, got {other:?}"),
-    }
-    let ddr_hdr = plat_new.mock_ddr3.as_ref().unwrap().header_v2();
-    assert_eq!(ddr_hdr[5], GLKX_FLAG_IBC_EMU | GLKX_FLAG_IBC_COLD_GPIO);
-
-    let bin = env!("CARGO_BIN_EXE_mzd-carrier");
-    let bad_cli = Command::new(bin)
-        .args([
-            "dry-run",
-            "--bundle",
-            new_bundle.to_str().unwrap(),
-            "--ibc-cold-gpio",
-        ])
-        .output()
-        .expect("run cli");
-    assert_eq!(bad_cli.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&bad_cli.stderr).contains("--ibc-emu"));
 }
 
 #[test]

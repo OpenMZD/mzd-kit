@@ -39,9 +39,7 @@ pub use wdog::{
 };
 
 use crate::manifest::EscapeHatch;
-use crate::stager::{
-    IbcEmuMode, PHYS_TRAMP, PreparedCachedPayload, StagedPayloadPlan, StagedSummary,
-};
+use crate::stager::{PHYS_TRAMP, PreparedCachedPayload, StagedPayloadPlan, StagedSummary};
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -133,11 +131,6 @@ pub trait ChainloadPlatform {
     /// Load and execute the verified kexec module via `SYS_init_module`.
     /// On real silicon, a successful jump does not return.
     fn kexec_load_module(&mut self, req: &KexecRequest<'_>) -> Result<(), PlatformError>;
-
-    /// Return the active Gate 2A RAM-only IBC 1.68.21 emulation mode (default `Disabled`).
-    fn ibc_emu_mode(&self) -> IbcEmuMode {
-        IbcEmuMode::Disabled
-    }
 
     /// Optional extra kernel cmdline tokens appended into the staged DTB's `/chosen/bootargs`
     /// in memory before `GLK2` handoff (e.g. `mzd_boot.stock_pid1=1` for Stock OEM -> PID-1
@@ -232,8 +225,6 @@ pub struct PlatformConfig {
     /// (`/dev/galcore`, `/dev/graphics/galcore`, `/dev/mxc_vpu`) userspace clients so GC2000/VPU
     /// AXI bursts drain idle before `oc_kexec_jump.ko` asserts PU reset & GPC power-gate.
     pub proc_dir: PathBuf,
-    /// Opt-in Gate 2A RAM-only IBC 1.68.21 emulation mode (`Disabled` in normal boots).
-    pub ibc_emu_mode: IbcEmuMode,
     /// Optional extra kernel cmdline tokens appended into staged DTB `/chosen/bootargs` in RAM.
     pub extra_cmdline: Option<String>,
 }
@@ -264,7 +255,6 @@ impl Default for PlatformConfig {
             dev_mem_phys_offset: PHYS_TRAMP,
             cpu_sysfs_dir: PathBuf::from("/sys/devices/system/cpu"),
             proc_dir: PathBuf::from("/proc"),
-            ibc_emu_mode: IbcEmuMode::Disabled,
             extra_cmdline: None,
         }
     }
@@ -360,10 +350,6 @@ impl ChainloadPlatform for HostStubPlatform {
         Err(PlatformError::UnsupportedHost(
             "SYS_init_module kexec handoff requires Linux ARMv7".to_string(),
         ))
-    }
-
-    fn ibc_emu_mode(&self) -> IbcEmuMode {
-        self.cfg.ibc_emu_mode
     }
 
     fn extra_cmdline(&self) -> Option<&str> {
