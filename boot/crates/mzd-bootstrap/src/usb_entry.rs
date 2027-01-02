@@ -416,17 +416,58 @@ pub fn run_stage_usb(args: &StageUsbArgs) -> Result<()> {
     Ok(())
 }
 
-fn stream_copy_file(src: &Path, dst: &Path, buf: &mut [u8]) -> Result<()> {
-    let mut reader = File::open(src).with_context(|| format!("open {}", src.display()))?;
-    let mut writer = File::create(dst).with_context(|| format!("create {}", dst.display()))?;
-    loop {
-        let n = reader.read(buf)?;
-        if n == 0 {
-            break;
-        }
-        writer.write_all(&buf[..n])?;
+fn same_existing_file(src: &Path, dst: &Path) -> bool {
+    let (Ok(sm), Ok(dm)) = (fs::symlink_metadata(src), fs::symlink_metadata(dst)) else {
+        return false;
+    };
+    if sm.file_type().is_symlink() || dm.file_type().is_symlink() {
+        return false;
     }
-    writer.flush()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        sm.dev() == dm.dev() && sm.ino() == dm.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        fs::canonicalize(src)
+            .ok()
+            .zip(fs::canonicalize(dst).ok())
+            .is_some_and(|(a, b)| a == b)
+    }
+}
+
+fn stream_copy_file(src: &Path, dst: &Path, buf: &mut [u8]) -> Result<()> {
+    if same_existing_file(src, dst) {
+        return Ok(());
+    }
+    let mut tmp_os = dst.as_os_str().to_os_string();
+    tmp_os.push(format!(".tmp.{}", std::process::id()));
+    let tmp = PathBuf::from(tmp_os);
+    if is_symlink(&tmp) {
+        bail!("refusing pre-existing symlink at {}", tmp.display());
+    }
+    let _ = fs::remove_file(&tmp);
+    let copy_res = (|| -> Result<()> {
+        let mut reader = File::open(src).with_context(|| format!("open {}", src.display()))?;
+        let mut writer = File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
+        loop {
+            let n = reader.read(buf)?;
+            if n == 0 {
+                break;
+            }
+            writer.write_all(&buf[..n])?;
+        }
+        writer.flush()?;
+        Ok(())
+    })();
+    if copy_res.is_err() {
+        let _ = fs::remove_file(&tmp);
+        copy_res?;
+    }
+    set_mode(&tmp, 0o644)?;
+    fs::rename(&tmp, dst)
+        .with_context(|| format!("rename {} -> {}", tmp.display(), dst.display()))?;
     Ok(())
 }
 
@@ -589,6 +630,16 @@ mod tests {
         assert!(usb.join("INSTALL.txt").is_file());
         assert!(!usb.join("README.txt").exists());
         assert!(usb.join("demo-1.0.0.mzd").is_file());
+
+        // Re-running `stage-usb --bundle <dir>/os.mzd --out-dir <dir>` MUST NOT self-truncate!
+        let expected_mzd_bytes = fs::read(&mzd)?;
+        run_stage_usb(&StageUsbArgs {
+            bin: fake_bin.clone(),
+            bundle: Some(usb.join("demo-1.0.0.mzd")),
+            out_dir: Some(usb.clone()),
+            out: None,
+        })?;
+        assert_eq!(fs::read(usb.join("demo-1.0.0.mzd"))?, expected_mzd_bytes);
 
         // Verify ZIP contains INSTALL.txt, Stock triggers, mzd-bootstrap/, and Stored .mzd.
         let mut za = zip::ZipArchive::new(File::open(&zip1)?)?;

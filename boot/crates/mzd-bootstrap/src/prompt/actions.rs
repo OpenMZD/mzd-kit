@@ -4,13 +4,11 @@
 //! `7,784` sectors, 4A ADR 74.00.333A `7,786` sectors, etc.), and canonical `MZF1` factory
 //! Sector-0 recovery (zero Stock rootfs writes, zero external carrier binary).
 
-use super::{
-    BundleInfo, OemPromptArgs, PromptState, RecoveryPayloads, SessionLifecycle, report_error,
-};
-use crate::exit_err;
+use super::{BundleInfo, OemPromptArgs, PromptState, RecoveryPayloads, report_error};
 use crate::sys::{
     UsbLog, check_battery_voltage, is_regular_non_symlink, is_reverse_engaged, sync_fs,
 };
+use crate::{ExitError, exit_err};
 use anyhow::{Context, Result, bail};
 use mzd_boot_kexec::kexec::MzdBundleReader;
 use mzd_boot_kexec::sha256::Sha256;
@@ -24,8 +22,9 @@ use mzd_carrier::flash_helper::{
     build_stage2_overlay_initrd, patch_cmdline_for_stage2_menu,
 };
 use mzd_carrier::kexec_stock::{
-    DEFAULT_STOCK_ATAG_REVISION, DEFAULT_STOCK_MACH_TYPE, DEFAULT_STOCK_MEM_SIZE_BYTES,
-    StockKexecInputs, execute_stock_pid1_via_module, plan_stock_kexec,
+    DEFAULT_EMMC_USER_DEV, DEFAULT_STOCK_ATAG_REVISION, DEFAULT_STOCK_MACH_TYPE,
+    DEFAULT_STOCK_MEM_SIZE_BYTES, StockKexecInputs, execute_stock_pid1_via_module,
+    plan_stock_kexec, switch_emmc_to_user_area,
 };
 use mzd_carrier::platform::{PlatformConfig, native_platform};
 use mzd_carrier::stager::{
@@ -99,15 +98,9 @@ fn execute_try(
     };
     let mut plat = native_platform(cfg);
 
-    if let Ok(mut st) = state.lock() {
-        st.lifecycle = SessionLifecycle::Rebooting;
-    }
     match execute_boot(mzd_path, "", plat.as_mut()) {
         BootOutcome::Chainloaded { .. } => Ok(()),
         BootOutcome::FallthroughToStock { reason } => {
-            if let Ok(mut st) = state.lock() {
-                st.lifecycle = SessionLifecycle::Active;
-            }
             let rc = reason.exit_code();
             report_error(
                 state,
@@ -181,14 +174,27 @@ fn execute_install_or_menu(
         }
     };
 
-    if let Err(err) = launch_recovery_in_process(args, live_cmu, rec, action, choice, state, log) {
-        report_error(
-            state,
-            live_cmu,
-            1,
-            "Could not start Boot Menu",
-            &err.to_string(),
-        );
+    if let Err(err) = launch_recovery_in_process(args, live_cmu, rec, action, choice, log) {
+        if err
+            .downcast_ref::<ExitError>()
+            .is_some_and(|e| e.code == 13)
+        {
+            report_error(
+                state,
+                live_cmu,
+                13,
+                "Cannot continue",
+                "Shift out of Reverse and into Park before continuing.",
+            );
+        } else {
+            report_error(
+                state,
+                live_cmu,
+                1,
+                "Could not start Boot Menu",
+                &err.to_string(),
+            );
+        }
         return Err(err);
     }
     Ok(())
@@ -200,7 +206,6 @@ fn launch_recovery_in_process(
     rec: &RecoveryPayloads,
     action: Stage2OverlayAction,
     choice: &str,
-    state: &Arc<Mutex<PromptState>>,
     log: &mut UsbLog,
 ) -> Result<()> {
     // Keep Renesas VIP MCU active-mode ~7 s watchdog alive across /dev/ffx00 snapshot,
@@ -209,10 +214,12 @@ fn launch_recovery_in_process(
         .then(VipHeartbeatGuard::start_best_effort)
         .flatten();
 
+    let emmc_user_dev = live_cmu.then_some(Path::new(DEFAULT_EMMC_USER_DEV));
     let extracted = read_dynamic_stock_toob_snapshot(
         Path::new("/dev/ffx00"),
         &args.usb_dir,
         Path::new("/dev/mmcblk0boot1"),
+        emmc_user_dev,
         log,
     )?;
     let stock_initrd = extracted
@@ -284,27 +291,38 @@ fn launch_recovery_in_process(
         let _ = guard.stop_and_join();
     }
 
+    // Zero-Brick Invariant #6: unconditionally restore eMMC EXT_CSD[179] PARTITION_ACCESS = 0
+    // (user area) before jumping back into Stock 3.0.35.
+    if live_cmu {
+        let switched = switch_emmc_to_user_area(Path::new(DEFAULT_EMMC_USER_DEV))
+            .map_err(|e| anyhow::anyhow!("restore eMMC PARTITION_ACCESS=0 before kexec: {e}"))?;
+        if !switched {
+            bail!(
+                "cannot restore eMMC PARTITION_ACCESS=0 before kexec: {} not found",
+                DEFAULT_EMMC_USER_DEV
+            );
+        }
+    }
+
+    // FMVSS 111: re-check Reverse gear immediately before SYS_init_module (closing TOCTOU window
+    // across /dev/ffx00 snapshot, .mzd extraction, initrd build, and sync_fs).
+    if is_reverse_engaged(None, &args.root, live_cmu) {
+        return Err(exit_err(13, "OEM_INSTALL_REFUSED: reverse_engaged"));
+    }
+
     let cfg = PlatformConfig {
         quiesce_mount_path: args.usb_dir.clone(),
         ..PlatformConfig::default()
     };
     let mut plat = native_platform(cfg);
 
-    if let Ok(mut st) = state.lock() {
-        st.lifecycle = SessionLifecycle::Rebooting;
-    }
-    let res = execute_stock_pid1_via_module(
+    execute_stock_pid1_via_module(
         &plan,
         Path::new(rec.kexec_module_rel.as_str()),
         &ko_bytes,
         plat.as_mut(),
-    );
-    if let Err(err) = res {
-        if let Ok(mut st) = state.lock() {
-            st.lifecycle = SessionLifecycle::Active;
-        }
-        bail!("in-process kexec-stock failed: {err}");
-    }
+    )
+    .map_err(|err| anyhow::anyhow!("in-process kexec-stock failed: {err}"))?;
     Ok(())
 }
 
@@ -316,6 +334,7 @@ pub(crate) fn read_dynamic_stock_toob_snapshot(
     ffx_dev: &Path,
     usb_dir: &Path,
     boot1_dev: &Path,
+    emmc_user_dev: Option<&Path>,
     log: &mut UsbLog,
 ) -> Result<ExtractedToobStock> {
     let total_bytes = probe_ffx00_size_bytes(ffx_dev)
@@ -329,7 +348,7 @@ pub(crate) fn read_dynamic_stock_toob_snapshot(
     let (layout, spliced_s0) = match validate_factory_sector0_for_total(&live_s0, total_sectors) {
         Ok((_, layout)) => (layout, None),
         Err(_) => {
-            let s0 = recover_factory_sector0(usb_dir, boot1_dev, total_sectors)
+            let s0 = recover_factory_sector0(usb_dir, boot1_dev, emmc_user_dev, total_sectors)
                 .context("missing_factory_sector0_for_non_stock_ffx00")?;
             let (_, layout) = validate_factory_sector0_for_total(&s0, total_sectors)
                 .map_err(|e| anyhow::anyhow!("invalid recovered factory sector 0: {e}"))?;
@@ -347,11 +366,23 @@ pub(crate) fn read_dynamic_stock_toob_snapshot(
         .map_err(|e| anyhow::anyhow!("extract Stock TOOB snapshot: {e}"))
 }
 
+/// RAII guard restoring eMMC `EXT_CSD[179] PARTITION_ACCESS = 0` (user area) immediately after
+/// any `/dev/mmcblk0boot1` read — even on `None` or error return paths (Zero-Brick Invariant #6).
+struct EmmcUserAreaGuard<'a>(Option<&'a Path>);
+impl Drop for EmmcUserAreaGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(dev) = self.0 {
+            let _ = switch_emmc_to_user_area(dev);
+        }
+    }
+}
+
 /// Recover a canonically validated 512 B factory Stock Sector 0 from USB recovery backup
 /// or the mirrored A/B `MZF1` anchor on `boot1` via `mzd-option-a2-ffx00`.
 pub(crate) fn recover_factory_sector0(
     usb_dir: &Path,
     boot1_dev: &Path,
+    emmc_user_dev: Option<&Path>,
     total_sectors: u32,
 ) -> Option<[u8; TOOB_SECTOR_SIZE]> {
     for cand in [
@@ -366,6 +397,7 @@ pub(crate) fn recover_factory_sector0(
             return Some(arr);
         }
     }
+    let _emmc_restore = EmmcUserAreaGuard(emmc_user_dev);
     read_mzf1_anchor(boot1_dev)
         .ok()
         .flatten()
@@ -465,7 +497,7 @@ mod tests {
         for end_sectors in [7_784u32, 7_786u32] {
             let ffx = dir.join(format!("ffx00-{end_sectors}.bin"));
             let s0 = write_synthetic_ffx00(&ffx, end_sectors)?;
-            let ext = read_dynamic_stock_toob_snapshot(&ffx, &dir, &missing_boot1, &mut log)?;
+            let ext = read_dynamic_stock_toob_snapshot(&ffx, &dir, &missing_boot1, None, &mut log)?;
             assert_eq!(ext.factory_sector0, s0);
             assert_eq!(
                 ext.zimage.len(),
@@ -490,13 +522,20 @@ mod tests {
         let encoded = anchor.encode();
 
         let boot1_path = dir.join("boot1.img");
+        let emmc_user_path = dir.join("mmcblk0.img");
+        fs::write(&emmc_user_path, vec![0u8; TOOB_SECTOR_SIZE])?;
         let (off_a, off_b) = (MZF1_SLOT_A_OFFSET as usize, MZF1_SLOT_B_OFFSET as usize);
         let mut boot1 = vec![0u8; MIN_BOOT1_BYTES as usize];
         boot1[off_a..off_a + encoded.len()].copy_from_slice(&encoded);
         boot1[off_b..off_b + encoded.len()].copy_from_slice(&encoded);
         fs::write(&boot1_path, &boot1)?;
         assert_eq!(
-            recover_factory_sector0(&dir, &boot1_path, FFX00_TOTAL_SECTORS),
+            recover_factory_sector0(
+                &dir,
+                &boot1_path,
+                Some(&emmc_user_path),
+                FFX00_TOTAL_SECTORS
+            ),
             Some(s0)
         );
 
@@ -504,7 +543,12 @@ mod tests {
         boot1[off_a + 4..off_a + 8].copy_from_slice(&0u32.to_le_bytes());
         fs::write(&boot1_path, &boot1)?;
         assert_eq!(
-            recover_factory_sector0(&dir, &boot1_path, FFX00_TOTAL_SECTORS),
+            recover_factory_sector0(
+                &dir,
+                &boot1_path,
+                Some(&emmc_user_path),
+                FFX00_TOTAL_SECTORS
+            ),
             Some(s0)
         );
 
@@ -513,7 +557,12 @@ mod tests {
         boot1[crc_pos] ^= 0xff;
         fs::write(&boot1_path, &boot1)?;
         assert_eq!(
-            recover_factory_sector0(&dir, &boot1_path, FFX00_TOTAL_SECTORS),
+            recover_factory_sector0(
+                &dir,
+                &boot1_path,
+                Some(&emmc_user_path),
+                FFX00_TOTAL_SECTORS
+            ),
             None
         );
 
@@ -522,13 +571,23 @@ mod tests {
         bad_s0[76..80].copy_from_slice(&8192u32.to_le_bytes());
         fs::write(dir.join("factory-sector0.bin"), bad_s0)?;
         assert_eq!(
-            recover_factory_sector0(&dir, &boot1_path, FFX00_TOTAL_SECTORS),
+            recover_factory_sector0(
+                &dir,
+                &boot1_path,
+                Some(&emmc_user_path),
+                FFX00_TOTAL_SECTORS
+            ),
             None
         );
 
         fs::write(dir.join("factory-sector0.bin"), s0)?;
         assert_eq!(
-            recover_factory_sector0(&dir, &boot1_path, FFX00_TOTAL_SECTORS),
+            recover_factory_sector0(
+                &dir,
+                &boot1_path,
+                Some(&emmc_user_path),
+                FFX00_TOTAL_SECTORS
+            ),
             Some(s0)
         );
 

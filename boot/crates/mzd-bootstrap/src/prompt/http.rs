@@ -60,9 +60,8 @@ fn handle_request(req: Request, state: &Arc<Mutex<PromptState>>) {
         "/ping" => {
             let usb_ok = is_dir_non_symlink(&st.usb_dir)
                 && (st.choice.is_some() || is_regular_non_symlink(&st.watch_path));
-            let rebooting = st.lifecycle == SessionLifecycle::Rebooting;
-            let alive = st.lifecycle != SessionLifecycle::Closed && (rebooting || usb_ok);
-            let mut obj = serde_json::json!({ "ok": true, "alive": alive, "rebooting": rebooting });
+            let alive = st.lifecycle != SessionLifecycle::Closed && usb_ok;
+            let mut obj = serde_json::json!({ "ok": true, "alive": alive, "rebooting": false });
             let prog_path = st.work_dir.join("progress.json");
             if is_regular_non_symlink(&prog_path)
                 && let Ok(text) = fs::read_to_string(&prog_path)

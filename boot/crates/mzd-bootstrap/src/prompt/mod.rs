@@ -74,7 +74,6 @@ pub(super) struct PromptError {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum SessionLifecycle {
     Active,
-    Rebooting,
     Closed,
 }
 
