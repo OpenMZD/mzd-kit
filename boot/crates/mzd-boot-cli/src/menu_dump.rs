@@ -15,9 +15,9 @@ use mzd_boot_menu::png::write_xrgb8888_png;
 use mzd_boot_menu::render::{render_menu, Canvas, SCREEN_H, SCREEN_W};
 use mzd_boot_menu::state::{
     sanitize_os_label, sanitize_os_version, CompleteKind, DefaultOsChoice, ErrorScreenKind,
-    MenuState, ProgressKind, ReturnScreen, ScratchIssue, ScratchMedia, Screen, UsbBundleInfo,
-    UsbPickerIntent, DEFAULT_COMPLETE_AUTO_RESTART_S, DEFAULT_INSTALLED_NAME,
-    DEFAULT_RECOVERY_COUNTDOWN_S, DEFAULT_USB_NAME,
+    MenuState, ProgressKind, ReturnScreen, Screen, UsbBundleInfo, UsbPickerIntent,
+    DEFAULT_COMPLETE_AUTO_RESTART_S, DEFAULT_INSTALLED_NAME, DEFAULT_RECOVERY_COUNTDOWN_S,
+    DEFAULT_USB_NAME,
 };
 use std::path::{Path, PathBuf};
 
@@ -49,8 +49,6 @@ struct MenuDumpArgs {
     usb_boot_sha256: Option<String>,
     usb_boot_version: Option<String>,
     default_os: DefaultOsChoice,
-    scratch_media: Option<ScratchMedia>,
-    scratch_issue: Option<ScratchIssue>,
     status_notice: Option<String>,
     error_code: Option<String>,
     error_detail: Option<String>,
@@ -87,8 +85,6 @@ impl Default for MenuDumpArgs {
             usb_boot_sha256: None,
             usb_boot_version: None,
             default_os: DefaultOsChoice::Custom,
-            scratch_media: None,
-            scratch_issue: None,
             status_notice: None,
             error_code: None,
             error_detail: None,
@@ -178,36 +174,6 @@ fn parse_policy_flag(
                     ));
                 }
             };
-            Ok(Some(2))
-        }
-        "--scratch-ready" => {
-            let raw = require_str(flag, next)?;
-            parsed.scratch_media = match raw {
-                "none" => None,
-                "usb" => Some(ScratchMedia::UsbDrive),
-                "sd" => Some(ScratchMedia::SdCard),
-                other => {
-                    return Err(format!(
-                        "invalid --scratch-ready '{other}' (expected none, usb, or sd)"
-                    ));
-                }
-            };
-            Ok(Some(2))
-        }
-        "--scratch-issue" => {
-            let raw = require_str(flag, next)?;
-            parsed.scratch_issue = Some(match raw {
-                "exfat-sd" => ScratchIssue::ExfatSd,
-                "ntfs-sd" => ScratchIssue::NtfsSd,
-                "unformatted-sd" => ScratchIssue::UnformattedSd,
-                "low-space-sd" => ScratchIssue::InsufficientSpaceSd,
-                "ro-sd" => ScratchIssue::ReadOnlySd,
-                other => {
-                    return Err(format!(
-                        "invalid --scratch-issue '{other}' (expected exfat-sd, ntfs-sd, unformatted-sd, low-space-sd, or ro-sd)"
-                    ));
-                }
-            });
             Ok(Some(2))
         }
         "--status-notice" => {
@@ -301,7 +267,6 @@ fn parse_menu_dump_args(args: &[String]) -> Result<MenuDumpArgs, String> {
 
 fn preview_error_code(raw: Option<&str>, fallback: &'static str) -> &'static str {
     match raw.map(str::trim) {
-        Some("E-INS-SCRATCH") => "E-INS-SCRATCH",
         Some("E-INS-TWOS") => "E-INS-TWOS",
         Some("E-INS-VIP") => "E-INS-VIP",
         Some("E-INS-PREFLIGHT") => "E-INS-PREFLIGHT",
@@ -317,7 +282,6 @@ fn preview_error_code(raw: Option<&str>, fallback: &'static str) -> &'static str
         Some("E-UPD-STAGE") => "E-UPD-STAGE",
         Some("E-UPD-STAGED-MISSING") => "E-UPD-STAGED-MISSING",
         Some("E-UPD-RESUME") => "E-UPD-RESUME",
-        Some("E-RST-SCRATCH") => "E-RST-SCRATCH",
         Some("E-RST-VIP") => "E-RST-VIP",
         Some("E-RST-MOUNT") => "E-RST-MOUNT",
         Some("E-RST-EXEC") => "E-RST-EXEC",
@@ -358,13 +322,13 @@ fn resolve_error_dump_screen(parsed: &MenuDumpArgs) -> Option<Screen> {
         ),
         "error-restore" => (
             ErrorScreenKind::RestoreFailedPreWrite {
-                code: code("E-RST-SCRATCH"),
+                code: code("E-RST-EXEC"),
                 detail,
             },
             true,
         ),
-        "error-recovery" => (
-            ErrorScreenKind::RecoverySafeToResume {
+        "error-interrupted" => (
+            ErrorScreenKind::OperationInterrupted {
                 code: code("E-UPD-STAGE"),
                 detail,
             },
@@ -504,7 +468,7 @@ fn resolve_dump_screen(
         ),
         other => {
             return Err(format!(
-                "unknown --screen '{other}' (expected main, recovery, usb, usb-picker, confirm-uninstall, confirm-install, popup, first-install, installing, upgrading, uninstalling, complete-install, complete-update, complete-restore, error-install, error-update, error-restore, error-recovery, or error-battery)"
+                "unknown --screen '{other}' (expected main, recovery, usb, usb-picker, confirm-uninstall, confirm-install, popup, first-install, installing, upgrading, uninstalling, complete-install, complete-update, complete-restore, error-install, error-update, error-restore, error-interrupted, or error-battery)"
             ));
         }
     };
@@ -575,9 +539,6 @@ fn render_dump_png(parsed: &MenuDumpArgs, png_path: &Path) -> Result<CmdResult, 
     state.installed_mzd_boot_sha256 = parsed.installed_boot_sha256.clone();
     state.is_first_time_install = parsed.display.first_install;
     state.default_os = parsed.default_os;
-    state.require_scratch_for_uninstall = true;
-    state.scratch_media = parsed.scratch_media;
-    state.scratch_issue = parsed.scratch_issue;
     state.status_notice = parsed.status_notice.clone();
     state.screen = screen;
     let mut canvas = Canvas::new();

@@ -63,7 +63,6 @@ fn bone_stock_snapshot() -> CmuStorageSnapshot {
         boot1: Boot1ProbeState::Blank,
         ffx00_total_sectors: Some(44_744),
         ffx00_sector0: Some(stock_toob_74()),
-        has_incomplete_recovery_journal: false,
     }
 }
 
@@ -110,7 +109,6 @@ fn classifies_bone_stock_two_stage_recovery_and_legacy_states() {
         boot1: Boot1ProbeState::HasMzb1,
         ffx00_total_sectors: Some(44_744),
         ffx00_sector0: Some(stage1_toob(8_192)),
-        has_incomplete_recovery_journal: false,
     };
     assert_eq!(
         classify_cmu_storage(&two_stage),
@@ -125,7 +123,7 @@ fn classifies_bone_stock_two_stage_recovery_and_legacy_states() {
         CmuStorageState::TwoStageInstalled
     );
 
-    // 3. IncompleteRecovery (mid-install power cut after MBR patch, or active journal)
+    // 3. IncompleteRecovery (mid-install power cut after MBR patch before Stage 1 + MZB1 commit)
     let mid_install = CmuStorageSnapshot {
         emmc_mbr: Some(ts_mbr),
         boot1: Boot1ProbeState::Blank,
@@ -134,14 +132,6 @@ fn classifies_bone_stock_two_stage_recovery_and_legacy_states() {
     };
     assert!(matches!(
         classify_cmu_storage(&mid_install),
-        CmuStorageState::IncompleteRecovery { .. }
-    ));
-    let active_journal = CmuStorageSnapshot {
-        has_incomplete_recovery_journal: true,
-        ..bone_stock
-    };
-    assert!(matches!(
-        classify_cmu_storage(&active_journal),
         CmuStorageState::IncompleteRecovery { .. }
     ));
 
@@ -165,7 +155,6 @@ fn classifies_bone_stock_two_stage_recovery_and_legacy_states() {
         boot1: Boot1ProbeState::HasFactoryAnchor,
         ffx00_total_sectors: Some(44_744),
         ffx00_sector0: Some(stage1_toob(8_192)),
-        has_incomplete_recovery_journal: false,
     };
     assert_unsupported_code(&three_part, "CMU-MBR-07");
 }
@@ -185,7 +174,6 @@ fn classifies_unsupported_storage_variants_fail_closed_with_stable_codes() {
         boot1: Boot1ProbeState::HasMzb1,
         ffx00_total_sectors: Some(44_744),
         ffx00_sector0: Some(stage1_toob(8_192)),
-        has_incomplete_recovery_journal: false,
     };
 
     assert_unsupported_code(

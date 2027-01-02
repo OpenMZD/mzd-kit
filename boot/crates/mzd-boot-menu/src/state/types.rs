@@ -54,50 +54,6 @@ pub enum DefaultOsChoice {
     Stock,
 }
 
-/// Writable removable scratch medium (`>= 3 GiB` free) detected for Option 2A Uninstall.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ScratchMedia {
-    UsbDrive,
-    SdCard,
-}
-
-impl ScratchMedia {
-    pub const fn ready_text(self) -> &'static str {
-        match self {
-            Self::UsbDrive => "USB drive ready for temporary backup.",
-            Self::SdCard => "SD card ready for temporary backup.",
-        }
-    }
-}
-
-/// Specific reason an inserted removable SD card cannot serve as temporary backup storage
-/// during Option 2A Restore Factory (shown in amber instead of the generic USB prompt).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ScratchIssue {
-    /// SD card formatted with exFAT (Stock 3.0.35 lacks an exFAT kernel driver).
-    ExfatSd,
-    /// SD card formatted with NTFS (Stock 3.0.35 lacks an NTFS kernel driver).
-    NtfsSd,
-    /// SD card sector 0 is all zeros (unformatted / wiped media).
-    UnformattedSd,
-    /// Writable FAT32/ext4 SD card with less than 3 GiB free.
-    InsufficientSpaceSd,
-    /// Hardware write-protected (`/sys/block/sdX/ro == 1`) or write-locked SD card.
-    ReadOnlySd,
-}
-
-impl ScratchIssue {
-    pub const fn guidance_text(self) -> &'static str {
-        match self {
-            Self::ExfatSd => "SD card is exFAT. Use FAT32 SD or USB (3 GB free).",
-            Self::NtfsSd => "SD card is NTFS. Use FAT32 SD or USB (3 GB free).",
-            Self::UnformattedSd => "SD card is unformatted. Format as FAT32 (3 GB free).",
-            Self::InsufficientSpaceSd => "SD card needs 3 GB free for temporary backup.",
-            Self::ReadOnlySd => "SD card is read-only. Use another SD or USB drive.",
-        }
-    }
-}
-
 /// Completion screen kind shown after a successful Install, Update, or Restore Factory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompleteKind {
@@ -115,24 +71,17 @@ impl CompleteKind {
         }
     }
 
-    /// True iff this completion screen MUST hard-gate restart on physical USB/SD removal.
-    ///
-    /// Restore Factory boots back into Stock Mazda Connect where leaving an installer USB
-    /// plugged in would re-trigger `jci-autoupdate`. Install and Update boot directly into
-    /// the installed custom OS (`MZB1_ACTION_INSTALL_COMPLETE`), where `mzdd` suppresses
-    /// identical-bundle USB prompts, so a calm auto-restart without forcing unplug is safe.
+    /// True iff this completion screen gates restart on physical USB removal when an installer
+    /// USB drive happens to be attached (Restore Factory boots back into Stock Mazda Connect
+    /// where leaving an installer USB plugged in would re-trigger `jci-autoupdate`).
     pub const fn requires_media_removal(self) -> bool {
         matches!(self, Self::Restore)
     }
 
     /// Single-line status copy rendered under the completion title (strictly ASCII `0x20..=0x7e`).
     pub fn prompt_text(self, media_removed: bool, auto_restart_s: Option<u8>) -> String {
-        if self.requires_media_removal() {
-            if media_removed {
-                "Drive removed.".to_string()
-            } else {
-                "Unplug USB/SD drive to restart.".to_string()
-            }
+        if self.requires_media_removal() && !media_removed {
+            "Unplug USB drive to restart.".to_string()
         } else if let Some(secs) = auto_restart_s {
             let s = secs.max(1);
             format!("Restarting in {s}s...")
@@ -148,7 +97,7 @@ pub enum ErrorScreenKind {
     InstallFailedPreWrite { code: &'static str, detail: String },
     UpdateFailedPreWrite { code: &'static str, detail: String },
     RestoreFailedPreWrite { code: &'static str, detail: String },
-    RecoverySafeToResume { code: &'static str, detail: String },
+    OperationInterrupted { code: &'static str, detail: String },
     LowBatteryPreWrite { code: &'static str, detail: String },
     UnsupportedStorage { code: &'static str },
 }
@@ -159,7 +108,7 @@ impl ErrorScreenKind {
             Self::InstallFailedPreWrite { .. } => "Install Failed",
             Self::UpdateFailedPreWrite { .. } => "Update Failed",
             Self::RestoreFailedPreWrite { .. } => "Restore Failed",
-            Self::RecoverySafeToResume { .. } => "Operation Interrupted",
+            Self::OperationInterrupted { .. } => "Operation Interrupted",
             Self::LowBatteryPreWrite { .. } => "Battery Too Low",
             Self::UnsupportedStorage { .. } => "Unsupported System",
         }
@@ -167,13 +116,14 @@ impl ErrorScreenKind {
 
     pub fn body(&self) -> &'static str {
         match self {
-            Self::InstallFailedPreWrite { .. }
-            | Self::UpdateFailedPreWrite { .. }
-            | Self::RestoreFailedPreWrite { .. } => {
+            Self::InstallFailedPreWrite { .. } | Self::UpdateFailedPreWrite { .. } => {
                 "Your car was not modified. Check the drive and try again."
             }
-            Self::RecoverySafeToResume { .. } => {
-                "Your backup is safe on the USB/SD drive. Leave the drive plugged in and restart to resume automatically."
+            Self::RestoreFailedPreWrite { .. } => {
+                "Your car was not modified. Restart and try again."
+            }
+            Self::OperationInterrupted { .. } => {
+                "Your Mazda Connect data is safe. Restart to return to Mazda Connect or mzd-boot and retry cleanly."
             }
             Self::LowBatteryPreWrite { .. } => {
                 "Car battery is below 11.0 V. Start the engine and try again. No changes were made."
@@ -190,7 +140,7 @@ impl ErrorScreenKind {
             Self::InstallFailedPreWrite { code, .. }
             | Self::UpdateFailedPreWrite { code, .. }
             | Self::RestoreFailedPreWrite { code, .. }
-            | Self::RecoverySafeToResume { code, .. }
+            | Self::OperationInterrupted { code, .. }
             | Self::LowBatteryPreWrite { code, .. }
             | Self::UnsupportedStorage { code } => *code,
         };
@@ -203,7 +153,7 @@ impl ErrorScreenKind {
             Self::InstallFailedPreWrite { detail, .. }
             | Self::UpdateFailedPreWrite { detail, .. }
             | Self::RestoreFailedPreWrite { detail, .. }
-            | Self::RecoverySafeToResume { detail, .. }
+            | Self::OperationInterrupted { detail, .. }
             | Self::LowBatteryPreWrite { detail, .. } => detail.as_str(),
             Self::UnsupportedStorage { .. } => "",
         };
@@ -233,8 +183,7 @@ pub struct TwoStageBundleInfo {
 
 /// Verified `.mzd` OS bundle currently plugged in.
 ///
-/// Intentionally stores ONLY `bundle_path: PathBuf` (never an open `File` / `ZipArchive`)
-/// so single-stick RO -> RW unmount never hits `-EBUSY`.
+/// Intentionally stores ONLY `bundle_path: PathBuf` (never an open `File` / `ZipArchive`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UsbBundleInfo {
     pub bundle_path: PathBuf,
@@ -351,17 +300,17 @@ pub enum ReturnScreen {
 /// Active calm monochrome progress screen (`Screen 8` / `Screen 9` / `Screen 10`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProgressKind {
-    /// First-time Path A install (multi-minute `p1` shrink/restore with USB/SD).
+    /// First-time Two-Stage install (`~1 min` in-place `relrs` shrink + OS install).
     FirstTimeInstall,
-    /// Fast thrash-free Path A OS swap to a different OS (`~5–15 s`, zero `p1` touch).
+    /// Fast thrash-free OS swap to a different OS (`~5–15 s`, zero `p1` touch).
     Installing,
-    /// Fast thrash-free Path A in-place upgrade of the same OS (`~5–15 s`, zero `p1` touch).
+    /// Fast thrash-free in-place upgrade of the same OS (`~5–15 s`, zero `p1` touch).
     Upgrading,
-    /// Option 2A full Uninstall (multi-minute `p1` restore with USB/SD).
+    /// Zero-USB Restore Factory (`~40 s` in-place `relrs` grow + factory revert & tail scrub).
     Uninstalling,
 }
 
-/// Progress step index (`0 = Verifying 25%`, `1 = active work`, `2 = Restarting 100%`).
+/// Progress step index (`0 = Preparing 0%`, `1 = active work`, `2 = Complete 100%`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProgressStep {
     pub pct: u8,
@@ -379,8 +328,8 @@ pub const FIRST_INSTALL_STEPS: [ProgressStep; 3] = [
     },
     ProgressStep {
         pct: 50,
-        label: "Restoring Mazda resources",
-        eta_secs: Some(90),
+        label: "Resizing Mazda resources",
+        eta_secs: Some(30),
         done: false,
     },
     ProgressStep {
@@ -443,7 +392,7 @@ pub const UNINSTALL_STEPS: [ProgressStep; 3] = [
     ProgressStep {
         pct: 50,
         label: "Restoring Mazda resources",
-        eta_secs: Some(90),
+        eta_secs: Some(5),
         done: false,
     },
     ProgressStep {
@@ -473,7 +422,7 @@ pub enum Screen {
         intent: UsbPickerIntent,
         return_to: ReturnScreen,
     },
-    /// Screen 4: Confirm Uninstall (`Cancel` focused by default -> `Restore Factory`, gated by 3 GB USB/SD).
+    /// Screen 4: Confirm Uninstall (`Cancel` focused by default -> `Restore Factory`, Zero-USB).
     ConfirmUninstall {
         focus: usize,
         return_to: ReturnScreen,
@@ -492,8 +441,9 @@ pub enum Screen {
         pct_override: Option<u8>,
         eta_secs_override: Option<u16>,
     },
-    /// Post-action completion screen: Restore Factory requires unplugging USB/SD before Restart;
-    /// Install/Update show a calm auto-restart countdown (with immediate OK override).
+    /// Post-action completion screen: Install/Update/Zero-USB Restore show a calm auto-restart
+    /// countdown (with immediate OK override); if an installer USB was plugged during Restore,
+    /// waits for USB unplug before Restart.
     ActionComplete {
         kind: CompleteKind,
         media_removed: bool,
@@ -522,10 +472,6 @@ pub enum MenuInput {
     Tick1s,
     UsbInserted(Vec<UsbBundleInfo>),
     UsbRemoved,
-    /// Live removable USB/SD (`>= 3 GiB` writable) scratch media change for Option 2A Uninstall.
-    ScratchMediaChanged(Option<ScratchMedia>),
-    /// Specific SD scratch issue (exFAT / NTFS / <3 GB / read-only) detected when no scratch media is ready.
-    ScratchIssueChanged(Option<ScratchIssue>),
     /// Watched removable drive was physically unplugged while on `Screen::ActionComplete`.
     WatchedMediaRemoved,
 }

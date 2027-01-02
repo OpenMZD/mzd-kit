@@ -27,10 +27,8 @@
   var osName =
     typeof cfg.osName === "string" && cfg.osName.length > 0 ? cfg.osName : "<unnamed>";
   var allowInstall = cfg.allowInstall !== false;
-  var promptMode =
-    cfg.mode === "resume" ? "resume" : cfg.mode === "multi" ? "multi" : "usb";
+  var promptMode = cfg.mode === "multi" ? "multi" : "usb";
   var bundleCount = typeof cfg.bundleCount === "number" && cfg.bundleCount > 1 ? cfg.bundleCount : 2;
-  var resumeOp = cfg.resumeOp === "uninstall" ? "uninstall" : "install";
   var baseUrl = "http://127.0.0.1:" + String(Math.floor(port));
   var own = Object.prototype.hasOwnProperty;
 
@@ -47,8 +45,7 @@
 
   var dead = false;
   var busy = false;
-  var stage =
-    promptMode === "resume" ? "resume" : promptMode === "multi" ? "multi" : "choose"; // choose | multi | resume | progress | notice
+  var stage = promptMode === "multi" ? "multi" : "choose"; // choose | multi | progress | notice
   var activeDialog = null;
   var activeRestores = [];
   var wakeTimer = null;
@@ -516,39 +513,6 @@
           }
         }
       );
-    } else if (stage === "resume") {
-      var isUninst = resumeOp === "uninstall";
-      var rTitle = isUninst ? "Resume Uninstall?" : "Resume Install?";
-      var rBody = isUninst
-        ? "Previous uninstall of " + osName + " was interrupted.\nResume now to finish restoring Mazda Connect."
-        : "Previous install of " + osName + " was interrupted.\nResume now to finish installing.";
-      var rProgTitle = isUninst
-        ? "Uninstalling " + osName + "..."
-        : "Installing " + osName + "...";
-      var rProgSub =
-        "Do not turn off the car or remove USB/SD.\nPress brake or open driver door every 5 mins.";
-      openDialog(
-        fw,
-        rTitle,
-        rBody,
-        {
-          button1: { label: "Cancel", appData: "cancel" },
-          button2: { label: "Resume", appData: "resume" }
-        },
-        false,
-        function (action) {
-          if (dead) {
-            return;
-          }
-          if (action === "cancel" || action === "back") {
-            cleanup("cancel");
-          } else if (action === "resume") {
-            dispatchChoice("resume", rProgTitle, rProgSub);
-          } else {
-            scheduleWake(250);
-          }
-        }
-      );
     } else if (stage === "notice") {
       openDialog(
         fw,
@@ -570,16 +534,15 @@
             cleanup("session_ended");
             return;
           }
-          stage =
-            promptMode === "resume" ? "resume" : promptMode === "multi" ? "multi" : "choose";
+          stage = promptMode === "multi" ? "multi" : "choose";
           scheduleWake(20);
         }
       );
     } else if (stage === "progress") {
       openDialog(
         fw,
-        activeProgressTitle || "Installing " + osName + "...",
-        activeProgressSub || "Do not turn off the car or remove USB/SD.",
+        activeProgressTitle || "Starting installer...",
+        activeProgressSub || "Do not remove the USB drive.",
         null,
         true,
         function () {
@@ -692,9 +655,7 @@
             ? " · " + res.progress.eta
             : "";
           var pLine = (pPhase ? pPhase + " (" : "(") + String(Math.floor(res.progress.pct)) + "%)" + pEta;
-          var caution = res.progress.multiMinute
-            ? "Do not turn off the car or remove USB/SD.\nPress brake or open driver door every 5 mins.\n" + pLine
-            : "Do not turn off the car or remove USB/SD.\n" + pLine;
+          var caution = "Do not turn off the car or remove the USB drive.\n" + pLine;
           activeProgressSub = caution;
           if (activeDialog && typeof activeDialog.setText2 === "function") {
             try {

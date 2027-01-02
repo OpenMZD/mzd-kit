@@ -89,10 +89,10 @@ fn handle_request(req: Request, state: &Arc<Mutex<PromptState>>) {
 }
 
 fn evaluate_choose(st: &mut PromptState, act: &str, moving: bool) -> (u16, String) {
-    if !matches!(act, "cancel" | "try" | "install" | "resume" | "menu") {
+    if !matches!(act, "cancel" | "try" | "install" | "menu") {
         return (400, r#"{"ok":false,"error":"bad_action"}"#.into());
     }
-    if matches!(act, "install" | "resume" | "menu") && !st.allow_install {
+    if matches!(act, "install" | "menu") && !st.allow_install {
         return (
             400,
             r#"{"ok":false,"error":"install_not_supported"}"#.into(),

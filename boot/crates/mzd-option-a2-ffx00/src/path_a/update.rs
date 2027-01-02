@@ -5,7 +5,8 @@
 use super::payloads::{
     MAX_RECOVERY_OVERLAY_BYTES, classify_stage2_overlay_filename, ensure_persist_dirs,
     open_mzd_bundle, p3_stage2_overlay_matches_sha256, read_verified_mzd_entry,
-    recover_interrupted_os_swap, remove_dir_or_file_nofollow, sync_os_partition_durable,
+    recover_interrupted_os_swap, remove_dir_or_file_nofollow, remove_stage2_overlay_sibling,
+    sync_os_partition_durable,
 };
 use super::staging::{
     StageProgressRange, refresh_p3_stock_factory_files_from_live_ffx00,
@@ -73,14 +74,11 @@ fn refresh_p3_stage2_overlay_if_changed(
     let factory_dir = refresh.p3_rw_dir.join("mzd-boot/factory");
     fs::create_dir_all(&factory_dir)
         .map_err(|e| OptionA2Error::Io(format!("create {}: {e}", factory_dir.display())))?;
-    let sibling = if target_name == "stage2-overlay.cpio.gz" {
-        "stage2-overlay.cpio"
-    } else {
-        "stage2-overlay.cpio.gz"
-    };
-    let _ = fs::remove_file(factory_dir.join(sibling));
     write_atomic_regular_backup(&factory_dir.join(target_name), ov_bytes)?;
-    // Flush p3 ext4 journal + block cache durably BEFORE touching `/dev/ffx00` NAND!
+    // Flush p3 ext4 journal + block cache durably BEFORE unlinking any alternate-extension
+    // sibling or touching `/dev/ffx00` NAND!
+    sync_os_partition_durable(&factory_dir);
+    remove_stage2_overlay_sibling(&factory_dir, target_name)?;
     sync_os_partition_durable(&factory_dir);
     Ok(true)
 }

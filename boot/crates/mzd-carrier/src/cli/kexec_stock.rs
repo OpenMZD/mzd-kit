@@ -231,19 +231,12 @@ fn apply_requested_overlay(
             .as_deref()
             .unwrap_or("stage2-menu")
             .to_string();
-        let action = match action_label.as_str() {
-            "stage2-menu" => Stage2OverlayAction::Menu {
-                initial_screen: parsed
-                    .stage2_initial_screen
-                    .clone()
-                    .unwrap_or_else(|| "menu".to_string()),
-                bench_stdin: parsed.stage2_bench_stdin,
-            },
-            "path-a-uninstall" => Stage2OverlayAction::PathAUninstall {
-                os_name: parsed.os_name.clone(),
-                scratch_dev: parsed.scratch_dev.clone(),
-            },
-            _ => unreachable!(),
+        let action = Stage2OverlayAction::Menu {
+            initial_screen: parsed
+                .stage2_initial_screen
+                .clone()
+                .unwrap_or_else(|| "menu".to_string()),
+            bench_stdin: parsed.stage2_bench_stdin,
         };
         let s2_res = build_stage2_overlay_initrd(&Stage2OverlayBuildInputs {
             stock_initrd,

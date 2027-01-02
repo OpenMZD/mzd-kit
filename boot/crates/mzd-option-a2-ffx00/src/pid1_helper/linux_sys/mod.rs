@@ -6,7 +6,6 @@ mod display_wait;
 mod entry;
 mod modules_bringup;
 mod path_a_ops;
-mod scratch_ops;
 mod stage2_launch;
 mod vip_guard;
 
@@ -16,7 +15,6 @@ pub(crate) use display_wait::{
 pub use entry::run_as_pid1;
 pub(crate) use modules_bringup::read_stock_region_profile_ro;
 pub(crate) use path_a_ops::{Pid1PathAOps, Pid1PathAOpsConfig};
-pub(crate) use scratch_ops::ensure_sd_block_node;
 pub(crate) use stage2_launch::{execve_in_place, write_reexec_sentinel_atomic};
 pub(crate) use vip_guard::VipKeepaliveGuard;
 
@@ -165,6 +163,20 @@ pub(crate) fn umount_path(target: &str) {
             "GL_FLASH_HELPER_UMOUNT_WARN: umount({target}) failed: {err}; MNT_DETACH failed: {det_err}"
         );
     }
+}
+
+pub(crate) fn ensure_sd_block_node(dev: &str) -> bool {
+    let p = Path::new(dev);
+    let Some(name) = dev.strip_prefix("/dev/") else {
+        return false;
+    };
+    let disk: String = name.chars().take_while(|c| !c.is_ascii_digit()).collect();
+    let sys_path = if disk == name {
+        format!("/sys/block/{disk}/dev")
+    } else {
+        format!("/sys/block/{disk}/{name}/dev")
+    };
+    wait_block_dev(p, &sys_path, 5, Duration::from_millis(20))
 }
 
 pub(crate) fn wait_block_dev(

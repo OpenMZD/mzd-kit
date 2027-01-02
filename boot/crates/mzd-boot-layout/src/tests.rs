@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Unit tests for `mzd-boot-layout` allowlist, RelFS CLI guards, slot budget, MBR validation, and
-//! slot initramfs format classification.
+//! Unit tests for `mzd-boot-layout` allowlist, slot budget, MBR validation, regional floors,
+//! and slot initramfs format classification.
 #![forbid(unsafe_code)]
 
 use super::*;
@@ -44,81 +44,6 @@ fn allowlist_matches_verified_multi_region_bootloaders() {
         BootloaderPartition::Mtd0Bootstrap,
         "0000000000000000000000000000000000000000000000000000000000000000"
     ));
-}
-
-#[test]
-fn relfs_cli_builders_enforce_devname_first_and_reject_protected_targets() {
-    let mkfs_args = build_mkfs_relfs_args("/dev/mmcblk0p1").expect("p1 allowed");
-    assert_eq!(
-        mkfs_args,
-        vec!["/dev/mmcblk0p1", "-B:4096", "-V:3", "-NoConfirm"]
-    );
-
-    // Hard safety invariant: bulk-restore RelFS mount opts must NEVER contain ignoresync or trans=0.
-    assert_eq!(RELFS_BULK_RESTORE_MOUNT_OPTS, "trans=5020");
-    assert!(validate_relfs_mount_opts("").is_ok());
-    assert!(validate_relfs_mount_opts("ro,noatime").is_ok());
-    assert!(validate_relfs_mount_opts(RELFS_BULK_RESTORE_MOUNT_OPTS).is_ok());
-    assert!(validate_relfs_mount_opts(&format!("noatime,{RELFS_BULK_RESTORE_MOUNT_OPTS}")).is_ok());
-    for bad_opts in [
-        "ignoresync",
-        "noatime,ignoresync",
-        "IGNORESYNC",
-        "trans=5020,ignoresync",
-        "trans=0",
-        "trans=0000",
-        "trans=0x0",
-        "noatime,trans=0",
-        "trans=4000",
-        "trans=0020",
-        "trans=1000",
-        "trans=",
-        "trans=xyz",
-        "trans=5020\n",
-        "trans=5020\x01",
-        "trans=5020\x1b",
-        "trans=5020\x7f",
-    ] {
-        assert!(
-            matches!(
-                validate_relfs_mount_opts(bad_opts),
-                Err(LayoutError::InvariantViolation(_))
-            ),
-            "expected rejection for forbidden relfs mount opts `{bad_opts}`"
-        );
-    }
-
-    let fsck_full = build_fsck_relfs_args("/dev/mmcblk0p1", false).expect("p1 fsck allowed");
-    assert_eq!(fsck_full, vec!["/dev/mmcblk0p1", "-V:3"]);
-
-    let fsck_quick = build_fsck_relfs_args("/tmp/loop0", true).expect("loopback allowed");
-    assert_eq!(fsck_quick, vec!["/tmp/loop0", "-V:3", "-Quick"]);
-
-    for forbidden in [
-        "/dev/mmcblk0p2",
-        "/dev/mmcblk0p3",
-        "/dev/mmcblk0",
-        "/dev/mtd0",
-        "/dev/sda1",
-        "mmcblk0p1",
-        "/dev/loop",
-        "/dev/loop0/../mmcblk0p2",
-    ] {
-        assert!(
-            matches!(
-                build_mkfs_relfs_args(forbidden),
-                Err(LayoutError::InvariantViolation(_))
-            ),
-            "expected rejection for {forbidden}"
-        );
-        assert!(
-            matches!(
-                build_fsck_relfs_args(forbidden, false),
-                Err(LayoutError::InvariantViolation(_))
-            ),
-            "expected fsck rejection for {forbidden}"
-        );
-    }
 }
 
 #[test]
@@ -215,8 +140,8 @@ fn slot_initramfs_format_single_source_magic_and_filenames() {
 }
 
 #[test]
-fn regional_74x_p1_floor_flavor_parsing_and_install_duration_estimates() {
-    // Exact 74.x region payload sizes and calibrated Confirm Install durations.
+fn regional_74x_p1_floor_and_flavor_parsing() {
+    // Exact 74.x region payload sizes.
     assert_eq!(
         RegionProfile::Na.typical_resources_used_bytes(),
         919_593_532
@@ -229,9 +154,6 @@ fn regional_74x_p1_floor_flavor_parsing_and_install_duration_estimates() {
         RegionProfile::Eu.typical_resources_used_bytes(),
         2_529_973_599
     );
-    assert_eq!(RegionProfile::Na.estimated_first_install_minutes(), 6);
-    assert_eq!(RegionProfile::Adr4a.estimated_first_install_minutes(), 13);
-    assert_eq!(RegionProfile::Eu.estimated_first_install_minutes(), 16);
 
     // Exact Stock /jci/version.ini JCI_SW_FLAVOR parsing (with conservative EU fallback).
     assert_eq!(

@@ -217,10 +217,9 @@ pub(in crate::pid1_helper) fn run_pid1_stage2_menu(
         .detected_region
         .unwrap_or_else(super::read_stock_region_profile_ro);
     mzd_boot_menu::diag_log::log_stdout(&format!(
-        "STAGE2_STOCK_REGION: region={} min_p1_mib={} est_mins={}",
+        "STAGE2_STOCK_REGION: region={} min_p1_mib={}",
         detected_region.as_str(),
-        detected_region.min_p1_mib(),
-        detected_region.estimated_first_install_minutes()
+        detected_region.min_p1_mib()
     ));
 
     // Release initial bring-up VipKeepaliveGuard cleanly BEFORE handing `/dev/spidev1.0`

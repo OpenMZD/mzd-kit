@@ -1,31 +1,36 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Two-Stage Single-Slot (`mmcblk0p3` 16 MiB kernel-RO Stage 2, `mmcblk0p4` writable OS sandbox,
-//! `~80 KiB` `MZD1` Stage 1 SPL in `/dev/ffx00`, `MZB1 v2` on `mmcblk0boot1`, and Option 2A USB/SD
-//! scratch Uninstall) orchestration engine.
+//! `~80 KiB` `MZD1` Stage 1 SPL in `/dev/ffx00`, `MZB1 v2` on `mmcblk0boot1`) orchestration
+//! engine powered by `relrs` in-place Copy-on-Write RelFS shrink/grow.
 //!
 //! Covers:
-//! 1. **First-time Install & Power-Cut Resume:** Streams `p1` to FAT32-safe
-//!    `MZD_RECOVERY/p1-backup.tar` + SHA-256 verify (`0` car writes) -> patches 4-part MBR ->
-//!    `mkfs.relfs` shrunk `p1` -> extracts `.tar` (with full in-flight SHA-256 verify) +
-//!    `fsck.relfs` + post-`fsck` exact metadata commit verification -> formats `p3` + `p4` `ext4`
-//!    -> archives factory backups on `p3` & populates `p4:/mzd-boot/os/{boot,rootfs,meta.toml}` ->
-//!    commits `MZB1 v2` (`trial_pending = true`) -> flashes `MZD1 v2` Stage 1 via 3-step Stock-first
-//!    rule -> deletes `MZD_RECOVERY/` ONLY after `Completed`.
+//! 1. **First-time Install (`~1 min`, read-only USB, zero USB scratch):**
+//!    Measures `mmcblk0p1` directly via `relrs::volume::Volume::open` + `inspect_report(false)` ->
+//!    computes regional `74.x`-safe target size (`NA >= 920` / `4A >= 1,980` / `EU >= 2,415 MiB`) ->
+//!    dry-run preflights `relrs::resize::shrink_volume` (`0` writes to any partition!) -> shrinks
+//!    `mmcblk0p1` in place via CoW (`no_truncate: true`, idempotent across power cuts!) -> commits
+//!    4-partition MBR (`p1 = new_blocks * 8` sectors, `p2` bit-exact immutable, `p3` 16 MiB ext4,
+//!    `p4` remaining eMMC ext4) -> strictly verifies `Volume::open` exact `1:1`
+//!    `backing_size_bytes == master.volume_bytes()` -> formats & populates `p3` + `p4` -> commits
+//!    mirrored `MZB1 v2` + `MZF1` on `boot1` (`EXT_CSD[179] = 0` restored) -> flashes Stage 1
+//!    Sector 0 last.
 //! 2. **Power-Cut-Safe Single-Slot Atomic Update (`~5–15 s`):** Never touches `p1` or MBR; stages
 //!    into `p4:/mzd-boot/os.next/` + SHA-256 verify + sync -> atomic `rename(os -> os.prev)` +
 //!    `rename(os.next -> os)` + dir `fsync` -> optionally updates Stage 1 (`0` NAND writes when
 //!    SHA-256 matches!) -> commits `MZB1 v2` (`trial_pending = true`, `default_os = custom`,
-//!    `next_action = InstallComplete`) -> cleans `os.prev` (and any retired legacy `slots/` +
-//!    `boot-state.toml` on `v1 -> v2` in-place upgrade).
-//! 3. **Strict Option 2A Uninstall & Power-Cut Resume:**
-//!    (1) Stream `p1` -> `MZD_RECOVERY/p1-backup.tar` + SHA-256 verify (`0` car writes),
-//!    (2) Restore factory `/dev/ffx00` Sector 0 FIRST,
-//!    (3) Clear `/dev/ffx00` tail `8,192..44,680` to `0xFE`,
-//!    (4) Restore exact `512 B` factory MBR & verify,
-//!    (5) `mkfs.relfs` full `p1` + extract `.tar` (in-flight SHA-256) + `fsck.relfs` +
-//!    post-`fsck` exact metadata commit verification,
-//!    (6) Scrub `mmcblk0boot1` to factory fill (`PARTITION_ACCESS=0`),
-//!    (7) Remove `MZD_RECOVERY/` ONLY after every step passes!
+//!    `next_action = InstallComplete`) -> cleans `os.prev`.
+//! 3. **Zero-USB Factory Restore (`~40 s`, zero USB required, `INV-05` power-cut safe):**
+//!    Loads verified factory MBR (`p3:/mzd-boot/factory/mbr-factory.bin` or deterministic fallback
+//!    reconstruction matching immutable `p2`) + verified factory `/dev/ffx00` Sector 0 (preserving
+//!    live valid `FactoryStock` Sector 0 if post-`.up`) into RAM -> verifies `Volume::open(p1)`
+//!    clean -> unmounts `p3`/`p4` ->
+//!    (1) Atomically restores `/dev/ffx00` Sector 0 **ONLY** first (`< 5 ms`, no-op if already
+//!    `FactoryStock`, so IBC immediately boots Stock Mazda Connect independent of `p3`/`p4`),
+//!    (2) Restores exact factory 2-partition MBR + partition sync,
+//!    (3) Grows `p1` in place via `relrs::resize::grow_volume_with_progress` and strictly verifies
+//!    `Volume::open` exact `1:1` `backing_size_bytes == master.volume_bytes()`,
+//!    (4) Scrubs `/dev/ffx00` tail past live `stock_protected_end_excl` and scrubs `mmcblk0boot1`
+//!    to `boot1_factory_fill` (`EXT_CSD[179] = 0` restored).
 
 mod install;
 mod payloads;
@@ -37,27 +42,23 @@ mod update;
 #[cfg(test)]
 pub(crate) mod tests;
 
-pub use install::execute_path_a_install_or_resume;
+pub use install::execute_path_a_install;
 pub use payloads::{
     p3_stage2_overlay_matches_sha256, recover_interrupted_os_swap, sanitize_two_stage_slot_cmdline,
 };
-pub use progress::{
-    EtaSmoother, OverallEtaTracker, PathAProgressPhase, ProgressEmitKind, ProgressEmitThrottle,
-    format_dynamic_eta,
-};
+pub use progress::{PathAProgressPhase, ProgressEmitKind, ProgressEmitThrottle};
 pub use staging::stage_two_stage_p3_factory_files;
-pub use uninstall::execute_path_a_uninstall_or_resume;
+pub use uninstall::execute_path_a_uninstall;
 pub use update::{
     Stage1UpdateOptions, Stage2OverlayRefresh, execute_single_slot_update,
     execute_single_slot_update_with_progress, update_stage1_bootloader,
 };
 
-use crate::scratch::ScratchMediaKind;
-use crate::sha256::{Digest, Sha256};
+use crate::sha256::Digest;
 use crate::{OptionA2Error, SECTOR_SIZE, WriteSafetyAuth};
 use mzd_boot_layout::os_meta::{DefaultOs, OsMeta};
-use mzd_boot_layout::recovery::{RecoveryJournal, RecoveryStage, save_recovery_journal_atomic};
 use mzd_boot_layout::{DiskGeometry, ShrinkPolicy};
+use relrs::resize::{ResizePhase, ResizeProgress};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -66,13 +67,20 @@ pub trait PathAOps {
     fn disk_geometry(&self) -> DiskGeometry;
     fn read_mbr(&self) -> Result<[u8; 512], OptionA2Error>;
     fn write_mbr_and_verify(&mut self, mbr: &[u8; 512]) -> Result<(), OptionA2Error>;
-    fn p1_dir(&self) -> &Path;
+    /// Block device path (`/dev/mmcblk0p1` on hardware) or loopback RelFS fixture image for `p1`.
+    fn p1_dev_path(&self) -> &Path;
+    /// Ensure `mmcblk0p1` is unmounted before direct block-device `relrs` CoW resize or MBR write.
+    fn unmount_p1_if_mounted(&mut self) -> Result<(), OptionA2Error> {
+        Ok(())
+    }
+    /// Ensure `mmcblk0p3` and `mmcblk0p4` are unmounted before factory MBR restoration.
+    fn unmount_p3_and_p4(&mut self) -> Result<(), OptionA2Error> {
+        Ok(())
+    }
     fn p3_dir(&self) -> &Path;
-    fn format_and_mount_p1(&mut self, new_p1_sectors: u64) -> Result<(), OptionA2Error>;
-    fn fsck_p1(&mut self) -> Result<(), OptionA2Error>;
     fn format_and_mount_p3(&mut self, p3_sectors: u64) -> Result<(), OptionA2Error>;
     /// Optional `mmcblk0p4` mountpoint for Two-Stage 4-partition installs (`p3` = 16 MiB Stage 2
-    /// + factory backups; `p4` = ~1.97 GiB OS sandbox).
+    /// + factory backups; `p4` = remaining eMMC OS sandbox).
     fn p4_dir(&self) -> Option<&Path> {
         None
     }
@@ -82,26 +90,14 @@ pub trait PathAOps {
             "two-stage p4 formatting is not supported by this PathAOps backend".to_string(),
         ))
     }
-    /// Mount an already-formatted `mmcblk0p4` RW when resuming a Two-Stage install after `InstallP3Populated`.
-    fn mount_existing_p4_rw(&mut self) -> Result<(), OptionA2Error> {
-        Ok(())
-    }
     fn ffx00_path(&self) -> &Path;
     fn boot1_path(&self) -> Option<&Path>;
     fn write_auth(&self) -> WriteSafetyAuth;
-    /// Synchronously flush removable scratch media (kernel VFS/FAT32 tables, renamed directory
-    /// entries, and block-device write cache) to physical flash before mutating eMMC MBR or
-    /// `/dev/ffx00`. Mandatory on Stock Linux `3.0.35` `vfat` where `fsync(dir_fd)` alone does
-    /// not flush FAT32 directory renames or USB SCSI write caches within the 30 s dirty window.
-    fn sync_scratch_media(&mut self) -> Result<(), String>;
-    fn on_progress(
-        &mut self,
-        _phase: PathAProgressPhase,
-        _pct: u8,
-        _eta: Option<&str>,
-        _multi_minute_p1_copy: bool,
-    ) {
-    }
+    /// Hook invoked right before the first mutating internal storage write (RelFS shrink/grow,
+    /// MBR commit, `/dev/ffx00`, or `boot1`) so callers can accurately report pre-write vs
+    /// mid-write failures without any USB journal.
+    fn mark_car_writes_started(&mut self) {}
+    fn on_progress(&mut self, _phase: PathAProgressPhase, _pct: u8, _eta: Option<&str>) {}
 }
 
 /// Summary report returned by [`update_stage1_bootloader`].
@@ -140,35 +136,29 @@ pub struct MzdBootFlashReport {
     pub mzd_boot_sha256: String,
 }
 
-/// Summary report from first-time 4-partition install (or resumed install).
+/// Summary report from first-time 4-partition install via `relrs` in-place CoW shrink.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PathAInstallReport {
-    pub resumed_from: Option<RecoveryStage>,
-    pub p1_tree_sha256: Digest,
-    pub p1_file_count: u64,
-    pub p1_total_bytes: u64,
+    pub resumed_from_partial: bool,
+    pub p1_volume_bytes: u64,
+    pub p1_live_blocks: u64,
+    pub p1_relocated_blocks: u32,
     pub p1_shrunk_sectors: u64,
     pub p3_start_sector: u64,
     pub p3_sectors: u64,
+    pub p4_start_sector: u64,
+    pub p4_sectors: u64,
     pub mzd_boot_flash: MzdBootFlashReport,
-    pub recovery_cleaned: bool,
 }
 
-/// Options controlling first-time 4-partition install (or power-cut resume) from a single `.mzd`
-/// OS bundle archive.
+/// Options controlling first-time 4-partition install from a single read-only `.mzd` OS bundle.
 #[derive(Debug, Clone)]
 pub struct PathAInstallOptions {
-    pub scratch_dir: PathBuf,
-    pub scratch_kind: ScratchMediaKind,
-    pub min_scratch_free_bytes: u64,
     pub policy: ShrinkPolicy,
     /// Single-file `.mzd` OS bundle archive containing `os/{zImage,board.dtb,initramfs.cpio.*}`
     /// and `boot/{loader.bin,recovery.cpio.*}`.
     pub bundle_path: PathBuf,
     pub expected_stock_sha256: Option<Digest>,
-    /// Optional fault-injection hook for offline power-cut tests: stops cleanly right AFTER
-    /// committing the specified journal stage (leaving `MZD_RECOVERY/` intact for resume proof!).
-    pub stop_after_stage_for_test: Option<RecoveryStage>,
 }
 
 /// Outcome of [`recover_interrupted_os_swap`] inspecting `p4:/mzd-boot/{os,os.next,os.prev}`.
@@ -194,51 +184,23 @@ pub struct SingleSlotUpdateReport {
     pub default_os: DefaultOs,
 }
 
-/// Summary report from Option 2A full Uninstall (or resumed Uninstall).
+/// Summary report from Zero-USB `relrs` in-place grow Restore Factory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PathAUninstallReport {
-    pub resumed_from: Option<RecoveryStage>,
-    pub restored_p1_tree_sha256: Digest,
-    pub restored_p1_files: u64,
-    pub restored_p1_bytes: u64,
+    pub resumed_from_partial: bool,
+    pub p1_volume_bytes: u64,
+    pub p1_live_blocks: u64,
     pub restored_mbr_sha256: Digest,
     pub restored_sector0_sha256: Digest,
     pub boot1_scrubbed: bool,
-    pub recovery_cleaned: bool,
+    pub preserved_live_factory_sector0: bool,
 }
 
-/// Options controlling Option 2A Uninstall (or power-cut resume).
+/// Options controlling Zero-USB `relrs` in-place grow Restore Factory.
 #[derive(Debug, Clone)]
 pub struct PathAUninstallOptions {
-    pub scratch_dir: PathBuf,
-    pub scratch_kind: ScratchMediaKind,
-    pub min_scratch_free_bytes: u64,
-    pub os_name: String,
     pub expected_stock_sha256: Option<Digest>,
     pub stock_toob_fallback: Option<PathBuf>,
-    pub stop_after_stage_for_test: Option<RecoveryStage>,
-}
-
-/// Execute `ops.sync_scratch_media()` and map failures loudly into [`OptionA2Error::Io`].
-pub(super) fn sync_scratch_media_checked<O: PathAOps>(
-    ops: &mut O,
-    ctx: &str,
-) -> Result<(), OptionA2Error> {
-    ops.sync_scratch_media()
-        .map_err(|e| OptionA2Error::Io(format!("sync scratch media ({ctx}): {e}")))
-}
-
-/// Atomically write `MZD_RECOVERY/journal.toml` AND synchronously flush scratch media (VFS +
-/// FAT32 metadata + USB/SD block device cache) so a hard power cut milliseconds later can never
-/// roll the journal backward past an already-committed eMMC MBR or `/dev/ffx00` transition.
-pub(super) fn save_journal_durable<O: PathAOps>(
-    ops: &mut O,
-    journal_path: &Path,
-    journal: &RecoveryJournal,
-) -> Result<(), OptionA2Error> {
-    save_recovery_journal_atomic(journal_path, journal)
-        .map_err(|e| OptionA2Error::Io(e.to_string()))?;
-    sync_scratch_media_checked(ops, journal.stage.as_str())
 }
 
 pub(super) fn read_prefix_512(path: &Path) -> Result<[u8; SECTOR_SIZE], OptionA2Error> {
@@ -251,22 +213,38 @@ pub(super) fn read_prefix_512(path: &Path) -> Result<[u8; SECTOR_SIZE], OptionA2
     Ok(buf)
 }
 
-pub(super) fn read_verified_512_backup(
-    path: &Path,
-    expected_sha: Option<&str>,
-    label: &str,
-) -> Result<[u8; SECTOR_SIZE], OptionA2Error> {
-    let bytes = read_prefix_512(path)?;
-    if let Some(exp_hex) = expected_sha {
-        let exp = Digest::from_hex(exp_hex).map_err(OptionA2Error::InvalidInput)?;
-        let actual = Sha256::hash_bytes(&bytes);
-        if actual != exp {
-            return Err(OptionA2Error::IntegrityMismatch(format!(
-                "{label} SHA-256 mismatch (expected {exp}, got {actual})"
-            )));
+pub(super) fn map_relrs_error(ctx: &str, err: relrs::RelFsError) -> OptionA2Error {
+    match err {
+        relrs::RelFsError::Io(e) => OptionA2Error::Io(format!("{ctx}: {e}")),
+        relrs::RelFsError::Corrupt(msg) => {
+            OptionA2Error::IntegrityMismatch(format!("{ctx}: {msg}"))
         }
+        relrs::RelFsError::InsufficientSpace(msg) => {
+            OptionA2Error::SafetyInterlock(format!("{ctx}: {msg}"))
+        }
+        other => OptionA2Error::InvalidInput(format!("{ctx}: {other}")),
     }
-    Ok(bytes)
+}
+
+pub(super) fn map_relrs_progress(start: u8, end: u8, prog: ResizeProgress) -> u8 {
+    if end <= start {
+        return start;
+    }
+    if prog.bytes_total > 0 {
+        return lerp_pct(start, end, prog.bytes_done, prog.bytes_total);
+    }
+    let span = u64::from(end - start);
+    let frac_num = match prog.phase {
+        ResizePhase::Validating => 0u64,
+        ResizePhase::RelocatingData => 25,
+        ResizePhase::WritingMetadata => 75,
+        ResizePhase::SyncingPreCommit => 90,
+        ResizePhase::CommittingMaster | ResizePhase::Truncating => 95,
+        ResizePhase::Complete => 100,
+    };
+    start
+        .saturating_add(((span * frac_num) / 100) as u8)
+        .min(end)
 }
 
 pub(super) fn lerp_pct(start: u8, end: u8, done: u64, total: u64) -> u8 {

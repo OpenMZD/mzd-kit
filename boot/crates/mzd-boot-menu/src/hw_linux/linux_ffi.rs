@@ -41,7 +41,6 @@ pub(super) const MS_NODIRATIME: c_ulong = 2048;
 pub(super) const ENOENT_ERRNO: i32 = 2;
 pub(super) const EINTR_ERRNO: i32 = 4;
 pub(super) const EAGAIN_ERRNO: i32 = 11;
-pub(super) const EBUSY_ERRNO: i32 = 16;
 pub(super) const EINVAL_ERRNO: i32 = 22;
 pub(super) const ENOTTY_ERRNO: i32 = 25;
 
@@ -277,10 +276,6 @@ unsafe extern "C" {
         data: *const c_void,
     ) -> c_int;
     fn sync();
-    #[cfg(not(all(target_pointer_width = "32", not(target_env = "musl"))))]
-    fn statvfs(path: *const c_char, buf: *mut c_void) -> c_int;
-    #[cfg(all(target_pointer_width = "32", not(target_env = "musl")))]
-    fn statvfs64(path: *const c_char, buf: *mut c_void) -> c_int;
 }
 
 pub(super) fn mknodat_and_verify(
@@ -339,60 +334,6 @@ pub(super) fn mknodat_and_verify(
         ));
     }
     Ok(())
-}
-
-#[cfg(target_pointer_width = "64")]
-#[repr(C)]
-struct LinuxStatvfs {
-    f_bsize: c_ulong,
-    f_frsize: c_ulong,
-    f_blocks: u64,
-    f_bfree: u64,
-    f_bavail: u64,
-    f_files: u64,
-    f_ffree: u64,
-    f_favail: u64,
-    f_fsid: c_ulong,
-    f_flag: c_ulong,
-    f_namemax: c_ulong,
-    __f_spare: [c_int; 6],
-}
-
-#[cfg(target_pointer_width = "32")]
-#[repr(C)]
-struct LinuxStatvfs {
-    f_bsize: c_ulong,
-    f_frsize: c_ulong,
-    f_blocks: u64,
-    f_bfree: u64,
-    f_bavail: u64,
-    f_files: u64,
-    f_ffree: u64,
-    f_favail: u64,
-    f_fsid: c_ulong,
-    __f_unused: c_int,
-    f_flag: c_ulong,
-    f_namemax: c_ulong,
-    __f_spare: [c_int; 6],
-}
-
-pub(super) fn statvfs_free_bytes(dir: &Path) -> Option<u64> {
-    let cpath = CString::new(dir.to_string_lossy().as_bytes()).ok()?;
-    // SAFETY: Zeroed LinuxStatvfs matches target ARM32/64-bit statvfs64/statvfs ABI.
-    let mut st: LinuxStatvfs = unsafe { std::mem::zeroed() };
-    #[cfg(all(target_pointer_width = "32", not(target_env = "musl")))]
-    let rc = unsafe { statvfs64(cpath.as_ptr(), (&mut st as *mut LinuxStatvfs).cast()) };
-    #[cfg(not(all(target_pointer_width = "32", not(target_env = "musl"))))]
-    let rc = unsafe { statvfs(cpath.as_ptr(), (&mut st as *mut LinuxStatvfs).cast()) };
-    if rc != 0 {
-        return None;
-    }
-    let unit = if st.f_frsize > 0 {
-        st.f_frsize as u64
-    } else {
-        st.f_bsize as u64
-    };
-    Some(st.f_bavail.saturating_mul(unit))
 }
 
 pub(super) fn mount_ext4_ro_linux(dev: &Path, mnt: &Path) -> Result<(), String> {

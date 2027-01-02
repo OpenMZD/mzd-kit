@@ -4,7 +4,7 @@
 
 #![forbid(unsafe_code)]
 
-use super::pipeline::PipelinedSha256;
+use super::rootfs_io::PipelinedSha256;
 use super::{BUF_IO_CAPACITY, SHA256_POOL_SLOTS};
 use crate::OptionA2Error;
 use crate::sha256::Digest;

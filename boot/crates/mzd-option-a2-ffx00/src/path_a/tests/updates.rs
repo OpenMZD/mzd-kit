@@ -3,19 +3,19 @@
 //! 4-partition update, LZ4 initramfs, and monotonic update progress tests.
 
 use super::{
-    MockPathAOps, TestMzdBundleSpec, build_test_mzd_bundle, make_synthetic_boot_pair,
+    LoopbackPathAOps, TestMzdBundleSpec, build_real_relfs_p1_image, build_test_mzd_bundle,
+    compact_test_factory_layout, compact_test_shrink_policy, make_synthetic_boot_pair,
     make_synthetic_early_init_zst, make_synthetic_factory_mbr, make_synthetic_ffx00,
     make_synthetic_zimage_bytes, seed_staged_os_from_mzd,
 };
 use crate::cpio::{CPIO_MODE_DIR, CPIO_MODE_REG_EXEC, CpioEntry, build_newc_archive};
 use crate::path_a::payloads::classify_slot_initramfs_filename;
 use crate::path_a::*;
-use crate::scratch::ScratchMediaKind;
 use crate::sha256::{Digest, Sha256};
-use crate::tar_stream::hash_dir_tree;
 use crate::{
     OptionA2Error, WriteSafetyAuth, inspect_installed_stage1_mzd1, write_atomic_regular_backup,
 };
+use mzd_boot_layout::FactoryMbrLayout;
 use mzd_boot_layout::mzb1::{Mzb1ControlBlock, Mzb1NextAction};
 use mzd_boot_layout::mzb1_io::{read_mzb1_from_boot1, write_mzb1_atomic_to_boot1};
 use mzd_boot_layout::mzd1::build_synthetic_mzd1_image;
@@ -23,11 +23,10 @@ use mzd_boot_layout::os_meta::{
     DefaultOs, FACTORY_MBR_REL_PATH, FACTORY_SECTOR0_REL_PATH, OS_DIR_REL_PATH, OS_META_REL_PATH,
     OS_NEXT_DIR_REL_PATH, OS_PREV_DIR_REL_PATH, load_os_meta,
 };
-use mzd_boot_layout::recovery::RecoveryStage;
 use mzd_boot_layout::two_stage_mbr::{
     STAGE2_STOCK_CMDLINE_REL, STAGE2_STOCK_INITRD_REL, STAGE2_STOCK_ZIMAGE_REL,
 };
-use mzd_boot_layout::{FactoryMbrLayout, ShrinkPolicy};
+use relrs::volume::Volume;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -458,7 +457,7 @@ struct BootBlobs<'a> {
 
 fn verify_two_stage_swaps_and_bootloader_upgrade(
     root: &Path,
-    ops: &MockPathAOps,
+    ops: &LoopbackPathAOps,
     p4_dir: &Path,
     boot_v1: BootBlobs<'_>,
     factory_s0: &[u8; 512],
@@ -589,31 +588,28 @@ fn verify_two_stage_swaps_and_bootloader_upgrade(
 }
 
 #[test]
-fn two_stage_four_partition_install_ab_swap_bootloader_update_resume_and_0byte_uninstall() {
+fn two_stage_four_partition_install_ab_swap_bootloader_update_and_zero_usb_uninstall() {
     let root = std::env::temp_dir().join(format!("mzd-two-stage-e2e-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root).unwrap();
 
-    let factory_layout = FactoryMbrLayout::hardware_factory();
+    let factory_layout = compact_test_factory_layout();
+    let policy = compact_test_shrink_policy();
+    let factory_p1_bytes = factory_layout.p1.size_bytes(512).unwrap();
     let factory_mbr = make_synthetic_factory_mbr(&factory_layout);
     let mbr_file = root.join("mmcblk0.mbr");
     fs::write(&mbr_file, factory_mbr).unwrap();
+    let p1_img = root.join("mmcblk0p1.relfs");
+    let orig_entries = build_real_relfs_p1_image(&p1_img, (factory_p1_bytes / 4096) as u32);
     let ffx00 = root.join("ffx00.img");
     let (factory_s0, stock_sha) = make_synthetic_ffx00(&ffx00);
     let boot1 = root.join("mmcblk0boot1.img");
-    fs::write(&boot1, vec![0u8; 1024 * 1024]).unwrap();
-
-    let p1_dir = root.join("p1_resources");
-    fs::create_dir_all(p1_dir.join("jci/fonts")).unwrap();
-    fs::write(p1_dir.join("jci/fonts/mazda.ttf"), vec![0x42u8; 32 * 1024]).unwrap();
-    let orig_p1_hash = hash_dir_tree(&p1_dir, |_, _| {}).unwrap();
+    fs::write(&boot1, vec![0u8; 512 * 1024]).unwrap();
 
     let p3_dir = root.join("p3_stage2");
     let p4_dir = root.join("p4_os");
-    let scratch_dir = root.join("usb_scratch");
     fs::create_dir_all(&p3_dir).unwrap();
     fs::create_dir_all(&p4_dir).unwrap();
-    fs::create_dir_all(&scratch_dir).unwrap();
 
     let (s1_v1, ov_v1) = make_synthetic_boot_pair("ts-v1", 0, 0xaa);
     let ei_v1 = make_synthetic_early_init_zst("ts-v1");
@@ -647,44 +643,26 @@ fn two_stage_four_partition_install_ab_swap_bootloader_update_resume_and_0byte_u
         },
     );
 
-    let mut ops = MockPathAOps {
-        disk: factory_layout.disk,
-        scratch_dir: scratch_dir.clone(),
-        mbr_file: mbr_file.clone(),
-        p1_dir: p1_dir.clone(),
-        p3_dir: p3_dir.clone(),
-        p4_dir: Some(p4_dir.clone()),
-        ffx00: ffx00.clone(),
-        boot1: boot1.clone(),
-        p1_format_calls: 0,
-        p1_fsck_calls: 0,
-        p3_format_calls: 0,
-        p4_format_calls: 0,
-        progress_events: Vec::new(),
-        events: std::cell::RefCell::new(Vec::new()),
-        fail_sync_on_stage: None,
-    };
+    let mut ops = LoopbackPathAOps::new(
+        factory_layout.disk,
+        mbr_file.clone(),
+        p1_img.clone(),
+        p3_dir.clone(),
+        Some(p4_dir.clone()),
+        ffx00.clone(),
+        boot1.clone(),
+    );
 
-    // 1. Power-cut fault injection right after InstallP3Populated, then clean Resume!
-    let mut inst_opts = PathAInstallOptions {
-        scratch_dir: scratch_dir.clone(),
-        scratch_kind: ScratchMediaKind::UsbDrive,
-        min_scratch_free_bytes: 1024 * 1024,
-        policy: ShrinkPolicy::default(),
-        bundle_path: install_bundle,
-        expected_stock_sha256: Some(stock_sha),
-        stop_after_stage_for_test: Some(RecoveryStage::InstallP3Populated),
-    };
-    let cut = execute_path_a_install_or_resume(&mut ops, &inst_opts)
-        .expect("stop after InstallP3Populated");
-    assert!(!cut.recovery_cleaned);
-    assert!(inspect_installed_stage1_mzd1(&ffx00).unwrap().is_none());
-
-    inst_opts.stop_after_stage_for_test = None;
-    let rep =
-        execute_path_a_install_or_resume(&mut ops, &inst_opts).expect("resume two-stage install");
-    assert_eq!(rep.resumed_from, Some(RecoveryStage::InstallP3Populated));
-    assert!(rep.recovery_cleaned);
+    let rep = execute_path_a_install(
+        &mut ops,
+        &PathAInstallOptions {
+            policy,
+            bundle_path: install_bundle,
+            expected_stock_sha256: Some(stock_sha),
+        },
+    )
+    .expect("two-stage relrs install");
+    assert!(!rep.resumed_from_partial);
     assert_eq!(ops.p3_format_calls, 1);
     assert_eq!(ops.p4_format_calls, 1);
 
@@ -702,23 +680,22 @@ fn two_stage_four_partition_install_ab_swap_bootloader_update_resume_and_0byte_u
         stock_sha,
     );
 
-    // 4. Option 2A 0-byte-diff Factory Uninstall restores factory MBR, Sector 0, p1, & scrubs boot1!
-    let un_rep = execute_path_a_uninstall_or_resume(
+    // Zero-USB Factory Uninstall restores factory MBR, grows p1, reverts Sector 0, & scrubs boot1!
+    let un_rep = execute_path_a_uninstall(
         &mut ops,
         &PathAUninstallOptions {
-            scratch_dir: scratch_dir.clone(),
-            scratch_kind: ScratchMediaKind::UsbDrive,
-            min_scratch_free_bytes: 1024 * 1024,
-            os_name: "Greenlight".to_string(),
             expected_stock_sha256: Some(stock_sha),
             stock_toob_fallback: None,
-            stop_after_stage_for_test: None,
         },
     )
-    .expect("0-byte-diff uninstall from Two-Stage 4-part layout");
+    .expect("Zero-USB uninstall from Two-Stage 4-part layout");
     assert_eq!(read_prefix_512(&mbr_file).unwrap(), factory_mbr);
     assert_eq!(read_prefix_512(&ffx00).unwrap(), factory_s0);
-    assert_eq!(un_rep.restored_p1_tree_sha256, orig_p1_hash.tree_sha256);
+    assert_eq!(un_rep.p1_volume_bytes, factory_p1_bytes);
+    let mut final_vol = Volume::open(&p1_img).unwrap();
+    assert_eq!(final_vol.backing_size_bytes, factory_p1_bytes);
+    assert_eq!(final_vol.master.volume_bytes(), factory_p1_bytes);
+    assert_eq!(final_vol.entries().unwrap(), orig_entries);
     assert!(read_mzb1_from_boot1(&boot1, true).unwrap().is_none());
     let _ = fs::remove_dir_all(&root);
 }
@@ -1020,5 +997,72 @@ fn post_up_single_slot_update_refreshes_p3_and_mzf1_preserving_boot1_fill_and_fl
     );
     let mzb = read_mzb1_from_boot1(&boot1, true).unwrap().unwrap().block;
     assert!(mzb.trial_pending && mzb.default_os == DefaultOs::Custom);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn stage2_overlay_sibling_coexistence_forces_refresh_and_cleans_stale_gz() {
+    let root = std::env::temp_dir().join(format!(
+        "mzd-a2-overlay-sibling-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    let p3_dir = root.join("p3");
+    let factory_dir = p3_dir.join("mzd-boot/factory");
+    fs::create_dir_all(&factory_dir).unwrap();
+
+    let ffx00 = root.join("ffx00.img");
+    let (factory_s0, stock_sha) = make_synthetic_ffx00(&ffx00);
+    let (s1_bytes, _) = make_synthetic_boot_pair("sibling", 2, 0x42);
+
+    // Simulate power cut between writing+syncing new raw `.cpio` and unlinking stale `.cpio.gz`.
+    let old_gz = [0x1f, 0x8b, 0x08, 0x00, 0xaa, 0xbb, 0xcc, 0xdd];
+    let new_cpio = build_newc_archive(&[CpioEntry {
+        name: "mzd-boot",
+        mode: CPIO_MODE_REG_EXEC,
+        data: b"new-raw-cpio-overlay",
+    }])
+    .unwrap();
+    let new_sha = Sha256::hash_bytes(&new_cpio);
+    fs::write(factory_dir.join("stage2-overlay.cpio.gz"), old_gz).unwrap();
+    fs::write(factory_dir.join("stage2-overlay.cpio"), &new_cpio).unwrap();
+
+    // Coexisting stale `.cpio.gz` + new `.cpio` MUST return `false` so retry cleans up the stale
+    // sibling rather than skipping refresh while Stage 1 loads the stale `.cpio.gz`!
+    assert!(
+        !p3_stage2_overlay_matches_sha256(&p3_dir, new_sha),
+        "coexisting .cpio.gz and .cpio siblings must force refresh"
+    );
+
+    let rep = update_stage1_bootloader(&Stage1UpdateOptions {
+        ffx00_target: &ffx00,
+        factory_sector0: &factory_s0,
+        stage1_bytes: &s1_bytes,
+        expected_stage1_sha256: None,
+        expected_stock_sha256: Some(stock_sha),
+        boot1_path: None,
+        p3_rw_overlay: Some(Stage2OverlayRefresh {
+            p3_rw_dir: &p3_dir,
+            overlay_bytes: &new_cpio,
+            expected_sha256: Some(new_sha),
+        }),
+        auth: WriteSafetyAuth {
+            allow_regular_file: true,
+            ..WriteSafetyAuth::default()
+        },
+    })
+    .expect("retry refresh must clean up stale sibling");
+    assert!(rep.stage2_overlay_updated);
+    assert!(!factory_dir.join("stage2-overlay.cpio.gz").exists());
+    assert_eq!(
+        fs::read(factory_dir.join("stage2-overlay.cpio")).unwrap(),
+        new_cpio
+    );
+    assert!(p3_stage2_overlay_matches_sha256(&p3_dir, new_sha));
+
     let _ = fs::remove_dir_all(&root);
 }

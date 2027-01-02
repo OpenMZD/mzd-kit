@@ -17,7 +17,6 @@ use mzd_boot_kexec::toob::{
     ExtractedToobStock, TOOB_SECTOR_SIZE, extract_stock_from_toob_bytes, read_regular_bounded,
     read_ro_prefix_exact,
 };
-use mzd_boot_layout::recovery::{RECOVERY_DIR_NAME, RECOVERY_SECTOR0_FILE, RecoveryOperation};
 use mzd_carrier::flash_helper::{
     MAX_STAGE2_OVERLAY_BYTES, Stage2OverlayAction, Stage2OverlayBuildInputs,
     build_stage2_overlay_initrd, patch_cmdline_for_stage2_menu,
@@ -47,7 +46,7 @@ const BOOTLOADER_REFUSED_MSG: &str =
     "This car's factory bootloader is not recognized — no changes were made.";
 
 /// Fail-closed pre-`SYS_init_module(oc_kexec_jump.ko)` hardware gates shared across ALL
-/// `mzd-bootstrap` kexec paths (Try Once, Install, Boot Menu, Resume):
+/// `mzd-bootstrap` kexec paths (Try Once, Install, Boot Menu):
 /// 1. Stock `3.0.35` `/proc/kallsyms` ABI match for all 9 `oc_kexec_jump.c` symbol addresses
 ///    (`70.00.367A` / `74.x` NA/EU/4A only; refuses older `v55`/`v59`/early `v70` with 0 writes).
 /// 2. Single canonical read-only SPI-NOR `mtd0..mtd3` allowlist + `mtd1[0] == 0xff` preflight.
@@ -112,10 +111,21 @@ pub(super) fn execute_choice(
             Ok(())
         }
         "try" => execute_try(args, live_cmu, bundle, state, log),
-        "install" | "resume" | "menu" => {
-            execute_install_or_menu(args, live_cmu, bundle, choice, state, log)
-        }
+        "install" | "menu" => execute_install_or_menu(args, live_cmu, bundle, choice, state, log),
         other => bail!("OEM_PROMPT_ABORT: unexpected_choice={other}"),
+    }
+}
+
+/// Build a [`PlatformConfig`] for in-process `mzd-carrier` execution from Stock Mazda Connect:
+/// sets `boot_mount_path` to the active USB directory while preserving
+/// `PlatformConfig::default().quiesce_mount_path` (`"/tmp/mnt/data_persist"` / `mmcblk0p2`) so
+/// `mmcblk0p2` is ALWAYS quiesced (RO remount / `FIFREEZE` + double `sync()`) before
+/// `oc_kexec_jump.ko` stops CPUs!
+fn build_bootstrap_platform_config(usb_dir: &Path, extra_cmdline: Option<&str>) -> PlatformConfig {
+    PlatformConfig {
+        boot_mount_path: Some(usb_dir.to_path_buf()),
+        extra_cmdline: extra_cmdline.map(str::to_string),
+        ..PlatformConfig::default()
     }
 }
 
@@ -148,12 +158,7 @@ fn execute_try(
     ));
     log.flush();
 
-    let cfg = PlatformConfig {
-        boot_mount_path: Some(args.usb_dir.clone()),
-        quiesce_mount_path: args.usb_dir.clone(),
-        extra_cmdline: Some("mzd_boot.live_usb=1".to_string()),
-        ..PlatformConfig::default()
-    };
+    let cfg = build_bootstrap_platform_config(&args.usb_dir, Some("mzd_boot.live_usb=1"));
     let mut plat = native_platform(cfg);
 
     match execute_boot(mzd_path, "", plat.as_mut()) {
@@ -216,21 +221,13 @@ fn execute_install_or_menu(
         bail!("OEM_INSTALL_ABORT: recovery_payloads_required");
     };
 
-    let action = if choice == "resume" && bundle.resume_op == Some(RecoveryOperation::Uninstall) {
-        Stage2OverlayAction::PathAUninstall {
-            os_name: (bundle.clean_name != "<unnamed>").then(|| bundle.clean_name.clone()),
-            scratch_dev: None,
-        }
-    } else if choice == "menu" {
-        Stage2OverlayAction::Menu {
-            initial_screen: "menu".to_string(),
-            bench_stdin: false,
-        }
-    } else {
-        Stage2OverlayAction::Menu {
-            initial_screen: "confirm-install".to_string(),
-            bench_stdin: false,
-        }
+    let action = Stage2OverlayAction::Menu {
+        initial_screen: if choice == "menu" {
+            "menu".to_string()
+        } else {
+            "confirm-install".to_string()
+        },
+        bench_stdin: false,
     };
 
     if let Err(err) = launch_recovery_in_process(args, live_cmu, rec, action, choice, log) {
@@ -369,10 +366,7 @@ fn launch_recovery_in_process(
         return Err(exit_err(13, "OEM_INSTALL_REFUSED: reverse_engaged"));
     }
 
-    let cfg = PlatformConfig {
-        quiesce_mount_path: args.usb_dir.clone(),
-        ..PlatformConfig::default()
-    };
+    let cfg = build_bootstrap_platform_config(&args.usb_dir, None);
     let mut plat = native_platform(cfg);
 
     execute_stock_pid1_via_module(
@@ -425,7 +419,7 @@ pub(crate) fn read_dynamic_stock_toob_snapshot(
         .map_err(|e| anyhow::anyhow!("extract Stock TOOB snapshot: {e}"))
 }
 
-/// Recover a canonically validated 512 B factory Stock Sector 0 from USB recovery backup
+/// Recover a canonically validated 512 B factory Stock Sector 0 from USB `factory-sector0.bin`
 /// or the mirrored A/B `MZF1` anchor on `boot1` via `mzd-option-a2-ffx00`.
 pub(crate) fn recover_factory_sector0(
     usb_dir: &Path,
@@ -433,17 +427,13 @@ pub(crate) fn recover_factory_sector0(
     emmc_user_dev: Option<&Path>,
     total_sectors: u32,
 ) -> Result<Option<[u8; TOOB_SECTOR_SIZE]>> {
-    for cand in [
-        usb_dir.join(RECOVERY_DIR_NAME).join(RECOVERY_SECTOR0_FILE),
-        usb_dir.join("factory-sector0.bin"),
-    ] {
-        if is_regular_non_symlink(&cand)
-            && let Ok(bytes) = read_regular_bounded(&cand, TOOB_SECTOR_SIZE as u64)
-            && let Ok(arr) = <[u8; TOOB_SECTOR_SIZE]>::try_from(bytes.as_slice())
-            && validate_factory_sector0_for_total(&arr, total_sectors).is_ok()
-        {
-            return Ok(Some(arr));
-        }
+    let cand = usb_dir.join("factory-sector0.bin");
+    if is_regular_non_symlink(&cand)
+        && let Ok(bytes) = read_regular_bounded(&cand, TOOB_SECTOR_SIZE as u64)
+        && let Ok(arr) = <[u8; TOOB_SECTOR_SIZE]>::try_from(bytes.as_slice())
+        && validate_factory_sector0_for_total(&arr, total_sectors).is_ok()
+    {
+        return Ok(Some(arr));
     }
     let emmc_restore = EmmcUserAreaGuard::for_dev(emmc_user_dev);
     let recovered = read_mzf1_anchor(boot1_dev)
@@ -687,11 +677,8 @@ mod tests {
             bundle_path: Some(dummy_mzd.clone()),
             watch_path: dummy_mzd,
             os_label: "Demo OS".to_string(),
-            clean_name: "Demo".to_string(),
             mode: "usb".to_string(),
             bundle_count: None,
-            resume_op: None,
-            resume_stage: None,
             allow_install: true,
             recovery: None,
         };
@@ -756,5 +743,28 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[test]
+    fn bootstrap_platform_config_preserves_data_persist_quiesce_mount_path() {
+        let usb = Path::new("/tmp/mnt/sda1");
+        let try_cfg = build_bootstrap_platform_config(usb, Some("mzd_boot.live_usb=1"));
+        assert_eq!(try_cfg.boot_mount_path.as_deref(), Some(usb));
+        assert_eq!(
+            try_cfg.quiesce_mount_path,
+            Path::new("/tmp/mnt/data_persist")
+        );
+        assert_eq!(
+            try_cfg.extra_cmdline.as_deref(),
+            Some("mzd_boot.live_usb=1")
+        );
+
+        let rec_cfg = build_bootstrap_platform_config(usb, None);
+        assert_eq!(rec_cfg.boot_mount_path.as_deref(), Some(usb));
+        assert_eq!(
+            rec_cfg.quiesce_mount_path,
+            Path::new("/tmp/mnt/data_persist")
+        );
+        assert_eq!(rec_cfg.extra_cmdline, None);
     }
 }

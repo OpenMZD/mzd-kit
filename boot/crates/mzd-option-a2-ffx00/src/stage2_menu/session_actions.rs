@@ -6,31 +6,14 @@ use super::error_report::{ERR_BATT_LOW, ERR_BOOT_OS, ERR_INS_ROOTFS, ERR_UPD_ROO
 use super::session::refresh_menu_state_from_store;
 use super::{
     BootControlStore, OsUpdateSource, SelfReexecError, SelfReexecRequest, Stage2ActionOutcome,
-    Stage2ExitReason, Stage2HardwareOps, Stage2MenuRunResult, bundle_ro_mount_root,
-    check_stage2_battery_mv,
+    Stage2ExitReason, Stage2HardwareOps, Stage2MenuRunResult, check_stage2_battery_mv,
 };
 use crate::pid1_helper::{ReexecResumeAction, ReexecResumePlan, ReexecResumeSource};
-use mzd_boot_layout::recovery::{
-    RECOVERY_DIR_NAME, RECOVERY_JOURNAL_FILE, RecoveryOperation, load_recovery_journal,
-};
 use mzd_boot_menu::state::{
     CompleteKind, DEFAULT_COMPLETE_AUTO_RESTART_S, ErrorScreenKind, MenuAction, MenuState, Screen,
     UsbBundleInfo,
 };
-use std::path::{Path, PathBuf};
-
-fn dir_has_install_resume_journal(dir: &Path) -> bool {
-    let jpath = dir.join(RECOVERY_DIR_NAME).join(RECOVERY_JOURNAL_FILE);
-    std::fs::symlink_metadata(&jpath)
-        .map(|m| m.file_type().is_file())
-        .unwrap_or(false)
-        && load_recovery_journal(&jpath).is_ok_and(|j| j.operation == RecoveryOperation::Install)
-}
-
-fn usb_bundle_has_install_resume_journal(bundle_path: &Path) -> bool {
-    let mount_root = bundle_ro_mount_root(bundle_path);
-    dir_has_install_resume_journal(&mount_root)
-}
+use std::path::PathBuf;
 
 pub(super) fn enter_stage2_error<S: BootControlStore, H: Stage2HardwareOps>(
     state: &mut MenuState,
@@ -131,10 +114,7 @@ fn handle_install_usb_with_action<S: BootControlStore, H: Stage2HardwareOps>(
     let is_first_time = match forced_action {
         Some(ReexecResumeAction::Install) => true,
         Some(ReexecResumeAction::Update) => false,
-        None => {
-            state.is_first_time_install
-                || usb_bundle_has_install_resume_journal(&bundle.bundle_path)
-        }
+        None => state.is_first_time_install,
     };
     let is_same_os_upgrade = !is_first_time && state.is_same_os_upgrade();
 
@@ -145,7 +125,6 @@ fn handle_install_usb_with_action<S: BootControlStore, H: Stage2HardwareOps>(
         source: ReexecResumeSource::Usb,
         bundle,
         usb_dev: res.usb_dev.as_deref(),
-        scratch_dev: res.scratch_dev.as_deref(),
         action: if is_first_time {
             ReexecResumeAction::Install
         } else {
@@ -210,12 +189,7 @@ fn handle_install_usb_with_action<S: BootControlStore, H: Stage2HardwareOps>(
         bundle.version.as_deref().unwrap_or("")
     ));
     let outcome = if is_first_time {
-        hw.execute_first_time_install(
-            bundle,
-            res.usb_dev.as_deref(),
-            res.scratch_dev.as_deref(),
-            res.recovered_stock_toob.as_deref(),
-        )
+        hw.execute_first_time_install(bundle, res.usb_dev.as_deref())
     } else {
         hw.execute_os_update(bundle, res.usb_dev.as_deref(), OsUpdateSource::Usb, store)
     };
@@ -261,7 +235,6 @@ pub(super) fn handle_apply_staged_update<S: BootControlStore, H: Stage2HardwareO
         source: ReexecResumeSource::Staged,
         bundle: &bundle,
         usb_dev: None,
-        scratch_dev: None,
         action: ReexecResumeAction::Update,
     };
     match hw.maybe_reexec_from_bundle(&reexec_req) {
@@ -346,8 +319,6 @@ pub(super) fn handle_reexec_resume<S: BootControlStore, H: Stage2HardwareOps>(
                 let synthetic = Stage2MenuRunResult {
                     action: MenuAction::InstallUsb(Box::new(bundle.clone())),
                     usb_dev: Some(usb_dev),
-                    scratch_dev: plan.scratch_dev.as_deref().map(PathBuf::from),
-                    recovered_stock_toob: None,
                     last_battery_mv: None,
                 };
                 handle_install_usb_with_action(
@@ -422,7 +393,7 @@ fn finish_install_or_update_outcome<S: BootControlStore, H: Stage2HardwareOps>(
                 "STAGE2_INSTALL_FAIL: code={code} recovery={recovery_in_progress} {err}"
             ));
             let kind = if recovery_in_progress {
-                ErrorScreenKind::RecoverySafeToResume { code, detail: err }
+                ErrorScreenKind::OperationInterrupted { code, detail: err }
             } else if is_same_os_upgrade {
                 ErrorScreenKind::UpdateFailedPreWrite { code, detail: err }
             } else {
@@ -472,7 +443,7 @@ pub(super) fn handle_uninstall_stock<S: BootControlStore, H: Stage2HardwareOps>(
     }
     let os_name = state.installed_name.clone();
     mzd_boot_menu::diag_log::log_stdout(&format!("STAGE2_RESTORE_START: os={os_name}"));
-    match hw.execute_restore_factory(&os_name, res.scratch_dev.as_deref()) {
+    match hw.execute_restore_factory(&os_name, res.usb_dev.as_deref()) {
         Stage2ActionOutcome::Succeeded { watched_dev } => {
             mzd_boot_menu::diag_log::log_stdout("STAGE2_RESTORE_OK");
             state.is_first_time_install = true;
@@ -484,11 +455,12 @@ pub(super) fn handle_uninstall_stock<S: BootControlStore, H: Stage2HardwareOps>(
             let removed = watched_dev
                 .as_deref()
                 .is_none_or(|d| hw.is_media_removed(d));
+            let auto_restart_s = removed.then_some(DEFAULT_COMPLETE_AUTO_RESTART_S);
             *watch_removed_dev = watched_dev;
             state.screen = Screen::ActionComplete {
                 kind: CompleteKind::Restore,
                 media_removed: removed,
-                auto_restart_s: None,
+                auto_restart_s,
             };
         }
         Stage2ActionOutcome::Failed {
@@ -500,7 +472,7 @@ pub(super) fn handle_uninstall_stock<S: BootControlStore, H: Stage2HardwareOps>(
                 "STAGE2_RESTORE_FAIL: code={code} recovery={recovery_in_progress} {err}"
             ));
             let kind = if recovery_in_progress {
-                ErrorScreenKind::RecoverySafeToResume { code, detail: err }
+                ErrorScreenKind::OperationInterrupted { code, detail: err }
             } else {
                 ErrorScreenKind::RestoreFailedPreWrite { code, detail: err }
             };

@@ -10,40 +10,20 @@ use super::gpio_lvds::{
     ensure_stock_wdi_disable_high_best_effort, initial_last_sent_brightness,
     send_lvds_brightness_write_only, wake_lvds_backlight_write_only, LvdsWakeRetry, REVERSE_GPIO,
 };
-use super::scratch_scanner::LiveScratchScanner;
 use super::sysfs::{block_disk_name_from_dev_path, is_removable_disk_absent_or_empty};
 use super::usb_scanner::{LiveUsbScanner, UsbScanEvent};
 use super::vip_keepalive::VipKeepalive;
 use super::vip_protocol::VIP_MENU_IDLE_SLEEP_MS;
-use super::{
-    is_reverse_gpio_engaged, should_poll_scratch_scanner, should_reset_scratch_on_transition,
-    StandaloneMenuConfig, StandaloneMenuOutcome,
-};
+use super::{is_reverse_gpio_engaged, StandaloneMenuConfig, StandaloneMenuOutcome};
 use crate::render::{render_menu, Canvas};
 use crate::state::{DefaultOsChoice, InitialScreen, MenuAction, MenuInput, MenuState};
 use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 
-fn apply_usb_scan_event(
-    ev: UsbScanEvent,
-    recovered_stock_toob: &mut Option<PathBuf>,
-    state: &mut MenuState,
-    now: Instant,
-) -> MenuInput {
+fn apply_usb_scan_event(ev: UsbScanEvent) -> MenuInput {
     match ev {
-        UsbScanEvent::Inserted {
-            bundles,
-            recovered_stock_toob: staged,
-        } => {
-            if recovered_stock_toob.is_none() {
-                if let Some(path) = staged {
-                    *recovered_stock_toob = Some(path);
-                    state.set_allow_install_at(true, now);
-                }
-            }
-            MenuInput::UsbInserted(bundles)
-        }
+        UsbScanEvent::Inserted(bundles) => MenuInput::UsbInserted(bundles),
         UsbScanEvent::Removed => MenuInput::UsbRemoved,
     }
 }
@@ -51,9 +31,7 @@ fn apply_usb_scan_event(
 struct StandaloneMenuSession {
     vip: VipKeepalive,
     scanner: LiveUsbScanner,
-    scratch_scanner: LiveScratchScanner,
     diag_flusher: LiveDiagLogFlusher,
-    recovered_stock_toob: Option<PathBuf>,
     watched_disk: Option<String>,
     watched_media_removed: bool,
     disp: StandaloneDisplay,
@@ -82,27 +60,18 @@ impl StandaloneMenuSession {
         authorize_usb_devices_best_effort();
 
         let mut scanner = LiveUsbScanner::new();
-        let scratch_scanner = LiveScratchScanner::new();
         let diag_flusher = LiveDiagLogFlusher::new();
-        let mut recovered_stock_toob: Option<PathBuf> = None;
 
         // Immediately pump startup VIP frames so active-mode watchdog gets an instant 0x0030.
         vip.pump_discard();
 
         if !cfg.skip_initial_screen_override {
             if cfg.initial_screen == InitialScreen::ConfirmInstall {
-                Self::settle_confirm_install_usb(
-                    &mut vip,
-                    &mut scanner,
-                    &mut recovered_stock_toob,
-                    state,
-                    cfg,
-                );
+                Self::settle_confirm_install_usb(&mut vip, &mut scanner, state, cfg);
                 state.apply_initial_screen(InitialScreen::ConfirmInstall);
             } else {
-                // Paint Main / ConfirmRestore IMMEDIATELY (0 ms pre-paint USB/scratch block!):
-                // LiveUsbScanner and (strictly on ConfirmUninstall) LiveScratchScanner launch
-                // asynchronously on tick 0 via non-blocking `try_recv()` background workers.
+                // Paint Main / ConfirmRestore IMMEDIATELY (0 ms pre-paint USB block!):
+                // LiveUsbScanner launches asynchronously on tick 0 via non-blocking `try_recv()`.
                 state.apply_initial_screen(cfg.initial_screen);
             }
         }
@@ -152,9 +121,7 @@ impl StandaloneMenuSession {
         Ok(Self {
             vip,
             scanner,
-            scratch_scanner,
             diag_flusher,
-            recovered_stock_toob,
             watched_disk,
             watched_media_removed,
             disp,
@@ -166,7 +133,7 @@ impl StandaloneMenuSession {
             last_atod: now,
             last_usb: now,
             last_diag_flush: now,
-            // Kick off first async USB / (if ConfirmUninstall) scratch worker on tick 0 immediately!
+            // Kick off first async USB worker on tick 0 immediately!
             force_media_poll: true,
         })
     }
@@ -174,7 +141,6 @@ impl StandaloneMenuSession {
     fn settle_confirm_install_usb(
         vip: &mut VipKeepalive,
         scanner: &mut LiveUsbScanner,
-        recovered_stock_toob: &mut Option<PathBuf>,
         state: &mut MenuState,
         cfg: &StandaloneMenuConfig,
     ) {
@@ -192,16 +158,8 @@ impl StandaloneMenuSession {
                 authorize_usb_devices_best_effort();
                 last_usb_auth = now;
             }
-            let fallback_dst = if recovered_stock_toob.is_none() {
-                cfg.stock_toob_fallback_dst.as_deref()
-            } else {
-                None
-            };
-            let usb_ev = scanner.poll_with_keepalive(fallback_dst, || vip.pump_discard());
-            if let Some(ev) = usb_ev {
-                if let MenuInput::UsbInserted(bundles) =
-                    apply_usb_scan_event(ev, recovered_stock_toob, state, now)
-                {
+            if let Some(ev) = scanner.poll_with_keepalive(|| vip.pump_discard()) {
+                if let MenuInput::UsbInserted(bundles) = apply_usb_scan_event(ev) {
                     state.set_usb_bundles(bundles);
                     break;
                 }
@@ -236,12 +194,7 @@ impl StandaloneMenuSession {
         false
     }
 
-    fn sync_lvds_and_harvest_workers(
-        &mut self,
-        state: &mut MenuState,
-        now: Instant,
-        events: &mut Vec<MenuInput>,
-    ) {
+    fn sync_lvds_and_harvest_workers(&mut self, now: Instant, events: &mut Vec<MenuInput>) {
         // Dynamically apply Stock 74.00.324A Day/Night + dimmer LVDS PWM on every change from
         // VIP `0x00e0` / `0x0118` (no coarse deadband that would swallow 10..=1500 night steps).
         if let Some(target_lvl) = self.vip.link.desired_lvds_brightness {
@@ -262,22 +215,9 @@ impl StandaloneMenuSession {
         self.diag_flusher.try_collect_in_flight();
         let (usb_done, usb_probe_next) = self.scanner.try_collect_in_flight();
         if let Some(ev) = usb_done {
-            events.push(apply_usb_scan_event(
-                ev,
-                &mut self.recovered_stock_toob,
-                state,
-                now,
-            ));
+            events.push(apply_usb_scan_event(ev));
         }
         if usb_probe_next {
-            self.force_media_poll = true;
-        }
-        let mut scratch_done_events = Vec::new();
-        let scratch_probe_next = self
-            .scratch_scanner
-            .try_collect_in_flight(&mut scratch_done_events);
-        events.extend(scratch_done_events);
-        if scratch_probe_next {
             self.force_media_poll = true;
         }
     }
@@ -285,7 +225,6 @@ impl StandaloneMenuSession {
     fn poll_media_and_timers(
         &mut self,
         state: &mut MenuState,
-        cfg: &StandaloneMenuConfig,
         now: Instant,
         events: &mut Vec<MenuInput>,
     ) {
@@ -314,47 +253,14 @@ impl StandaloneMenuSession {
             if !matches!(
                 state.screen,
                 crate::state::Screen::ActionComplete { .. } | crate::state::Screen::Error { .. }
-            ) {
-                let on_confirm_uninstall =
-                    should_poll_scratch_scanner(state.allow_uninstall, &state.screen);
-                // Never race `LiveUsbScanner` unmount/mount against an active `LiveScratchScanner`
-                // or `LiveDiagLogFlusher` job (which may be briefly remounting `scanner.mount_dir()`).
-                if !self.scratch_scanner.is_busy() && !self.diag_flusher.is_busy() {
-                    let fallback_dst = if self.recovered_stock_toob.is_none() {
-                        cfg.stock_toob_fallback_dst.as_deref()
-                    } else {
-                        None
-                    };
-                    // On `ConfirmUninstall`, still detect unplug of any already-mounted USB
-                    // stick, but do NOT spawn a new 2 s OS SHA-256 job so `LiveScratchScanner`
-                    // unlocks Restore Factory immediately!
-                    let (usb_ev, next_usb) = self
-                        .scanner
-                        .poll_nonblocking(fallback_dst, !on_confirm_uninstall);
-                    if let Some(ev) = usb_ev {
-                        events.push(apply_usb_scan_event(
-                            ev,
-                            &mut self.recovered_stock_toob,
-                            state,
-                            now,
-                        ));
-                    }
-                    if next_usb {
-                        self.force_media_poll = true;
-                    }
+            ) && !self.diag_flusher.is_busy()
+            {
+                let (usb_ev, next_usb) = self.scanner.poll_nonblocking(true);
+                if let Some(ev) = usb_ev {
+                    events.push(apply_usb_scan_event(ev));
                 }
-                // Gate `LiveScratchScanner` STRICTLY to `Screen::ConfirmUninstall`: ZERO RW
-                // mounts, ZERO FAT32 `statvfs` scans, and ZERO `.mzd-boot-probe` fsyncs on
-                // `Main`, `MainWithUsb`, `Recovery`, or `ConfirmInstall`!
-                if on_confirm_uninstall && !self.scanner.is_busy() && !self.diag_flusher.is_busy() {
-                    let active_usb = self
-                        .scanner
-                        .mounted_dev()
-                        .map(|d| (d, self.scanner.mount_dir()));
-                    let mut scratch_events = Vec::new();
-                    self.scratch_scanner
-                        .poll_nonblocking(active_usb, &mut scratch_events);
-                    events.extend(scratch_events);
+                if next_usb {
+                    self.force_media_poll = true;
                 }
             }
             self.last_usb = Instant::now();
@@ -365,7 +271,6 @@ impl StandaloneMenuSession {
             >= crate::diag_log::PERIODIC_FLUSH_INTERVAL
             && !self.diag_flusher.is_busy()
             && !self.scanner.is_busy()
-            && !self.scratch_scanner.is_busy()
         {
             let active_usb = self
                 .scanner
@@ -396,7 +301,6 @@ impl StandaloneMenuSession {
     {
         for ev in events.drain(..) {
             let dispatch_now = Instant::now();
-            let prev_screen = state.screen.clone();
             if matches!(ev, MenuInput::OkPress) {
                 if let Some(rem) = state.usb_press_inhibit_remaining(dispatch_now) {
                     crate::diag_log::log_stderr(&format!(
@@ -423,23 +327,6 @@ impl StandaloneMenuSession {
             }
             if visual_changed {
                 *dirty = true;
-            }
-            // Clear cached `LiveScratchScanner` & `MenuState` scratch state upon leaving
-            // `ConfirmUninstall` (except when committing `UninstallStock`) so unplugging the
-            // scratch drive while on `Main` never leaves a stale Ready handle on re-entry!
-            if should_reset_scratch_on_transition(&prev_screen, &state.screen, &act) {
-                let vip = &mut self.vip;
-                self.scratch_scanner
-                    .reset_on_leave_confirm_uninstall(|| vip.pump_discard());
-                state.scratch_media = None;
-                state.scratch_issue = None;
-            }
-            // Kick off scratch probing immediately upon entering `ConfirmUninstall` (instead
-            // of waiting up to 250 ms for the next timer tick).
-            if !matches!(prev_screen, crate::state::Screen::ConfirmUninstall { .. })
-                && matches!(state.screen, crate::state::Screen::ConfirmUninstall { .. })
-            {
-                self.force_media_poll = true;
             }
             if let MenuAction::PersistDefaultOs(choice) = act {
                 crate::diag_log::log_stderr(&format!("MZD_BOOT_MENU_ACTION: {}", act.log_label()));
@@ -473,13 +360,10 @@ impl StandaloneMenuSession {
             keep_progress_display,
         );
         // Cleanly cancel & join any in-flight background workers BEFORE taking
-        // ownership of mounts or returning (`diag_flusher` & `scratch_scanner` first
-        // so any brief remount on `scanner.mount_dir()` completes before `scanner`
-        // hands off or unmounts!).
+        // ownership of mounts or returning (`diag_flusher` first so any brief remount on
+        // `scanner.mount_dir()` completes before `scanner` hands off or unmounts!).
         let vip = &mut self.vip;
         self.diag_flusher.join_with_keepalive(|| vip.pump_discard());
-        self.scratch_scanner
-            .cancel_and_join_with_keepalive(|| vip.pump_discard());
         self.scanner
             .cancel_and_join_with_keepalive(|| vip.pump_discard());
         let (usb_mount_dir, usb_dev) = if keep_usb {
@@ -488,16 +372,14 @@ impl StandaloneMenuSession {
                 None => (None, None),
             }
         } else {
+            let dev = self.scanner.mounted_dev().map(PathBuf::from);
             self.scanner.unmount_current();
-            (None, None)
+            (None, dev)
         };
         let fb0_guard = finalize_display_handoff(self.disp, lvds_blanked);
-        let scratch_dev = self.scratch_scanner.active_dev().map(PathBuf::from);
         StandaloneMenuOutcome {
             action: act,
-            scratch_dev,
             usb_dev,
-            recovered_stock_toob: self.recovered_stock_toob,
             last_battery_mv: self.vip.link.last_battery_mv,
             lvds_blanked,
             illumination: self.vip.link.illumination,
@@ -530,8 +412,8 @@ where
         if let Some(ref mut stdin_guard) = session.bench_stdin {
             stdin_guard.poll(&mut events, now);
         }
-        session.sync_lvds_and_harvest_workers(state, now, &mut events);
-        session.poll_media_and_timers(state, cfg, now, &mut events);
+        session.sync_lvds_and_harvest_workers(now, &mut events);
+        session.poll_media_and_timers(state, now, &mut events);
 
         if let Some(act) =
             session.dispatch_events(state, &mut on_default_changed, &mut events, &mut dirty)

@@ -16,8 +16,8 @@
 //!    - `/lib/modules/<release>/kernel/datalight/ffxblk/ffxblk.ko`
 //! 3. Waits up to 5 s for `/dev/ffx00` (with `SYS_mknodat` fallback from `/sys/block/ffx00/dev`).
 //! 4. Parses strictly validated `/gl-fh/action.env` (`KEY=VALUE`, `<= 8 KiB`, `O_NOFOLLOW`, zero
-//!    shell evaluation!) and executes `path-a-uninstall` or the interactive Stage 2 `/dev/fb0`
-//!    menu with full safety and SHA-256 readback verification.
+//!    shell evaluation!) and runs the interactive Stage 2 `/dev/fb0` menu with full safety and
+//!    SHA-256 readback verification.
 //! 5. Emits `GL_FLASH_HELPER_OK` / `GL_FLASH_HELPER_FAIL`, flushes diagnostic logs, calls `sync()`,
 //!    and invokes `WDOG1` warm reset / `reboot(LINUX_REBOOT_CMD_RESTART)`.
 
@@ -76,41 +76,11 @@ pub use usb_reexec::{
 };
 
 use crate::sha256::Digest;
-use std::fs::OpenOptions;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-
-/// Default OS display label when `GL_FH_OS_NAME` is omitted.
-pub const DEFAULT_OS_DISPLAY_NAME: &str = "<unnamed>";
-
-/// Sanitize a display OS name for calm progress headers (printable ASCII, <= 40 chars).
-pub fn sanitize_os_display_name(raw: &str) -> String {
-    let cleaned: String = raw
-        .trim()
-        .chars()
-        .filter(|c| c.is_ascii() && (0x20..=0x7e).contains(&(*c as u32)))
-        .take(40)
-        .collect();
-    if cleaned.is_empty() {
-        DEFAULT_OS_DISPLAY_NAME.to_string()
-    } else {
-        cleaned
-    }
-}
 
 /// Parsed, strictly validated action specification from `/gl-fh/action.env`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FlashHelperConfig {
-    /// Option 2A full Uninstall (or `MZD_RECOVERY/` resume) back to 0-byte-diff factory Stock
-    /// (Sector 0 first -> tail `0xFE` -> exact 512 B MBR -> full `p1` restore -> `boot1` scrub),
-    /// strictly inside Stock 3.0.35 PID 1.
-    PathAUninstall {
-        factory_sector0_path: PathBuf,
-        os_name: String,
-        scratch_dev: Option<String>,
-        boot1_path: Option<PathBuf>,
-        expected_stock_sha256: Option<Digest>,
-    },
     /// Pure-Stock-3.0.35 Stage 2 interactive `mzd-boot` menu session on `/dev/fb0` (`#37`).
     Stage2Menu {
         initial_screen: crate::stage2_menu::Stage2InitialScreen,
@@ -122,13 +92,6 @@ pub enum FlashHelperConfig {
         bench_stdin: bool,
         cancel_exits_to_stock: bool,
     },
-}
-
-/// Outcome summary returned by PID-1 `path-a-uninstall`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FlashHelperExecReport {
-    pub action: &'static str,
-    pub detail: String,
 }
 
 /// Return `true` iff this process was invoked directly as Stock 3.0.35 PID 1 via
@@ -156,79 +119,12 @@ pub fn should_auto_run_pid1(argv0: Option<&str>) -> bool {
     }
 }
 
-/// Return `true` when `cfg` needs `/dev/mmcblk0*` eMMC block devices in PID-1 (`PathAUninstall`
-/// or `Stage2Menu`).
+/// Return `true` when `cfg` needs `/dev/mmcblk0*` eMMC block devices in PID-1.
 pub fn needs_mmc_modules(cfg: &FlashHelperConfig) -> bool {
-    matches!(
-        cfg,
-        FlashHelperConfig::PathAUninstall { .. } | FlashHelperConfig::Stage2Menu { .. }
-    )
+    matches!(cfg, FlashHelperConfig::Stage2Menu { .. })
 }
 
-/// Return `true` when `cfg` requires active Renesas VIP SPI keepalive in PID-1 (`PathAUninstall`
-/// and `Stage2Menu` both require active VIP keepalive).
+/// Return `true` when `cfg` requires active Renesas VIP SPI keepalive in PID-1.
 pub fn requires_vip_keepalive(cfg: &FlashHelperConfig) -> bool {
-    matches!(
-        cfg,
-        FlashHelperConfig::PathAUninstall { .. } | FlashHelperConfig::Stage2Menu { .. }
-    )
-}
-
-/// Synchronously flush kernel VFS/FAT32 metadata caches (`sync(2)` on Linux) and, when a scratch
-/// block device path is known, open it `O_RDONLY | O_NOFOLLOW | O_CLOEXEC` and execute `fsync(fd)`
-/// (`blkdev_fsync` -> `blkdev_issue_flush` / USB SCSI `SYNCHRONIZE CACHE`).
-///
-/// Mandatory on Stock Linux `3.0.35` `vfat`: `fsync(dir_fd)` does NOT flush renamed FAT32
-/// directory entries, FAT allocation tables, or USB SCSI write caches within `vm.dirty_expire_centisecs`
-/// (30 s). Failing to flush before mutating eMMC MBR or `/dev/ffx00` allows a hard power cut to
-/// commit eMMC while rolling `MZD_RECOVERY/journal.toml` backward on USB.
-pub fn sync_scratch_media_device(scratch_dev: Option<&Path>) -> Result<(), String> {
-    #[cfg(target_os = "linux")]
-    linux_sys::sync_all_filesystems();
-
-    let Some(dev) = scratch_dev else {
-        return Ok(());
-    };
-    let meta = std::fs::symlink_metadata(dev).map_err(|e| {
-        let msg = format!("lstat scratch device {}: {e}", dev.display());
-        eprintln!("GL_SCRATCH_SYNC_ERR: {msg}");
-        msg
-    })?;
-    if meta.file_type().is_symlink() {
-        let msg = format!("refusing symlinked scratch device {}", dev.display());
-        eprintln!("GL_SCRATCH_SYNC_ERR: {msg}");
-        return Err(msg);
-    }
-    let f = OpenOptions::new()
-        .read(true)
-        .custom_flags(crate::os_o_nofollow() | crate::os_o_cloexec())
-        .open(dev)
-        .map_err(|e| {
-            let msg = format!("open scratch device {} O_RDONLY: {e}", dev.display());
-            eprintln!("GL_SCRATCH_SYNC_ERR: {msg}");
-            msg
-        })?;
-    if let Err(e) = f.sync_all() {
-        // EINVAL (22) or EOPNOTSUPP (95 on Linux, 45 on macOS) means the underlying device does
-        // not support explicit flush ioctls; log loudly while preserving `sync()`'s flush. Real
-        // I/O or disconnect errors (EIO, ENODEV, ENXIO, EROFS, etc.) MUST fail closed!
-        let raw = e.raw_os_error();
-        let unsupported = if cfg!(target_os = "linux") {
-            matches!(raw, Some(22) | Some(95))
-        } else {
-            matches!(raw, Some(22) | Some(45))
-        };
-        if unsupported {
-            eprintln!(
-                "GL_SCRATCH_SYNC_WARN: fsync({}) unsupported (errno={:?}): {e} (kernel sync() completed)",
-                dev.display(),
-                raw
-            );
-            return Ok(());
-        }
-        let msg = format!("fsync scratch device {}: {e}", dev.display());
-        eprintln!("GL_SCRATCH_SYNC_ERR: {msg}");
-        return Err(msg);
-    }
-    Ok(())
+    matches!(cfg, FlashHelperConfig::Stage2Menu { .. })
 }

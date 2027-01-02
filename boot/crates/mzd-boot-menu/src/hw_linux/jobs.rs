@@ -12,8 +12,7 @@ use std::sync::{atomic::AtomicBool, Arc};
 /// repeatedly invoking `on_keepalive` on the caller thread every `tick` until completion.
 ///
 /// Guarantees Renesas VIP SPI `0x0030` heartbeats and hardware `DO_WDI` kicks NEVER stall > ~40 ms
-/// during slow USB 2.0 `mount()` / `verify_os_bundle()` / `stage_usb_stock_toob_fallback()` /
-/// `probe_rw_3gib()` operations — even on 1–2 MiB/s USB sticks!
+/// during slow USB 2.0 `mount()` / `verify_os_bundle()` operations — even on 1–2 MiB/s USB sticks!
 ///
 /// Always joins the worker thread before returning and fails loudly (`Err`) if thread spawn fails
 /// or the worker panics.

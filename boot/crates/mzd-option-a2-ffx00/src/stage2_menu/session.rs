@@ -41,8 +41,6 @@ pub trait Stage2HardwareOps {
         &mut self,
         bundle: &UsbBundleInfo,
         usb_dev: Option<&Path>,
-        scratch_dev: Option<&Path>,
-        recovered_stock_toob: Option<&Path>,
     ) -> Stage2ActionOutcome;
 
     fn execute_os_update(
@@ -56,7 +54,7 @@ pub trait Stage2HardwareOps {
     fn execute_restore_factory(
         &mut self,
         os_name: &str,
-        scratch_dev: Option<&Path>,
+        usb_dev: Option<&Path>,
     ) -> Stage2ActionOutcome;
 
     fn boot_installed_os(
@@ -130,6 +128,18 @@ pub fn build_initial_menu_state(
     store: &dyn BootControlStore,
     cfg: &Stage2SessionConfig,
 ) -> MenuState {
+    build_initial_menu_state_for_storage(store, cfg, &CmuStorageState::BoneStockClean)
+}
+
+/// Construct the initial [`MenuState`] incorporating the upfront read-only Guard #3
+/// [`CmuStorageState`] classification so `IncompleteRecovery` units (interrupted Install or
+/// interrupted Restore Factory) always keep `Restore Factory` reachable via
+/// `ConfirmInstall -> Back -> MainWithUsb`.
+pub fn build_initial_menu_state_for_storage(
+    store: &dyn BootControlStore,
+    cfg: &Stage2SessionConfig,
+    storage_state: &CmuStorageState,
+) -> MenuState {
     let loaded = match store.load() {
         Ok(opt) => opt,
         Err(e) => {
@@ -163,7 +173,12 @@ pub fn build_initial_menu_state(
     let installed_rootfs_sha256 = installed_meta
         .as_ref()
         .and_then(|m| m.rootfs_tar_sha256.clone());
-    let is_first_time = !is_installed_two_stage;
+    let has_valid_mzb1 = store.has_valid_mzb1();
+    let is_first_time = !is_installed_two_stage || !has_valid_mzb1;
+    let is_incomplete_recovery =
+        matches!(storage_state, CmuStorageState::IncompleteRecovery { .. });
+    let allow_uninstall =
+        cfg.allow_uninstall && (!is_first_time || has_valid_mzb1 || is_incomplete_recovery);
     let effective_version = store
         .installed_mzd_boot_version()
         .map(|v| format!("v{v}"))
@@ -175,7 +190,7 @@ pub fn build_initial_menu_state(
             installed_name_opt,
             cfg.recovery_countdown_s,
             cfg.allow_install,
-            cfg.allow_uninstall && !is_first_time,
+            allow_uninstall,
         )
     } else {
         MenuState::new_main(
@@ -183,7 +198,7 @@ pub fn build_initial_menu_state(
             installed_name_opt,
             None,
             cfg.allow_install,
-            cfg.allow_uninstall && !is_first_time,
+            allow_uninstall,
         )
     };
 
@@ -193,15 +208,15 @@ pub fn build_initial_menu_state(
     state.installed_mzd_boot_sha256 = mzd_boot_sha;
     state.is_first_time_install = is_first_time;
     state.default_os = default_os;
-    state.require_scratch_for_uninstall = true;
-    state.cancel_exits_to_stock = cfg.cancel_exits_to_stock || is_first_time;
-    state.confirm_return_to = if !is_first_time && ffx00_is_factory_stock {
+    state.cancel_exits_to_stock =
+        cfg.cancel_exits_to_stock || is_first_time || ffx00_is_factory_stock;
+    state.confirm_return_to = if (ffx00_is_factory_stock && (!is_first_time || allow_uninstall))
+        || (is_incomplete_recovery && allow_uninstall)
+    {
         mzd_boot_menu::state::ReturnScreen::MainWithUsb
     } else {
         mzd_boot_menu::state::ReturnScreen::ExitToCaller
     };
-    state.first_install_est_mins =
-        is_first_time.then(|| cfg.detected_region.estimated_first_install_minutes());
     state
 }
 
@@ -248,7 +263,10 @@ pub(super) fn refresh_menu_state_from_store(state: &mut MenuState, store: &dyn B
         state.installed_rootfs_sha256 = meta.rootfs_tar_sha256;
         state.installed_mzd_boot_sha256 = snap.mzd_boot_sha256;
         state.default_os = default_os_to_choice(snap.default_os);
-        state.is_first_time_install = false;
+        state.is_first_time_install = !store.has_valid_mzb1();
+        if snap.ffx00_is_factory_stock {
+            state.cancel_exits_to_stock = true;
+        }
         state.allow_uninstall = true;
     }
 }
@@ -274,6 +292,11 @@ fn run_storage_refusal_screen<S: BootControlStore, H: Stage2HardwareOps>(
     }
 }
 
+enum UpfrontStorageGuard {
+    Proceed(CmuStorageState),
+    Refused(Stage2ExitReason),
+}
+
 /// Guard #3: Strictly read-only upfront CMU storage classification BEFORE consuming any
 /// boot-control intent or allowing Install / Restore / Update actions. Any unrecognized,
 /// incompatible, or unsafe storage layout renders a calm refusal screen with zero writes!
@@ -281,28 +304,30 @@ fn check_upfront_storage_guard<S: BootControlStore, H: Stage2HardwareOps>(
     cfg: &Stage2SessionConfig,
     store: &mut S,
     hw: &mut H,
-) -> Result<Option<Stage2ExitReason>, String> {
-    match hw.classify_storage() {
-        CmuStorageState::UnsupportedStorage(reason) => {
+) -> Result<UpfrontStorageGuard, String> {
+    let storage = hw.classify_storage();
+    match storage {
+        CmuStorageState::UnsupportedStorage(ref reason) => {
             let code = reason.code();
             let detail = reason.to_string();
             mzd_boot_menu::diag_log::log_stderr(&format!(
                 "STAGE2_STORAGE_REFUSED: code={code} reason={detail}"
             ));
-            run_storage_refusal_screen(&cfg.version, code, &detail, store, hw).map(Some)
+            run_storage_refusal_screen(&cfg.version, code, &detail, store, hw)
+                .map(UpfrontStorageGuard::Refused)
         }
         CmuStorageState::IncompleteRecovery { ref detail } => {
             mzd_boot_menu::diag_log::log_stdout(&format!(
                 "STAGE2_STORAGE_CLASS: IncompleteRecovery detail={detail}"
             ));
-            Ok(None)
+            Ok(UpfrontStorageGuard::Proceed(storage))
         }
         other => {
             mzd_boot_menu::diag_log::log_stdout(&format!(
                 "STAGE2_STORAGE_CLASS: {}",
                 other.as_str()
             ));
-            Ok(None)
+            Ok(UpfrontStorageGuard::Proceed(other))
         }
     }
 }
@@ -318,6 +343,7 @@ enum BootPreambleOutcome {
 
 fn run_stage2_boot_preamble<S: BootControlStore, H: Stage2HardwareOps>(
     cfg: &Stage2SessionConfig,
+    storage_state: &CmuStorageState,
     store: &mut S,
     hw: &mut H,
 ) -> BootPreambleOutcome {
@@ -327,7 +353,7 @@ fn run_stage2_boot_preamble<S: BootControlStore, H: Stage2HardwareOps>(
     // Check event-driven self-reexec resume BEFORE consuming `next-action` (the pre-reexec PID 1
     // already consumed any `next-action` before staging `/run/mzd-boot-resume.toml`).
     let state = if let Some(plan) = hw.take_reexec_resume() {
-        let mut st = build_initial_menu_state(store, cfg);
+        let mut st = build_initial_menu_state_for_storage(store, cfg, storage_state);
         handle_reexec_resume(&plan, &mut st, &mut watch_removed_dev, store, hw);
         st
     } else if let Some(intent) = store.consume_next_action() {
@@ -340,7 +366,7 @@ fn run_stage2_boot_preamble<S: BootControlStore, H: Stage2HardwareOps>(
                         "STAGE2_NEXT_ACTION_BOOT_STOCK_FAIL: {e}"
                     ));
                     effective_initial = Stage2InitialScreen::Menu;
-                    let mut st = build_initial_menu_state(store, cfg);
+                    let mut st = build_initial_menu_state_for_storage(store, cfg, storage_state);
                     enter_stage2_error(
                         &mut st,
                         &mut watch_removed_dev,
@@ -356,7 +382,7 @@ fn run_stage2_boot_preamble<S: BootControlStore, H: Stage2HardwareOps>(
                 }
             },
             Stage2BootIntent::ApplyStagedUpdate => {
-                let mut st = build_initial_menu_state(store, cfg);
+                let mut st = build_initial_menu_state_for_storage(store, cfg, storage_state);
                 handle_apply_staged_update(&mut st, &mut watch_removed_dev, store, hw);
                 st
             }
@@ -371,11 +397,11 @@ fn run_stage2_boot_preamble<S: BootControlStore, H: Stage2HardwareOps>(
                 };
                 let mut eff_cfg = cfg.clone();
                 eff_cfg.initial_screen = effective_initial;
-                build_initial_menu_state(store, &eff_cfg)
+                build_initial_menu_state_for_storage(store, &eff_cfg, storage_state)
             }
         }
     } else {
-        build_initial_menu_state(store, cfg)
+        build_initial_menu_state_for_storage(store, cfg, storage_state)
     };
 
     BootPreambleOutcome::EnterLoop {
@@ -393,12 +419,13 @@ pub fn run_stage2_session<S: BootControlStore, H: Stage2HardwareOps>(
     store: &mut S,
     hw: &mut H,
 ) -> Result<Stage2ExitReason, String> {
-    if let Some(refusal_exit) = check_upfront_storage_guard(cfg, store, hw)? {
-        return Ok(refusal_exit);
-    }
+    let storage_state = match check_upfront_storage_guard(cfg, store, hw)? {
+        UpfrontStorageGuard::Proceed(st) => st,
+        UpfrontStorageGuard::Refused(refusal_exit) => return Ok(refusal_exit),
+    };
 
     let (mut state, effective_initial, mut watch_removed_dev) =
-        match run_stage2_boot_preamble(cfg, store, hw) {
+        match run_stage2_boot_preamble(cfg, &storage_state, store, hw) {
             BootPreambleOutcome::Exited(reason) => return Ok(reason),
             BootPreambleOutcome::EnterLoop {
                 state,

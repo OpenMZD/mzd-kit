@@ -26,20 +26,6 @@ const fn align4(n: usize) -> usize {
     (n + 3) & !3
 }
 
-fn validate_scratch_dev_hint(raw: &str) -> Result<(), KexecError> {
-    let valid = raw.starts_with("/dev/sd")
-        && raw.len() >= 8
-        && raw.len() <= 9
-        && matches!(raw.as_bytes()[7], b'a'..=b'd')
-        && (raw.len() == 8 || matches!(raw.as_bytes()[8], b'1'..=b'4'));
-    if !valid {
-        return Err(KexecError::InvalidInput(format!(
-            "invalid --scratch-dev `{raw}` (expected /dev/sd[a-d] or /dev/sd[a-d][1-4])"
-        )));
-    }
-    Ok(())
-}
-
 /// Validate a 512-byte factory Stock 3.0.35 sector-0 `TOOB` dynamically via the canonical
 /// `mzd-boot-layout` classifier (accepting `74.00.324A` `7,784` sectors, 4A ADR `74.00.333A`
 /// `7,786` / `7,791` sectors, and rejecting Stage 1 / Option A2 tables).
@@ -87,11 +73,6 @@ pub enum Stage2OverlayAction {
         initial_screen: String,
         bench_stdin: bool,
     },
-    /// Directly resume/execute `path-a-uninstall` via `/mzd-boot` inside Stock `3.0.35` PID 1.
-    PathAUninstall {
-        os_name: Option<String>,
-        scratch_dev: Option<String>,
-    },
 }
 
 /// Inputs to [`build_stage2_overlay_initrd`].
@@ -114,26 +95,6 @@ pub struct Stage2OverlayBuildResult {
     pub initrd_sha256: Digest,
     pub stage2_overlay_sha256: Digest,
     pub factory_sector0_sha256: Digest,
-}
-
-fn sanitize_stage2_os_name(raw: Option<&str>) -> Option<String> {
-    raw.and_then(|s| {
-        let cleaned: String = s
-            .trim()
-            .chars()
-            .filter(|c| {
-                c.is_ascii()
-                    && (0x20..=0x7e).contains(&(*c as u32))
-                    && !matches!(c, '\'' | '"' | '`' | '$' | '\\' | ';' | '|' | '&')
-            })
-            .take(40)
-            .collect();
-        if cleaned.is_empty() {
-            None
-        } else {
-            Some(cleaned)
-        }
-    })
 }
 
 /// Patch Stock `3.0.35`'s `ATAG_CMDLINE` to launch `/mzd-boot` directly as PID 1, stripping any
@@ -187,21 +148,6 @@ fn build_stage2_action_env(inputs: &Stage2OverlayBuildInputs<'_>) -> Result<Stri
             }
             if *bench_stdin {
                 env_lines.push("GL_FH_BENCH_STDIN=1".to_string());
-            }
-        }
-        Stage2OverlayAction::PathAUninstall {
-            os_name,
-            scratch_dev,
-        } => {
-            if let Some(dev) = scratch_dev {
-                validate_scratch_dev_hint(dev)?;
-            }
-            env_lines.push("GL_FH_ACTION=path-a-uninstall".to_string());
-            if let Some(name) = sanitize_stage2_os_name(os_name.as_deref()) {
-                env_lines.push(format!("GL_FH_OS_NAME={name}"));
-            }
-            if let Some(dev) = scratch_dev {
-                env_lines.push(format!("GL_FH_SCRATCH_DEV={dev}"));
             }
         }
     }

@@ -4,14 +4,15 @@
 
 use super::payloads::{
     BundleStreamErr, classify_slot_initramfs_filename, classify_stage2_overlay_filename,
-    read_verified_mzd_entry, remove_dir_or_file_nofollow, sanitize_two_stage_slot_cmdline,
-    sync_dir_durable, sync_os_partition_durable, validate_dtb_bytes, validate_zimage_bytes,
+    read_verified_mzd_entry, remove_dir_or_file_nofollow, remove_stage2_overlay_sibling,
+    sanitize_two_stage_slot_cmdline, sync_dir_durable, sync_os_partition_durable,
+    validate_dtb_bytes, validate_zimage_bytes,
 };
 use super::{PathAProgressPhase, lerp_pct};
 use crate::sha256::{Digest, Sha256};
 use crate::tar_stream::{
-    MAX_CPIO_ZST_COMPRESSED_BYTES, TarTreePolicy, TarWritebackMode,
-    extract_cpio_zst_reader_to_dir_with_writeback, hash_dir_tree_with_policy,
+    MAX_CPIO_ZST_COMPRESSED_BYTES, TarWritebackMode, extract_cpio_zst_reader_to_dir_with_writeback,
+    hash_os_rootfs_tree,
 };
 use crate::{
     ExtractedStockComponents, OptionA2Error, SECTOR_SIZE, extract_stock_components_from_ffx00,
@@ -139,12 +140,6 @@ where
         done_bytes = done_bytes.saturating_add(data.len() as u64);
     }
 
-    let sibling = if target_name == "stage2-overlay.cpio.gz" {
-        "stage2-overlay.cpio"
-    } else {
-        "stage2-overlay.cpio.gz"
-    };
-    let _ = fs::remove_file(factory_dir.join(sibling));
     let written_sha = write_atomic_regular_backup_with_progress(
         &factory_dir.join(target_name),
         ov_bytes,
@@ -160,6 +155,8 @@ where
             "Boot Menu / Recovery write SHA-256 mismatch".to_string(),
         ));
     }
+    sync_os_partition_durable(&factory_dir);
+    remove_stage2_overlay_sibling(&factory_dir, target_name)?;
     sync_os_partition_durable(&factory_dir);
     on_progress(total_bytes, total_bytes);
     Ok(())
@@ -428,7 +425,7 @@ pub(super) fn stage_os_from_mzd_with_progress(
         )));
     }
     on_progress(PathAProgressPhase::Verifying, range.extract_end);
-    let verify = hash_dir_tree_with_policy(&rootfs_dst, TarTreePolicy::OsRootfs, |done, total| {
+    let verify = hash_os_rootfs_tree(&rootfs_dst, |done, total| {
         on_progress(
             PathAProgressPhase::Verifying,
             lerp_pct(range.extract_end, range.verify_end, done, total),

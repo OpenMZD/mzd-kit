@@ -44,8 +44,7 @@ impl FbProgressKind {
     }
 }
 
-/// Real-time progress snapshot for `/dev/fb0` (real `%`, overall ETA, and multi-minute `p1`
-/// engine-running caution).
+/// Real-time progress snapshot for `/dev/fb0` (real `%`, overall ETA, and optional tip).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FbProgressSpec<'a> {
     pub kind: FbProgressKind,
@@ -54,7 +53,6 @@ pub struct FbProgressSpec<'a> {
     pub pct: u8,
     pub step_label: &'a str,
     pub eta_label: Option<&'a str>,
-    pub multi_minute_p1_copy: bool,
     pub done: bool,
     pub tip: Option<&'a str>,
 }
@@ -69,7 +67,6 @@ pub fn render_progress_frame_detailed(spec: &FbProgressSpec<'_>) -> Vec<u32> {
         pct: spec.pct,
         step_label: spec.step_label,
         eta_label: spec.eta_label,
-        multi_minute_p1_copy: spec.multi_minute_p1_copy,
         done: spec.done,
         tip: spec.tip,
         version,
@@ -97,14 +94,13 @@ pub fn render_progress_frame(kind: FbProgressKind, os_name: &str, step_idx: usiz
         pct,
         step_label,
         eta_label: None,
-        multi_minute_p1_copy: false,
         done,
         tip: None,
     })
 }
 
 /// Completion confirm screen shown in Stock `3.0.35` PID-1 after Install or Restore Factory
-/// finishes (Restore requires USB/SD removal; Install auto-restarts in 3 s or on OK).
+/// finishes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FbCompleteSpec {
     pub kind: FbProgressKind,
@@ -122,32 +118,31 @@ pub struct FbErrorCopy {
     pub button_label: &'static str,
 }
 
-/// Classify a PID-1 failure into calm, honest recovery copy based on whether any car storage write
-/// has already begun (`recovery_in_progress == true` means `MZD_RECOVERY/` journal holds verified
-/// backups and will automatically resume on the next restart).
+/// Classify a PID-1 failure into calm, honest recovery copy based on whether any internal storage
+/// write has already begun (`writes_started == true`).
 pub fn classify_pid1_error(
     kind: FbProgressKind,
     err_text: &str,
-    recovery_in_progress: bool,
+    writes_started: bool,
 ) -> FbErrorCopy {
-    if recovery_in_progress {
+    if writes_started {
         return match kind {
             FbProgressKind::Installing => FbErrorCopy {
                 title: "Install Interrupted",
-                reassurance: "Your backup is safe on the USB drive.",
-                detail: "Leave the USB drive plugged in and restart to resume automatically.",
+                reassurance: "Your Mazda Connect data is safe.",
+                detail: "Restart with the USB drive plugged in to finish installing.",
                 button_label: "Restart",
             },
             FbProgressKind::Upgrading => FbErrorCopy {
                 title: "Update Interrupted",
-                reassurance: "Your backup is safe on the USB drive.",
-                detail: "Leave the USB drive plugged in and restart to resume automatically.",
+                reassurance: "Your car can still start normally.",
+                detail: "Restart and try the update again.",
                 button_label: "Restart",
             },
             FbProgressKind::Uninstalling => FbErrorCopy {
                 title: "Restore Interrupted",
-                reassurance: "Your backup is safe on the USB/SD drive.",
-                detail: "Leave the drive plugged in and restart to resume automatically.",
+                reassurance: "Your Mazda Connect data is safe.",
+                detail: "Restart and select Restore Factory again to finish.",
                 button_label: "Restart",
             },
         };
@@ -155,7 +150,7 @@ pub fn classify_pid1_error(
 
     let low = err_text.to_ascii_lowercase();
     let detail = if low.contains("free") || low.contains("space") || low.contains("enospc") {
-        "Not enough free space on the drive (3 GB required)."
+        "Not enough free space on internal storage."
     } else if low.contains("sha-256")
         || low.contains("mismatch")
         || low.contains("corrupt")
@@ -163,12 +158,8 @@ pub fn classify_pid1_error(
         || low.contains("integrity")
     {
         "Install files failed verification. Re-copy them to the USB drive."
-    } else if low.contains("scratch")
-        || low.contains("removable")
-        || low.contains("usb")
-        || low.contains("mount")
-    {
-        "USB/SD drive disconnected or unreadable. Try a FAT32 drive."
+    } else if low.contains("removable") || low.contains("usb") || low.contains("mount") {
+        "USB drive disconnected or unreadable. Try a FAT32 drive."
     } else {
         "Operation could not be completed. Restart and try again."
     };
@@ -322,7 +313,6 @@ mod tests {
             pct: 0,
             step_label: "Preparing",
             eta_label: None,
-            multi_minute_p1_copy: true,
             done: false,
             tip: Some("Dual-boot anytime: hold Back at boot, or switch in Settings."),
         });
@@ -331,9 +321,8 @@ mod tests {
             os_name: "Greenlight 2.0.0",
             transition: None,
             pct: 50,
-            step_label: "Backing up Mazda resources",
-            eta_label: Some("About 3 min remaining"),
-            multi_minute_p1_copy: true,
+            step_label: "Resizing Mazda resources",
+            eta_label: Some("Less than 1 min remaining"),
             done: false,
             tip: Some("Restore to stock removes everything like it was never there."),
         });
@@ -360,7 +349,7 @@ mod tests {
         let cr_done = render_complete_frame(&FbCompleteSpec {
             kind: FbProgressKind::Uninstalling,
             media_removed: true,
-            auto_restart_s: None,
+            auto_restart_s: Some(3),
         });
         assert_eq!(ci_3s.len(), FB_W * FB_H);
         assert!(!ci_3s.contains(&COL_AMBER));
@@ -376,11 +365,11 @@ mod tests {
         let pre = classify_pid1_error(FbProgressKind::Installing, "not enough free space", false);
         assert_eq!(pre.title, "Install Canceled");
         assert!(pre.reassurance.contains("not modified"));
-        assert!(pre.detail.contains("3 GB required"));
-        let mid = classify_pid1_error(FbProgressKind::Uninstalling, "usb disconnect", true);
+        assert!(pre.detail.contains("internal storage"));
+        let mid = classify_pid1_error(FbProgressKind::Uninstalling, "io error", true);
         assert_eq!(mid.title, "Restore Interrupted");
-        assert!(mid.reassurance.contains("backup is safe"));
-        assert!(mid.detail.contains("resume automatically"));
+        assert!(mid.reassurance.contains("Mazda Connect data is safe"));
+        assert!(mid.detail.contains("Restore Factory"));
         let f_pre = render_error_frame(&pre);
         let f_mid = render_error_frame(&mid);
         assert!(f_pre.contains(&COL_AMBER));
@@ -404,7 +393,6 @@ mod tests {
             pct: 40,
             step_label: "Upgrading",
             eta_label: Some("Less than 1 min remaining"),
-            multi_minute_p1_copy: false,
             done: false,
             tip: None,
         });
@@ -415,7 +403,6 @@ mod tests {
             pct: 40,
             step_label: "Upgrading",
             eta_label: Some("Less than 1 min remaining"),
-            multi_minute_p1_copy: false,
             done: false,
             tip: None,
         });
@@ -426,7 +413,6 @@ mod tests {
             pct: 40,
             step_label: "Installing",
             eta_label: Some("Less than 1 min remaining"),
-            multi_minute_p1_copy: false,
             done: false,
             tip: None,
         });
@@ -437,6 +423,6 @@ mod tests {
         assert!(upg_err.reassurance.contains("not modified"));
         let upg_int = classify_pid1_error(FbProgressKind::Upgrading, "usb disconnect", true);
         assert_eq!(upg_int.title, "Update Interrupted");
-        assert!(upg_int.reassurance.contains("backup is safe"));
+        assert!(upg_int.reassurance.contains("start normally"));
     }
 }

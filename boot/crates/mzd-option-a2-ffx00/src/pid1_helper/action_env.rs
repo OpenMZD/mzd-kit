@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Strictly validated `/gl-fh/action.env` parser (zero shell evaluation, `O_NOFOLLOW`, `<= 8 KiB`).
 
-use super::{DEFAULT_OS_DISPLAY_NAME, FlashHelperConfig, sanitize_os_display_name};
+use super::FlashHelperConfig;
 use crate::OptionA2Error;
 use crate::sha256::Digest;
 use crate::stage2_menu::Stage2InitialScreen;
@@ -35,26 +35,10 @@ fn parse_bool01(val: &str, key: &str) -> Result<bool, OptionA2Error> {
     }
 }
 
-fn validate_action_scratch_dev(raw: &str) -> Result<String, OptionA2Error> {
-    let valid = raw.starts_with("/dev/sd")
-        && raw.len() >= 8
-        && raw.len() <= 9
-        && matches!(raw.as_bytes()[7], b'a'..=b'd')
-        && (raw.len() == 8 || matches!(raw.as_bytes()[8], b'1'..=b'4'));
-    if !valid {
-        return Err(OptionA2Error::InvalidInput(format!(
-            "invalid GL_FH_SCRATCH_DEV `{raw}` (expected /dev/sd[a-d] or /dev/sd[a-d][1-4])"
-        )));
-    }
-    Ok(raw.to_string())
-}
-
 struct ActionEnvBuilder {
     action: Option<String>,
     factory_sector0: PathBuf,
     boot1_path: Option<PathBuf>,
-    os_name: String,
-    scratch_dev: Option<String>,
     expected_stock_sha256: Option<Digest>,
     initial_screen: Stage2InitialScreen,
     carrier_bin_path: Option<PathBuf>,
@@ -70,8 +54,6 @@ impl ActionEnvBuilder {
             action: None,
             factory_sector0: PathBuf::from(DEFAULT_FACTORY_SECTOR0_PATH),
             boot1_path: None,
-            os_name: DEFAULT_OS_DISPLAY_NAME.to_string(),
-            scratch_dev: None,
             expected_stock_sha256: None,
             initial_screen: Stage2InitialScreen::Menu,
             carrier_bin_path: None,
@@ -97,14 +79,6 @@ impl ActionEnvBuilder {
             "GL_FH_BOOT1_PATH" => {
                 if !val.is_empty() {
                     self.boot1_path = Some(PathBuf::from(val));
-                }
-            }
-            "GL_FH_OS_NAME" => {
-                self.os_name = sanitize_os_display_name(val);
-            }
-            "GL_FH_SCRATCH_DEV" => {
-                if !val.is_empty() {
-                    self.scratch_dev = Some(validate_action_scratch_dev(val)?);
                 }
             }
             "GL_FH_EXPECTED_STOCK_SHA256" => {
@@ -147,13 +121,6 @@ impl ActionEnvBuilder {
 
     fn build(self) -> Result<FlashHelperConfig, OptionA2Error> {
         match self.action.as_deref() {
-            Some("path-a-uninstall") => Ok(FlashHelperConfig::PathAUninstall {
-                factory_sector0_path: self.factory_sector0,
-                os_name: self.os_name,
-                scratch_dev: self.scratch_dev,
-                boot1_path: self.boot1_path,
-                expected_stock_sha256: self.expected_stock_sha256,
-            }),
             Some("stage2-menu") => Ok(FlashHelperConfig::Stage2Menu {
                 initial_screen: self.initial_screen,
                 factory_sector0_path: self
@@ -172,7 +139,7 @@ impl ActionEnvBuilder {
                     .unwrap_or(self.initial_screen == Stage2InitialScreen::ConfirmInstall),
             }),
             Some(other) => Err(OptionA2Error::InvalidInput(format!(
-                "unsupported GL_FH_ACTION `{other}` (expected path-a-uninstall or stage2-menu)"
+                "unsupported GL_FH_ACTION `{other}` (expected stage2-menu)"
             ))),
             None => Err(OptionA2Error::InvalidInput(
                 "action.env missing GL_FH_ACTION".to_string(),

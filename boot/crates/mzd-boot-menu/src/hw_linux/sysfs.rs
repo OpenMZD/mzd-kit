@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Sysfs device-node materialization (`CONFIG_DEVTMPFS=n`), removable-media detection,
-//! and boot-sector filesystem sniffing.
+//! Sysfs device-node materialization (`CONFIG_DEVTMPFS=n`) and removable-media detection.
 
 #![forbid(unsafe_code)]
 
-use crate::state::ScratchMedia;
 use std::path::Path;
 use std::time::Duration;
 
@@ -151,8 +149,8 @@ pub fn ensure_dev_node_major_minor(
 /// Ensure `dev_path` exists as a verified non-symlink block or char device matching the
 /// `major:minor` published in `sysfs_dev_path`.
 ///
-/// Single source of truth shared across `LiveUsbScanner`, `LiveScratchScanner`, and Stock `3.0.35`
-/// Stage 2 PID-1 (`option-a2-ffx00`):
+/// Single source of truth shared across `LiveUsbScanner` and Stock `3.0.35` Stage 2 PID-1
+/// (`option-a2-ffx00`):
 /// - Returns `Ok(false)` when `sysfs_dev_path` does not exist (device/partition absent).
 /// - On `CONFIG_DEVTMPFS=y` (Linux 7), verifies non-symlink + exact device kind + exact `rdev`
 ///   and returns `Ok(true)` with zero `mknodat` syscalls.
@@ -198,53 +196,6 @@ pub fn wait_dev_node_from_sysfs(
         }
     }
     Ok(false)
-}
-
-/// Classify a removable `/sys/block/sdX` device as `SdCard` vs `UsbDrive` from vendor/model strings.
-pub fn classify_removable_scratch_kind(vendor: &str, model: &str) -> ScratchMedia {
-    let combined = format!("{vendor} {model}").to_ascii_lowercase();
-    if combined.contains("sd/mmc")
-        || combined.contains("sd card")
-        || combined.contains("card reader")
-        || combined.contains("sdcard")
-        || combined.contains("multi-card")
-        || combined.contains("cf/sd")
-        || combined.contains("mmc/sd")
-        || combined.contains("hs-combo")
-        || combined
-            .split_whitespace()
-            .any(|tok| tok == "sd" || tok == "sdhc" || tok == "sdxc")
-    {
-        ScratchMedia::SdCard
-    } else {
-        ScratchMedia::UsbDrive
-    }
-}
-
-/// Unsupported removable filesystem detected from sector 0.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UnsupportedFsKind {
-    Exfat,
-    Ntfs,
-    Unformatted,
-}
-
-/// Pure-safe 512-byte boot-sector sniffer for exFAT / NTFS OEM IDs (offset `3..11`) and
-/// wiped/unformatted all-zero media (`0x00 * 512`).
-/// Stock Mazda 3.0.35 kernel only ships FAT32 (`vfat`) and `ext4` drivers, so identifying
-/// exFAT/NTFS/unformatted media lets `mzd-boot` show explicit amber guidance.
-pub fn sniff_unsupported_fs_magic(sector0: &[u8]) -> Option<UnsupportedFsKind> {
-    if sector0.len() >= 11 {
-        match &sector0[3..11] {
-            b"EXFAT   " => return Some(UnsupportedFsKind::Exfat),
-            b"NTFS    " => return Some(UnsupportedFsKind::Ntfs),
-            _ => {}
-        }
-    }
-    if sector0.len() >= 512 && sector0[..512].iter().all(|&b| b == 0) {
-        return Some(UnsupportedFsKind::Unformatted);
-    }
-    None
 }
 
 /// Extract base removable SCSI disk name (`"sda"`, `"sdb"`, ...) from a block device path

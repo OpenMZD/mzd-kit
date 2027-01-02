@@ -12,7 +12,7 @@ use super::types::{
 use std::time::Instant;
 
 impl MenuState {
-    /// Apply a requested `--initial-screen` after initial USB/scratch settle.
+    /// Apply a requested `--initial-screen` after initial USB settle.
     /// Direct confirm screens (`ConfirmInstall` / `ConfirmRestore`) fall back cleanly to
     /// `Main` / `MainWithUsb` when their prerequisite (USB bundle / stock backup) is absent.
     pub fn apply_initial_screen(&mut self, initial: InitialScreen) {
@@ -135,11 +135,6 @@ impl MenuState {
         match input {
             MenuInput::Preempt => MenuAction::Preempted,
             MenuInput::OkRelease => MenuAction::None,
-            MenuInput::ScratchMediaChanged(media) => self.handle_scratch_media_changed(media),
-            MenuInput::ScratchIssueChanged(issue) => {
-                self.scratch_issue = issue;
-                MenuAction::None
-            }
             MenuInput::WatchedMediaRemoved => {
                 if let Screen::ActionComplete {
                     kind,
@@ -280,13 +275,8 @@ impl MenuState {
                 };
             }
             Screen::ConfirmUninstall { focus, return_to } => {
-                let next_focus = if self.uninstall_ready() {
-                    step(*focus)
-                } else {
-                    0
-                };
                 self.screen = Screen::ConfirmUninstall {
-                    focus: next_focus,
+                    focus: step(*focus),
                     return_to: *return_to,
                 };
             }
@@ -324,10 +314,16 @@ impl MenuState {
                 };
                 MenuAction::None
             }
-            Screen::Main { .. } | Screen::MainWithUsb { .. } => match self.default_os {
-                DefaultOsChoice::Custom => MenuAction::BootInstalled,
-                DefaultOsChoice::Stock => MenuAction::BootStock,
-            },
+            Screen::Main { .. } | Screen::MainWithUsb { .. } => {
+                if self.is_first_time_install || self.cancel_exits_to_stock {
+                    MenuAction::BootStock
+                } else {
+                    match self.default_os {
+                        DefaultOsChoice::Custom => MenuAction::BootInstalled,
+                        DefaultOsChoice::Stock => MenuAction::BootStock,
+                    }
+                }
+            }
             Screen::Error {
                 can_return_to_menu: true,
                 ..
@@ -472,7 +468,7 @@ impl MenuState {
             Screen::ConfirmUninstall { focus, return_to } => {
                 let focus = *focus;
                 let return_to = *return_to;
-                if focus == 0 || !self.uninstall_ready() {
+                if focus == 0 {
                     self.cancel_or_return(return_to)
                 } else {
                     self.screen = Screen::Progress {
@@ -572,8 +568,6 @@ impl MenuState {
     ) -> (MenuAction, Option<MenuAction>, bool) {
         let prev_screen = self.screen.clone();
         let prev_default = self.default_os;
-        let prev_scratch_media = self.scratch_media;
-        let prev_scratch_issue = self.scratch_issue;
         let prev_status_notice = self.status_notice.clone();
         let usb_would_change = match &input {
             MenuInput::UsbInserted(bundles) => &self.usb_bundles != bundles,
@@ -584,8 +578,6 @@ impl MenuState {
             self.handle_input_with_reverse_guard_report_at(input, reverse_engaged, now);
         let visual_changed = self.screen != prev_screen
             || self.default_os != prev_default
-            || self.scratch_media != prev_scratch_media
-            || self.scratch_issue != prev_scratch_issue
             || self.status_notice != prev_status_notice
             || usb_would_change;
         (act, suppressed, visual_changed)

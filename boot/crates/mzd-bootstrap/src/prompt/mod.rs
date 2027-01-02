@@ -14,10 +14,6 @@ use clap::Args;
 use mzd_boot_kexec::kexec::{MzdBundleReader, discover_mzd_bundles_in_dir};
 use mzd_boot_kexec::manifest::SafeRelPath;
 use mzd_boot_kexec::sha256::Digest;
-use mzd_boot_layout::recovery::{
-    RECOVERY_DIR_NAME, RECOVERY_JOURNAL_FILE, RecoveryOperation, RecoveryStage,
-    load_recovery_journal,
-};
 use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -58,10 +54,6 @@ struct PromptCfg {
     mode: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     bundle_count: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    resume_op: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    resume_stage: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -106,11 +98,8 @@ pub(super) struct BundleInfo {
     pub bundle_path: Option<PathBuf>,
     pub watch_path: PathBuf,
     pub os_label: String,
-    pub clean_name: String,
     pub mode: String,
     pub bundle_count: Option<usize>,
-    pub resume_op: Option<RecoveryOperation>,
-    pub resume_stage: Option<RecoveryStage>,
     pub allow_install: bool,
     pub recovery: Option<RecoveryPayloads>,
 }
@@ -184,8 +173,6 @@ pub fn run(args: &OemPromptArgs) -> Result<()> {
         allow_install: bundle.allow_install,
         mode: bundle.mode.clone(),
         bundle_count: bundle.bundle_count,
-        resume_op: bundle.resume_op.map(|op| op.as_str().into()),
-        resume_stage: bundle.resume_stage.map(|s| s.as_str().into()),
     };
     let state = Arc::new(Mutex::new(PromptState {
         token: token.clone(),
@@ -232,7 +219,6 @@ pub fn run(args: &OemPromptArgs) -> Result<()> {
 struct VerifiedMzd {
     bundle_path: PathBuf,
     os_label: String,
-    clean_name: String,
     recovery: Option<RecoveryPayloads>,
 }
 
@@ -260,24 +246,16 @@ fn verify_one_mzd(path: &Path) -> Result<VerifiedMzd> {
         }),
         _ => None,
     };
-    let clean_name = sanitize_label(&report.name, 32);
     let os_label = sanitize_label(&report.display_name, 56);
     drop(reader);
     Ok(VerifiedMzd {
         bundle_path: path.to_path_buf(),
         os_label,
-        clean_name,
         recovery,
     })
 }
 
 fn discover_bundle(usb_dir: &Path, live_cmu: bool, log: &mut UsbLog) -> Result<BundleInfo> {
-    let journal_path = usb_dir.join(RECOVERY_DIR_NAME).join(RECOVERY_JOURNAL_FILE);
-    let journal = is_regular_non_symlink(&journal_path)
-        .then(|| load_recovery_journal(&journal_path).ok())
-        .flatten()
-        .filter(|j| j.stage != RecoveryStage::Completed);
-
     let discovered = discover_mzd_bundles_in_dir(usb_dir)
         .map_err(|e| anyhow::anyhow!("scan {} for .mzd bundles: {e}", usb_dir.display()))?;
     let mut verified: Vec<VerifiedMzd> = Vec::new();
@@ -303,34 +281,6 @@ fn discover_bundle(usb_dir: &Path, live_cmu: bool, log: &mut UsbLog) -> Result<B
 
     let ffx_ok = !live_cmu || Path::new("/dev/ffx00").exists();
 
-    if let Some(j) = journal {
-        let clean_name = sanitize_label(&j.os_name, 48);
-        let os_label = clean_name.clone();
-        log.log(format!(
-            "OEM_RECOVERY_DETECTED: op={} stage={} os={os_label}",
-            j.operation.as_str(),
-            j.stage.as_str()
-        ));
-        let recovery = verified.iter().find_map(|v| v.recovery.clone());
-        if recovery.is_none() || !ffx_ok {
-            bail!(
-                "OEM_RESUME_ABORT: valid .mzd bundle with Boot Menu / Recovery payloads required"
-            );
-        }
-        return Ok(BundleInfo {
-            bundle_path: recovery.as_ref().map(|r| r.bundle_path.clone()),
-            watch_path: journal_path,
-            os_label,
-            clean_name,
-            mode: "resume".to_string(),
-            bundle_count: None,
-            resume_op: Some(j.operation),
-            resume_stage: Some(j.stage),
-            allow_install: true,
-            recovery,
-        });
-    }
-
     if verified.is_empty() {
         let err = first_err.unwrap_or_else(|| anyhow::anyhow!("no_valid_mzd_bundle_on_usb"));
         log.log(format!("OEM_PROMPT_ABORT: {err}"));
@@ -345,11 +295,8 @@ fn discover_bundle(usb_dir: &Path, live_cmu: bool, log: &mut UsbLog) -> Result<B
             bundle_path: Some(rec_bundle.bundle_path.clone()),
             watch_path: rec_bundle.bundle_path.clone(),
             os_label: format!("{} OS Bundles", verified.len()),
-            clean_name: rec_bundle.clean_name.clone(),
             mode: "multi".to_string(),
             bundle_count: Some(verified.len()),
-            resume_op: None,
-            resume_stage: None,
             allow_install: true,
             recovery: rec_bundle.recovery.clone(),
         });
@@ -361,11 +308,8 @@ fn discover_bundle(usb_dir: &Path, live_cmu: bool, log: &mut UsbLog) -> Result<B
         watch_path: first.bundle_path.clone(),
         bundle_path: Some(first.bundle_path),
         os_label: first.os_label,
-        clean_name: first.clean_name,
         mode: "usb".to_string(),
         bundle_count: None,
-        resume_op: None,
-        resume_stage: None,
         allow_install,
         recovery: first.recovery,
     })

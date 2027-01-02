@@ -734,8 +734,6 @@ fn cli_os_meta_dump_png_and_retired_subcommands_fail_closed() {
         "menu",
         "--os-meta",
         meta_s,
-        "--scratch-ready",
-        "usb",
         "--dump-png",
         png.to_str().unwrap(),
         "--screen",
@@ -890,16 +888,13 @@ fn cli_menu_dump_png_error_screens_and_extra_screens() {
                 "live-only gzip initramfs cannot install to eMMC",
             ],
         ),
-        ("error-restore", vec!["--error-code", "E-RST-SCRATCH"]),
-        ("error-recovery", vec!["--error-code", "E-UPD-STAGE"]),
+        ("error-restore", vec!["--error-code", "E-RST-EXEC"]),
+        ("error-interrupted", vec!["--error-code", "E-UPD-STAGE"]),
         (
             "error-battery",
             vec!["--error-code", "E-BATT-LOW", "--error-detail", "10.6 V"],
         ),
-        (
-            "confirm-uninstall",
-            vec!["--scratch-issue", "unformatted-sd"],
-        ),
+        ("confirm-uninstall", vec![]),
     ] {
         let png = dir.join(format!("{scr}.png"));
         let mut argv = vec![

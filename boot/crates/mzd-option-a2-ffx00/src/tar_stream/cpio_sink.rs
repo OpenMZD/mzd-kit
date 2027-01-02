@@ -6,12 +6,12 @@
 
 use super::cpio_reader::{BoundedCpioReader, ProgressTracker};
 use super::cpio_zst::CpioHeader;
-use super::extract::open_extracted_file;
-use super::tree::{
-    ensure_verified_parent_dir, validate_extract_relpath, validate_symlink_for_policy,
+use super::rootfs_io::{
+    ensure_verified_parent_dir, open_extracted_file, validate_extract_relpath,
+    validate_os_rootfs_symlink,
 };
 use super::writeback::WritebackPacer;
-use super::{IO_CHUNK, MAX_LONG_NAME_BYTES, TarTreePolicy};
+use super::{IO_CHUNK, MAX_LONG_NAME_BYTES};
 use crate::OptionA2Error;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -539,7 +539,7 @@ impl CpioSink<'_> {
                         "non-UTF-8 CPIO symlink target for `{raw_name}`"
                     ))
                 })?;
-                validate_symlink_for_policy(&rel, target_str, TarTreePolicy::OsRootfs)?;
+                validate_os_rootfs_symlink(&rel, target_str)?;
                 match self {
                     Self::Disk(d) => {
                         ensure_verified_parent_dir(d.dst_dir, &rel, &mut d.verified_dirs)?;

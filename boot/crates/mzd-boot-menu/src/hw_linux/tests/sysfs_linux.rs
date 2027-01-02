@@ -380,16 +380,14 @@ mod linux_runtime_tests {
     use super::super::super::{
         bench_stdin::BenchStdinGuard,
         linux_ffi::{
-            self, fcntl, poll, tcgetattr, tcsetattr, write, PollFd, Termios, EBUSY_ERRNO, ECHO,
-            ECHONL, F_GETFL, ICANON, ICRNL, IGNCR, INLCR, ISIG, IXON, MS_REMOUNT, O_NOFOLLOW,
-            O_NONBLOCK, TCSANOW, VMIN, VTIME,
+            self, fcntl, poll, tcgetattr, tcsetattr, write, PollFd, Termios, ECHO, ECHONL, F_GETFL,
+            ICANON, ICRNL, IGNCR, INLCR, ISIG, IXON, O_NOFOLLOW, O_NONBLOCK, TCSANOW, VMIN, VTIME,
         },
-        scratch_scanner::{probe_dir_rw_min_bytes, LiveScratchScanner},
         umount2_rcu_safe,
         usb_scanner::LiveUsbScanner,
         MNT_DETACH,
     };
-    use crate::state::{MenuInput, ScratchIssue, ScratchMedia};
+    use crate::state::MenuInput;
     use std::ffi::{c_char, c_int, c_void, CStr};
     use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::io::AsRawFd;
@@ -419,18 +417,6 @@ mod linux_runtime_tests {
             .expect_err("O_NOFOLLOW must reject symlink on ARM/Linux");
         assert_eq!(err.raw_os_error(), Some(40));
 
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn linux_scratch_probe_constants_and_rw_dir_check() {
-        assert_eq!(MS_REMOUNT, 32);
-        assert_eq!(EBUSY_ERRNO, 16);
-        let dir = std::env::temp_dir().join(format!("mzd-menu-scratch-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        assert!(probe_dir_rw_min_bytes(&dir, 4096));
-        assert!(!probe_dir_rw_min_bytes(&dir, u64::MAX));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -646,25 +632,5 @@ mod linux_runtime_tests {
             .expect_err("non-existent mountpoint must return error");
         let raw = err.raw_os_error().expect("must preserve raw OS errno");
         assert!(matches!(raw, 1 | 2 | 22), "unexpected errno {raw} ({err})");
-    }
-
-    #[test]
-    fn live_scratch_scanner_reset_clears_cached_media_and_rejections() {
-        let mut scanner = LiveScratchScanner::new();
-        scanner.ready_dev = Some(("/dev/sdb1".to_string(), ScratchMedia::UsbDrive));
-        scanner
-            .rejected_devs
-            .push(("/dev/sda1".to_string(), Some(ScratchIssue::ExfatSd)));
-        scanner.busy_backoff.push((
-            "/dev/sdc1".to_string(),
-            Instant::now() + Duration::from_secs(2),
-        ));
-        scanner.last_issue = Some(ScratchIssue::ExfatSd);
-
-        scanner.reset_on_leave_confirm_uninstall(|| {});
-        assert!(scanner.ready_dev.is_none());
-        assert!(scanner.rejected_devs.is_empty());
-        assert!(scanner.busy_backoff.is_empty());
-        assert!(scanner.last_issue.is_none());
     }
 }

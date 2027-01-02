@@ -6,11 +6,10 @@ mod reexec_staged;
 mod restore;
 mod update;
 
-use super::storage_probe::read_prefix_512_nofollow;
 use super::{
     BootControlStore, OsUpdateSource, SelfReexecError, SelfReexecRequest, Stage2ActionOutcome,
     Stage2HardwareOps, Stage2MenuRunResult, Stage2SessionConfig, StockCmdlineSource,
-    build_stage2_boot_stock_args, build_stage2_try_usb_args, probe_cmu_storage_from_paths,
+    build_stage2_boot_stock_args, build_stage2_try_usb_args, probe_cmu_storage_from_paths_with_p1,
     sanitize_stock_cmdline_fallback,
 };
 use crate::WriteSafetyAuth;
@@ -25,9 +24,6 @@ use crate::sha256::Digest;
 use mzd_boot_layout::SECTOR_SIZE as LAYOUT_SECTOR_SIZE;
 use mzd_boot_layout::classifier::CmuStorageState;
 use mzd_boot_layout::os_meta::{OS_BOOT_DIR_REL_PATH, OsMeta};
-use mzd_boot_layout::recovery::{
-    RECOVERY_DIR_NAME, RECOVERY_JOURNAL_FILE, RecoveryStage, load_recovery_journal,
-};
 use mzd_boot_layout::two_stage_mbr::{
     STAGE2_STOCK_CMDLINE_REL, STAGE2_STOCK_INITRD_REL, STAGE2_STOCK_ZIMAGE_REL,
 };
@@ -64,12 +60,13 @@ pub fn probe_cmu_storage_linux(
     ffx00_path: &Path,
 ) -> CmuStorageState {
     let emmc_total_sectors = probe_emmc_total_sectors_linux(emmc_path);
-    probe_cmu_storage_from_paths(
+    let p1_path = (emmc_path == Path::new("/dev/mmcblk0")).then_some(Path::new("/dev/mmcblk0p1"));
+    probe_cmu_storage_from_paths_with_p1(
         emmc_path,
         emmc_total_sectors,
+        p1_path,
         boot1_path,
         ffx00_path,
-        false,
         false,
     )
 }
@@ -79,6 +76,7 @@ pub fn probe_cmu_storage_linux(
 pub struct LinuxStage2Paths {
     pub ffx00_path: PathBuf,
     pub boot1_path: Option<PathBuf>,
+    pub p1_dev: PathBuf,
     pub p1_dir: PathBuf,
     pub p3_dir: PathBuf,
     pub data_dir: PathBuf,
@@ -96,6 +94,7 @@ impl Default for LinuxStage2Paths {
         Self {
             ffx00_path,
             boot1_path: Some(PathBuf::from(crate::mzf1::DEFAULT_BOOT1_DEVICE)),
+            p1_dev: PathBuf::from("/dev/mmcblk0p1"),
             p1_dir: PathBuf::from("/tmp/mnt/resources"),
             p3_dir: PathBuf::from("/tmp/mzd-p3"),
             data_dir: PathBuf::from("/tmp/mzd-data"),
@@ -116,8 +115,8 @@ use reexec_staged::ActiveUsbMount;
 
 /// Live Stock `3.0.35` `/dev/fb0` hardware driver implementing [`Stage2HardwareOps`].
 /// Holds ONE continuous `Fb0Display` handle across Menu <-> Progress <-> Complete/Error,
-/// and preserves any active RO USB mount across `TryUsb` / `execute_os_update` while cleanly
-/// releasing it before single-stick RW `execute_first_time_install` (zero `-EBUSY`!).
+/// and keeps the active USB bundle mounted strictly READ-ONLY across `TryUsb`,
+/// `execute_first_time_install`, and `execute_os_update`.
 pub struct LinuxStage2Hardware {
     pub(super) paths: LinuxStage2Paths,
     pub(super) cfg: Stage2SessionConfig,
@@ -200,18 +199,6 @@ impl LinuxStage2Hardware {
         self.lvds_awake = false;
     }
 
-    pub(super) fn remap_under_mount(
-        path: &Path,
-        old_mount_root: &Path,
-        new_mount_root: &Path,
-    ) -> PathBuf {
-        if let Ok(rel) = path.strip_prefix(old_mount_root) {
-            new_mount_root.join(rel)
-        } else {
-            path.to_path_buf()
-        }
-    }
-
     pub(super) fn ensure_fb0_presenter(&mut self) -> Fb0ProgressPresenter {
         let disp = self.fb0.take().unwrap_or_else(|| {
             if self.lvds_awake {
@@ -225,37 +212,6 @@ impl LinuxStage2Hardware {
 
     pub(super) fn reclaim_fb0_presenter(&mut self, presenter: Fb0ProgressPresenter) {
         self.fb0 = Some(presenter.into_display());
-    }
-
-    pub(super) fn journal_writes_started(scratch_dir: &Path) -> bool {
-        let jpath = scratch_dir
-            .join(RECOVERY_DIR_NAME)
-            .join(RECOVERY_JOURNAL_FILE);
-        if !jpath.is_file() {
-            return false;
-        }
-        load_recovery_journal(&jpath).is_ok_and(|j| {
-            !matches!(
-                j.stage,
-                RecoveryStage::InstallBackupP1Started
-                    | RecoveryStage::InstallBackupP1Verified
-                    | RecoveryStage::UninstallBackupP1Started
-                    | RecoveryStage::UninstallBackupP1Verified
-                    | RecoveryStage::Completed
-            )
-        })
-    }
-
-    pub(super) fn mount_scratch_rw(dev: &str, mnt: &str) -> Result<(), String> {
-        match mount_fs(dev, mnt, "vfat", MS_NOATIME, "") {
-            Ok(()) => Ok(()),
-            Err(vfat_err) => match mount_fs(dev, mnt, "ext4", MS_NOATIME, "") {
-                Ok(()) => Ok(()),
-                Err(ext4_err) => Err(format!(
-                    "failed to mount scratch device {dev} RW (vfat: {vfat_err}; ext4: {ext4_err})"
-                )),
-            },
-        }
     }
 
     pub(super) fn remount_stage2_partitions_best_effort(&self, data_ro: bool) {
@@ -351,10 +307,6 @@ impl LinuxStage2Hardware {
         }
         Ok(())
     }
-
-    pub(super) fn read_emmc_mbr_prefix() -> Option<[u8; 512]> {
-        read_prefix_512_nofollow(Path::new("/dev/mmcblk0"))
-    }
 }
 
 impl Stage2HardwareOps for LinuxStage2Hardware {
@@ -386,7 +338,6 @@ impl Stage2HardwareOps for LinuxStage2Hardware {
             skip_hw_probe: false,
             initial_screen,
             usb_settle_ms: self.cfg.usb_settle_ms,
-            stock_toob_fallback_dst: self.cfg.stock_toob_fallback_dst.clone(),
             bench_stdin: self.cfg.bench_stdin,
             watch_removed_dev: watch_removed_dev.map(Path::to_path_buf),
             skip_initial_screen_override,
@@ -407,8 +358,6 @@ impl Stage2HardwareOps for LinuxStage2Hardware {
         let res = Stage2MenuRunResult {
             action: outcome.action.clone(),
             usb_dev: outcome.usb_dev.clone(),
-            scratch_dev: outcome.scratch_dev.clone(),
-            recovered_stock_toob: outcome.recovered_stock_toob.clone(),
             last_battery_mv: outcome.last_battery_mv,
         };
         // Keep RO USB mount alive across TryUsb / InstallUsb until consumed or dropped.
@@ -425,16 +374,8 @@ impl Stage2HardwareOps for LinuxStage2Hardware {
         &mut self,
         bundle: &UsbBundleInfo,
         usb_dev: Option<&Path>,
-        scratch_dev: Option<&Path>,
-        recovered_stock_toob: Option<&Path>,
     ) -> Stage2ActionOutcome {
-        install::execute_first_time_install(
-            self,
-            bundle,
-            usb_dev,
-            scratch_dev,
-            recovered_stock_toob,
-        )
+        install::execute_first_time_install(self, bundle, usb_dev)
     }
 
     fn execute_os_update(
@@ -450,9 +391,9 @@ impl Stage2HardwareOps for LinuxStage2Hardware {
     fn execute_restore_factory(
         &mut self,
         os_name: &str,
-        scratch_dev: Option<&Path>,
+        usb_dev: Option<&Path>,
     ) -> Stage2ActionOutcome {
-        restore::execute_restore_factory(self, os_name, scratch_dev)
+        restore::execute_restore_factory(self, os_name, usb_dev)
     }
 
     fn boot_installed_os(
@@ -460,44 +401,33 @@ impl Stage2HardwareOps for LinuxStage2Hardware {
         _meta: &OsMeta,
         store: &mut dyn BootControlStore,
     ) -> Result<(), String> {
-        // Bootloader cold-boot handoff: when valid MZB1 v2 exists and the canonical single-slot
-        // boot directory (`p4:/mzd-boot/os/boot/`) has zImage + board.dtb, arm MZB1 BootCustomOnce
-        // (with boot_attempts = 0 so Recovery Retry works cleanly) and cold-reboot into Bootloader.
+        // Bootloader cold-boot handoff: verify live `/dev/ffx00` has NOT been reverted to
+        // FactoryStock (e.g. post-`.up`), verify valid MZB1 v2 + `p4:/mzd-boot/os/boot/`
+        // (`zImage` + `board.dtb`), arm MZB1 BootCustomOnce (with `boot_attempts = 0` so Recovery
+        // Retry works cleanly), and cold-reboot into Bootloader.
         let stage1_boot_dir = self.paths.data_dir.join(OS_BOOT_DIR_REL_PATH);
-        let has_stage1_os_boot =
-            stage1_boot_dir.join("zImage").is_file() && stage1_boot_dir.join("board.dtb").is_file();
-        if store.has_valid_mzb1() && has_stage1_os_boot && store.prepare_stage1_boot_custom()? {
-            return self.reboot_system();
-        }
-        Err(format!(
-            "installed OS boot files missing or bootloader state invalid under {}",
-            stage1_boot_dir.display()
-        ))
+        super::prepare_installed_os_boot_transition(
+            &self.paths.ffx00_path,
+            &stage1_boot_dir,
+            store,
+        )?;
+        self.reboot_system()
     }
 
     fn boot_stock_mazda_connect(&mut self, store: &mut dyn BootControlStore) -> Result<(), String> {
-        // When Stage 1 MZB1 is active, prefer clean 150 ms Stage 1 cold-boot into Stock!
-        if store.prepare_stage1_boot_stock()? {
-            return self.reboot_system();
-        }
-
         let zimg = self.paths.p3_dir.join(STAGE2_STOCK_ZIMAGE_REL);
         let initrd = self.paths.p3_dir.join(STAGE2_STOCK_INITRD_REL);
-        if !zimg.is_file() || !initrd.is_file() {
-            // On a Bone-Stock car (first-time ConfirmInstall Cancel before any partitions exist),
-            // `/dev/ffx00` still holds untouched factory Stock Mazda Connect -> clean reboot!
-            // Check live kernel sysfs (not `/dev/` tmpfs, which can hold stale nodes under
-            // Stock 3.0.35 `CONFIG_DEVTMPFS=n`).
-            if !Path::new("/sys/block/mmcblk0/mmcblk0p3/dev").exists()
-                && !Path::new("/sys/block/mmcblk0/mmcblk0p4/dev").exists()
-            {
-                return self.reboot_system();
-            }
-            return Err(format!(
-                "Stage 2 factory Stock images missing ({}, {})",
-                zimg.display(),
-                initrd.display()
-            ));
+        let has_p3_or_p4 = Path::new("/sys/block/mmcblk0/mmcblk0p3/dev").exists()
+            || Path::new("/sys/block/mmcblk0/mmcblk0p4/dev").exists();
+        match super::resolve_boot_stock_transition(
+            &self.paths.ffx00_path,
+            store,
+            &zimg,
+            &initrd,
+            has_p3_or_p4,
+        )? {
+            super::BootStockTransition::RebootToStock => return self.reboot_system(),
+            super::BootStockTransition::KexecP3Stock => {}
         }
         let cmdline_file = self.paths.p3_dir.join(STAGE2_STOCK_CMDLINE_REL);
         let cmdline_file_ok = fs::symlink_metadata(&cmdline_file)

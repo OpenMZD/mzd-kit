@@ -566,6 +566,69 @@ pub fn restore_factory_mbr_sector_from_two_stage(
     Ok(*factory_backup_sector0)
 }
 
+/// Deterministically reconstruct a factory 2-partition (`p1`+`p2`) MBR sector from an installed
+/// 4-partition Two-Stage MBR as a fallback matching `MMC04G` geometry when
+/// `p3:/mzd-boot/factory/mbr-factory.bin` is absent (e.g., power cut right after MBR patch before
+/// `p3` staging).
+///
+/// Preserves bytes `0..446`, the exact raw 16-byte `p2` entry (`462..478`, INV-02), and `0x55AA`,
+/// expands `p1` from `p1.start_sector` to `disk.total_sectors`, zeroes `p3`/`p4`, and validates
+/// the result through both [`parse_factory_mbr_sector`] and
+/// [`restore_factory_mbr_sector_from_two_stage`].
+pub fn reconstruct_factory_mbr_sector_from_two_stage(
+    current_sector0: &[u8; 512],
+    disk: DiskGeometry,
+) -> Result<[u8; 512], LayoutError> {
+    let current = parse_two_stage_mbr_sector(current_sector0, disk)?;
+    if current.p2.end_sector()? > current.p1.start_sector {
+        return Err(LayoutError::InvariantViolation(
+            "cannot reconstruct factory MBR: p2 does not precede p1",
+        ));
+    }
+    if current.p3.sector_count != STAGE2_P3_SECTORS {
+        return Err(LayoutError::InvariantViolation(
+            "cannot reconstruct factory MBR: unexpected p3 sector count",
+        ));
+    }
+    if current.p1.end_sector()? > current.p3.start_sector
+        || current.p3.end_sector()? > current.p4.start_sector
+        || current.p4.end_sector()? > disk.total_sectors
+    {
+        return Err(LayoutError::InvariantViolation(
+            "cannot reconstruct factory MBR: p1 -> p3 -> p4 ordering/bounds invalid",
+        ));
+    }
+    let factory_p1_sectors = disk
+        .total_sectors
+        .checked_sub(current.p1.start_sector)
+        .ok_or(LayoutError::InvariantViolation(
+            "cannot reconstruct factory MBR: p1.start_sector exceeds disk",
+        ))?;
+    if factory_p1_sectors <= current.p1.sector_count
+        || (factory_p1_sectors * SECTOR_SIZE) % 4096 != 0
+    {
+        return Err(LayoutError::InvariantViolation(
+            "cannot reconstruct factory MBR: expanded p1 size is not 4 KiB-aligned",
+        ));
+    }
+
+    let factory_p1 = MbrPartition {
+        index: 1,
+        start_sector: current.p1.start_sector,
+        sector_count: factory_p1_sectors,
+        partition_type: current.p1.partition_type,
+        bootable: current.p1.bootable,
+    };
+    let mut out = *current_sector0;
+    let p1_bytes = encode_mbr_entry(&factory_p1)?;
+    out[MBR_TABLE_OFFSET..MBR_TABLE_OFFSET + MBR_ENTRY_SIZE].copy_from_slice(&p1_bytes);
+    // p2 (462..478) left bit-exact untouched!
+    out[MBR_TABLE_OFFSET + 2 * MBR_ENTRY_SIZE..MBR_TABLE_OFFSET + 4 * MBR_ENTRY_SIZE].fill(0);
+    out[MBR_SIG_OFFSET..512].copy_from_slice(&MBR_SIGNATURE);
+
+    restore_factory_mbr_sector_from_two_stage(current_sector0, &out, disk)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -679,6 +742,12 @@ mod tests {
             restore_factory_mbr_sector_from_two_stage(&patched, &raw_factory, factory.disk)
                 .unwrap();
         assert_eq!(restored, raw_factory);
+
+        // Deterministic fallback reconstruction (when p3:/mzd-boot/factory/mbr-factory.bin was not
+        // yet finalized) produces the exact same 512-byte factory MBR!
+        let reconstructed =
+            reconstruct_factory_mbr_sector_from_two_stage(&patched, factory.disk).unwrap();
+        assert_eq!(reconstructed, raw_factory);
 
         let rev = plan_two_stage_factory_revert(&factory, &parsed).unwrap();
         assert_eq!(rev.reclaimed_p3_sectors, STAGE2_P3_SECTORS);

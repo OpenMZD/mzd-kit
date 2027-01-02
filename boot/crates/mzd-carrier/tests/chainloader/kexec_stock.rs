@@ -944,20 +944,20 @@ fn kexec_stock_stage2_overlay_builds_direct_entry_and_rejects_invalid_inputs() {
         stock_initrd: &stock_initrd,
         factory_sector0: &extracted.factory_sector0,
         stage2_overlay: &raw_overlay,
-        action: Stage2OverlayAction::PathAUninstall {
-            os_name: Some("Greenlight".to_string()),
-            scratch_dev: Some("/dev/sdb1".to_string()),
+        action: Stage2OverlayAction::Menu {
+            initial_screen: "confirm-restore".to_string(),
+            bench_stdin: true,
         },
         expected_stock_sha256: None,
     })
     .expect("build newc stage2 overlay initrd");
     assert!(res_raw.initrd.ends_with(&stock_initrd));
     let raw_env = String::from_utf8_lossy(&res_raw.initrd[..res_raw.action_overlay_bytes]);
-    assert!(raw_env.contains("GL_FH_ACTION=path-a-uninstall\n"));
-    assert!(raw_env.contains("GL_FH_OS_NAME=Greenlight\n"));
-    assert!(raw_env.contains("GL_FH_SCRATCH_DEV=/dev/sdb1\n"));
+    assert!(raw_env.contains("GL_FH_ACTION=stage2-menu\n"));
+    assert!(raw_env.contains("GL_FH_INITIAL_SCREEN=confirm-restore\n"));
+    assert!(raw_env.contains("GL_FH_BENCH_STDIN=1\n"));
 
-    // 5. Fail-closed rejections: invalid overlay magic, invalid initial screen, unsafe scratch_dev, bad sector 0
+    // 5. Fail-closed rejections: invalid overlay magic, invalid initial screen, bad sector 0
     assert!(matches!(
         build_stage2_overlay_initrd(&Stage2OverlayBuildInputs {
             stock_initrd: &stock_initrd,
@@ -979,19 +979,6 @@ fn kexec_stock_stage2_overlay_builds_direct_entry_and_rejects_invalid_inputs() {
             action: Stage2OverlayAction::Menu {
                 initial_screen: "bogus-screen".to_string(),
                 bench_stdin: false,
-            },
-            expected_stock_sha256: None,
-        }),
-        Err(KexecError::InvalidInput(_))
-    ));
-    assert!(matches!(
-        build_stage2_overlay_initrd(&Stage2OverlayBuildInputs {
-            stock_initrd: &stock_initrd,
-            factory_sector0: &extracted.factory_sector0,
-            stage2_overlay: &gz_overlay,
-            action: Stage2OverlayAction::PathAUninstall {
-                os_name: None,
-                scratch_dev: Some("/dev/mmcblk0p1".to_string()),
             },
             expected_stock_sha256: None,
         }),

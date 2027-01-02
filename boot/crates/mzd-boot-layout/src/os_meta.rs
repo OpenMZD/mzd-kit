@@ -89,7 +89,7 @@ pub fn is_valid_os_id(raw: &str) -> bool {
         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-' || *b == b'_')
 }
 
-/// Errors returned while parsing, validating, loading, or saving `meta.toml` or `journal.toml`.
+/// Errors returned while parsing, validating, loading, or saving `meta.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum OsMetaError {
     #[error("I/O error: {0}")]

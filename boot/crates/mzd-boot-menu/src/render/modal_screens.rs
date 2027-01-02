@@ -5,13 +5,9 @@
 
 use super::canvas::{wrap_lines, Canvas, Rect};
 use super::widgets::{
-    draw_notice_lines, draw_os_inline_vcenter, draw_row, InlineOsLabel, RowDensity, RowKind,
-    RowSpec,
+    draw_os_inline_vcenter, draw_row, InlineOsLabel, RowDensity, RowKind, RowSpec,
 };
-use super::{
-    BODY_H, BODY_Y, COL_AMBER, COL_FG, COL_MUTED, PAD_X, ROW_TEXT_PAD, ROW_W,
-    UNINSTALL_NEED_USB_TEXT,
-};
+use super::{BODY_H, BODY_Y, COL_AMBER, COL_FG, COL_MUTED, PAD_X, ROW_TEXT_PAD, ROW_W};
 use crate::font_inter::{INTER_BOLD_28, INTER_REG_22};
 use crate::state::{
     sanitize_error_detail, CompleteKind, ErrorScreenKind, MenuState, ReturnScreen,
@@ -32,108 +28,43 @@ pub(super) fn format_restore_factory_subtitle(state: &MenuState) -> String {
 
 pub(super) fn render_confirm_uninstall(c: &mut Canvas, state: &MenuState, focus: usize) {
     let sub = format_restore_factory_subtitle(state);
-    if !state.require_scratch_for_uninstall {
-        render_confirm_legacy_uninstall(c, &sub, focus);
-        return;
-    }
-    let h = RowDensity::Compact.height();
-    let (text_col, gate_msg) = match state.scratch_media {
-        Some(media) => (COL_MUTED, media.ready_text()),
-        None => match state.scratch_issue {
-            Some(issue) => (COL_AMBER, issue.guidance_text()),
-            None => (COL_AMBER, UNINSTALL_NEED_USB_TEXT),
-        },
-    };
-    let notice_max_w = ROW_W - 2 * ROW_TEXT_PAD;
-    let gate_lines = wrap_lines(&INTER_REG_22, gate_msg, notice_max_w);
-    let gate_h = (gate_lines.len() as i32 * 29).max(29);
-    let total_h = 34 + 6 + 26 + 14 + gate_h + 20 + h + 4 + h;
-    let mut y = BODY_Y + (BODY_H - total_h) / 2;
-
-    c.draw_text_vcenter(
-        &INTER_BOLD_28,
-        PAD_X + ROW_TEXT_PAD,
-        y,
-        34,
-        COL_FG,
-        "Restore Factory?",
-    );
-    y += 34 + 6;
-    let fitted_sub = Canvas::fit_text(&INTER_REG_22, &sub, notice_max_w);
-    c.draw_text_vcenter(
-        &INTER_REG_22,
-        PAD_X + ROW_TEXT_PAD,
-        y,
-        26,
-        COL_MUTED,
-        &fitted_sub,
-    );
-    y += 26 + 14;
-
-    let drawn_h = draw_notice_lines(c, PAD_X + ROW_TEXT_PAD, y, notice_max_w, text_col, gate_msg);
-    y += drawn_h + 20;
-
-    let ready = state.scratch_media.is_some();
-    draw_row(
-        c,
-        RowSpec {
-            x: PAD_X,
-            y,
-            w: ROW_W,
-            density: RowDensity::Compact,
-            kind: RowKind::Normal,
-            focused: !ready || focus == 0,
-            starred: false,
-            label: "Cancel",
-            version: None,
-        },
-    );
-    y += h + 4;
-    draw_row(
-        c,
-        RowSpec {
-            x: PAD_X,
-            y,
-            w: ROW_W,
-            density: RowDensity::Compact,
-            kind: if ready {
-                RowKind::Danger
-            } else {
-                RowKind::Disabled
-            },
-            focused: ready && focus == 1,
-            starred: false,
-            label: "Restore Factory",
-            version: None,
-        },
-    );
-}
-
-fn render_confirm_legacy_uninstall(c: &mut Canvas, sub: &str, focus: usize) {
     let h = RowDensity::Regular.height();
-    let head_h = 34 + 6 + 26 + 24;
-    let total_h = head_h + h + 4 + h;
+    let title_h = 34;
+    let sub_h = 26;
+    let meta_h = 26;
+    let total_h = title_h + 6 + sub_h + 4 + meta_h + 24 + h + 4 + h;
     let mut y = BODY_Y + (BODY_H - total_h) / 2;
+    let max_w = ROW_W - 2 * ROW_TEXT_PAD;
 
     c.draw_text_vcenter(
         &INTER_BOLD_28,
         PAD_X + ROW_TEXT_PAD,
         y,
-        34,
+        title_h,
         COL_FG,
         "Restore Factory?",
     );
-    y += 34 + 6;
-    let fitted_sub = Canvas::fit_text(&INTER_REG_22, sub, ROW_W - 2 * ROW_TEXT_PAD);
+    y += title_h + 6;
+    let fitted_sub = Canvas::fit_text(&INTER_REG_22, &sub, max_w);
     c.draw_text_vcenter(
         &INTER_REG_22,
         PAD_X + ROW_TEXT_PAD,
         y,
-        26,
+        sub_h,
         COL_MUTED,
         &fitted_sub,
     );
-    y += 26 + 24;
+    y += sub_h + 4;
+    let fitted_meta = Canvas::fit_text(&INTER_REG_22, "No USB required  \u{00b7}  ~40 sec", max_w);
+    c.draw_text_vcenter(
+        &INTER_REG_22,
+        PAD_X + ROW_TEXT_PAD,
+        y,
+        meta_h,
+        COL_MUTED,
+        &fitted_meta,
+    );
+    y += meta_h + 24;
 
     draw_row(
         c,
@@ -254,37 +185,25 @@ pub(super) fn render_confirm_install(
 
     if state.is_first_time_install {
         // Minimalist first-time confirm: OS Title (`Greenlight  2.0.0`, fallback `Install`) +
-        // optional realistic size-based duration line (`~6 min` NA / `~16 min` EU) +
+        // realistic in-place shrink duration line (`~1 min` across NA/4A/EU) +
         // `Exit`/`Cancel` (safe default focus 0) / `Install`.
-        if let Some(mins) = state.first_install_est_mins {
-            let sub_h = 28;
-            let title_gap = 8;
-            let sub_bottom_gap = 24;
-            let total_h = title_h + title_gap + sub_h + sub_bottom_gap + list_h;
-            let mut y = BODY_Y + (BODY_H - total_h) / 2;
-
-            draw_confirm_install_title(c, y, usb_base, usb_ver, title_h);
-            y += title_h + title_gap;
-            let dur_txt = format!("First-time install  \u{00b7}  ~{mins} min");
-            let fitted = Canvas::fit_text(&INTER_REG_22, &dur_txt, text_max_w);
-            c.draw_text_vcenter(&INTER_REG_22, text_x, y, sub_h, COL_MUTED, &fitted);
-            y += sub_h + sub_bottom_gap;
-
-            draw_confirm_install_buttons(c, y, safe_focus, cancel_label, "Install");
-            return;
-        }
-        let title_gap = 24;
-        let total_h = title_h + title_gap + list_h;
-        let y = BODY_Y + (BODY_H - total_h) / 2;
+        let sub_h = 28;
+        let title_gap = 8;
+        let sub_bottom_gap = 24;
+        let total_h = title_h + title_gap + sub_h + sub_bottom_gap + list_h;
+        let mut y = BODY_Y + (BODY_H - total_h) / 2;
 
         draw_confirm_install_title(c, y, usb_base, usb_ver, title_h);
-        draw_confirm_install_buttons(
-            c,
-            y + title_h + title_gap,
-            safe_focus,
-            cancel_label,
-            "Install",
+        y += title_h + title_gap;
+        let fitted = Canvas::fit_text(
+            &INTER_REG_22,
+            "First-time install  \u{00b7}  ~1 min",
+            text_max_w,
         );
+        c.draw_text_vcenter(&INTER_REG_22, text_x, y, sub_h, COL_MUTED, &fitted);
+        y += sub_h + sub_bottom_gap;
+
+        draw_confirm_install_buttons(c, y, safe_focus, cancel_label, "Install");
         return;
     }
 

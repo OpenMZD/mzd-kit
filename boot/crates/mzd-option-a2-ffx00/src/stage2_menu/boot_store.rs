@@ -359,3 +359,119 @@ impl BootControlStore for Mzb1BootControlStore {
         self.set_mzb1_next_action(Mzb1NextAction::BootStock)
     }
 }
+
+/// Decision returned by [`resolve_boot_stock_transition`] for Stage 2's `Boot Mazda Connect`.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BootStockTransition {
+    /// Clean cold reboot directly into native Stock Mazda Connect (live `/dev/ffx00` is already
+    /// `FactoryStock` with zero `boot1` writes, Stage 1 `MZB1` was armed with `BootStock`, or
+    /// Bone-Stock fallback when `/dev/ffx00` could not be probed and neither `p3` nor `p4` exists).
+    RebootToStock,
+    /// Stage 1 `MZB1` is absent; kexec verified `p3:/mzd-boot/factory/stock-{zimage,initrd}`.
+    KexecP3Stock,
+}
+
+/// Resolve how Stage 2 should transition to Stock Mazda Connect without arming a self-rearming
+/// `Mzb1NextAction::BootStock` lockout when `/dev/ffx00` already holds live `FactoryStock`
+/// (Bone-Stock, post-`.up`, interrupted Install, or interrupted Restore after Step 1).
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn resolve_boot_stock_transition(
+    ffx00_path: &Path,
+    store: &mut dyn BootControlStore,
+    zimg: &Path,
+    initrd: &Path,
+    has_p3_or_p4: bool,
+) -> Result<BootStockTransition, String> {
+    // 1. Inspect live `/dev/ffx00` Sector 0 strictly BEFORE touching `MZB1` on `boot1`:
+    //    if `/dev/ffx00` already holds valid `FactoryStock`, IBC cold-boots native Stock directly
+    //    with zero `boot1` writes. Arming `Mzb1NextAction::BootStock` here would never be cleared
+    //    by Stage 1 and would permanently lock out subsequent USB Stage 2 launches.
+    let ffx00_probe_err = match crate::probe_live_factory_stock_sector0(ffx00_path) {
+        Ok(Some(_)) => return Ok(BootStockTransition::RebootToStock),
+        Ok(None) => None,
+        Err(e) => {
+            mzd_boot_menu::diag_log::log_stderr(&format!(
+                "STAGE2_BOOT_STOCK_FFX00_PROBE_WARN: {}: {e}",
+                ffx00_path.display()
+            ));
+            Some(e)
+        }
+    };
+
+    // 2. `/dev/ffx00` is non-FactoryStock (or probe errored): when Stage 1 `MZB1` is active,
+    //    prefer clean 150 ms Stage 1 cold-boot into Stock via `Mzb1NextAction::BootStock`.
+    if store.prepare_stage1_boot_stock()? {
+        return Ok(BootStockTransition::RebootToStock);
+    }
+
+    // 3. Fallback when `MZB1` is absent: kexec verified `p3:/mzd-boot/factory/stock-{zimage,initrd}`.
+    if zimg.is_file() && initrd.is_file() {
+        return Ok(BootStockTransition::KexecP3Stock);
+    }
+
+    // 4. Bone-Stock fallback ONLY when `/dev/ffx00` could not be probed AND neither `p3` nor `p4`
+    //    exists. When `/dev/ffx00` was proven non-FactoryStock (`ffx00_probe_err.is_none()`), fail
+    //    closed rather than blindly rebooting into non-Stock `/dev/ffx00`.
+    if let Some(probe_err) = ffx00_probe_err {
+        if !has_p3_or_p4 {
+            return Ok(BootStockTransition::RebootToStock);
+        }
+        return Err(format!(
+            "Stage 2 factory Stock images missing ({}, {}); {} probe failed: {probe_err}",
+            zimg.display(),
+            initrd.display(),
+            ffx00_path.display()
+        ));
+    }
+
+    Err(format!(
+        "Stage 2 factory Stock images missing ({}, {})",
+        zimg.display(),
+        initrd.display()
+    ))
+}
+
+/// Validate live `/dev/ffx00` and installed OS boot files strictly BEFORE arming
+/// `Mzb1NextAction::BootCustomOnce` on `boot1`.
+///
+/// On a post-`.up` CMU (or interrupted Restore after Step 1) where `/dev/ffx00` holds live
+/// `FactoryStock`, arming `BootCustomOnce` would leave a stale `MZB1` action on `boot1` while IBC
+/// boots straight back into Stock Mazda Connect; fail closed with zero `boot1` writes instead!
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn prepare_installed_os_boot_transition(
+    ffx00_path: &Path,
+    stage1_boot_dir: &Path,
+    store: &mut dyn BootControlStore,
+) -> Result<(), String> {
+    match crate::probe_live_factory_stock_sector0(ffx00_path) {
+        Ok(Some(_)) => {
+            return Err(
+                "Mazda Connect replaced the mzd-boot Stage 1 bootloader in /dev/ffx00 — choose Install or Upgrade from USB to reinstall mzd-boot"
+                    .to_string(),
+            );
+        }
+        Ok(None) => {}
+        Err(e) => {
+            mzd_boot_menu::diag_log::log_stderr(&format!(
+                "STAGE2_BOOT_OS_FFX00_PROBE_ERR: {}: {e}",
+                ffx00_path.display()
+            ));
+            return Err(format!(
+                "cannot verify Stage 1 bootloader in {}: {e}",
+                ffx00_path.display()
+            ));
+        }
+    }
+
+    let has_stage1_os_boot =
+        stage1_boot_dir.join("zImage").is_file() && stage1_boot_dir.join("board.dtb").is_file();
+    if store.has_valid_mzb1() && has_stage1_os_boot && store.prepare_stage1_boot_custom()? {
+        return Ok(());
+    }
+
+    Err(format!(
+        "installed OS boot files missing or bootloader state invalid under {}",
+        stage1_boot_dir.display()
+    ))
+}
