@@ -597,15 +597,18 @@ fn defer_hw_prefs_suppresses_socket_and_bus_writes_until_p4_rw_ready_then_flushe
     let run = base.join("run");
     let guest = base.join("guest");
     let prefs_path = base.join("system").join("hw-prefs.cfg");
+    fs::create_dir_all(&guest).unwrap();
     fs::create_dir_all(prefs_path.parent().unwrap()).unwrap();
 
     let cfg = EngineConfig {
+        guest_storage_backing: mzd_protocol::GuestStorageBacking::Boot1,
+        guest_storage_path: guest.to_string_lossy().into_owned(),
         hw_prefs_path: Some(prefs_path.clone()),
         ..Default::default()
     };
     let mut srv = MzdRuntimeServer::bind(
         &run,
-        guest,
+        guest.clone(),
         MzdCoreEngine::new(cfg, Arc::new(DualSourceReverse::new())),
     )
     .unwrap();
@@ -667,6 +670,7 @@ fn defer_hw_prefs_suppresses_socket_and_bus_writes_until_p4_rw_ready_then_flushe
         match cli.recv().expect("sync ack frame") {
             HalFrame::Ack { id: 203, ack } => {
                 assert_eq!(ack.status, AckStatus::Ok);
+                assert!(ack.persisted);
                 saw_203 = true;
             }
             HalFrame::Event(_) => {}
