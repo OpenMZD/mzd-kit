@@ -24,14 +24,14 @@ mzd-pack lock --base mzd-kit-base-0.5.2.tar.zst --kit-version 0.5.2 \
 # (Prebuilt `cprxd-sim-macos-arm64` and `cprxd-sim-linux-x86_64` host binaries are also published on
 # OpenMZD/cprxd Releases for instant local `--sim` Wireless CarPlay testing alongside `mzd-vm`.)
 
-# 2. Pack your ARMv7 Guest binary onto a FAT32 Live-USB / Two-Stage Install folder (< 1 s)
+# 2. Pack your ARMv7 Guest binary into a single-file `.mzd` OS bundle (< 1 s)
 mzd-pack pack --guest mzd-guest.toml --lock mzd-kit.lock \
   --base mzd-kit-base-0.5.2.tar.zst \
   --binary target/armv7-unknown-linux-gnueabihf/release/<your-guest> \
-  --format live-usb --out dist/live-usb
+  --out dist/<your-guest>.mzd
 
-# 3. Verify SHA-256 checksums and cmu-boot.toml before copying to a FAT32 thumb drive
-mzd-pack verify --dir dist/live-usb
+# 3. Verify the `.mzd` bundle (or wrap into a universal `-usb.zip` with `mzd-bootstrap stage-usb --bundle`)
+mzd-pack verify --bundle dist/<your-guest>.mzd
 ```
 
 ## Safety & Versioning

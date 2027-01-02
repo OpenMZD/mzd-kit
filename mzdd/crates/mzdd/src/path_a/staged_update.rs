@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Layer-1 staged OTA `p4` quarantine, atomic promotion, `next-action` / `MZB1` commit,
-//! and complete pre-reboot rollback for `CmdUsbUpdate(ApplyStaged)` (`0x0167`, mode `2`).
+//! Layer-1 single-file `.mzd` staged OTA `p4` quarantine, atomic promotion, `next-action` / `MZB1`
+//! commit, and complete pre-reboot rollback for `CmdUsbUpdate(ApplyStaged)` (`0x0167`, mode `2`).
 
 #[cfg(any(target_os = "linux", test))]
 use super::next_action::write_path_a_next_action_atomic;
@@ -11,25 +11,18 @@ use super::persist_mount::{
 };
 #[cfg(target_os = "linux")]
 use super::{spawn_and_wait_logged, MZD_BOOT_BIN};
-use crate::usb_probe::VerifiedUsbBundle;
+use crate::usb_probe::{VerifiedUsbBundle, ZIP_LOCAL_FILE_HEADER_MAGIC};
 use mzd_protocol::{AckStatus, HalAck};
 use std::fs::{self, OpenOptions};
+use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-pub(crate) const STAGED_UPDATE_SRC_REL: &str = "mzd-boot/persist/mzd/staged-update";
+pub(crate) const STAGED_UPDATE_SRC_REL: &str = "mzd-boot/persist/mzd/staged-update.mzd";
 #[cfg(any(target_os = "linux", test))]
-pub(crate) const STAGED_UPDATE_VERIFYING_REL: &str = "mzd-boot/staged-update.verifying";
+pub(crate) const STAGED_UPDATE_VERIFYING_REL: &str = "mzd-boot/staged-update.verifying.mzd";
 #[cfg(any(target_os = "linux", test))]
-pub(crate) const STAGED_UPDATE_DST_REL: &str = "mzd-boot/staged-update";
-#[cfg(any(target_os = "linux", test))]
-const STAGED_UPDATE_OLD_REL: &str = "mzd-boot/staged-update.old";
-
-const ZSTD_FRAME_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
-const CPIO_NEWC_MAGIC: [u8; 6] = *b"070701";
-const CPIO_CRC_MAGIC: [u8; 6] = *b"070702";
-const GZIP_MAGIC: [u8; 2] = [0x1F, 0x8B];
-const LZ4_LEGACY_MAGIC: [u8; 4] = [0x02, 0x21, 0x4C, 0x18];
+pub(crate) const STAGED_UPDATE_DST_REL: &str = "mzd-boot/staged-update.mzd";
 
 /// Typed pre-reboot error returned when `ApplyStaged` fails validation, preemption, or handoff.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,39 +68,11 @@ impl std::fmt::Display for StagedUpdateError {
     }
 }
 
-/// Root-only quarantined staged bundle moved out of Guest-writable `/var/lib/mzd` before hashing.
+/// Root-only quarantined staged `.mzd` bundle moved out of Guest-writable `/var/lib/mzd` before hashing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct QuarantinedStagedUpdate {
     pub p4_root: PathBuf,
-    pub verifying_dir: PathBuf,
-    pub bundle_dir: PathBuf,
-}
-
-/// Validate that the staged initramfs header uses an extractable Stage 2 format
-/// (RFC 8878 Zstandard or raw SVR4 `newc`/`crc` CPIO), failing closed on gzip, LZ4, or garbage.
-pub(crate) fn validate_extractable_initramfs_magic(prefix: &[u8]) -> Result<&'static str, String> {
-    if prefix.len() >= 4 && prefix[..4] == ZSTD_FRAME_MAGIC {
-        return Ok("zstd");
-    }
-    if prefix.len() >= 6 && (prefix[..6] == CPIO_NEWC_MAGIC || prefix[..6] == CPIO_CRC_MAGIC) {
-        return Ok("newc-cpio");
-    }
-    if prefix.len() >= 2 && prefix[..2] == GZIP_MAGIC {
-        return Err(
-            "staged initramfs uses gzip compression (Stage 2 requires zstd or raw newc CPIO)"
-                .to_owned(),
-        );
-    }
-    if prefix.len() >= 4 && prefix[..4] == LZ4_LEGACY_MAGIC {
-        return Err(
-            "staged initramfs uses legacy LZ4 compression (Stage 2 requires zstd or raw newc CPIO)"
-                .to_owned(),
-        );
-    }
-    Err(format!(
-        "staged initramfs has unsupported magic {:02x?} (Stage 2 requires zstd or raw newc CPIO)",
-        &prefix[..prefix.len().min(6)]
-    ))
+    pub verifying_file: PathBuf,
 }
 
 pub(super) fn require_non_symlink_dir(path: &Path, label: &str) -> Result<(), StagedUpdateError> {
@@ -141,6 +106,49 @@ pub(super) fn require_non_symlink_file(
     Ok(())
 }
 
+/// Fast `< 1 ms` check that `path` is a regular non-symlink `.mzd` file with ZIP magic `PK\x03\x04`.
+pub(super) fn require_non_symlink_mzd_file(
+    path: &Path,
+    label: &str,
+    status: AckStatus,
+) -> Result<(), StagedUpdateError> {
+    require_non_symlink_file(path, label, status)?;
+    let mut f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|e| StagedUpdateError {
+            status,
+            detail: format!("open {label} {}: {e}", path.display()),
+        })?;
+    let meta = f.metadata().map_err(|e| StagedUpdateError {
+        status,
+        detail: format!("stat {label} {}: {e}", path.display()),
+    })?;
+    if !meta.file_type().is_file() || meta.len() < 4 {
+        return Err(StagedUpdateError {
+            status,
+            detail: format!("{label} {} is empty or not a regular file", path.display()),
+        });
+    }
+    let mut magic = [0u8; 4];
+    f.read_exact(&mut magic).map_err(|e| StagedUpdateError {
+        status,
+        detail: format!("read {label} header {}: {e}", path.display()),
+    })?;
+    if magic != ZIP_LOCAL_FILE_HEADER_MAGIC {
+        return Err(StagedUpdateError {
+            status,
+            detail: format!(
+                "{label} {} is not a valid .mzd ZIP archive (bad magic {:02x?})",
+                path.display(),
+                magic
+            ),
+        });
+    }
+    Ok(())
+}
+
 fn fsync_dir_nofollow(path: &Path) -> Result<(), StagedUpdateError> {
     let dir = OpenOptions::new()
         .read(true)
@@ -167,55 +175,10 @@ fn unlink_regular_nofollow(path: &Path) {
     }
 }
 
-/// Locate the non-symlink manifest subpath inside `src_dir` (`""` for `<src>/cmu-boot.toml` or
-/// `"boot"` for `<src>/boot/cmu-boot.toml`), matching Stage 2's staged-update layout contract.
-#[cfg(any(target_os = "linux", test))]
-pub(crate) fn resolve_staged_bundle_manifest_subpath(
-    src_dir: &Path,
-) -> Result<&'static str, StagedUpdateError> {
-    require_non_symlink_dir(src_dir, "staged update root")?;
-
-    let root_manifest = src_dir.join("cmu-boot.toml");
-    if let Ok(m) = fs::symlink_metadata(&root_manifest) {
-        if m.file_type().is_symlink() || !m.file_type().is_file() {
-            return Err(StagedUpdateError::bad_request(format!(
-                "refusing symlink or non-regular {}",
-                root_manifest.display()
-            )));
-        }
-        return Ok("");
-    }
-
-    let boot_dir = src_dir.join("boot");
-    if let Ok(bm) = fs::symlink_metadata(&boot_dir) {
-        if bm.file_type().is_symlink() || !bm.file_type().is_dir() {
-            return Err(StagedUpdateError::bad_request(format!(
-                "refusing symlink or non-directory {}",
-                boot_dir.display()
-            )));
-        }
-        let boot_manifest = boot_dir.join("cmu-boot.toml");
-        if let Ok(m) = fs::symlink_metadata(&boot_manifest) {
-            if m.file_type().is_symlink() || !m.file_type().is_file() {
-                return Err(StagedUpdateError::bad_request(format!(
-                    "refusing symlink or non-regular {}",
-                    boot_manifest.display()
-                )));
-            }
-            return Ok("boot");
-        }
-    }
-
-    Err(StagedUpdateError::bad_request(format!(
-        "staged update {} is missing cmu-boot.toml",
-        src_dir.display()
-    )))
-}
-
-/// Validate all `p4` ancestors (`mzd-boot`, `persist`, `persist/mzd`, `staged-update`) as
-/// non-symlink directories, clean any stale non-symlink `.verifying` dir, and atomically move
-/// `p4:/mzd-boot/persist/mzd/staged-update` -> root-only `p4:/mzd-boot/staged-update.verifying`
-/// BEFORE running SHA-256 verification (eliminating Guest-to-Layer-1 TOCTOU).
+/// Validate all `p4` ancestors (`mzd-boot`, `persist`, `persist/mzd`) and `staged-update.mzd`
+/// (`PK\x03\x04` regular non-symlink), clean any stale non-symlink `.verifying.mzd`, and
+/// atomically rename `p4:/mzd-boot/persist/mzd/staged-update.mzd` ->
+/// root-only `p4:/mzd-boot/staged-update.verifying.mzd` BEFORE SHA-256 verification.
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn quarantine_staged_update_atomic(
     p4_root: &Path,
@@ -224,58 +187,52 @@ pub(crate) fn quarantine_staged_update_atomic(
     let persist_dir = mzd_boot_dir.join("persist");
     let persist_mzd_dir = persist_dir.join("mzd");
     let src = p4_root.join(STAGED_UPDATE_SRC_REL);
-    let verifying_dir = p4_root.join(STAGED_UPDATE_VERIFYING_REL);
+    let verifying_file = p4_root.join(STAGED_UPDATE_VERIFYING_REL);
 
     require_non_symlink_dir(&mzd_boot_dir, "p4 mzd-boot dir")?;
     require_non_symlink_dir(&persist_dir, "p4 persist dir")?;
     require_non_symlink_dir(&persist_mzd_dir, "p4 persist/mzd dir")?;
-    let manifest_subpath = resolve_staged_bundle_manifest_subpath(&src)?;
+    require_non_symlink_mzd_file(&src, "staged .mzd bundle", AckStatus::BadRequest)?;
 
-    if let Ok(vm) = fs::symlink_metadata(&verifying_dir) {
-        if vm.file_type().is_symlink() || !vm.file_type().is_dir() {
+    if let Ok(vm) = fs::symlink_metadata(&verifying_file) {
+        if vm.file_type().is_symlink() || !vm.file_type().is_file() {
             return Err(StagedUpdateError::bad_request(format!(
-                "refusing symlink or non-directory quarantine path {}",
-                verifying_dir.display()
+                "refusing symlink or non-regular quarantine path {}",
+                verifying_file.display()
             )));
         }
-        fs::remove_dir_all(&verifying_dir).map_err(|e| {
+        fs::remove_file(&verifying_file).map_err(|e| {
             StagedUpdateError::unsupported(format!(
                 "remove stale quarantine {}: {e}",
-                verifying_dir.display()
+                verifying_file.display()
             ))
         })?;
     }
 
-    fs::rename(&src, &verifying_dir).map_err(|e| {
+    fs::rename(&src, &verifying_file).map_err(|e| {
         StagedUpdateError::unsupported(format!(
             "quarantine {} -> {} failed: {e}",
             src.display(),
-            verifying_dir.display()
+            verifying_file.display()
         ))
     })?;
     fsync_dir_nofollow(&mzd_boot_dir)?;
     let _ = fsync_dir_nofollow(&persist_mzd_dir);
 
-    let bundle_dir = if manifest_subpath.is_empty() {
-        verifying_dir.clone()
-    } else {
-        verifying_dir.join(manifest_subpath)
-    };
     Ok(QuarantinedStagedUpdate {
         p4_root: p4_root.to_path_buf(),
-        verifying_dir,
-        bundle_dir,
+        verifying_file,
     })
 }
 
-/// Restore a quarantined or promoted staged-update directory back to
-/// `p4:/mzd-boot/persist/mzd/staged-update` when `src` does not already exist (or safely remove
-/// `from_dir` if Guest has already staged a newer directory), preventing stranded 30-64 MiB trees.
-pub(crate) fn restore_staged_update_dir_to_src(p4_root: &Path, from_dir: &Path) {
-    let Ok(fm) = fs::symlink_metadata(from_dir) else {
+/// Restore a quarantined or promoted `staged-update*.mzd` file back to
+/// `p4:/mzd-boot/persist/mzd/staged-update.mzd` when `src` does not already exist (or safely
+/// remove `from_file` if Guest has already staged a newer `.mzd`), preventing stranded blobs.
+pub(crate) fn restore_staged_update_file_to_src(p4_root: &Path, from_file: &Path) {
+    let Ok(fm) = fs::symlink_metadata(from_file) else {
         return;
     };
-    if fm.file_type().is_symlink() || !fm.file_type().is_dir() {
+    if fm.file_type().is_symlink() || !fm.file_type().is_file() {
         return;
     }
     let mzd_boot_dir = p4_root.join("mzd-boot");
@@ -291,87 +248,59 @@ pub(crate) fn restore_staged_update_dir_to_src(p4_root: &Path, from_dir: &Path) 
         Err(ref e) if e.kind() == std::io::ErrorKind::NotFound
     );
 
-    if parents_ok && src_absent && fs::rename(from_dir, &src).is_ok() {
+    if parents_ok && src_absent && fs::rename(from_file, &src).is_ok() {
         let _ = fsync_dir_nofollow(&mzd_boot_dir);
         let _ = fsync_dir_nofollow(&persist_mzd_dir);
         return;
     }
-    let _ = fs::remove_dir_all(from_dir);
+    let _ = fs::remove_file(from_file);
     let _ = fsync_dir_nofollow(&mzd_boot_dir);
 }
 
-/// Atomically promote verified root-only quarantine `verifying_dir` -> `p4:/mzd-boot/staged-update`
-/// on the same filesystem (`rename(2)` + parent dir `fsync`), refusing any symlink destination and
-/// cleanly replacing any stale non-symlink destination directory.
+/// Atomically promote verified root-only `verifying_file` -> `p4:/mzd-boot/staged-update.mzd`
+/// in a single POSIX `rename(2)` + parent dir `fsync`, refusing any symlink or directory target.
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn promote_quarantined_staged_update_atomic(
     p4_root: &Path,
-    verifying_dir: &Path,
+    verifying_file: &Path,
 ) -> Result<PathBuf, StagedUpdateError> {
     let mzd_boot_dir = p4_root.join("mzd-boot");
     let dst = p4_root.join(STAGED_UPDATE_DST_REL);
-    let old_dst = p4_root.join(STAGED_UPDATE_OLD_REL);
 
     require_non_symlink_dir(&mzd_boot_dir, "p4 mzd-boot dir")?;
-    let _ = resolve_staged_bundle_manifest_subpath(verifying_dir)?;
+    require_non_symlink_mzd_file(
+        verifying_file,
+        "quarantined .mzd bundle",
+        AckStatus::BadRequest,
+    )?;
 
-    let mut dst_exists = false;
     if let Ok(dm) = fs::symlink_metadata(&dst) {
-        if dm.file_type().is_symlink() || !dm.file_type().is_dir() {
+        if dm.file_type().is_symlink() || !dm.file_type().is_file() {
             return Err(StagedUpdateError::bad_request(format!(
-                "refusing symlink or non-directory staged destination {}",
+                "refusing symlink or non-regular staged destination {}",
                 dst.display()
             )));
         }
-        dst_exists = true;
     }
 
-    if let Ok(om) = fs::symlink_metadata(&old_dst) {
-        if om.file_type().is_symlink() || !om.file_type().is_dir() {
-            return Err(StagedUpdateError::bad_request(format!(
-                "refusing symlink or non-directory stale cleanup path {}",
-                old_dst.display()
-            )));
-        }
-        fs::remove_dir_all(&old_dst).map_err(|e| {
-            StagedUpdateError::unsupported(format!("remove stale {}: {e}", old_dst.display()))
-        })?;
-    }
-
-    let mut moved_old = false;
-    if dst_exists {
-        fs::rename(&dst, &old_dst).map_err(|e| {
-            StagedUpdateError::unsupported(format!("move stale {} aside: {e}", dst.display()))
-        })?;
-        moved_old = true;
-    }
-
-    if let Err(e) = fs::rename(verifying_dir, &dst) {
-        if moved_old {
-            let _ = fs::rename(&old_dst, &dst);
-        }
-        return Err(StagedUpdateError::unsupported(format!(
+    fs::rename(verifying_file, &dst).map_err(|e| {
+        StagedUpdateError::unsupported(format!(
             "atomic promote {} -> {} failed: {e}",
-            verifying_dir.display(),
+            verifying_file.display(),
             dst.display()
-        )));
-    }
-
+        ))
+    })?;
     fsync_dir_nofollow(&mzd_boot_dir)?;
-    if moved_old {
-        let _ = fs::remove_dir_all(&old_dst);
-        fsync_dir_nofollow(&mzd_boot_dir)?;
-    }
     Ok(dst)
 }
 
-/// Promote verified quarantine -> `p4:/mzd-boot/staged-update`, write `next-action =
+/// Promote verified quarantine -> `p4:/mzd-boot/staged-update.mzd`, write `next-action =
 /// apply-staged-update`, syncfs, and arm `MZB1 = boot-menu`, performing full atomic rollback of
-/// `next-action` and directory restoration back to `STAGED_UPDATE_SRC_REL` on ANY failure.
+/// `next-action` and file restoration back to `STAGED_UPDATE_SRC_REL` on ANY failure.
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn commit_verified_staged_update_with<FSync, FArm>(
     p4_root: &Path,
-    verifying_dir: &Path,
+    verifying_file: &Path,
     mut syncfs_fn: FSync,
     mut arm_mzb1_fn: FArm,
 ) -> Result<PathBuf, StagedUpdateError>
@@ -379,10 +308,10 @@ where
     FSync: FnMut(&Path) -> std::io::Result<()>,
     FArm: FnMut() -> Result<(), String>,
 {
-    let promoted = match promote_quarantined_staged_update_atomic(p4_root, verifying_dir) {
+    let promoted = match promote_quarantined_staged_update_atomic(p4_root, verifying_file) {
         Ok(dst) => dst,
         Err(err) => {
-            restore_staged_update_dir_to_src(p4_root, verifying_dir);
+            restore_staged_update_file_to_src(p4_root, verifying_file);
             let _ = syncfs_fn(p4_root);
             return Err(err);
         }
@@ -391,7 +320,7 @@ where
     let next_action_path = match write_path_a_next_action_atomic(p4_root, "apply-staged-update") {
         Ok(p) => p,
         Err(e) => {
-            restore_staged_update_dir_to_src(p4_root, &promoted);
+            restore_staged_update_file_to_src(p4_root, &promoted);
             let _ = syncfs_fn(p4_root);
             return Err(StagedUpdateError::unsupported(e));
         }
@@ -399,7 +328,7 @@ where
 
     if let Err(e) = syncfs_fn(p4_root) {
         unlink_regular_nofollow(&next_action_path);
-        restore_staged_update_dir_to_src(p4_root, &promoted);
+        restore_staged_update_file_to_src(p4_root, &promoted);
         let _ = syncfs_fn(p4_root);
         return Err(StagedUpdateError::unsupported(format!(
             "syncfs {} after next-action=apply-staged-update failed: {e}",
@@ -409,7 +338,7 @@ where
 
     if let Err(e) = arm_mzb1_fn() {
         unlink_regular_nofollow(&next_action_path);
-        restore_staged_update_dir_to_src(p4_root, &promoted);
+        restore_staged_update_file_to_src(p4_root, &promoted);
         let _ = syncfs_fn(p4_root);
         return Err(StagedUpdateError::unsupported(format!(
             "failed to arm MZB1 boot-menu for staged update: {e}"
@@ -433,12 +362,12 @@ pub(crate) fn rollback_committed_staged_update_with<FDisarm, FSync>(
 {
     let _ = disarm_mzb1_fn();
     unlink_regular_nofollow(&p4_root.join("mzd-boot/next-action"));
-    restore_staged_update_dir_to_src(p4_root, promoted);
+    restore_staged_update_file_to_src(p4_root, promoted);
     let _ = syncfs_fn(p4_root);
 }
 
 /// Fast (`< 2 ms`, zero SHA-256, zero subprocess) Linux pre-check + atomic quarantine into
-/// root-only `p4:/mzd-boot/staged-update.verifying` so background verification has zero TOCTOU.
+/// root-only `p4:/mzd-boot/staged-update.verifying.mzd` so background verification has zero TOCTOU.
 #[cfg(target_os = "linux")]
 pub(crate) fn prepare_and_quarantine_staged_update(
 ) -> Result<QuarantinedStagedUpdate, StagedUpdateError> {
@@ -470,7 +399,7 @@ pub(crate) fn prepare_and_quarantine_staged_update(
 #[cfg(target_os = "linux")]
 pub(crate) fn commit_verified_staged_update(
     p4_root: &Path,
-    verifying_dir: &Path,
+    verifying_file: &Path,
     verified: &VerifiedUsbBundle,
     flight: &mut mzdd_core::flight::FlightRecorder,
     now_ms: u64,
@@ -481,7 +410,7 @@ pub(crate) fn commit_verified_staged_update(
         "--action".to_owned(),
         "boot-menu".to_owned(),
     ];
-    let promoted = commit_verified_staged_update_with(p4_root, verifying_dir, syncfs_dir, || {
+    let promoted = commit_verified_staged_update_with(p4_root, verifying_file, syncfs_dir, || {
         spawn_and_wait_logged(MZD_BOOT_BIN, &args)
     })?;
     eprintln!(
@@ -500,12 +429,12 @@ pub(crate) fn commit_verified_staged_update(
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn commit_verified_staged_update(
     p4_root: &Path,
-    verifying_dir: &Path,
+    verifying_file: &Path,
     _verified: &VerifiedUsbBundle,
     _flight: &mut mzdd_core::flight::FlightRecorder,
     _now_ms: u64,
 ) -> Result<PathBuf, StagedUpdateError> {
-    restore_staged_update_dir_to_src(p4_root, verifying_dir);
+    restore_staged_update_file_to_src(p4_root, verifying_file);
     Err(StagedUpdateError::unsupported(
         "staged update handoff requires Linux",
     ))
@@ -529,5 +458,5 @@ pub(crate) fn rollback_committed_staged_update(p4_root: &Path, promoted: &Path) 
 
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn rollback_committed_staged_update(p4_root: &Path, promoted: &Path) {
-    restore_staged_update_dir_to_src(p4_root, promoted);
+    restore_staged_update_file_to_src(p4_root, promoted);
 }

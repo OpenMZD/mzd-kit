@@ -1,19 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Native Stock Mazda Opera `Dialog3Ctrl` 3-button USB prompt controller & orchestration.
+//! Native Stock Mazda Opera `Dialog3Ctrl` USB prompt controller & `.mzd` bundle orchestration.
 
 mod actions;
 mod http;
 
 use crate::resolve_root_path;
 use crate::sys::{
-    DirLock, MAX_CARRIER_BYTES, UsbLog, copy_file_mode_0700, ensure_data_persist_rw, ignore_sighup,
-    is_dir_non_symlink, is_live_usb_mount, is_regular_non_symlink, random_token_32hex,
-    resolve_usb_carrier_bin, set_mode,
+    DirLock, UsbLog, ensure_data_persist_rw, ignore_sighup, is_dir_non_symlink, is_live_usb_mount,
+    is_regular_non_symlink, random_token_32hex, set_mode,
 };
 use anyhow::{Context, Result, bail};
 use clap::Args;
-use mzd_boot_kexec::manifest::{LiveUsbManifest, MAX_MANIFEST_BYTES, parse_manifest};
-use mzd_boot_kexec::toob::read_regular_bounded;
+use mzd_boot_kexec::kexec::{MzdBundleReader, discover_mzd_bundles_in_dir};
+use mzd_boot_kexec::manifest::SafeRelPath;
+use mzd_boot_kexec::sha256::Digest;
 use mzd_boot_layout::recovery::{
     RECOVERY_DIR_NAME, RECOVERY_JOURNAL_FILE, RecoveryOperation, RecoveryStage,
     load_recovery_journal,
@@ -22,6 +22,7 @@ use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -56,6 +57,8 @@ struct PromptCfg {
     allow_install: bool,
     mode: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    bundle_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     resume_op: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     resume_stage: Option<String>,
@@ -79,6 +82,7 @@ pub(super) struct PromptState {
     pub token: String,
     pub cfg_json: String,
     pub usb_dir: PathBuf,
+    pub watch_path: PathBuf,
     pub work_dir: PathBuf,
     pub root: PathBuf,
     pub allow_install: bool,
@@ -90,21 +94,26 @@ pub(super) struct PromptState {
     pub error_ack: bool,
 }
 
-pub(super) struct TwoStagePayloads {
-    pub kexec_module_rel: PathBuf,
-    pub kexec_module_sha256: String,
-    pub stage2_overlay_rel: PathBuf,
-    pub stage2_overlay_sha256: String,
+#[derive(Clone)]
+pub(super) struct RecoveryPayloads {
+    pub bundle_path: PathBuf,
+    pub kexec_module_rel: SafeRelPath,
+    pub kexec_module_sha256: Digest,
+    pub recovery_rel: SafeRelPath,
+    pub recovery_sha256: Digest,
 }
 
 pub(super) struct BundleInfo {
+    pub bundle_path: Option<PathBuf>,
+    pub watch_path: PathBuf,
     pub os_label: String,
     pub clean_name: String,
+    pub mode: String,
+    pub bundle_count: Option<usize>,
     pub resume_op: Option<RecoveryOperation>,
     pub resume_stage: Option<RecoveryStage>,
     pub allow_install: bool,
-    pub two_stage: Option<TwoStagePayloads>,
-    pub option_a2_src: Option<PathBuf>,
+    pub recovery: Option<RecoveryPayloads>,
 }
 
 struct WorkDirGuard(PathBuf);
@@ -155,7 +164,7 @@ pub fn run(args: &OemPromptArgs) -> Result<()> {
 
     let mirror = live_cmu.then(|| PathBuf::from("/tmp/mzd-oem-prompt-last.log"));
     let mut log = UsbLog::new(args.usb_dir.clone(), live_cmu, args.no_remount, mirror);
-    let bundle = discover_bundle(&args.usb_dir, &work_dir, live_cmu, &mut log)?;
+    let bundle = discover_bundle(&args.usb_dir, live_cmu, &mut log)?;
 
     // Bind `tiny_http` first so `--port 0` populates the exact bound ephemeral port.
     let server = Arc::new(
@@ -174,12 +183,8 @@ pub fn run(args: &OemPromptArgs) -> Result<()> {
         port: actual_port,
         os_name: bundle.os_label.clone(),
         allow_install: bundle.allow_install,
-        mode: if bundle.resume_op.is_some() {
-            "resume"
-        } else {
-            "usb"
-        }
-        .into(),
+        mode: bundle.mode.clone(),
+        bundle_count: bundle.bundle_count,
         resume_op: bundle.resume_op.map(|op| op.as_str().into()),
         resume_stage: bundle.resume_stage.map(|s| s.as_str().into()),
     };
@@ -187,6 +192,7 @@ pub fn run(args: &OemPromptArgs) -> Result<()> {
         token: token.clone(),
         cfg_json: serde_json::to_string(&cfg)?,
         usb_dir: args.usb_dir.clone(),
+        watch_path: bundle.watch_path.clone(),
         work_dir: work_dir.clone(),
         root: args.root.clone(),
         allow_install: bundle.allow_install,
@@ -208,9 +214,7 @@ pub fn run(args: &OemPromptArgs) -> Result<()> {
         &state,
         &mut log,
     );
-    let exec_res = actions::execute_choice(
-        args, live_cmu, &work_dir, &bundle, &choice, &state, &mut log,
-    );
+    let exec_res = actions::execute_choice(args, live_cmu, &bundle, &choice, &state, &mut log);
 
     if let Ok(mut guard) = state.lock() {
         guard.lifecycle = SessionLifecycle::Closed;
@@ -226,133 +230,145 @@ pub fn run(args: &OemPromptArgs) -> Result<()> {
     exec_res
 }
 
-fn discover_bundle(
-    usb_dir: &Path,
-    work_dir: &Path,
-    live_cmu: bool,
-    log: &mut UsbLog,
-) -> Result<BundleInfo> {
-    let option_a2_src = ["option-a2-ffx00", "boot/option-a2-ffx00"]
-        .iter()
-        .map(|rel| usb_dir.join(rel))
-        .find(|p| is_regular_non_symlink(p));
+struct VerifiedMzd {
+    bundle_path: PathBuf,
+    os_label: String,
+    clean_name: String,
+    recovery: Option<RecoveryPayloads>,
+}
+
+fn verify_one_mzd(path: &Path) -> Result<VerifiedMzd> {
+    let cancel = AtomicBool::new(false);
+    let mut reader =
+        MzdBundleReader::open(path).map_err(|e| anyhow::anyhow!("open {}: {e}", path.display()))?;
+    let report = reader
+        .verify_cancellable(&cancel)
+        .map_err(|e| anyhow::anyhow!("verify {}: {e}", path.display()))?;
+    let m = reader.manifest();
+    let recovery = match (
+        m.kexec_module.as_ref(),
+        m.sha256.kexec_module,
+        m.stage1_bin.as_ref(),
+        m.stage2_overlay.as_ref(),
+        m.sha256.stage2_overlay,
+    ) {
+        (Some(km), Some(km_sha), Some(_), Some(ov), Some(ov_sha)) => Some(RecoveryPayloads {
+            bundle_path: path.to_path_buf(),
+            kexec_module_rel: km.clone(),
+            kexec_module_sha256: km_sha,
+            recovery_rel: ov.clone(),
+            recovery_sha256: ov_sha,
+        }),
+        _ => None,
+    };
+    let clean_name = sanitize_label(&report.name, 32);
+    let os_label = sanitize_label(&report.display_name, 56);
+    drop(reader);
+    Ok(VerifiedMzd {
+        bundle_path: path.to_path_buf(),
+        os_label,
+        clean_name,
+        recovery,
+    })
+}
+
+fn discover_bundle(usb_dir: &Path, live_cmu: bool, log: &mut UsbLog) -> Result<BundleInfo> {
     let journal_path = usb_dir.join(RECOVERY_DIR_NAME).join(RECOVERY_JOURNAL_FILE);
     let journal = is_regular_non_symlink(&journal_path)
         .then(|| load_recovery_journal(&journal_path).ok())
         .flatten()
         .filter(|j| j.stage != RecoveryStage::Completed);
 
-    let (mut resume_op, mut resume_stage) = (None, None);
-    let (mut clean_name, mut os_label) = ("<unnamed>".to_string(), "<unnamed>".to_string());
-    if let Some(j) = &journal {
-        resume_op = Some(j.operation);
-        resume_stage = Some(j.stage);
-        clean_name = sanitize_label(&j.os_name, 48);
-        os_label = clean_name.clone();
-        log.log(format!(
-            "OEM_RECOVERY_DETECTED: op={} stage={} os={os_label}",
-            j.operation.as_str(),
-            j.stage.as_str()
-        ));
-    }
-
-    let mut two_stage = None;
-    let need_manifest = resume_op.is_none() || resume_op == Some(RecoveryOperation::Install);
-    let manifest_path = usb_dir.join("cmu-boot.toml");
-    if need_manifest || is_regular_non_symlink(&manifest_path) {
-        match stage_and_verify_carrier(usb_dir, work_dir, &manifest_path) {
-            Ok(manifest) => {
-                log.log("OEM_BUNDLE_VERIFY: PASS");
-                if need_manifest {
-                    clean_name = sanitize_label(&manifest.name, 32);
-                    os_label = sanitize_label(&manifest.display_name(), 56);
-                    log.log(format!("OEM_BUNDLE_LABEL: {os_label}"));
-                }
-                two_stage = extract_two_stage(usb_dir, &manifest);
-            }
-            Err(err) if need_manifest => {
-                log.log(format!("OEM_PROMPT_ABORT: {err}"));
-                return Err(err);
+    let discovered = discover_mzd_bundles_in_dir(usb_dir)
+        .map_err(|e| anyhow::anyhow!("scan {} for .mzd bundles: {e}", usb_dir.display()))?;
+    let mut verified: Vec<VerifiedMzd> = Vec::new();
+    let mut first_err: Option<anyhow::Error> = None;
+    for path in &discovered {
+        match verify_one_mzd(path) {
+            Ok(v) => {
+                log.log(format!(
+                    "OEM_BUNDLE_VERIFY: PASS file={} label={}",
+                    path.file_name().and_then(|s| s.to_str()).unwrap_or("?"),
+                    v.os_label
+                ));
+                verified.push(v);
             }
             Err(err) => {
-                log.log(format!("OEM_RESUME_CARRIER_VERIFY: SKIP ({err})"));
-                let _ = fs::remove_file(work_dir.join("mzd-carrier"));
+                log.log(format!("OEM_BUNDLE_VERIFY_SKIP: {err}"));
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
             }
         }
     }
 
     let ffx_ok = !live_cmu || Path::new("/dev/ffx00").exists();
-    let allow_install = if let Some(op) = resume_op {
-        if op == RecoveryOperation::Install && (two_stage.is_none() || !ffx_ok) {
-            bail!("OEM_RESUME_ABORT: two_stage_payloads_required");
-        }
-        if op == RecoveryOperation::Uninstall && two_stage.is_none() && option_a2_src.is_none() {
-            bail!("OEM_RESUME_ABORT: missing_option_a2_or_two_stage_payloads");
-        }
-        true
-    } else {
-        work_dir.join("mzd-carrier").is_file() && two_stage.is_some() && ffx_ok
-    };
 
+    if let Some(j) = journal {
+        let clean_name = sanitize_label(&j.os_name, 48);
+        let os_label = clean_name.clone();
+        log.log(format!(
+            "OEM_RECOVERY_DETECTED: op={} stage={} os={os_label}",
+            j.operation.as_str(),
+            j.stage.as_str()
+        ));
+        let recovery = verified.iter().find_map(|v| v.recovery.clone());
+        if recovery.is_none() || !ffx_ok {
+            bail!(
+                "OEM_RESUME_ABORT: valid .mzd bundle with Boot Menu / Recovery payloads required"
+            );
+        }
+        return Ok(BundleInfo {
+            bundle_path: recovery.as_ref().map(|r| r.bundle_path.clone()),
+            watch_path: journal_path,
+            os_label,
+            clean_name,
+            mode: "resume".to_string(),
+            bundle_count: None,
+            resume_op: Some(j.operation),
+            resume_stage: Some(j.stage),
+            allow_install: true,
+            recovery,
+        });
+    }
+
+    if verified.is_empty() {
+        let err = first_err.unwrap_or_else(|| anyhow::anyhow!("no_valid_mzd_bundle_on_usb"));
+        log.log(format!("OEM_PROMPT_ABORT: {err}"));
+        return Err(err);
+    }
+
+    if verified.len() >= 2
+        && let Some(rec_bundle) = verified.iter().find(|v| v.recovery.is_some())
+        && ffx_ok
+    {
+        return Ok(BundleInfo {
+            bundle_path: Some(rec_bundle.bundle_path.clone()),
+            watch_path: rec_bundle.bundle_path.clone(),
+            os_label: format!("{} OS Bundles", verified.len()),
+            clean_name: rec_bundle.clean_name.clone(),
+            mode: "multi".to_string(),
+            bundle_count: Some(verified.len()),
+            resume_op: None,
+            resume_stage: None,
+            allow_install: true,
+            recovery: rec_bundle.recovery.clone(),
+        });
+    }
+
+    let first = verified.remove(0);
+    let allow_install = first.recovery.is_some() && ffx_ok;
     Ok(BundleInfo {
-        os_label,
-        clean_name,
-        resume_op,
-        resume_stage,
+        watch_path: first.bundle_path.clone(),
+        bundle_path: Some(first.bundle_path),
+        os_label: first.os_label,
+        clean_name: first.clean_name,
+        mode: "usb".to_string(),
+        bundle_count: None,
+        resume_op: None,
+        resume_stage: None,
         allow_install,
-        two_stage,
-        option_a2_src,
-    })
-}
-
-fn stage_and_verify_carrier(
-    usb_dir: &Path,
-    work_dir: &Path,
-    manifest_path: &Path,
-) -> Result<LiveUsbManifest> {
-    let raw = read_regular_bounded(manifest_path, MAX_MANIFEST_BYTES)
-        .map_err(|e| anyhow::anyhow!("read manifest: {e}"))?;
-    let manifest = parse_manifest(std::str::from_utf8(&raw).context("manifest non-UTF-8")?)
-        .map_err(|e| anyhow::anyhow!("parse manifest: {e}"))?;
-
-    let src = resolve_usb_carrier_bin(usb_dir).context("missing_carrier")?;
-    let len = fs::symlink_metadata(&src)?.len();
-    if len == 0 || len > MAX_CARRIER_BYTES {
-        bail!("invalid_carrier_size={len}");
-    }
-    let staged = work_dir.join("mzd-carrier");
-    copy_file_mode_0700(&src, &staged)?;
-
-    let out = Command::new(&staged)
-        .args(["verify", "--boot-dir"])
-        .arg(usb_dir)
-        .output()
-        .context("spawn mzd-carrier verify")?;
-    if !out.status.success() {
-        bail!(
-            "bundle_verify_failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    Ok(manifest)
-}
-
-fn extract_two_stage(usb_dir: &Path, m: &LiveUsbManifest) -> Option<TwoStagePayloads> {
-    let (km, km_sha, s1, s2, s2_sha) = (
-        m.kexec_module.as_ref()?,
-        m.kexec_module_sha256.as_ref()?,
-        m.stage1_bin.as_ref()?,
-        m.stage2_overlay.as_ref()?,
-        m.stage2_overlay_sha256.as_ref()?,
-    );
-    (is_regular_non_symlink(&usb_dir.join(km))
-        && is_regular_non_symlink(&usb_dir.join(s1))
-        && is_regular_non_symlink(&usb_dir.join(s2)))
-    .then(|| TwoStagePayloads {
-        kexec_module_rel: km.clone(),
-        kexec_module_sha256: km_sha.to_hex(),
-        stage2_overlay_rel: s2.clone(),
-        stage2_overlay_sha256: s2_sha.to_hex(),
+        recovery: first.recovery,
     })
 }
 
@@ -386,7 +402,7 @@ fn wait_for_opera_choice(
     let opera_wait_s = if live_cmu { 60 } else { 2 };
     let start = Instant::now();
     while !dbus_sock.exists() && start.elapsed() < Duration::from_secs(opera_wait_s) {
-        if !usb_present(&args.usb_dir, bundle.resume_op.is_some()) {
+        if !usb_present(&args.usb_dir, &bundle.watch_path) {
             log.log("OEM_PROMPT_CLOSED: usb_unplugged_before_dbus");
             return "cancel".into();
         }
@@ -402,7 +418,7 @@ fn wait_for_opera_choice(
     );
     let (mut nav_ok, mut attempts, nav_start) = (false, 0u32, Instant::now());
     while nav_start.elapsed() < Duration::from_secs(opera_wait_s) {
-        if !usb_present(&args.usb_dir, bundle.resume_op.is_some()) {
+        if !usb_present(&args.usb_dir, &bundle.watch_path) {
             return "cancel".into();
         }
         attempts += 1;
@@ -459,7 +475,7 @@ fn wait_for_opera_choice(
             log.log(format!("OEM_PROMPT_CHOICE: {chosen}"));
             return chosen;
         }
-        if !usb_present(&args.usb_dir, bundle.resume_op.is_some()) {
+        if !usb_present(&args.usb_dir, &bundle.watch_path) {
             log.log("OEM_PROMPT_CLOSED: usb_unplugged");
             return "cancel".into();
         }
@@ -468,13 +484,8 @@ fn wait_for_opera_choice(
     "cancel".into()
 }
 
-fn usb_present(usb_dir: &Path, resume: bool) -> bool {
-    let probe = if resume {
-        usb_dir.join(RECOVERY_DIR_NAME).join(RECOVERY_JOURNAL_FILE)
-    } else {
-        usb_dir.join("cmu-boot.toml")
-    };
-    is_dir_non_symlink(usb_dir) && is_regular_non_symlink(&probe)
+fn usb_present(usb_dir: &Path, watch_path: &Path) -> bool {
+    is_dir_non_symlink(usb_dir) && is_regular_non_symlink(watch_path)
 }
 
 pub(super) fn report_error(

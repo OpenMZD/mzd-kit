@@ -567,8 +567,8 @@ fn verify_two_stage_swaps_and_bootloader_upgrade(
     })
     .expect_err("unpaired boot/recovery.cpio.gz must fail loudly");
     assert!(
-        unpaired_err.to_string().contains("stage1_bin")
-            || unpaired_err.to_string().contains("stage2_overlay"),
+        unpaired_err.to_string().contains("boot/loader.bin")
+            || unpaired_err.to_string().contains("boot/recovery.cpio"),
         "{unpaired_err}"
     );
 

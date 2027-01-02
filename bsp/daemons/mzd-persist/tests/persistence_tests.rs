@@ -19,9 +19,9 @@
 //! - Pure InMemory bench/simulator fallback & end-to-end CLI integration
 
 use mzd_persist::{
-    ACC_OFF_USB_POWER_CUT_WINDOW, AccessMode, AudioSource, AutoScreenOff, CMUBOOT_MARKER_FILE,
-    CarPlayPairingRegistry, DATA_SUBDIR_NAME, DEFAULT_ACC_OFF_QUIESCE_BUDGET, DeviceSafety,
-    DiscoveryConfig, DoubleBufferSpec, FavoritesAction, HomeButtonMode, IntegrityError, LoadStatus,
+    ACC_OFF_USB_POWER_CUT_WINDOW, AccessMode, AudioSource, AutoScreenOff, CarPlayPairingRegistry,
+    DATA_SUBDIR_NAME, DEFAULT_ACC_OFF_QUIESCE_BUDGET, DeviceSafety, DiscoveryConfig,
+    DoubleBufferSpec, FavoritesAction, HomeButtonMode, IntegrityError, LoadStatus,
     MAX_BACKLIGHT_LEVEL, MAX_RADIO_PRESETS, MAX_VAULT_RECURSION_DEPTH, MAX_VEHICLE_PREF_KEY_LEN,
     MAX_VEHICLE_PREFERENCES, MockStoragePlatform, PairedController, PersistConfig, PersistError,
     PersistManager, PreservedMountFlags, QUIESCE_SYNC_REMOUNT_HEADROOM, QuiesceState,
@@ -1002,11 +1002,11 @@ fn p0_2_device_symlink_canonicalization_cmuboot_skip_and_automount_umount_cleanu
     );
     assert!(verify_removable_dir(mnt.path(), &plat).is_err());
 
-    // Case B: Already-mounted CMUBOOT partition (contains cmu-boot.toml) MUST be skipped!
+    // Case B: Already-mounted OS-bundle partition (contains a PK\x03\x04 .mzd) MUST be skipped!
     let boot_mnt = TempDir::new("p0-2-cmuboot-mounted");
     fs::write(
-        boot_mnt.path().join(CMUBOOT_MARKER_FILE),
-        b"kernel = 'zImage'\n",
+        boot_mnt.path().join("greenlight.mzd"),
+        b"PK\x03\x04mock-bundle",
     )
     .unwrap();
     let boot_str = boot_mnt.path().to_str().unwrap();

@@ -48,7 +48,7 @@ pub use kexec_stock::{
     plan_stock_kexec, read_regular_bounded, switch_emmc_to_user_area, validate_kexec_segments,
 };
 pub use manifest::{
-    BootManifest, DEFAULT_MANIFEST_FILENAME, EscapeHatch, KexecMode, MANIFEST_SCHEMA_V1,
+    BUNDLE_MANIFEST_FILENAME, BootManifest, EscapeHatch, KexecMode, MANIFEST_SCHEMA_V2,
     ManifestError, PayloadKind, SafeRelPath, SafetyPolicy, Sha256Manifest,
 };
 pub use platform::{

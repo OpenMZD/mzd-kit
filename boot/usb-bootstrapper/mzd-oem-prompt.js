@@ -5,8 +5,9 @@
  * - Never interrupts safety contexts (backupparking / Reverse camera, phone, mobile911).
  * - If Stock CarPlay or Android Auto is in foreground, brings Opera forward cleanly via
  *   `Global.IntentHome` / `Global.GoBack` before showing the native OEM `Dialog3Ctrl`.
- * - Locked 3-button copy: `<Name> on USB` -> `Cancel` (default focus 0) · `Try` · `Install`.
- * - Launches the Two-Stage installer or Live-USB Try mode without modifying Stock rootfs.
+ * - Locked 3-button copy: `<Name> on USB` -> `Cancel` (default focus 0) · `Try Once` · `Install`
+ *   (or `Cancel` · `Boot Menu` when 2+ `.mzd` OS bundles are present on USB).
+ * - Launches the Boot Menu / Recovery installer or Try Once without modifying Stock rootfs.
  * - Co-resident with Open Connect (uses private `window.__mzdBootPrompt`, never modifies
  *   `window.OpenConnect` or Settings).
  */
@@ -26,7 +27,9 @@
   var osName =
     typeof cfg.osName === "string" && cfg.osName.length > 0 ? cfg.osName : "<unnamed>";
   var allowInstall = cfg.allowInstall !== false;
-  var promptMode = cfg.mode === "resume" ? "resume" : "usb";
+  var promptMode =
+    cfg.mode === "resume" ? "resume" : cfg.mode === "multi" ? "multi" : "usb";
+  var bundleCount = typeof cfg.bundleCount === "number" && cfg.bundleCount > 1 ? cfg.bundleCount : 2;
   var resumeOp = cfg.resumeOp === "uninstall" ? "uninstall" : "install";
   var baseUrl = "http://127.0.0.1:" + String(Math.floor(port));
   var own = Object.prototype.hasOwnProperty;
@@ -44,7 +47,8 @@
 
   var dead = false;
   var busy = false;
-  var stage = promptMode === "resume" ? "resume" : "choose"; // choose | resume | progress | notice
+  var stage =
+    promptMode === "resume" ? "resume" : promptMode === "multi" ? "multi" : "choose"; // choose | multi | resume | progress | notice
   var activeDialog = null;
   var activeRestores = [];
   var wakeTimer = null;
@@ -465,14 +469,14 @@
     if (stage === "choose") {
       var btns = {
         button1: { label: "Cancel", appData: "cancel" },
-        button2: { label: "Try", appData: "try" }
+        button2: { label: "Try Once", appData: "try" }
       };
       if (allowInstall) {
         btns.button3 = { label: "Install", appData: "install" };
       }
       var body = allowInstall
         ? "Choose how to start " + osName + "."
-        : "Start " + osName + " from USB without changing your car.";
+        : "Try " + osName + " once from USB without changing your car.";
       openDialog(fw, osName + " on USB", body, btns, false, function (action) {
         if (dead) {
           return;
@@ -487,6 +491,31 @@
           scheduleWake(250);
         }
       });
+    } else if (stage === "multi") {
+      var mTitle = String(bundleCount) + " OS Bundles on USB";
+      var mBody = "Found " + String(bundleCount) + " OS bundles on USB.\nOpen Boot Menu to choose one.";
+      openDialog(
+        fw,
+        mTitle,
+        mBody,
+        {
+          button1: { label: "Cancel", appData: "cancel" },
+          button2: { label: "Boot Menu", appData: "menu" }
+        },
+        false,
+        function (action) {
+          if (dead) {
+            return;
+          }
+          if (action === "cancel" || action === "back") {
+            cleanup("cancel");
+          } else if (action === "menu") {
+            dispatchChoice("menu", "Opening Boot Menu...", "Do not remove the USB drive.");
+          } else {
+            scheduleWake(250);
+          }
+        }
+      );
     } else if (stage === "resume") {
       var isUninst = resumeOp === "uninstall";
       var rTitle = isUninst ? "Resume Uninstall?" : "Resume Install?";
@@ -541,7 +570,8 @@
             cleanup("session_ended");
             return;
           }
-          stage = promptMode === "resume" ? "resume" : "choose";
+          stage =
+            promptMode === "resume" ? "resume" : promptMode === "multi" ? "multi" : "choose";
           scheduleWake(20);
         }
       );

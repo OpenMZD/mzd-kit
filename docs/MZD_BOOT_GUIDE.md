@@ -42,7 +42,7 @@ Plug a verified FAT32 USB drive in while parked inside your running system, or l
 
 - **While parked in your running system:** A 1-screen Commander-only popup appears (**`<Name> on USB`** → **`Cancel`** · **`Try`** · **`Install`**; `Cancel` is focused by default). Shifting into Reverse, starting to drive, turning off ACC, or unplugging the USB drive dismisses it in `<= 15 ms`. Choosing **`Install`** reboots cleanly (`~2 s`) straight into `mzd-boot`'s confirmation screen.
 - **Inside the `Hold Back` menu:** Plugging in a USB drive adds a **`USB`** section live (**`Try <Name>`** and **`Install <Name>`**) while keeping **`Boot <Name>`**, **`Boot Mazda Connect`**, and **`Restore Factory`** visible.
-- **Unified minimalist confirmation screen:** Selecting **`Install`** shows the OS title (e.g., **`Greenlight  2.0.0`**, falling back cleanly to **`Install`** if unnamed), a single muted **`Current → New`** line on upgrades, and **`Exit`/`Cancel`** · **`Install`** (`Exit`/`Cancel` focused by default). During a full first-time install, OS authors may optionally supply up to 8 short printable-ASCII rotating tips via `boot/install-tips.txt` (omitted on quick updates and Restore Factory).
+- **Unified minimalist confirmation screen:** Selecting **`Install`** shows the OS title (e.g., **`Greenlight  2.0.0`**, falling back cleanly to **`Install`** if unnamed), a single muted **`Current → New`** line on upgrades, and **`Exit`/`Cancel`** · **`Install`** (`Exit`/`Cancel` focused by default). During a full first-time install, OS authors may optionally supply up to 8 short printable-ASCII rotating tips via `install_tips` in `manifest.toml` (omitted on quick updates and Restore to Stock).
 - **Hard USB/SD removal gate on completion:** When **`Install Complete`** or **`Factory Restored`** appears, **`Restart`** stays safely disabled with an amber prompt until the USB/SD drive is physically unplugged; then snaps to white + focused **`Restart`** (`OK · Select`) to reboot cleanly.
 
 > **Tip: Updating or switching?**
@@ -106,6 +106,6 @@ Every millisecond of first-time Install, atomic single-slot OS Update/Switch, an
 - [`docs/SAFETY_AND_RELIABILITY.md`](SAFETY_AND_RELIABILITY.md): Deep engineering reference covering atomic 3-step `/dev/ffx00` cutover (`1.85 s` Stage 1), Linux `7.3.7` `0010` + Stage 1 write fences, honest verified hardware matrix, and DPS-150 bench power-cut receipts
 - [`docs/FACTORY_RECOVERY.md`](FACTORY_RECOVERY.md): Stage-by-stage power-cut safety matrix, `MZD_RECOVERY/` USB Resume, `Hold Back` recovery, and official Mazda `.up` firmware recovery
 - [`docs/ONBOARDING.md`](ONBOARDING.md): The 4 real-world stories, supported Gen-1 Mazda models, and complete storage footprint table
-- [`docs/BUILD_AN_OS.md`](BUILD_AN_OS.md): Building & packing your own custom OS, regional `mmcblk0p4` space budgets, optional `boot/install-tips.txt`, and `GUEST_CAP_BOOT_UI` opt-out
+- [`docs/BUILD_AN_OS.md`](BUILD_AN_OS.md): Building & packing your own custom OS, regional `mmcblk0p4` space budgets, optional `install_tips`, and `GUEST_CAP_BOOT_UI` opt-out
 - [`docs/HARDWARE_GUIDANCE.md`](HARDWARE_GUIDANCE.md): Protecting the soldered eMMC, Mesa `24.0.9` tmpfs shader cache, regional `mmcblk0p4` limits, and hardware stewardship
-- [`boot/docs/os-bundle-contract.md`](../boot/docs/os-bundle-contract.md): Technical `cmu-boot.toml` and `os/meta.toml` schema contract
+- [`boot/docs/os-bundle-contract.md`](../boot/docs/os-bundle-contract.md): Technical `.mzd` `manifest.toml` and `os/meta.toml` schema contract

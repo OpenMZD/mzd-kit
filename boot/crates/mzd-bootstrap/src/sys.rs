@@ -16,7 +16,6 @@ use std::process::{Command, Stdio};
 
 /// Minimum safe 12 V automotive rail in microvolts (`11.0 V`, single SSOT from `mzd-boot-layout`).
 pub const MIN_SAFE_BATTERY_UV: u64 = MIN_SAFE_BATTERY_MV as u64 * 1_000;
-pub const MAX_CARRIER_BYTES: u64 = 8 * 1024 * 1024;
 pub const MAX_SUMS_BYTES: u64 = 64 * 1024;
 
 pub fn ignore_sighup() {
@@ -48,7 +47,7 @@ pub fn sha256_bytes(bytes: &[u8]) -> Digest {
 pub fn sha256_file(path: &Path) -> Result<Digest> {
     let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
     let mut hasher = Sha256::new();
-    let mut buf = [0u8; 16 * 1024];
+    let mut buf = vec![0u8; 64 * 1024];
     loop {
         let n = file.read(&mut buf)?;
         if n == 0 {
@@ -277,18 +276,6 @@ pub fn is_live_usb_mount(dir: &Path) -> bool {
     )
 }
 
-pub fn resolve_usb_carrier_bin(usb_dir: &Path) -> Option<PathBuf> {
-    ["mzd-carrier", "greenlight-boot"]
-        .into_iter()
-        .map(|n| usb_dir.join(n))
-        .find(|p| is_regular_non_symlink(p))
-}
-
-pub fn has_live_cd_payloads(usb_dir: &Path) -> bool {
-    is_regular_non_symlink(&usb_dir.join("cmu-boot.toml"))
-        && resolve_usb_carrier_bin(usb_dir).is_some()
-}
-
 pub fn is_pid_alive(pid: i32) -> bool {
     if pid <= 0 {
         return false;
@@ -471,16 +458,6 @@ impl UsbLog {
 impl Drop for UsbLog {
     fn drop(&mut self) {
         self.flush();
-    }
-}
-
-pub fn do_cmu_reboot(live_cmu: bool, no_reboot: bool) {
-    if no_reboot || !live_cmu {
-        return;
-    }
-    sync_fs();
-    if !Command::new("reboot").status().is_ok_and(|s| s.success()) {
-        let _ = Command::new("resetboard").status();
     }
 }
 

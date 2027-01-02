@@ -2,14 +2,11 @@
 //! Shared FAT32 cross-process `flock(2)` lock, `/dev/sd*` path validation, RAII mount guard,
 //! and Live-USB boot marker verification.
 
-use super::{
-    LEGACY_LIVE_USB_BOOT_BIN_MARKER, LEGACY_LIVE_USB_VAULT_CACHE_FILENAME,
-    LIVE_USB_BOOT_BIN_MARKER, LIVE_USB_VAULT_CACHE_FILENAME, LiveUsbError,
-};
+use super::{LEGACY_LIVE_USB_VAULT_CACHE_FILENAME, LIVE_USB_VAULT_CACHE_FILENAME, LiveUsbError};
 use crate::integrity::{is_non_posix_chmod_error, open_dir_nofollow, read_regular_bounded};
-use crate::storage::{CMUBOOT_MARKER_FILE, DATA_SUBDIR_NAME, StorageError, StoragePlatform};
+use crate::storage::{DATA_SUBDIR_NAME, MZD_BUNDLE_ZIP_MAGIC, StorageError, StoragePlatform};
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io;
+use std::io::{self, Read};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
@@ -211,66 +208,78 @@ impl Drop for LiveUsbMountGuard<'_> {
     }
 }
 
-fn verify_single_regular_marker(
-    root_dir: &Path,
-    marker: &str,
-    expected_st_dev: u64,
-) -> Result<(), LiveUsbError> {
-    let p = root_dir.join(marker);
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open(&p)
-        .map_err(|e| {
-            if e.raw_os_error() == Some(libc::ELOOP) {
-                LiveUsbError::SymlinkRejected(p.clone())
-            } else {
-                LiveUsbError::MissingBootMarkers(format!(
-                    "required marker {} unavailable: {e}",
-                    p.display()
-                ))
-            }
-        })?;
-    let meta = file.metadata().map_err(|e| LiveUsbError::Io {
-        path: p.clone(),
-        detail: e.to_string(),
-    })?;
-    if !meta.file_type().is_file() {
-        return Err(LiveUsbError::MissingBootMarkers(format!(
-            "marker {} is not a regular file",
-            p.display()
-        )));
-    }
-    if meta.dev() != expected_st_dev {
-        return Err(LiveUsbError::MissingBootMarkers(format!(
-            "marker {} crossed mount boundary (expected st_dev={expected_st_dev}, got {})",
-            p.display(),
-            meta.dev()
-        )));
-    }
-    Ok(())
-}
-
-/// Verify that `root_dir` contains BOTH regular non-symlink Live-USB boot markers
-/// (`cmu-boot.toml` AND `mzd-carrier`, with read fallback to legacy `greenlight-boot`)
-/// residing on `expected_st_dev`.
+/// Verify that `root_dir` contains at least one regular non-symlink non-dot `*.mzd` OS bundle
+/// starting with ZIP magic `PK\x03\x04` and residing on `expected_st_dev`.
 pub fn verify_live_usb_markers(root_dir: &Path, expected_st_dev: u64) -> Result<(), LiveUsbError> {
-    verify_single_regular_marker(root_dir, CMUBOOT_MARKER_FILE, expected_st_dev)?;
-    match verify_single_regular_marker(root_dir, LIVE_USB_BOOT_BIN_MARKER, expected_st_dev) {
-        Ok(()) => Ok(()),
-        Err(LiveUsbError::SymlinkRejected(p)) => Err(LiveUsbError::SymlinkRejected(p)),
-        Err(primary_err) => {
-            match verify_single_regular_marker(
-                root_dir,
-                LEGACY_LIVE_USB_BOOT_BIN_MARKER,
-                expected_st_dev,
-            ) {
-                Ok(()) => Ok(()),
-                Err(LiveUsbError::SymlinkRejected(p)) => Err(LiveUsbError::SymlinkRejected(p)),
-                Err(_) => Err(primary_err),
-            }
+    let entries = fs::read_dir(root_dir).map_err(|e| LiveUsbError::Io {
+        path: root_dir.to_path_buf(),
+        detail: format!("read_dir failed: {e}"),
+    })?;
+    let mut saw_invalid_mzd = false;
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let Some(name_str) = fname.to_str() else {
+            continue;
+        };
+        if name_str.starts_with('.') {
+            continue;
         }
+        let is_mzd = Path::new(name_str)
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("mzd"));
+        if !is_mzd {
+            continue;
+        }
+        let p = entry.path();
+        let mut file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(&p)
+        {
+            Ok(f) => f,
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+                return Err(LiveUsbError::SymlinkRejected(p));
+            }
+            Err(_) => {
+                saw_invalid_mzd = true;
+                continue;
+            }
+        };
+        let meta = file.metadata().map_err(|e| LiveUsbError::Io {
+            path: p.clone(),
+            detail: e.to_string(),
+        })?;
+        if !meta.file_type().is_file() {
+            saw_invalid_mzd = true;
+            continue;
+        }
+        if meta.dev() != expected_st_dev {
+            return Err(LiveUsbError::MissingBootMarkers(format!(
+                "marker {} crossed mount boundary (expected st_dev={expected_st_dev}, got {})",
+                p.display(),
+                meta.dev()
+            )));
+        }
+        if meta.len() < 4 {
+            saw_invalid_mzd = true;
+            continue;
+        }
+        let mut magic = [0u8; 4];
+        if file.read_exact(&mut magic).is_ok() && magic == MZD_BUNDLE_ZIP_MAGIC {
+            return Ok(());
+        }
+        saw_invalid_mzd = true;
     }
+    let detail = if saw_invalid_mzd {
+        format!(
+            "no valid .mzd OS bundle (PK\\x03\\x04 regular file) found in {}",
+            root_dir.display()
+        )
+    } else {
+        format!("no *.mzd OS bundle found in {}", root_dir.display())
+    };
+    Err(LiveUsbError::MissingBootMarkers(detail))
 }
 
 pub(super) fn resolve_existing_vault_cache_path(root: &Path) -> Option<PathBuf> {

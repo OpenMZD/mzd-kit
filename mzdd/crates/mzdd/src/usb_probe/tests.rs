@@ -22,14 +22,15 @@ fn sample_verify_bundle_json() -> String {
     format!(
         r#"{{
           "status": "BUNDLE_VERIFY_OK",
-          "schema": 1,
+          "schema": 2,
           "name": "Greenlight",
           "version": "0.5.0",
           "board": "mazda-gen1-imx6q",
           "kexec_module": null,
-          "kernel": {{"path": "boot/zImage", "bytes": 4123456, "sha256": "{TEST_SHA_KERNEL}"}},
-          "dtb": {{"path": "boot/imx6q-mazda-cmu.dtb", "bytes": 45678, "sha256": "{TEST_SHA_KERNEL}", "bootargs": null}},
-          "initramfs": {{"path": "boot/initramfs.cpio.zst", "bytes": 5123456, "sha256": "{TEST_SHA_INITRAMFS}"}},
+          "kernel": {{"path": "os/zImage", "bytes": 4123456, "sha256": "{TEST_SHA_KERNEL}"}},
+          "dtb": {{"path": "os/board.dtb", "bytes": 45678, "sha256": "{TEST_SHA_KERNEL}", "bootargs": null}},
+          "initramfs": {{"path": "os/initramfs.cpio.zst", "bytes": 5123456, "sha256": "{TEST_SHA_INITRAMFS}"}},
+          "initramfs_install_error": null,
           "cmdline": "console=ttymxc0,115200",
           "safety": {{"max_unsettled_boots": 2, "defer_on_reverse": true, "escape_hatch": "hold-back"}}
         }}"#
@@ -92,12 +93,16 @@ fn sysfs_filter_only_accepts_removable_sd_devices_and_rejects_mmcblk_mtd() {
 #[test]
 fn parse_verify_bundle_json_handles_frozen_schema_and_unnamed_bundles() {
     let sample = sample_verify_bundle_json();
-    let parsed = parse_verify_bundle_json(&sample, Path::new("/run/mzd/usb-bundle/sda1"), true)
-        .expect("valid frozen verify-bundle JSON");
+    let parsed = parse_verify_bundle_json(
+        &sample,
+        Path::new("/run/mzd/usb-bundle/sda1/greenlight.mzd"),
+        true,
+    )
+    .expect("valid frozen verify-bundle JSON");
     assert!(parsed.info.present);
     assert!(parsed.info.can_install);
     assert!(parsed.info.has_initramfs);
-    assert_eq!(parsed.info.schema, 1);
+    assert_eq!(parsed.info.schema, 2);
     assert_eq!(parsed.info.name, "Greenlight");
     assert_eq!(parsed.info.version, "0.5.0");
     assert_eq!(parsed.info.display_label(), "Greenlight 0.5.0");
@@ -106,32 +111,39 @@ fn parse_verify_bundle_json_handles_frozen_schema_and_unnamed_bundles() {
     assert_eq!(parsed.info.initramfs_bytes, 5_123_456);
     assert_eq!(parsed.info.total_bytes, 4_123_456 + 5_123_456 + 45_678);
     assert_eq!(parsed.info.sha256, TEST_SHA_KERNEL);
-    assert_eq!(parsed.kernel_rel_path, "boot/zImage");
-    assert_eq!(parsed.dtb_rel_path, "boot/imx6q-mazda-cmu.dtb");
+    assert_eq!(parsed.kernel_rel_path, "os/zImage");
+    assert_eq!(parsed.dtb_rel_path, "os/board.dtb");
     assert_eq!(parsed.dtb_sha256, TEST_SHA_KERNEL);
     assert_eq!(parsed.cmdline.as_deref(), Some("console=ttymxc0,115200"));
     assert_eq!(
         parsed.initramfs_rel_path.as_deref(),
-        Some("boot/initramfs.cpio.zst")
+        Some("os/initramfs.cpio.zst")
     );
     assert_eq!(parsed.initramfs_sha256.as_deref(), Some(TEST_SHA_INITRAMFS));
+    assert_eq!(parsed.initramfs_install_error, None);
+}
 
+#[test]
+fn parse_verify_bundle_json_handles_unnamed_bundles() {
     // Minimal bundle without explicit name (both `name_explicit: false` AND `"<unnamed>"`
     // emitted by mzd-boot verify-bundle --json) normalizes cleanly to `name == ""`!
     let unnamed = format!(
         r#"{{
           "status": "BUNDLE_VERIFY_OK",
-          "schema": 1,
+          "schema": 2,
           "name": "<unnamed>",
           "board": "mazda-gen1-imx6q",
-          "kernel": {{"path": "boot/zImage", "bytes": 4123456, "sha256": "{TEST_SHA_KERNEL}"}},
-          "dtb": {{"path": "boot/imx6q-mazda-cmu.dtb", "bytes": 45678, "sha256": "{TEST_SHA_KERNEL}"}},
+          "kernel": {{"path": "os/zImage", "bytes": 4123456, "sha256": "{TEST_SHA_KERNEL}"}},
+          "dtb": {{"path": "os/board.dtb", "bytes": 45678, "sha256": "{TEST_SHA_KERNEL}"}},
           "initramfs": null
         }}"#
     );
-    let parsed_unnamed =
-        parse_verify_bundle_json(&unnamed, Path::new("/run/mzd/usb-bundle/sdb1"), false)
-            .expect("minimal unnamed bundle must parse cleanly");
+    let parsed_unnamed = parse_verify_bundle_json(
+        &unnamed,
+        Path::new("/run/mzd/usb-bundle/sdb1/unnamed.mzd"),
+        false,
+    )
+    .expect("minimal unnamed bundle must parse cleanly");
     assert!(parsed_unnamed.info.name.is_empty());
     assert!(parsed_unnamed.info.version.is_empty());
     assert_eq!(parsed_unnamed.info.display_label(), "<unnamed>");
@@ -145,24 +157,31 @@ fn parse_verify_bundle_json_rejects_traversal_bad_status_and_music_sticks() {
     let sample = sample_verify_bundle_json();
 
     // Path traversal in kernel.path MUST be rejected fail-closed!
-    let evil = sample.replace("boot/zImage", "../../etc/passwd");
-    assert!(parse_verify_bundle_json(&evil, Path::new("/mnt/usb"), true).is_none());
+    let evil = sample.replace("os/zImage", "../../etc/passwd");
+    assert!(parse_verify_bundle_json(&evil, Path::new("/mnt/usb/bad.mzd"), true).is_none());
 
     // Non-OK status MUST be rejected fail-closed!
     let bad_status = sample.replace("BUNDLE_VERIFY_OK", "BUNDLE_VERIFY_FAILED");
-    assert!(parse_verify_bundle_json(&bad_status, Path::new("/mnt/usb"), true).is_none());
+    assert!(parse_verify_bundle_json(&bad_status, Path::new("/mnt/usb/bad.mzd"), true).is_none());
 
-    // Fast pre-filter ignores music USB stick (no cmu-boot.toml) and finds root or boot/ manifest.
-    let music_dir = mktemp("music");
-    fs::write(music_dir.join("track01.mp3"), b"mp3").unwrap();
-    assert_eq!(find_bundle_manifest_dir(&music_dir), None);
-    fs::create_dir_all(music_dir.join("boot")).unwrap();
-    fs::write(music_dir.join("boot/cmu-boot.toml"), b"schema = 1\n").unwrap();
-    assert_eq!(
-        find_bundle_manifest_dir(&music_dir),
-        Some(music_dir.join("boot"))
-    );
-    let _ = fs::remove_dir_all(&music_dir);
+    // Fast pre-filter ignores music USB stick, dot-files (._*.mzd), symlinks, dirs, and non-ZIP
+    // .mzd files, returning sorted valid PK\x03\x04 *.mzd bundles.
+    let usb_dir = mktemp("mzd-scan");
+    fs::write(usb_dir.join("track01.mp3"), b"mp3").unwrap();
+    fs::write(usb_dir.join("._ghost.mzd"), b"PK\x03\x04fake").unwrap();
+    fs::write(usb_dir.join("not-a-zip.mzd"), b"hello world").unwrap();
+    fs::create_dir_all(usb_dir.join("folder.mzd")).unwrap();
+    assert!(find_mzd_bundles_in_dir(&usb_dir).is_empty());
+
+    let real_b = usb_dir.join("beta.MZD");
+    let real_a = usb_dir.join("alpha.mzd");
+    fs::write(&real_b, b"PK\x03\x04beta").unwrap();
+    fs::write(&real_a, b"PK\x03\x04alpha").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&real_a, usb_dir.join("link.mzd")).unwrap();
+
+    assert_eq!(find_mzd_bundles_in_dir(&usb_dir), vec![real_a, real_b]);
+    let _ = fs::remove_dir_all(&usb_dir);
 }
 
 #[test]

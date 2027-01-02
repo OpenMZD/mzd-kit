@@ -5,9 +5,7 @@ use super::classify::{
     base_block_device, classify_device, find_mount_for_canonical_path, is_cmu_boot_partition,
     parse_proc_mounts,
 };
-use super::{
-    AccessMode, CMUBOOT_MARKER_FILE, DeviceSafety, MountEntry, StorageError, StoragePlatform,
-};
+use super::{AccessMode, DeviceSafety, MountEntry, StorageError, StoragePlatform};
 use crate::integrity::open_dir_nofollow;
 use std::ffi::OsString;
 use std::fs;
@@ -211,7 +209,7 @@ pub(super) fn verify_removable_dir_internal(
 
     if is_cmu_boot_partition(&entry.mount_point) {
         return Err(StorageError::ForbiddenDevice(format!(
-            "mountpoint {} contains {CMUBOOT_MARKER_FILE} (CMUBOOT boot partition is off-limits)",
+            "mountpoint {} contains a .mzd OS bundle (boot partition is off-limits)",
             entry.mount_point.display()
         )));
     }

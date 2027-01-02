@@ -2370,7 +2370,7 @@ cargo run --release --bin mzd-pack -- pack \
         </div>
         <div class="benefit-card">
           <h3>Live USB hotplug: First Install (<code>5m 44s</code> NA) &amp; ~10&ndash;25&nbsp;s Atomic Swaps</h3>
-          <p>First-time install passes all 4 read-only Storage Guards (<code>&ge; 11.0 V</code>), shows optional OS-sourced <code>boot/install-tips.txt</code> on full installs, and creates <code>p3</code>/<code>p4</code> once (measured <strong><code>5m 44s</code></strong> / <code>343.70 s</code> NA; EU ~15&ndash;18&nbsp;min). Later single-slot updates stage into <code>os.next/</code> and perform a power-cut-safe atomic swap in <strong>~10&ndash;25&nbsp;s</strong> with <strong>0 Mazda <code>p1</code> / NAND writes</strong>, unlocking <strong>Restart</strong> only after USB unplug.</p>
+          <p>First-time install passes all 4 read-only Storage Guards (<code>&ge; 11.0 V</code>), shows optional OS-sourced <code>install_tips</code> on full installs, and creates <code>p3</code>/<code>p4</code> once (measured <strong><code>5m 44s</code></strong> / <code>343.70 s</code> NA; EU ~15&ndash;18&nbsp;min). Later single-slot updates stage into <code>os.next/</code> and perform a power-cut-safe atomic swap in <strong>~10&ndash;25&nbsp;s</strong> with <strong>0 Mazda <code>p1</code> / NAND writes</strong>, unlocking <strong>Restart</strong> only after USB unplug.</p>
         </div>
         <div class="benefit-card">
           <h3>Restore Factory (<code>5m 39s</code> NA, <code>3/3</code> bone-stock verified)</h3>
@@ -4510,10 +4510,10 @@ mzd-check manifest sdk/templates/hello-cmu/mzd-guest.toml
 mzd-check live --run-dir /tmp/mzd-sim --test-sim-interlocks --require-healthy
 mzd-vm run -- mzd-check live --test-sim-interlocks
 
-<span class="c-com"># Pin mzd-kit-base &amp; pack a ~239 ms FAT32 Live-USB overlay (zero kernel compile)</span>
+<span class="c-com"># Pin mzd-kit-base &amp; pack a single-file .mzd OS bundle (zero kernel compile)</span>
 mzd-pack lock --base mzd-kit-base.tar.zst --kit-version <span class="c-num">0.5.2</span> --out mzd-kit.lock
-mzd-pack pack --guest mzd-guest.toml --lock mzd-kit.lock --base mzd-kit-base.tar.zst --out dist/live-usb
-mzd-pack verify --dir dist/live-usb</pre>
+mzd-pack pack --guest mzd-guest.toml --lock mzd-kit.lock --base mzd-kit-base.tar.zst --out dist/my-os.mzd
+mzd-pack verify --bundle dist/my-os.mzd</pre>
           </div>
         </div>
 

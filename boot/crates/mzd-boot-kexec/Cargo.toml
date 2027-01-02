@@ -7,7 +7,7 @@ repository.workspace = true
 rust-version.workspace = true
 homepage = "https://openmzd.github.io/mzd-kit/"
 readme = "README.md"
-description = "ARMv7 kexec handoff, FDT patcher, cmu-boot.toml verifier, and read-only preflight for mzd-boot"
+description = "ARMv7 kexec handoff, FDT patcher, .mzd OS bundle verifier, and read-only preflight for mzd-boot"
 keywords = ["mazda", "automotive", "kexec", "fdt", "embedded"]
 categories = ["embedded", "hardware-support", "os::linux-apis"]
 

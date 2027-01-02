@@ -49,11 +49,11 @@ fn lifecycle_cli_builders_match_frozen_mzd_boot_and_carrier_contract() {
         "console=ttymxc0,115200 mzd_boot.skip_menu=0"
     ));
     assert_eq!(
-        build_usb_try_args("/run/mzd/usb-bundle/sda1", Some(backup)),
+        build_usb_try_args("/run/mzd/usb-bundle/sda1/greenlight.mzd", Some(backup)),
         vec![
             "live-usb-boot",
-            "--usb-dir",
-            "/run/mzd/usb-bundle/sda1",
+            "--bundle",
+            "/run/mzd/usb-bundle/sda1/greenlight.mzd",
             "--stock-toob",
             "/lib/stock/ffx00-stock.bin",
             "--cmdline-file",
@@ -62,11 +62,11 @@ fn lifecycle_cli_builders_match_frozen_mzd_boot_and_carrier_contract() {
         ]
     );
     assert_eq!(
-        build_usb_try_args("/run/mzd/usb-bundle/sda1", None),
+        build_usb_try_args("/run/mzd/usb-bundle/sda1/greenlight.mzd", None),
         vec![
             "live-usb-boot",
-            "--usb-dir",
-            "/run/mzd/usb-bundle/sda1",
+            "--bundle",
+            "/run/mzd/usb-bundle/sda1/greenlight.mzd",
             "--cmdline-file",
             "/dev/null",
             "--no-evdev",

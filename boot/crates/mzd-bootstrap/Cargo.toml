@@ -12,7 +12,7 @@ description = "Static ARMv7 musl Stock Mazda Connect Gen-1 zero-mutation USB boo
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
-flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs"] }
 libc.workspace = true
 mzd-boot-kexec = { path = "../mzd-boot-kexec" }
 mzd-boot-layout = { path = "../mzd-boot-layout" }

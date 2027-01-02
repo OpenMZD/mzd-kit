@@ -5,7 +5,7 @@
 //! Enforces Greenlight OS's non-negotiable hardware safety rule:
 //! - NEVER write to internal NOR (`ecspi1`/`2008000`), NAND (`gpmi`/`00112000`/`112000.nand`/`mtd*`/`ubi*`/`ffx*`),
 //!   eMMC (`usdhc3`/`2198000.mmc`, `usdhc4`/`219c000`, `device/type == "MMC"`), or eFuses (`ocotp`/`21bc000`).
-//! - NEVER mutate `CMUBOOT` (`cmu-boot.toml`) boot partitions.
+//! - NEVER mutate OS-bundle (`*.mzd`) boot partitions.
 //! - Prefer removable SD/USB `p4` Data partition (`sda4` / `sdb4`, `ext4` `noatime,sync`
 //!   per `docs/boot-spec.md`), falling back cleanly to mounted removable USB storage or
 //!   pure `InMemory` mode on bench/simulator hosts.
@@ -16,8 +16,8 @@ mod path_guard;
 mod platform;
 
 pub use classify::{
-    base_block_device, classify_device, find_mount_for_path, is_cmu_boot_partition,
-    parse_proc_mounts, verify_mount_boundary_stat,
+    MZD_BUNDLE_ZIP_MAGIC, base_block_device, classify_device, find_mount_for_path,
+    is_cmu_boot_partition, parse_proc_mounts, verify_mount_boundary_stat,
 };
 pub use discover::discover_storage;
 pub use path_guard::{verify_removable_dir, verify_removable_dir_with_mode};
@@ -35,10 +35,6 @@ pub const DEFAULT_DATA_MOUNT: &str = "/mnt/data";
 
 /// Subdirectory inside a shared removable mount (e.g., `/mnt/usb`) holding persistent data.
 pub const DATA_SUBDIR_NAME: &str = "greenlight-data";
-
-/// Marker filename identifying a `CMUBOOT` boot partition (`docs/boot-spec.md`), which
-/// persistence MUST never mutate.
-pub const CMUBOOT_MARKER_FILE: &str = "cmu-boot.toml";
 
 /// Default `vfat` mount options enforcing owner-only `0600` files and `0700` directories
 /// so secret pairing keys are never world-readable on FAT32 USB/SD drives.

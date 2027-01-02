@@ -14,9 +14,7 @@ use std::path::{Path, PathBuf};
 
 pub(crate) struct ExtractedBase {
     pub(crate) zimage: Vec<u8>,
-    pub(crate) dtb_name: String,
     pub(crate) dtb: Vec<u8>,
-    pub(crate) initramfs_name: String,
     pub(crate) initramfs: Vec<u8>,
     pub(crate) kexec_ko: Option<(String, Vec<u8>)>,
     pub(crate) stage1_bin: Option<(String, Vec<u8>)>,
@@ -161,13 +159,12 @@ pub(crate) fn extract_and_verify_base(
         .remove("zImage")
         .ok_or_else(|| PackError::Integrity("base bundle missing zImage".to_string()))?;
 
-    let (dtb_name, dtb) =
-        take_optional_component(&mut normalized, "imx6q-mazda-cmu.dtb", "dtb", |k| {
-            k.starts_with("dtb/") && k.ends_with(".dtb")
-        })?
-        .ok_or_else(|| PackError::Integrity("base bundle missing dtb/*.dtb".to_string()))?;
+    let (_, dtb) = take_optional_component(&mut normalized, "imx6q-mazda-cmu.dtb", "dtb", |k| {
+        k.starts_with("dtb/") && k.ends_with(".dtb")
+    })?
+    .ok_or_else(|| PackError::Integrity("base bundle missing dtb/*.dtb".to_string()))?;
 
-    let (initramfs_name, initramfs) =
+    let (_, initramfs) =
         take_optional_component(&mut normalized, "initramfs.cpio", "initramfs", |k| {
             k.starts_with("initramfs/")
         })?
@@ -199,9 +196,7 @@ pub(crate) fn extract_and_verify_base(
 
     Ok(ExtractedBase {
         zimage,
-        dtb_name,
         dtb,
-        initramfs_name,
         initramfs,
         kexec_ko,
         stage1_bin,

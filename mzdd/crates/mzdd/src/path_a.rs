@@ -137,11 +137,11 @@ pub(crate) fn choose_boot_menu_plan(path_a_available: bool, live_usb: bool) -> B
     }
 }
 
-pub(crate) fn build_usb_try_args(bundle_dir: &str, stock_backup: Option<&Path>) -> Vec<String> {
+pub(crate) fn build_usb_try_args(bundle_path: &str, stock_backup: Option<&Path>) -> Vec<String> {
     let mut args = vec![
         "live-usb-boot".to_owned(),
-        "--usb-dir".to_owned(),
-        bundle_dir.to_owned(),
+        "--bundle".to_owned(),
+        bundle_path.to_owned(),
     ];
     if let Some(backup) = stock_backup {
         args.push("--stock-toob".to_owned());

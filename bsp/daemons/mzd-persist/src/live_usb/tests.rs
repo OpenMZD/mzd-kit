@@ -6,7 +6,7 @@ use super::*;
 use crate::integrity::IntegrityError;
 use crate::schema::{PairedController, validate_wpa2_passphrase};
 use crate::shader_archive::{DEFAULT_MESA_BUILD_ID, ShaderCacheOutcome};
-use crate::storage::{CMUBOOT_MARKER_FILE, MockStoragePlatform, StorageOp, SysBlockInfo};
+use crate::storage::{MockStoragePlatform, StorageOp, SysBlockInfo};
 use std::fs;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -35,8 +35,7 @@ impl Drop for TestDir {
 }
 
 fn seed_live_usb_root(root: &Path) {
-    fs::write(root.join(CMUBOOT_MARKER_FILE), b"active_slot = \"a\"\n").unwrap();
-    fs::write(root.join(LIVE_USB_BOOT_BIN_MARKER), b"\x7fELFmock-boot").unwrap();
+    fs::write(root.join("greenlight.mzd"), b"PK\x03\x04mock-mzd-bundle").unwrap();
     // Seed an unrelated user media file to prove we never touch it.
     fs::write(root.join("USER_MUSIC.MP3"), b"ID3-keep-me-untouched").unwrap();
 }
@@ -273,12 +272,8 @@ fn mock_hardware_mount_burst_mounts_syncs_remounts_ro_and_unmounts_every_time() 
     );
 
     assert_eq!(
-        fs::read(mnt.join(CMUBOOT_MARKER_FILE)).unwrap(),
-        b"active_slot = \"a\"\n"
-    );
-    assert_eq!(
-        fs::read(mnt.join(LIVE_USB_BOOT_BIN_MARKER)).unwrap(),
-        b"\x7fELFmock-boot"
+        fs::read(mnt.join("greenlight.mzd")).unwrap(),
+        b"PK\x03\x04mock-mzd-bundle"
     );
     assert_eq!(
         fs::read(mnt.join("USER_MUSIC.MP3")).unwrap(),
@@ -494,8 +489,7 @@ fn setup_shader_fixture(label: &str) -> (TestDir, PathBuf, PathBuf, LiveUsbStore
     let tmp = TestDir::new(label);
     let usb = tmp.path().join("usb");
     fs::create_dir_all(&usb).unwrap();
-    fs::write(usb.join(CMUBOOT_MARKER_FILE), b"version = 1\n").unwrap();
-    fs::write(usb.join(LIVE_USB_BOOT_BIN_MARKER), b"\x7fELF").unwrap();
+    fs::write(usb.join("greenlight.mzd"), b"PK\x03\x04mock-mzd").unwrap();
 
     let src = tmp.path().join("shaders-src");
     fs::create_dir_all(src.join("ab")).unwrap();
@@ -696,12 +690,36 @@ fn live_usb_mesa_shader_cache_build_id_mismatch_and_corruption_healing() {
 }
 
 #[test]
-fn legacy_marker_and_vault_fallback_restore_cleanly() {
-    let tmp = TestDir::new("liveusb-legacy-fallback");
+fn mzd_marker_skips_dotfiles_rejects_symlinks_and_non_zip_and_restores_legacy_vault() {
+    use std::os::unix::fs::MetadataExt;
+
+    let tmp = TestDir::new("liveusb-mzd-marker");
     let usb = tmp.path().join("usb");
     fs::create_dir_all(&usb).unwrap();
-    fs::write(usb.join(CMUBOOT_MARKER_FILE), b"schema = 1\n").unwrap();
-    fs::write(usb.join(LEGACY_LIVE_USB_BOOT_BIN_MARKER), b"\x7fELFlegacy").unwrap();
+    let expected_dev = fs::symlink_metadata(&usb).unwrap().dev();
+
+    // Dot-file `._ghost.mzd` and non-ZIP `bogus.mzd` must fail closed.
+    fs::write(usb.join("._ghost.mzd"), b"PK\x03\x04appledouble").unwrap();
+    fs::write(usb.join("bogus.mzd"), b"not-a-zip").unwrap();
+    assert!(matches!(
+        verify_live_usb_markers(&usb, expected_dev),
+        Err(LiveUsbError::MissingBootMarkers(_))
+    ));
+
+    // Symlink `*.mzd` must be rejected with `SymlinkRejected`.
+    let outside = tmp.path().join("outside.mzd");
+    fs::write(&outside, b"PK\x03\x04outside").unwrap();
+    let sym = usb.join("symlink.mzd");
+    std::os::unix::fs::symlink(&outside, &sym).unwrap();
+    assert!(matches!(
+        verify_live_usb_markers(&usb, expected_dev),
+        Err(LiveUsbError::SymlinkRejected(_))
+    ));
+    fs::remove_file(&sym).unwrap();
+
+    // Regular PK\x03\x04 `.mzd` passes and restores legacy vault cache filename cleanly.
+    fs::write(usb.join("greenlight.mzd"), b"PK\x03\x04valid").unwrap();
+    verify_live_usb_markers(&usb, expected_dev).unwrap();
 
     let encoded = encode_glv1_entries(&[Glv1Entry {
         kind: GLV1_KIND_WIFI_PSK,

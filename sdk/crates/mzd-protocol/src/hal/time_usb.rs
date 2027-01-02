@@ -92,7 +92,7 @@ pub const USB_BUNDLE_FLAG_HAS_INITRAMFS: u8 = 1 << 2;
 
 /// Verified removable USB OS bundle descriptor (`EvtUsbBundleReady`, `0x0015`, 16 B C-ABI + TLVs).
 ///
-/// Emitted whenever Layer 1 detects and cryptographically verifies a `cmu-boot.toml` OS bundle on
+/// Emitted whenever Layer 1 detects and cryptographically verifies a `.mzd` OS bundle on
 /// a removable USB drive (`present == true`), and again with `present == false` when unplugged.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UsbBundleInfo {

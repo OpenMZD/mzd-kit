@@ -1096,7 +1096,7 @@ struct mzd_evt_time_observation {
 /* Followed by optional TLVs: BUNDLE_NAME, BUNDLE_VERSION, BUNDLE_BOARD, BUNDLE_SHA256, BUNDLE_PATH */
 struct mzd_evt_usb_bundle_ready {
     uint8_t  flags;           /*  0     MZD_USB_BUNDLE_FLAG_* */
-    uint8_t  schema;          /*  1     cmu-boot.toml schema version (0 when absent) */
+    uint8_t  schema;          /*  1     .mzd manifest.toml schema version (2; 0 when absent) */
     uint16_t _reserved;       /*  2..4  0 */
     uint32_t kernel_bytes;    /*  4..8  verified kernel size in bytes */
     uint32_t initramfs_bytes; /*  8..12 verified initramfs size in bytes (0 if absent) */
