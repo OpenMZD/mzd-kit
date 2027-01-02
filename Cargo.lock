@@ -1936,6 +1936,8 @@ name = "mzd-diag"
 version = "0.6.0"
 dependencies = [
  "libc",
+ "mzd-protocol",
+ "mzdd-core",
  "serde",
  "serde_json",
  "sha2 0.10.9",

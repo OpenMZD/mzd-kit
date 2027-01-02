@@ -29,18 +29,39 @@ fn tmp_dir(tag: &str) -> PathBuf {
 }
 
 #[test]
-fn hw_prefs_sanitization_drops_secrets() {
-    let raw = "\
-display_brightness=80
-wifi_psk=SuperSecretPassword
-homekit_key=0123456789abcdef
-audio_balance=-2
-bad_val=1;rm -rf /
-";
-    let clean = sanitize_hw_prefs(raw);
-    assert_eq!(clean, "display_brightness=80\naudio_balance=-2\n");
+fn hw_prefs_sanitization_preserves_all_hw_prefs_keys_and_drops_secrets() {
+    let mut prefs = mzdd_core::prefs::HwPrefs {
+        night_mode: mzd_protocol::NightModePolicy::Night,
+        day_pct: 80,
+        night_pct: 25,
+        night_trim_step: Some(-2),
+        screen_off_timeout_s: 30,
+        wake_for_nav: true,
+        media_vol: 24,
+        nav_vol: 28,
+        call_vol: 30,
+        music_muted: true,
+        camera_ever_detected: true,
+        hud_equipped: Some(true),
+        ieloop_equipped: Some(false),
+        hud_active: Some(true),
+        hud_auto_brightness: Some(false),
+        hud_brightness: Some(-5),
+        hud_calibration: Some(1),
+        hud_height: Some(3),
+        ..Default::default()
+    };
+    prefs.eq.insert(mzd_protocol::AudioEqParam::Balance, -2);
+    let encoded = prefs.encode();
+    let raw = format!(
+        "{encoded}wifi_psk=SuperSecretPassword\nhomekit_key=0123456789abcdef\nday_pct=1;rm -rf /\n"
+    );
+    let clean = sanitize_hw_prefs(&raw);
+    // Every single key emitted by `HwPrefs::encode()` must survive verbatim (prevents 0/N drift).
+    assert_eq!(clean, encoded);
     assert!(!clean.contains("Secret"));
     assert!(!clean.contains("homekit"));
+    assert!(!clean.contains("rm -rf"));
 }
 
 /// Verbatim Linux 7.3.7 `drivers/net/wireless/ti/wlcore/debugfs.c` `driver_state_read()` output.
