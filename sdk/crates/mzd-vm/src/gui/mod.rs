@@ -8,6 +8,7 @@
 
 mod media;
 mod pipeline;
+mod screen;
 mod sidebar;
 mod theme;
 mod vehicle;

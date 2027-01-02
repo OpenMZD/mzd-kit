@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 use super::media::{ScreenTouchOverlay, guest_frame_number};
+use super::screen::ScreenImage;
 use super::sidebar::{view_audio_group, view_commander_group, view_vehicle_group};
 use super::theme::{
     BODY_H, DISPLAY_BEZEL_PAD, DISPLAY_H, DISPLAY_W, FONT_MEDIUM, FONT_REGULAR, FONT_SEMIBOLD,
@@ -13,10 +14,8 @@ use super::theme::{
 };
 use super::{DISPLAY_FILTER, Message, MzdVmGui, ToastTone};
 use crate::render::FrameSource;
-use iced::widget::{
-    button, canvas, column, container, image, row, rule, space, stack, text, toggler,
-};
-use iced::{Alignment, Color, ContentFit, Element, Length, Padding};
+use iced::widget::{button, canvas, column, container, row, rule, space, stack, text, toggler};
+use iced::{Alignment, Color, Element, Length, Padding, Size};
 use mzd_protocol::MzdFlags;
 use std::sync::Arc;
 
@@ -194,11 +193,11 @@ fn view_headerbar(gui: &MzdVmGui, tok: NativeTokens) -> Element<'_, Message> {
 }
 
 fn view_display_viewport(gui: &MzdVmGui, tok: NativeTokens) -> Element<'_, Message> {
-    let screen_img = image(&gui.frames.display_handle)
-        .width(Length::Fixed(DISPLAY_W))
-        .height(Length::Fixed(DISPLAY_H))
-        .content_fit(ContentFit::Fill)
-        .filter_method(DISPLAY_FILTER);
+    let screen_img = ScreenImage {
+        handle: gui.frames.display_handle.clone(),
+        size: Size::new(DISPLAY_W, DISPLAY_H),
+        filter: DISPLAY_FILTER,
+    };
 
     let touch_overlay = canvas(ScreenTouchOverlay {
         injector: Arc::clone(&gui.injector),
