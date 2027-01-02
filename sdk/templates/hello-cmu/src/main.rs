@@ -12,8 +12,8 @@
 //! 5. Binary C-ABI + TLV control commands & ACK verification via `/run/mzd/hal.sock`, including
 //!    `CmdGuestReady` (`caps = 0`) after Frame 0 and `< 250 ms` `CmdPowerdownReady` on ACC-OFF.
 //!
-//! The 3-page showcase UI and embedded Inter renderer live in [`ui`] so this entrypoint stays a
-//! single-screen reference for the Layer-2 runtime loop.
+//! The single-page ISO 15008 dashboard UI and embedded Inter renderer live in [`ui`] so this
+//! entrypoint stays a concise reference for the Layer-2 runtime loop.
 
 #[cfg(test)]
 mod tests;
@@ -55,13 +55,13 @@ fn install_signals() {
 }
 
 /// Send a HAL command (`want_ack = true`) and wait for the matching `Ack` within `timeout`,
-/// applying any interleaved connect-burst events.
+/// buffering any interleaved connect-burst events so none are dropped during startup.
 fn send_cmd_checked(
     hal: &mut HalClient,
     next_id: &mut u32,
     cmd: HalCommand,
     timeout: Duration,
-    ui: &mut DashboardState,
+    pending_events: &mut Vec<HalEvent>,
 ) -> Result<AckStatus, String> {
     let id = *next_id;
     *next_id = next_id.wrapping_add(1).max(1);
@@ -82,17 +82,7 @@ fn send_cmd_checked(
                         h.board_id, h.display[0], h.display[1], h.max_volume
                     );
                 }
-                HalFrame::Event(HalEvent::Tuner {
-                    band,
-                    freq_khz,
-                    station,
-                    ..
-                }) => {
-                    ui.band = band;
-                    ui.freq_khz = freq_khz;
-                    ui.station = station.unwrap_or_default();
-                }
-                HalFrame::Event(ev) => println!("[hello-cmu] hal event: {ev:?}"),
+                HalFrame::Event(ev) => pending_events.push(ev),
                 _ => {}
             }
         }
@@ -130,8 +120,7 @@ struct GuestSession {
     last_reverse: bool,
     last_snap: MzdStateShm,
     last_rendered: Option<RenderFingerprint>,
-    handled_inputs: usize,
-    max_input_events: Option<usize>,
+    pending_events: Vec<HalEvent>,
 }
 
 impl GuestSession {
@@ -139,7 +128,6 @@ impl GuestSession {
         run_dir: &Path,
         explicit_display: Option<GuestDisplay>,
         auto_open_display: bool,
-        max_input_events: Option<usize>,
     ) -> Result<Self, String> {
         let shm = StateShmReader::open(&endpoint_path(run_dir, STATE_SHM_FILE))
             .map_err(|e| format!("open state.shm failed: {e}"))?;
@@ -164,27 +152,9 @@ impl GuestSession {
         hal.set_nonblocking(true)
             .map_err(|e| format!("hal nonblocking failed: {e}"))?;
 
-        let mut ui = DashboardState::default();
-        let mut next_id: u32 = 1;
-        let ack_timeout = Duration::from_secs(2);
-        let drm_yield = if snap.is_drm_failover() && snap.is_reverse() {
-            CooperativeDrmYield::new_yielded()
-        } else {
-            if snap.is_drm_failover() {
-                let _ = send_cmd_checked(
-                    &mut hal,
-                    &mut next_id,
-                    HalCommand::ClaimDrmMaster,
-                    ack_timeout,
-                    &mut ui,
-                );
-            }
-            CooperativeDrmYield::new()
-        };
-
         let mut display = OptionalDisplay {
             inner: explicit_display.or_else(|| {
-                if auto_open_display && !drm_yield.is_yielded() {
+                if auto_open_display && !snap.is_drm_failover() {
                     GuestDisplay::open()
                 } else {
                     None
@@ -192,6 +162,12 @@ impl GuestSession {
             }),
             auto_open: auto_open_display,
         };
+        let drm_yield = CooperativeDrmYield::for_startup(&snap, &display);
+
+        let mut ui = DashboardState::default();
+        let mut next_id: u32 = 1;
+        let mut pending_events = Vec::new();
+        let ack_timeout = Duration::from_secs(2);
 
         let _ = send_cmd_checked(
             &mut hal,
@@ -200,7 +176,7 @@ impl GuestSession {
                 percent: brightness,
             },
             ack_timeout,
-            &mut ui,
+            &mut pending_events,
         )?;
         let _ = send_cmd_checked(
             &mut hal,
@@ -210,7 +186,7 @@ impl GuestSession {
                 stream: Some(AudioStream::Media),
             },
             ack_timeout,
-            &mut ui,
+            &mut pending_events,
         )?;
 
         let mut last_rendered: Option<RenderFingerprint> = None;
@@ -224,7 +200,7 @@ impl GuestSession {
             &mut next_id,
             HalCommand::GuestReady { caps: 0 },
             ack_timeout,
-            &mut ui,
+            &mut pending_events,
         )?;
         if ready_status != AckStatus::Ok {
             return Err(format!("CmdGuestReady rejected: {ready_status:?}"));
@@ -243,9 +219,14 @@ impl GuestSession {
             last_reverse,
             last_snap: snap,
             last_rendered,
-            handled_inputs: 0,
-            max_input_events,
+            pending_events,
         })
+    }
+
+    fn alloc_cmd_id(&mut self) -> u32 {
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        id
     }
 
     fn render_if_active(&mut self) {
@@ -271,15 +252,7 @@ impl GuestSession {
                         &self.hal,
                         &mut self.next_id,
                         &mut self.ui,
-                        Instant::now(),
                     );
-                    self.handled_inputs += 1;
-                    if let Some(limit) = self.max_input_events {
-                        if self.handled_inputs >= limit {
-                            self.render_if_active();
-                            return Ok(LoopFlow::Exit);
-                        }
-                    }
                 }
                 Ok(None) => return Ok(LoopFlow::Continue),
                 Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(LoopFlow::Exit),
@@ -288,7 +261,69 @@ impl GuestSession {
         }
     }
 
+    fn handle_hal_event(&mut self, ev: HalEvent) -> LoopFlow {
+        match ev {
+            HalEvent::ShutdownRequested {
+                reason,
+                deadline_ms,
+            } => {
+                println!(
+                    "[hello-cmu] shutdown requested ({reason:?}, budget={deadline_ms} ms) — flushing"
+                );
+                self.render_if_active();
+                let id = self.alloc_cmd_id();
+                if let Err(e) = self.hal.send_cmd(id, true, HalCommand::PowerdownReady) {
+                    eprintln!("[hello-cmu] warn: PowerdownReady failed: {e}");
+                }
+                return LoopFlow::Exit;
+            }
+            HalEvent::YieldDrmMaster {
+                reason,
+                deadline_ms,
+            } => {
+                println!(
+                    "[hello-cmu] DRM yield requested ({reason:?}, budget={deadline_ms} ms) — dropping master"
+                );
+                self.last_rendered = None;
+                let id = self.alloc_cmd_id();
+                if let Err(e) = self
+                    .drm_yield
+                    .on_yield_requested(&mut self.display, &self.hal, id)
+                {
+                    eprintln!("[hello-cmu] warn: drm yield failed: {e}");
+                }
+            }
+            HalEvent::Tuner {
+                band,
+                freq_khz,
+                station,
+                ..
+            } => {
+                self.ui.band = band;
+                self.ui.freq_khz = freq_khz;
+                self.ui.station = station.unwrap_or_default();
+            }
+            HalEvent::VolumeUi(vol) => {
+                if vol.user_initiated {
+                    self.ui.last_input = if vol.music_muted {
+                        format!("Volume {}/{} (Muted)", vol.level, vol.max_level)
+                    } else {
+                        format!("Volume {}/{}", vol.level, vol.max_level)
+                    };
+                }
+                println!("[hello-cmu] hal volume_ui: {vol:?}");
+            }
+            other => println!("[hello-cmu] hal event: {other:?}"),
+        }
+        LoopFlow::Continue
+    }
+
     fn drain_hal(&mut self) -> Result<LoopFlow, String> {
+        for ev in std::mem::take(&mut self.pending_events) {
+            if matches!(self.handle_hal_event(ev), LoopFlow::Exit) {
+                return Ok(LoopFlow::Exit);
+            }
+        }
         loop {
             match self.hal.try_recv() {
                 Ok(Some(HalFrame::Ack { id, ack })) => {
@@ -301,57 +336,11 @@ impl GuestSession {
                         Err(e) => eprintln!("[hello-cmu] warn: reclaim_master failed: {e}"),
                     }
                 }
-                Ok(Some(HalFrame::Event(HalEvent::ShutdownRequested {
-                    reason,
-                    deadline_ms,
-                }))) => {
-                    println!(
-                        "[hello-cmu] shutdown requested ({reason:?}, budget={deadline_ms} ms) — flushing"
-                    );
-                    self.render_if_active();
-                    let _ = self
-                        .hal
-                        .send_cmd(self.next_id, true, HalCommand::PowerdownReady);
-                    return Ok(LoopFlow::Exit);
-                }
-                Ok(Some(HalFrame::Event(HalEvent::YieldDrmMaster {
-                    reason,
-                    deadline_ms,
-                }))) => {
-                    println!(
-                        "[hello-cmu] DRM yield requested ({reason:?}, budget={deadline_ms} ms) — dropping master"
-                    );
-                    self.last_rendered = None;
-                    let id = self.next_id;
-                    self.next_id = self.next_id.wrapping_add(1).max(1);
-                    if let Err(e) =
-                        self.drm_yield
-                            .on_yield_requested(&mut self.display, &self.hal, id)
-                    {
-                        eprintln!("[hello-cmu] warn: drm yield failed: {e}");
+                Ok(Some(HalFrame::Event(ev))) => {
+                    if matches!(self.handle_hal_event(ev), LoopFlow::Exit) {
+                        return Ok(LoopFlow::Exit);
                     }
                 }
-                Ok(Some(HalFrame::Event(HalEvent::Tuner {
-                    band,
-                    freq_khz,
-                    station,
-                    ..
-                }))) => {
-                    self.ui.band = band;
-                    self.ui.freq_khz = freq_khz;
-                    self.ui.station = station.unwrap_or_default();
-                }
-                Ok(Some(HalFrame::Event(HalEvent::VolumeUi(vol)))) => {
-                    if vol.user_initiated {
-                        self.ui.last_input = if vol.music_muted {
-                            format!("Volume {}/{} (Muted)", vol.level, vol.max_level)
-                        } else {
-                            format!("Volume {}/{}", vol.level, vol.max_level)
-                        };
-                    }
-                    println!("[hello-cmu] hal volume_ui: {vol:?}");
-                }
-                Ok(Some(HalFrame::Event(ev))) => println!("[hello-cmu] hal event: {ev:?}"),
                 Ok(Some(_)) => {}
                 Ok(None) => return Ok(LoopFlow::Continue),
                 Err(ProtocolError::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof => {
@@ -394,17 +383,6 @@ impl GuestSession {
                 return Ok(());
             }
 
-            let frame_now = Instant::now();
-            if self.ui.is_animating() {
-                let dt = frame_now
-                    .saturating_duration_since(self.ui.last_anim_at)
-                    .as_secs_f32();
-                self.ui.last_anim_at = frame_now;
-                self.ui.step_animations(dt);
-            } else {
-                self.ui.last_anim_at = frame_now;
-            }
-
             self.render_if_active();
 
             let mut pfds = [
@@ -419,11 +397,7 @@ impl GuestSession {
                     revents: 0,
                 },
             ];
-            let poll_ms = if self.ui.is_animating() || self.drm_yield.is_yielded() {
-                16
-            } else {
-                100
-            };
+            let poll_ms = if self.drm_yield.is_yielded() { 16 } else { 100 };
             let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, poll_ms) };
             if rc < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
                 return Err(format!("poll failed: {}", io::Error::last_os_error()));
@@ -433,30 +407,17 @@ impl GuestSession {
     }
 }
 
-/// Run the Guest event loop. Returns after clean shutdown or when `max_input_events` are handled.
-fn run_guest(run_dir: &Path, max_input_events: Option<usize>) -> Result<(), String> {
-    run_guest_with_display(run_dir, None, true, max_input_events)
-}
-
 fn run_guest_with_display(
     run_dir: &Path,
     explicit_display: Option<GuestDisplay>,
     auto_open_display: bool,
-    max_input_events: Option<usize>,
 ) -> Result<(), String> {
-    GuestSession::start(
-        run_dir,
-        explicit_display,
-        auto_open_display,
-        max_input_events,
-    )?
-    .run()
+    GuestSession::start(run_dir, explicit_display, auto_open_display)?.run()
 }
 
 fn main() -> ExitCode {
     install_signals();
     let mut run_dir: Option<PathBuf> = None;
-    let mut max_events: Option<usize> = None;
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
@@ -470,23 +431,8 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             }
-            "--max-events" => {
-                if let Some(v) = args.get(i + 1) {
-                    match v.parse() {
-                        Ok(n) => max_events = Some(n),
-                        Err(_) => {
-                            eprintln!("error: invalid --max-events: {v}");
-                            return ExitCode::from(2);
-                        }
-                    }
-                    i += 2;
-                } else {
-                    eprintln!("error: missing value for --max-events");
-                    return ExitCode::from(2);
-                }
-            }
             "-h" | "--help" => {
-                println!("Usage: hello-cmu [--run-dir <DIR>] [--max-events <N>]");
+                println!("Usage: hello-cmu [--run-dir <DIR>]");
                 return ExitCode::SUCCESS;
             }
             other => {
@@ -497,7 +443,7 @@ fn main() -> ExitCode {
     }
 
     let dir = run_dir.unwrap_or_else(runtime_dir);
-    match run_guest(&dir, max_events) {
+    match run_guest_with_display(&dir, None, true) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("error: {e}");

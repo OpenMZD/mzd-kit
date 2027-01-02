@@ -40,16 +40,20 @@ enum Cmd {
 }
 
 #[derive(Args)]
+#[group(multiple = false)]
 struct ElfProfileFlags {
     /// Layer-1 daemon profile (allows VIP spidev1.0; still forbids spidev0.0, MTD, X11, card0)
-    #[arg(long, conflicts_with_all = ["abi_only", "static_musl", "freestanding_slot_init"])]
+    #[arg(long)]
     layer1: bool,
     /// ABI-only audit (ARMv7-A hf, GLIBC ceiling, 0 libatomic, 0 X11; skips raw-path string scan)
-    #[arg(long, conflicts_with_all = ["layer1", "static_musl", "freestanding_slot_init"])]
+    #[arg(long)]
     abi_only: bool,
     /// Static ARMv7-A musl ELF profile (0 PT_INTERP, 0 PT_DYNAMIC, 0 DT_NEEDED)
-    #[arg(long, conflicts_with_all = ["layer1", "abi_only", "freestanding_slot_init"])]
+    #[arg(long)]
     static_musl: bool,
+    /// Freestanding ARMv7 slot-init ELF profile (ET_EXEC, 0 PT_INTERP/PT_DYNAMIC, RW PT_GNU_STACK)
+    #[arg(long)]
+    freestanding_slot_init: bool,
 }
 
 #[derive(Args)]
@@ -57,13 +61,10 @@ struct ElfArgs {
     /// Path to ARMv7 ELF binary
     binary: PathBuf,
     /// Maximum allowed GLIBC_* symbol version (default: 2.34)
-    #[arg(long, default_value = "2.34", value_parser = parse_glibc_arg)]
+    #[arg(long, default_value = "2.34")]
     max_glibc: GlibcVersion,
     #[command(flatten)]
     profile: ElfProfileFlags,
-    /// Freestanding ARMv7 slot-init ELF profile (ET_EXEC, 0 PT_INTERP/PT_DYNAMIC, RW PT_GNU_STACK)
-    #[arg(long, conflicts_with_all = ["layer1", "abi_only", "static_musl"])]
-    freestanding_slot_init: bool,
     /// Optional maximum binary size in bytes (for --static-musl / --freestanding-slot-init)
     #[arg(long)]
     max_bytes: Option<usize>,
@@ -93,7 +94,7 @@ struct PackageArgs {
     #[arg(long)]
     lock: Option<PathBuf>,
     /// Maximum allowed GLIBC_* symbol version (default: 2.34)
-    #[arg(long, default_value = "2.34", value_parser = parse_glibc_arg)]
+    #[arg(long, default_value = "2.34")]
     max_glibc: GlibcVersion,
 }
 
@@ -113,30 +114,6 @@ struct LiveArgs {
     test_sim_interlocks: bool,
 }
 
-fn parse_glibc_arg(raw: &str) -> Result<GlibcVersion, String> {
-    let mut parts = raw.split('.');
-    let major = parts
-        .next()
-        .ok_or_else(|| format!("invalid glibc version `{raw}`"))?
-        .parse::<u32>()
-        .map_err(|_| format!("invalid glibc version `{raw}`"))?;
-    let minor = parts
-        .next()
-        .ok_or_else(|| format!("invalid glibc version `{raw}`"))?
-        .parse::<u32>()
-        .map_err(|_| format!("invalid glibc version `{raw}`"))?;
-    let patch = match parts.next() {
-        Some(p) => p
-            .parse::<u32>()
-            .map_err(|_| format!("invalid glibc version `{raw}`"))?,
-        None => 0,
-    };
-    if parts.next().is_some() {
-        return Err(format!("invalid glibc version `{raw}`"));
-    }
-    Ok(GlibcVersion(major, minor, patch))
-}
-
 fn parse_positive_f64(raw: &str) -> Result<f64, String> {
     match raw.parse::<f64>() {
         Ok(n) if n.is_finite() && n > 0.0 => Ok(n),
@@ -145,8 +122,8 @@ fn parse_positive_f64(raw: &str) -> Result<f64, String> {
 }
 
 fn cmd_elf(a: ElfArgs) -> i32 {
-    let result = if a.freestanding_slot_init || a.profile.static_musl {
-        check_static_arm32_elf_file(&a.binary, a.freestanding_slot_init, a.max_bytes)
+    let result = if a.profile.freestanding_slot_init || a.profile.static_musl {
+        check_static_arm32_elf_file(&a.binary, a.profile.freestanding_slot_init, a.max_bytes)
     } else if a.profile.abi_only {
         check_elf_file_abi_only(&a.binary, a.max_glibc)
     } else {
@@ -221,24 +198,17 @@ fn cmd_manifest(a: ManifestArgs) -> i32 {
     };
     match parse_guest_manifest(&text) {
         Ok(m) => {
-            if let Some(ref bin) = m.binary {
-                println!(
-                    "MZD_CHECK_MANIFEST_OK: id={} name=\"{}\" board={} entrypoint={} binary={}",
-                    m.id,
-                    m.name,
-                    m.board,
-                    m.entrypoint.display(),
-                    bin.display()
-                );
-            } else {
-                println!(
-                    "MZD_CHECK_MANIFEST_OK: id={} name=\"{}\" board={} entrypoint={}",
-                    m.id,
-                    m.name,
-                    m.board,
-                    m.entrypoint.display()
-                );
-            }
+            let bin_suffix = m
+                .binary
+                .as_ref()
+                .map_or_else(String::new, |b| format!(" binary={}", b.display()));
+            println!(
+                "MZD_CHECK_MANIFEST_OK: id={} name=\"{}\" board={} entrypoint={}{bin_suffix}",
+                m.id,
+                m.name,
+                m.board,
+                m.entrypoint.display(),
+            );
             0
         }
         Err(e) => {

@@ -15,13 +15,13 @@ mod renderer;
 #[cfg(test)]
 mod tests;
 
-use mzd_display::{CooperativeDrmYield, GlDisplay};
+use mzd_display::{CooperativeDrmYield, DisplayBackendKind, GlDisplay};
 use mzd_protocol::{
     endpoint_path, runtime_dir, AckStatus, HalClient, HalCommand, HalEvent, HalFrame, InputClient,
     InputKind, MzdStateShm, ProtocolError, RotaryId, StateShmReader, HAL_SOCK_FILE,
     INPUT_SOCK_FILE, STATE_SHM_FILE,
 };
-use renderer::ActiveGl;
+use renderer::GlRenderer;
 use std::io;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -98,7 +98,7 @@ struct GuestLoop {
     shm: StateShmReader,
     input: InputClient,
     hal: HalClient,
-    gl: ActiveGl,
+    gl: GlRenderer,
     drm_yield: CooperativeDrmYield,
     next_id: u32,
     brightness: u8,
@@ -124,7 +124,7 @@ impl GuestLoop {
         // `GlDisplay::open()` truthfully probes kernel DRM master (`is_master() == false` if `mzdd`
         // currently holds `DRM_FAILOVER`). `CooperativeDrmYield::for_startup()` automatically handles
         // normal boot, cold-boot Reverse, and startup `BootPrompt`/`CrashLoopBanner` takeover!
-        let mut gl = ActiveGl::new(display)?;
+        let mut gl = GlRenderer::new(display)?;
         let drm_yield = CooperativeDrmYield::for_startup(&snap, &gl);
         let mut next_id = 1u32;
         let mut pending_events = Vec::new();
@@ -171,24 +171,25 @@ impl GuestLoop {
         id
     }
 
-    fn drain_pending_events(&mut self) -> LoopFlow {
-        let events = std::mem::take(&mut self.pending_events);
-        for ev in events {
-            match ev {
-                HalEvent::YieldDrmMaster { .. } => {
-                    let id = self.alloc_cmd_id();
-                    let _ = self
-                        .drm_yield
-                        .on_yield_requested(&mut self.gl, &self.hal, id);
+    fn handle_hal_event(&mut self, ev: HalEvent) -> LoopFlow {
+        match ev {
+            HalEvent::YieldDrmMaster { .. } => {
+                let id = self.alloc_cmd_id();
+                if let Err(e) = self
+                    .drm_yield
+                    .on_yield_requested(&mut self.gl, &self.hal, id)
+                {
+                    eprintln!("[hello-gles2] warn: drm yield failed: {e}");
                 }
-                HalEvent::ShutdownRequested { .. } => {
-                    let _ = self
-                        .hal
-                        .send_cmd(self.next_id, true, HalCommand::PowerdownReady);
-                    return LoopFlow::Shutdown;
-                }
-                _ => {}
             }
+            HalEvent::ShutdownRequested { .. } => {
+                let id = self.alloc_cmd_id();
+                if let Err(e) = self.hal.send_cmd(id, true, HalCommand::PowerdownReady) {
+                    eprintln!("[hello-gles2] warn: PowerdownReady failed: {e}");
+                }
+                return LoopFlow::Shutdown;
+            }
+            _ => {}
         }
         LoopFlow::Continue
     }
@@ -204,13 +205,15 @@ impl GuestLoop {
                         self.brightness =
                             (i32::from(self.brightness) + i32::from(ev.x) * 5).clamp(10, 100) as u8;
                         let id = self.alloc_cmd_id();
-                        let _ = self.hal.send_cmd(
+                        if let Err(e) = self.hal.send_cmd(
                             id,
                             false,
                             HalCommand::SetBrightness {
                                 percent: self.brightness,
                             },
-                        );
+                        ) {
+                            eprintln!("[hello-gles2] warn: SetBrightness failed: {e}");
+                        }
                     }
                 }
                 Ok(None) => return Ok(LoopFlow::Continue),
@@ -223,22 +226,22 @@ impl GuestLoop {
     }
 
     fn drain_hal_events(&mut self) -> Result<LoopFlow, String> {
+        for ev in std::mem::take(&mut self.pending_events) {
+            if matches!(self.handle_hal_event(ev), LoopFlow::Shutdown) {
+                return Ok(LoopFlow::Shutdown);
+            }
+        }
         loop {
             match self.hal.try_recv() {
                 Ok(Some(HalFrame::Ack { id, ack })) => {
-                    let _ = self.drm_yield.on_ack(id, &ack, &mut self.gl);
+                    if let Err(e) = self.drm_yield.on_ack(id, &ack, &mut self.gl) {
+                        eprintln!("[hello-gles2] warn: reclaim_master failed: {e}");
+                    }
                 }
-                Ok(Some(HalFrame::Event(HalEvent::YieldDrmMaster { .. }))) => {
-                    let id = self.alloc_cmd_id();
-                    let _ = self
-                        .drm_yield
-                        .on_yield_requested(&mut self.gl, &self.hal, id);
-                }
-                Ok(Some(HalFrame::Event(HalEvent::ShutdownRequested { .. }))) => {
-                    let _ = self
-                        .hal
-                        .send_cmd(self.next_id, true, HalCommand::PowerdownReady);
-                    return Ok(LoopFlow::Shutdown);
+                Ok(Some(HalFrame::Event(ev))) => {
+                    if matches!(self.handle_hal_event(ev), LoopFlow::Shutdown) {
+                        return Ok(LoopFlow::Shutdown);
+                    }
                 }
                 Ok(Some(_)) => {}
                 Ok(None) => return Ok(LoopFlow::Continue),
@@ -251,11 +254,7 @@ impl GuestLoop {
     }
 
     fn run(mut self) -> Result<(), String> {
-        let mut result = Ok(());
         while !STOP.load(Ordering::SeqCst) {
-            if matches!(self.drain_pending_events(), LoopFlow::Shutdown) {
-                break;
-            }
             if let Some(live) = self.shm.try_read() {
                 self.last_snap = live;
             }
@@ -270,28 +269,26 @@ impl GuestLoop {
                 Err(e) => eprintln!("[hello-gles2] warn: drm reclaim tick failed: {e}"),
             }
 
-            match self.drain_input_events() {
-                Ok(LoopFlow::Continue) => {}
-                Ok(LoopFlow::Shutdown) => break,
-                Err(e) => {
-                    result = Err(e);
-                    break;
-                }
+            if matches!(self.drain_input_events()?, LoopFlow::Shutdown) {
+                return Ok(());
             }
-            match self.drain_hal_events() {
-                Ok(LoopFlow::Continue) => {}
-                Ok(LoopFlow::Shutdown) => break,
-                Err(e) => {
-                    result = Err(e);
-                    break;
-                }
+            if matches!(self.drain_hal_events()?, LoopFlow::Shutdown) {
+                return Ok(());
             }
 
-            if !self.drm_yield.is_yielded() && !self.last_snap.is_drm_failover() {
+            let active_render = !self.drm_yield.is_yielded() && !self.last_snap.is_drm_failover();
+            if active_render {
                 self.gl
                     .draw_frame(&self.last_snap, self.started.elapsed().as_secs_f32());
             }
 
+            // On hardware DRM/KMS, `draw_frame()` already paced to VSync via `swap_buffers()`;
+            // avoid sleeping another 16 ms (~30 fps half-rate bug) by polling non-blocking (`0`).
+            let poll_ms = if active_render && self.gl.backend() == DisplayBackendKind::DrmKms {
+                0
+            } else {
+                16
+            };
             let mut pfds = [
                 libc::pollfd {
                     fd: self.input.as_raw_fd(),
@@ -304,14 +301,12 @@ impl GuestLoop {
                     revents: 0,
                 },
             ];
-            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, 16) };
+            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, poll_ms) };
             if rc < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
-                result = Err(format!("poll failed: {}", io::Error::last_os_error()));
-                break;
+                return Err(format!("poll failed: {}", io::Error::last_os_error()));
             }
         }
-        drop(self.gl);
-        result
+        Ok(())
     }
 }
 

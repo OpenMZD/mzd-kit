@@ -190,11 +190,13 @@ pub fn render_reverse_test_card(fb: &mut [u32], snap: &MzdStateShm) {
 
     fb[..CMU_W * CMU_H].copy_from_slice(cached_reverse_base_frame());
 
-    let steer_deg = (f32::from(snap.steering_deg_x10) * 0.1).round() as i32;
-    let sig_str = match snap.camera_sig_state {
-        2 => "Locked",
-        1 => "No Signal",
-        _ => "Auto",
+    let steer_deg = (f32::from(snap.steering_deg_x10) * 0.1)
+        .round()
+        .clamp(-45.0, 45.0) as i32;
+    let sig_str = if snap.camera_sig_state == CameraSignalState::Locked as u8 {
+        "Locked"
+    } else {
+        "Auto"
     };
     let steer_str = if steer_deg == 0 {
         "0°".to_string()

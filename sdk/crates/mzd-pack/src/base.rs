@@ -8,7 +8,7 @@ use crate::compat::{
     infer_kit_version_from_prefix, parse_base_manifest_json, tool_semver,
 };
 use crate::manifest::{KitLock, LockedLayer, format_kit_lock, parse_kit_lock, validate_guest_id};
-use crate::{PackError, read_regular_no_symlink, sha256_bytes, write_file_strict};
+use crate::{PackError, read_regular_no_symlink, sha256_bytes};
 use mzd_boot_kexec::sha256::Digest;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -24,27 +24,45 @@ pub(crate) struct ExtractedBase {
     pub(crate) base_meta: BaseManifestMeta,
 }
 
-fn extract_base_meta_from_raw_entries(entries: &BTreeMap<String, Vec<u8>>) -> BaseManifestMeta {
-    let mut meta = BaseManifestMeta::default();
-    let mut inferred_prefix_ver: Option<String> = None;
+struct VerifiedBaseTarball {
+    entries: BTreeMap<String, Vec<u8>>,
+    inferred_prefix_ver: Option<String>,
+}
 
-    for (raw_key, payload) in entries {
-        let stripped = match raw_key.split_once('/') {
+fn strip_base_prefix(entries: BTreeMap<String, Vec<u8>>) -> Result<VerifiedBaseTarball, PackError> {
+    let mut normalized: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut inferred_prefix_ver: Option<String> = None;
+    for (k, v) in entries {
+        let stripped = match k.split_once('/') {
             Some((root, rest)) if !rest.is_empty() => {
                 if inferred_prefix_ver.is_none() {
                     inferred_prefix_ver = infer_kit_version_from_prefix(root);
                 }
-                rest
+                rest.to_string()
             }
-            _ => raw_key.as_str(),
+            _ => k,
         };
-        if stripped == "manifest.json"
-            && let Ok(text) = std::str::from_utf8(payload)
-        {
-            meta = parse_base_manifest_json(text);
+        if normalized.insert(stripped.clone(), v).is_some() {
+            return Err(PackError::Integrity(format!(
+                "duplicate normalized base entry `{stripped}`"
+            )));
         }
     }
+    Ok(VerifiedBaseTarball {
+        entries: normalized,
+        inferred_prefix_ver,
+    })
+}
 
+fn base_meta_from_normalized(
+    normalized: &BTreeMap<String, Vec<u8>>,
+    inferred_prefix_ver: Option<String>,
+) -> BaseManifestMeta {
+    let mut meta = normalized
+        .get("manifest.json")
+        .and_then(|b| std::str::from_utf8(b).ok())
+        .map(parse_base_manifest_json)
+        .unwrap_or_default();
     if meta.kit_version.is_none() {
         meta.kit_version = inferred_prefix_ver;
     }
@@ -104,40 +122,13 @@ fn verify_base_sha256sums(normalized: &BTreeMap<String, Vec<u8>>) -> Result<(), 
     Ok(())
 }
 
-struct VerifiedBaseTarball {
-    entries: BTreeMap<String, Vec<u8>>,
-    inferred_prefix_ver: Option<String>,
-}
-
 fn normalize_and_verify_base_tarball(raw_bundle: &[u8]) -> Result<VerifiedBaseTarball, PackError> {
     let entries = parse_base_tarball_bytes(raw_bundle)?;
-
-    // Strip leading single root folder `mzd-kit-base-<ver>/` consistently.
-    let mut normalized: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    let mut inferred_prefix_ver: Option<String> = None;
-    for (k, v) in entries {
-        let stripped = match k.split_once('/') {
-            Some((root, rest)) if !rest.is_empty() => {
-                if inferred_prefix_ver.is_none() {
-                    inferred_prefix_ver = infer_kit_version_from_prefix(root);
-                }
-                rest.to_string()
-            }
-            _ => k,
-        };
-        if normalized.insert(stripped.clone(), v).is_some() {
-            return Err(PackError::Integrity(format!(
-                "duplicate normalized base entry `{stripped}`"
-            )));
-        }
-    }
+    let stripped = strip_base_prefix(entries)?;
 
     // Fail-closed 1:1 verification of SHA256SUMS inside the base bundle.
-    verify_base_sha256sums(&normalized)?;
-    Ok(VerifiedBaseTarball {
-        entries: normalized,
-        inferred_prefix_ver,
-    })
+    verify_base_sha256sums(&stripped.entries)?;
+    Ok(stripped)
 }
 
 fn take_optional_component<F>(
@@ -179,14 +170,7 @@ pub(crate) fn extract_and_verify_base(
         inferred_prefix_ver,
     } = normalize_and_verify_base_tarball(&raw_bundle)?;
 
-    let mut base_meta = normalized
-        .get("manifest.json")
-        .and_then(|b| std::str::from_utf8(b).ok())
-        .map(parse_base_manifest_json)
-        .unwrap_or_default();
-    if base_meta.kit_version.is_none() {
-        base_meta.kit_version = inferred_prefix_ver;
-    }
+    let base_meta = base_meta_from_normalized(&normalized, inferred_prefix_ver);
 
     // `bootstrap/mzd-bootstrap` (present in mzd-kit-base >= 0.6.0) is verified by SHA256SUMS above
     // and intentionally excluded from `.mzd` OS bundles; use `extract_bootstrap_from_base`.
@@ -276,7 +260,8 @@ pub fn check_lock_bundle_compatibility(bundle_path: &Path, lock: &KitLock) -> Ve
     let base_meta = read_regular_no_symlink(bundle_path, archive::MAX_BASE_TAR_BYTES)
         .ok()
         .and_then(|raw| parse_base_tarball_bytes(&raw).ok())
-        .map(|entries| extract_base_meta_from_raw_entries(&entries))
+        .and_then(|entries| strip_base_prefix(entries).ok())
+        .map(|s| base_meta_from_normalized(&s.entries, s.inferred_prefix_ver))
         .or_else(|| {
             let fname = bundle_path.file_name()?.to_str()?;
             let stem = fname
@@ -350,6 +335,6 @@ pub fn write_lock_for_bundle_and_layers(
     };
     let text = format_kit_lock(&lock);
     let parsed = parse_kit_lock(&text)?;
-    write_file_strict(out_lock, text.as_bytes())?;
+    write_file_atomic(out_lock, text.as_bytes(), 0o644)?;
     Ok(parsed)
 }

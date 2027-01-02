@@ -3,14 +3,14 @@
 
 use super::client_helpers::{
     connect_hal, drain_input_until, is_healthy_present, recv_event_matching, send_cmd_expect,
-    wait_for_ack, wait_shm_predicate,
+    send_raw_header, wait_for_ack, wait_shm_predicate,
 };
 use super::{CarStimulus, ConformanceBackend};
 use mzd_protocol::{
     endpoint_path, AckStatus, CarKey, DrmYieldReason, HalAck, HalClient, HalCommand, HalEvent,
-    HalFlags, HalFrame, HalOpcode, InputClient, InputKind, MzdHalHdr, RotaryId, StateShmReader,
-    UsbBundleInfo, UsbUpdateMode, AMP_MAX_VOLUME_BOSE, BOOT_PROMPT_YIELD_TIMEOUT_MS,
-    GUEST_CAP_BOOT_UI, INPUT_SOCK_FILE, STATE_SHM_FILE,
+    HalFrame, HalOpcode, InputClient, InputKind, RotaryId, StateShmReader, UsbBundleInfo,
+    UsbUpdateMode, AMP_MAX_VOLUME_BOSE, BOOT_PROMPT_YIELD_TIMEOUT_MS, GUEST_CAP_BOOT_UI,
+    INPUT_SOCK_FILE, STATE_SHM_FILE,
 };
 use std::thread;
 use std::time::{Duration, Instant};
@@ -33,17 +33,7 @@ fn sample_usb_bundle(sha: &str, name: &str) -> UsbBundleInfo {
 }
 
 fn send_raw_legacy_0b_usb_update(cli: &mut HalClient, id: u32) -> HalAck {
-    let hdr = MzdHalHdr::new(
-        HalOpcode::CmdUsbUpdate as u16,
-        HalFlags::CMD | HalFlags::WANT_ACK,
-        0,
-        id,
-        0,
-    )
-    .to_le_bytes();
-    // SAFETY: `cli.raw_fd()` is an open connected Unix socket and `hdr` is a valid stack buffer.
-    let n = unsafe { libc::send(cli.raw_fd(), hdr.as_ptr().cast(), hdr.len(), 0) };
-    assert_eq!(n as usize, hdr.len());
+    send_raw_header(cli, HalOpcode::CmdUsbUpdate as u16, id);
     wait_for_ack(cli, id, Duration::from_secs(2))
 }
 

@@ -20,9 +20,6 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::ptr;
 
-/// Legacy 16-byte `PRESENT` payload length (without trailing `meta_word`).
-const LEGACY_PRESENT_LEN: usize = 16;
-
 /// Environment override for `/run/mzd/video.sock`.
 pub const ENV_VPU_VIDEO_SOCK: &str = "MZD_VPU_VIDEO_SOCK";
 /// Environment override for `/run/mzd/camera.sock`.
@@ -478,18 +475,11 @@ fn decode_packet(payload: &[u8], mut fds: Vec<OwnedFd>) -> io::Result<Option<Dma
             fds.truncate(expected);
             Ok(Some(DmabufIpcEvent::Registered { info, fds }))
         }
-        DMABUF_CMD_PRESENT if payload.len() >= LEGACY_PRESENT_LEN => {
+        DMABUF_CMD_PRESENT if payload.len() >= size_of::<DmabufPresent>() => {
             // Unexpected FDs on PRESENT are closed immediately on drop.
             drop(fds);
-            let mut pm = DmabufPresent::default();
-            let copy_len = payload.len().min(size_of::<DmabufPresent>());
-            unsafe {
-                ptr::copy_nonoverlapping(
-                    payload.as_ptr(),
-                    (&mut pm as *mut DmabufPresent) as *mut u8,
-                    copy_len,
-                );
-            }
+            let pm: DmabufPresent =
+                unsafe { ptr::read_unaligned(payload.as_ptr() as *const DmabufPresent) };
             Ok(Some(DmabufIpcEvent::Present(pm)))
         }
         DMABUF_CMD_STOP => {

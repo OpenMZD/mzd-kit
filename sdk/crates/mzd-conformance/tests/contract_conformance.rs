@@ -6,9 +6,9 @@
 //! identically against BOTH:
 //! 1. **Real trace-driven `mzdd-core` (`MzdRuntimeServer` + `MzdCoreEngine`)** with
 //!    `allow_sim_inject = false` driven by real 20-byte Mazda3 VIP SPI wire frames decoded via
-//!    `mzd-hal-mazda-gen1::vip::{VipFrame, VipLinkState, VipMessage}` and GPIO43 edges.
-//! 2. **`mzd-vm`'s pure API-level mock (`SimServerHandle`)** driven strictly by normalized
-//!    `CmdSimInject` API stimuli (zero Mazda hardware quirks).
+//!    `mzd-hal-mazda-gen1::vip::{VipFrame, VipLinkState, VipMessage}` and GPIO43/GPIO106 edges.
+//! 2. **`mzd-vm`'s unified virtual CMU (`SimServerHandle`)** driven by normalized `CmdSimInject`
+//!    API stimuli.
 //!
 //! If either implementation drifts from `PROTOCOL_V1`, CI fails immediately.
 
@@ -17,8 +17,8 @@ mod conformance_suite;
 use conformance_suite::backend_mzdd::RealMzddBackend;
 use conformance_suite::backend_vm::MzdVmBackend;
 use conformance_suite::{
-    scenarios_core, scenarios_display_power, scenarios_hw_quirks, scenarios_telemetry,
-    scenarios_usb_boot, ConformanceBackend,
+    scenarios_core, scenarios_display_power, scenarios_hw_quirks, scenarios_layer1,
+    scenarios_telemetry, scenarios_usb_boot, ConformanceBackend,
 };
 
 // `xtask/src/evidence.rs` verifies every `catalog.rs` `conformance_scenario` (`"fn scenario_..."`)
@@ -42,6 +42,27 @@ macro_rules! conformance_test {
             #[test]
             fn against_mzd_vm_virtual_cmu() {
                 let mut backend = MzdVmBackend::start();
+                $scenario(&mut backend);
+            }
+        }
+    };
+}
+
+// Extended VIP CAN telemetry scenarios run against trace-driven `RealMzddBackend` so every field
+// is proven end-to-end from real 20-byte Mazda3 VIP wire frames through `mzdd-core` to `/run/mzd/*`
+// (`mzd-vm` shares the exact same `MzdCoreEngine` and tests `CmdSimInject` merge/reset directly).
+macro_rules! conformance_test_mzdd_only {
+    ($name:ident, fn $scenario:ident => $imp:path) => {
+        fn $scenario(b: &mut dyn ConformanceBackend) {
+            $imp(b);
+        }
+
+        mod $name {
+            use super::*;
+
+            #[test]
+            fn against_real_mzdd_trace_driven() {
+                let mut backend = RealMzddBackend::start();
                 $scenario(&mut backend);
             }
         }
@@ -117,17 +138,17 @@ conformance_test!(
     fn scenario_powertrain_telemetry_merge_replay_and_steering_angle
         => scenarios_telemetry::scenario_powertrain_telemetry_merge_replay_and_steering_angle
 );
-conformance_test!(
+conformance_test_mzdd_only!(
     extended_keyless_body_safety_gating_and_latched_replay,
     fn scenario_extended_keyless_body_safety_gating_and_latched_replay
         => scenarios_telemetry::scenario_extended_keyless_body_safety_gating_and_latched_replay
 );
-conformance_test!(
+conformance_test_mzdd_only!(
     extended_capabilities_parking_dynamics_gating_and_replay,
     fn scenario_extended_capabilities_parking_dynamics_gating_and_replay
         => scenarios_telemetry::scenario_extended_capabilities_parking_dynamics_gating_and_replay
 );
-conformance_test!(
+conformance_test_mzdd_only!(
     extended_hud_status_and_vehicle_warnings_gating_and_replay,
     fn scenario_extended_hud_status_and_vehicle_warnings_gating_and_replay
         => scenarios_telemetry::scenario_extended_hud_status_and_vehicle_warnings_gating_and_replay
@@ -143,7 +164,38 @@ conformance_test!(
         => scenarios_telemetry::scenario_gnss_fix_event_nmea_tlvs_and_connect_replay
 );
 
+conformance_test!(
+    display_power_mode_conformance,
+    fn scenario_display_power_mode_conformance
+        => scenarios_layer1::scenario_display_power_mode
+);
+conformance_test!(
+    bt_pairing_edge_events_gating_conformance,
+    fn scenario_bt_pairing_edge_events_gating_conformance
+        => scenarios_layer1::scenario_bt_pairing_edge_events_gating
+);
+
 #[test]
 fn mzdd_absorbs_mazda_hardware_quirks_below_api() {
     scenarios_hw_quirks::run_mzdd_absorbs_mazda_hardware_quirks_below_api();
+}
+
+#[test]
+fn mzdd_display_power_mode_absorbs_crank_ride_through_and_prewake_stealth_dark() {
+    scenarios_layer1::run_mzdd_crank_ride_through_and_prewake_stealth_dark();
+}
+
+#[test]
+fn mzd_vm_door_lock_bounds_and_hud_brightness_normalization_conformance() {
+    scenarios_layer1::run_vm_door_lock_bounds_and_hud_brightness();
+}
+
+#[test]
+fn mzdd_dynamic_door_lock_trim_bounds_and_bcm_echo_guard_conformance() {
+    scenarios_layer1::run_mzdd_dynamic_door_lock_trim_bounds_and_bcm_echo_guard();
+}
+
+#[test]
+fn dual_backend_audio_output_ready_conformance() {
+    scenarios_layer1::run_dual_backend_audio_output_ready();
 }

@@ -7,8 +7,13 @@ use crate::attribs::{
     EGL_DMA_BUF_PLANE1_OFFSET_EXT, EGL_DMA_BUF_PLANE2_OFFSET_EXT, EGL_ITU_REC709_EXT,
     EGL_LINUX_DRM_FOURCC_EXT, EGL_YUV_COLOR_SPACE_HINT_EXT, GL_ACTIVE_TEXTURE, GL_TEXTURE0,
 };
-use mzd_protocol::dmabuf::{DMABUF_CMD_PRESENT, DMABUF_CMD_REGISTER_V2, DMABUF_CMD_RELEASE};
-use mzd_protocol::{DmabufPresent, DmabufRegV2, DmabufRelease};
+use mzd_protocol::dmabuf::{
+    DMABUF_CMD_PRESENT, DMABUF_CMD_REGISTER_V1, DMABUF_CMD_REGISTER_V2, DMABUF_CMD_RELEASE,
+    DMABUF_CMD_STOP,
+};
+use mzd_protocol::{
+    CameraSignalState, DmabufPresent, DmabufRegV1, DmabufRegV2, DmabufRelease, DmabufStop,
+};
 use std::ffi::c_char;
 use std::fs::{self, File};
 use std::mem::{size_of, zeroed};
@@ -114,7 +119,7 @@ fn make_dummy_fds(count: usize) -> Vec<OwnedFd> {
         .collect()
 }
 
-pub(super) fn mk_present(idx: u32, seq: u32, luma: u8) -> DmabufPresent {
+fn mk_present(idx: u32, seq: u32, luma: u8) -> DmabufPresent {
     DmabufPresent {
         cmd: DMABUF_CMD_PRESENT,
         buf_idx: idx,
@@ -323,22 +328,20 @@ fn slot_ring_depth2_elastic_fifo_absorbs_burst_caps_overflow_and_cleans_up() {
 // ── 3. Mock EGL/GLES2 Importer Tests ─────────────────────────────────────
 
 #[derive(Default)]
-pub(super) struct MockEglState {
+struct MockEglState {
     exts: &'static [u8],
-    reject_modifier_once: bool,
     next_img_id: usize,
     create_calls: usize,
     destroy_calls: usize,
-    pub(super) live_images: Vec<usize>,
+    live_images: Vec<usize>,
     last_bind_target: u32,
     last_bind_tex: u32,
     active_tex_unit: u32,
     active_tex_history: Vec<u32>,
 }
 
-pub(super) static MOCK_EGL: Mutex<MockEglState> = Mutex::new(MockEglState {
+static MOCK_EGL: Mutex<MockEglState> = Mutex::new(MockEglState {
     exts: b"EGL_EXT_image_dma_buf_import EGL_EXT_image_dma_buf_import_modifiers\0",
-    reject_modifier_once: false,
     next_img_id: 1,
     create_calls: 0,
     destroy_calls: 0,
@@ -348,7 +351,7 @@ pub(super) static MOCK_EGL: Mutex<MockEglState> = Mutex::new(MockEglState {
     active_tex_unit: GL_TEXTURE0 + 3,
     active_tex_history: Vec::new(),
 });
-pub(super) static MOCK_EGL_LOCK: Mutex<()> = Mutex::new(());
+static MOCK_EGL_LOCK: Mutex<()> = Mutex::new(());
 
 unsafe extern "C" fn mock_query_string(_d: EglDisplay, _name: i32) -> *const c_char {
     MOCK_EGL.lock().unwrap().exts.as_ptr() as *const c_char
@@ -364,24 +367,12 @@ unsafe extern "C" fn mock_create_image(
     attribs: *const i32,
 ) -> EglImageKhr {
     assert_eq!(target, EGL_LINUX_DMA_BUF_EXT);
-    let mut st = MOCK_EGL.lock().unwrap();
-    st.create_calls += 1;
-    let mut has_mod = false;
     let mut i = 0isize;
-    loop {
-        let k = *attribs.offset(i);
-        if k == EGL_NONE {
-            break;
-        }
-        if k == EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT {
-            has_mod = true;
-        }
+    while *attribs.offset(i) != EGL_NONE {
         i += 2;
     }
-    if has_mod && st.reject_modifier_once {
-        st.reject_modifier_once = false;
-        return EGL_NO_IMAGE_KHR;
-    }
+    let mut st = MOCK_EGL.lock().unwrap();
+    st.create_calls += 1;
     let id = st.next_img_id;
     st.next_img_id += 1;
     st.live_images.push(id);
@@ -416,7 +407,7 @@ unsafe extern "C" fn mock_bind_texture(_target: u32, tex: u32) {
 }
 unsafe extern "C" fn mock_tex_parameteri(_target: u32, _pname: u32, _param: i32) {}
 
-pub(super) fn mock_procs() -> EglGlesProcs {
+fn mock_procs() -> EglGlesProcs {
     EglGlesProcs {
         egl_query_string: mock_query_string,
         egl_get_error: mock_get_error,
@@ -430,10 +421,9 @@ pub(super) fn mock_procs() -> EglGlesProcs {
     }
 }
 
-pub(super) fn reset_mock_egl(reject_modifier_once: bool) {
+fn reset_mock_egl() {
     let mut st = MOCK_EGL.lock().unwrap();
     st.exts = b"EGL_EXT_image_dma_buf_import EGL_EXT_image_dma_buf_import_modifiers\0";
-    st.reject_modifier_once = reject_modifier_once;
     st.next_img_id = 1;
     st.create_calls = 0;
     st.destroy_calls = 0;
@@ -445,9 +435,9 @@ pub(super) fn reset_mock_egl(reject_modifier_once: bool) {
 }
 
 #[test]
-fn egl_importer_caches_retries_modifier_fallback_restores_texture_unit_and_drops_cleanly() {
+fn egl_importer_caches_restores_texture_unit_and_drops_cleanly() {
     let _guard = MOCK_EGL_LOCK.lock().unwrap();
-    reset_mock_egl(true);
+    reset_mock_egl();
 
     let fake_display = 0x1234usize as EglDisplay;
     let mut imp = unsafe { EglDmabufImporter::from_procs(fake_display, mock_procs()) }.unwrap();
@@ -462,10 +452,7 @@ fn egl_importer_caches_retries_modifier_fallback_restores_texture_unit_and_drops
     assert_eq!(imp.cached_image_count(), 1);
     {
         let st = MOCK_EGL.lock().unwrap();
-        assert_eq!(
-            st.create_calls, 2,
-            "must fallback retry once after mod=0 rejection"
-        );
+        assert_eq!(st.create_calls, 1);
         assert_eq!(st.last_bind_target, GL_TEXTURE_2D);
         assert_eq!(st.last_bind_tex, 42);
         assert_eq!(st.active_tex_unit, GL_TEXTURE0 + 3);
@@ -474,7 +461,7 @@ fn egl_importer_caches_retries_modifier_fallback_restores_texture_unit_and_drops
 
     // Second bind of same (gen=1, fd=10) hits cache (0 extra eglCreateImageKHR calls!).
     let _ = imp.bind_frame(1, &rg16, 42).unwrap();
-    assert_eq!(MOCK_EGL.lock().unwrap().create_calls, 2);
+    assert_eq!(MOCK_EGL.lock().unwrap().create_calls, 1);
 
     // NV12 binds to GL_TEXTURE_EXTERNAL_OES.
     let nv12 = DmabufFrameDesc {
@@ -504,13 +491,13 @@ fn egl_importer_caches_retries_modifier_fallback_restores_texture_unit_and_drops
 
 // ── 4. End-to-End Mock L1 Socket -> DmabufTextureStream Test ─────────────
 
-pub(super) struct MockL1Server {
+struct MockL1Server {
     listen_fd: OwnedFd,
-    pub(super) path: PathBuf,
+    path: PathBuf,
 }
 
 impl MockL1Server {
-    pub(super) fn bind(tag: &str) -> Self {
+    fn bind(tag: &str) -> Self {
         let dir = std::env::temp_dir().join(format!(
             "mzd-de-{tag}-{}-{}",
             std::process::id(),
@@ -546,7 +533,7 @@ impl MockL1Server {
         Self { listen_fd, path }
     }
 
-    pub(super) fn accept(&self) -> OwnedFd {
+    fn accept(&self) -> OwnedFd {
         let cfd =
             unsafe { libc::accept(self.listen_fd.as_raw_fd(), ptr::null_mut(), ptr::null_mut()) };
         assert!(cfd >= 0);
@@ -592,12 +579,12 @@ fn send_with_fds(sock: RawFd, bytes: &[u8], fds: &[RawFd]) {
     assert_eq!(rc as usize, bytes.len());
 }
 
-pub(super) fn send_pod_with_fds<T: Copy>(sock: RawFd, val: &T, fds: &[RawFd]) {
+fn send_pod_with_fds<T: Copy>(sock: RawFd, val: &T, fds: &[RawFd]) {
     let bytes = unsafe { std::slice::from_raw_parts(val as *const T as *const u8, size_of::<T>()) };
     send_with_fds(sock, bytes, fds);
 }
 
-pub(super) fn recv_release(sock: RawFd) -> DmabufRelease {
+fn recv_release(sock: RawFd) -> DmabufRelease {
     let mut rel = DmabufRelease::default();
     let rc = unsafe {
         libc::recv(
@@ -615,7 +602,7 @@ pub(super) fn recv_release(sock: RawFd) -> DmabufRelease {
 #[test]
 fn fail_closed_on_missing_egl_ext_null_display_short_fds_disconnect_and_stale_release() {
     let _guard = MOCK_EGL_LOCK.lock().unwrap();
-    reset_mock_egl(false);
+    reset_mock_egl();
 
     // Null display and missing EGL_EXT_image_dma_buf_import fail closed cleanly.
     assert!(matches!(
@@ -631,7 +618,7 @@ fn fail_closed_on_missing_egl_ext_null_display_short_fds_disconnect_and_stale_re
     ));
 
     // Restore valid extensions & test invalid texture_id == 0.
-    reset_mock_egl(false);
+    reset_mock_egl();
     let mut imp =
         unsafe { EglDmabufImporter::from_procs(0x1111usize as EglDisplay, mock_procs()) }.unwrap();
     let rg16 = DmabufFrameDesc {
@@ -707,8 +694,119 @@ fn fail_closed_on_missing_egl_ext_null_display_short_fds_disconnect_and_stale_re
     assert!(!stream.is_connected());
     assert!(MOCK_EGL.lock().unwrap().live_images.is_empty());
     stream.reconnect().unwrap();
-    let _peer3 = srv.accept();
+    let peer3 = srv.accept();
     assert!(stream.is_connected());
+
+    // Malformed packet from peer fails loud with StreamError::Io(InvalidData) and detaches.
+    send_with_fds(peer3.as_raw_fd(), &0xDEAD_BEEFu32.to_ne_bytes(), &[]);
+    let err = stream.poll_and_bind().unwrap_err();
+    assert!(
+        matches!(err, StreamError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::InvalidData),
+        "expected InvalidData stream error, got: {err:?}"
+    );
+    assert!(!stream.is_connected());
+}
+
+pub(crate) fn run_e2e_stream_test() {
+    let _guard = MOCK_EGL_LOCK.lock().unwrap();
+    reset_mock_egl();
+
+    let srv = MockL1Server::bind("e2e");
+    let fake_display = 0x5678usize as EglDisplay;
+    let imp = unsafe { EglDmabufImporter::from_procs(fake_display, mock_procs()) }.unwrap();
+    let mut stream = DmabufTextureStream::connect(&srv.path, imp, 99).unwrap();
+    let peer = srv.accept();
+
+    // 1. Producer sends REGISTER_BUFFERS_V2 (RG16 camera, count=2, plus 1 excess fd closed cleanly!)
+    let f0 = File::open("/dev/null").unwrap();
+    let f1 = File::open("/dev/null").unwrap();
+    let f_extra = File::open("/dev/null").unwrap();
+    let reg_v2 = DmabufRegV2 {
+        cmd: DMABUF_CMD_REGISTER_V2,
+        count: 2,
+        width: 720,
+        height: 480,
+        y_stride: 1440,
+        u_offset: 0,
+        v_offset: 0,
+        uv_stride: 0,
+        buf_size: 720 * 480 * 2,
+        fourcc: DRM_FORMAT_RGB565,
+    };
+    send_pod_with_fds(
+        peer.as_raw_fd(),
+        &reg_v2,
+        &[f0.as_raw_fd(), f1.as_raw_fd(), f_extra.as_raw_fd()],
+    );
+
+    let p0 = DmabufPresent {
+        cmd: DMABUF_CMD_PRESENT,
+        buf_idx: 0,
+        seq: 10,
+        fps_x10: 600,
+        meta_word: DmabufPresent::encode_camera_signal(CameraSignalState::Locked),
+    };
+    send_pod_with_fds(peer.as_raw_fd(), &p0, &[]);
+
+    let bound = stream.poll_and_bind().unwrap().expect("bound RG16 frame");
+    assert_eq!(bound.texture_id, 99);
+    assert_eq!(bound.texture_target, TextureTarget::Texture2d);
+    assert_eq!(bound.width, 720);
+    assert_eq!(bound.height, 480);
+    assert_eq!(bound.crop, CropRect::full(720, 480));
+    assert_eq!(bound.generation, 1);
+    assert_eq!(bound.slot_index, 0);
+    assert_eq!(bound.camera_signal_state, Some(CameraSignalState::Locked));
+
+    let p1 = DmabufPresent {
+        cmd: DMABUF_CMD_PRESENT,
+        buf_idx: 1,
+        seq: 11,
+        fps_x10: 600,
+        meta_word: DmabufPresent::encode_camera_signal(CameraSignalState::Locked),
+    };
+    send_pod_with_fds(peer.as_raw_fd(), &p1, &[]);
+    let bound1 = stream.poll_and_bind().unwrap().expect("bound slot 1");
+    assert_eq!(bound1.slot_index, 1);
+    assert_eq!(stream.on_post_vsync_swap(), 1);
+    assert_eq!(recv_release(peer.as_raw_fd()).buf_idx, 0);
+
+    // 2. STOP keeps persistent connection alive, releases slot 1, and destroys EGLImages!
+    let stop = DmabufStop {
+        cmd: DMABUF_CMD_STOP,
+    };
+    send_pod_with_fds(peer.as_raw_fd(), &stop, &[]);
+    assert_eq!(stream.poll_and_bind().unwrap(), None);
+    assert!(
+        stream.is_connected(),
+        "CMD_STOP must keep Fork A socket connected"
+    );
+    assert_eq!(recv_release(peer.as_raw_fd()).buf_idx, 1);
+    assert!(MOCK_EGL.lock().unwrap().live_images.is_empty());
+
+    // 3. Re-register with v1 NV12 -> generation bumps to 2, binds GL_TEXTURE_EXTERNAL_OES!
+    let reg_v1 = DmabufRegV1 {
+        cmd: DMABUF_CMD_REGISTER_V1,
+        count: 1,
+        width: 800,
+        height: 480,
+        y_stride: 800,
+        u_offset: 384_000,
+        v_offset: 0,
+        uv_stride: 800,
+        buf_size: 576_000,
+    };
+    send_pod_with_fds(peer.as_raw_fd(), &reg_v1, &[f0.as_raw_fd()]);
+    send_pod_with_fds(peer.as_raw_fd(), &mk_present(0, 1, 128), &[]);
+    let bound2 = stream.poll_and_bind().unwrap().expect("bound NV12 frame");
+    assert_eq!(bound2.generation, 2);
+    assert_eq!(bound2.texture_target, TextureTarget::ExternalOes);
+    assert_eq!(bound2.right_edge_luma, Some(128));
+
+    // 4. Drop sends final RELEASE(0) and destroys remaining EGLImages cleanly!
+    drop(stream);
+    assert_eq!(recv_release(peer.as_raw_fd()).buf_idx, 0);
+    assert!(MOCK_EGL.lock().unwrap().live_images.is_empty());
 }
 
 #[test]

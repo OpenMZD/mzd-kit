@@ -375,41 +375,20 @@ fn resolve_apt_packages() -> Result<BTreeSet<String>, String> {
 
 fn enable_debian_nonfree_apt_sources() -> Result<(), String> {
     let deb822 = Path::new("/etc/apt/sources.list.d/debian.sources");
-    if deb822.is_file() {
-        let txt = fs::read_to_string(deb822).map_err(|e| format!("read debian.sources: {e}"))?;
-        let updated: String = txt
-            .lines()
-            .map(|l| {
-                if l.trim() == "Components: main" {
-                    "Components: main non-free-firmware non-free".to_string()
-                } else {
-                    l.to_string()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-            + "\n";
-        fs::write(deb822, updated).map_err(|e| format!("write debian.sources: {e}"))?;
-        return Ok(());
-    }
-    let list = Path::new("/etc/apt/sources.list");
-    if list.is_file() {
-        let txt = fs::read_to_string(list).map_err(|e| format!("read sources.list: {e}"))?;
-        let updated: String = txt
-            .lines()
-            .map(|l| {
-                if let Some(prefix) = l.strip_suffix(" main") {
-                    format!("{prefix} main non-free-firmware non-free")
-                } else {
-                    l.to_string()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-            + "\n";
-        fs::write(list, updated).map_err(|e| format!("write sources.list: {e}"))?;
-    }
-    Ok(())
+    let txt = fs::read_to_string(deb822).map_err(|e| format!("read debian.sources: {e}"))?;
+    let updated: String = txt
+        .lines()
+        .map(|l| {
+            if l.trim() == "Components: main" {
+                "Components: main non-free-firmware non-free".to_string()
+            } else {
+                l.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    fs::write(deb822, updated).map_err(|e| format!("write debian.sources: {e}"))
 }
 
 fn extract_debs_in_dir(deb_dir: &Path, dest: &Path) -> Result<(), String> {
@@ -723,7 +702,6 @@ fn verify_sysroot_outputs(
         "usr/bin/amixer",
         "usr/bin/aplay",
         "usr/bin/media-ctl",
-        "usr/bin/v4l2-ctl",
         "usr/bin/dbus-daemon",
         "usr/bin/iw",
         "usr/sbin/hostapd",
@@ -762,8 +740,7 @@ fn verify_sysroot_outputs(
         rootfs_canon.join("lib/arm-linux-gnueabihf"),
         rootfs_canon.join("usr/lib/arm-linux-gnueabihf"),
     ];
-    let elf_count =
-        verify_elf_dt_needed_closure(&rootfs_canon, &lib_dirs, &resolved_bins, &BTreeSet::new())?;
+    let elf_count = verify_elf_dt_needed_closure(&rootfs_canon, &lib_dirs, &resolved_bins)?;
 
     if let Some(bdir) = blobs_dir {
         let bt = bdir.join("TI128x_INIT.bts");

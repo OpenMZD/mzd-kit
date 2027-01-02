@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Discovery of `mzd-protocol`, `mzd-dmabuf-egl`, and `mzd-display` versions in Guest Cargo files
-//! using the `toml` crate.
+//! using typed `serde` + `toml` deserialization.
 
 use super::SemVer;
-use std::collections::BTreeSet;
+use serde::Deserialize;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -28,6 +29,41 @@ impl CargoSdkDeps {
     }
 }
 
+#[derive(Default, Deserialize)]
+struct CargoLockDoc {
+    #[serde(default)]
+    package: Vec<CargoLockPkg>,
+}
+
+#[derive(Deserialize)]
+struct CargoLockPkg {
+    name: String,
+    version: String,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum DepSpec {
+    Simple(String),
+    Detailed { version: Option<String> },
+}
+
+#[derive(Default, Deserialize)]
+struct DepsHolder {
+    #[serde(default)]
+    dependencies: BTreeMap<String, DepSpec>,
+}
+
+#[derive(Default, Deserialize)]
+struct CargoTomlDoc {
+    #[serde(default)]
+    dependencies: BTreeMap<String, DepSpec>,
+    #[serde(default)]
+    workspace: Option<DepsHolder>,
+    #[serde(default)]
+    target: BTreeMap<String, DepsHolder>,
+}
+
 fn read_small_regular_utf8(path: &Path, max_bytes: u64) -> Option<String> {
     let meta = fs::symlink_metadata(path).ok()?;
     if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > max_bytes {
@@ -38,32 +74,22 @@ fn read_small_regular_utf8(path: &Path, max_bytes: u64) -> Option<String> {
 
 /// Extract resolved `mzd-protocol`, `mzd-dmabuf-egl`, and `mzd-display` versions from `Cargo.lock`.
 pub fn parse_cargo_lock_sdk_deps(text: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
-    let mut proto = BTreeSet::new();
-    let mut dmabuf = BTreeSet::new();
-    let mut display = BTreeSet::new();
-    let Ok(val) = toml::from_str::<toml::Value>(text) else {
+    let Ok(doc) = toml::from_str::<CargoLockDoc>(text) else {
         return (Vec::new(), Vec::new(), Vec::new());
     };
-    if let Some(pkgs) = val.get("package").and_then(toml::Value::as_array) {
-        for pkg in pkgs {
-            let Some(name) = pkg.get("name").and_then(toml::Value::as_str) else {
-                continue;
-            };
-            let Some(ver) = pkg.get("version").and_then(toml::Value::as_str) else {
-                continue;
-            };
-            match name {
-                "mzd-protocol" => {
-                    proto.insert(ver.to_string());
-                }
-                "mzd-dmabuf-egl" => {
-                    dmabuf.insert(ver.to_string());
-                }
-                "mzd-display" => {
-                    display.insert(ver.to_string());
-                }
-                _ => {}
+    let (mut proto, mut dmabuf, mut display) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    for pkg in doc.package {
+        match pkg.name.as_str() {
+            "mzd-protocol" => {
+                proto.insert(pkg.version);
             }
+            "mzd-dmabuf-egl" => {
+                dmabuf.insert(pkg.version);
+            }
+            "mzd-display" => {
+                display.insert(pkg.version);
+            }
+            _ => {}
         }
     }
     (
@@ -88,8 +114,8 @@ fn extract_simple_cargo_req(spec: &str) -> Option<String> {
     Some(clean.to_string())
 }
 
-fn collect_deps_table(
-    table: &toml::map::Map<String, toml::Value>,
+fn collect_deps_map(
+    map: &BTreeMap<String, DepSpec>,
     proto: &mut BTreeSet<String>,
     dmabuf: &mut BTreeSet<String>,
     display: &mut BTreeSet<String>,
@@ -99,13 +125,12 @@ fn collect_deps_table(
         ("mzd-dmabuf-egl", &mut *dmabuf),
         ("mzd-display", &mut *display),
     ] {
-        let Some(v) = table.get(name) else {
-            continue;
+        let raw = match map.get(name) {
+            Some(DepSpec::Simple(v)) => Some(v.as_str()),
+            Some(DepSpec::Detailed { version }) => version.as_deref(),
+            None => None,
         };
-        let raw_ver = v
-            .as_str()
-            .or_else(|| v.get("version").and_then(toml::Value::as_str));
-        if let Some(ver) = raw_ver.and_then(extract_simple_cargo_req) {
+        if let Some(ver) = raw.and_then(extract_simple_cargo_req) {
             target.insert(ver);
         }
     }
@@ -113,28 +138,16 @@ fn collect_deps_table(
 
 /// Extract direct `mzd-protocol`, `mzd-dmabuf-egl`, and `mzd-display` version requirements from `Cargo.toml`.
 pub fn parse_cargo_toml_sdk_deps(text: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
-    let mut proto = BTreeSet::new();
-    let mut dmabuf = BTreeSet::new();
-    let mut display = BTreeSet::new();
-    let Ok(val) = toml::from_str::<toml::Value>(text) else {
+    let Ok(doc) = toml::from_str::<CargoTomlDoc>(text) else {
         return (Vec::new(), Vec::new(), Vec::new());
     };
-    if let Some(tbl) = val.get("dependencies").and_then(toml::Value::as_table) {
-        collect_deps_table(tbl, &mut proto, &mut dmabuf, &mut display);
+    let (mut proto, mut dmabuf, mut display) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    collect_deps_map(&doc.dependencies, &mut proto, &mut dmabuf, &mut display);
+    if let Some(ref ws) = doc.workspace {
+        collect_deps_map(&ws.dependencies, &mut proto, &mut dmabuf, &mut display);
     }
-    if let Some(tbl) = val
-        .get("workspace")
-        .and_then(|w| w.get("dependencies"))
-        .and_then(toml::Value::as_table)
-    {
-        collect_deps_table(tbl, &mut proto, &mut dmabuf, &mut display);
-    }
-    if let Some(targets) = val.get("target").and_then(toml::Value::as_table) {
-        for cfg_val in targets.values() {
-            if let Some(tbl) = cfg_val.get("dependencies").and_then(toml::Value::as_table) {
-                collect_deps_table(tbl, &mut proto, &mut dmabuf, &mut display);
-            }
-        }
+    for cfg in doc.target.values() {
+        collect_deps_map(&cfg.dependencies, &mut proto, &mut dmabuf, &mut display);
     }
     (
         proto.into_iter().collect(),

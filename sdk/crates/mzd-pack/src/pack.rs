@@ -10,8 +10,8 @@ use crate::overlay::{
     build_guest_overlay_cpio_with_binary, build_layers_overlay_cpio,
 };
 use crate::{
-    MAX_GUEST_OVERLAY_BYTES, MAX_SLOT_INITRAMFS_BYTES, MAX_STAGE2_OVERLAY_BYTES, PackError,
-    PackOptions, PackReport, is_valid_arm32_elf, read_regular_no_symlink, sha256_bytes,
+    MAX_SLOT_INITRAMFS_BYTES, MAX_STAGE2_OVERLAY_BYTES, PackError, PackOptions, PackReport,
+    read_regular_no_symlink, sha256_bytes,
 };
 use mzd_boot_kexec::kexec::BUNDLE_README_TEXT;
 use mzd_boot_kexec::manifest::{
@@ -22,108 +22,14 @@ use mzd_boot_kexec::manifest::{
 use mzd_boot_kexec::sha256::Digest;
 use mzd_boot_layout::SlotInitramfsFormat;
 use mzd_boot_layout::mzd1::{MZD1_MAX_BYTES, parse_and_verify_mzd1};
-use option_a2_ffx00::cpio::{CPIO_MODE_REG_EXEC, CpioEntry, build_newc_archive};
-use std::collections::BTreeMap;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Instant;
 
-/// Optional local dev and Layer-1 overrides for `pack_guest_with_extras`.
+/// Optional version and compression overrides for `pack_guest_with_extras`.
 #[derive(Debug, Clone, Default)]
 pub struct PackExtras {
     pub version_override: Option<String>,
     pub fast: bool,
-    pub override_layer1_bins: BTreeMap<String, PathBuf>,
-    pub override_init_dir: Option<PathBuf>,
-    pub override_kernel: Option<PathBuf>,
-    pub override_dtb: Option<PathBuf>,
-}
-
-fn layer1_override_cpio_path(name: &str) -> Result<String, PackError> {
-    let target = match name {
-        "mzd-init" => "init",
-        "mzdd" => "bin/mzdd",
-        "mzd-boot" => "bin/mzd-boot",
-        "mzd-carrier" => "bin/mzd-carrier",
-        "mzd-cam" => "usr/bin/mzd-cam",
-        "mzd-vpu" => "usr/bin/mzd-vpu",
-        "mzdctl" => "usr/bin/mzdctl",
-        "mzd-check" => "usr/bin/mzd-check",
-        "mzd-net" => "usr/sbin/mzd-net",
-        "mzd-diag" => "usr/sbin/mzd-diag",
-        other => other.trim_start_matches('/'),
-    };
-    if target.is_empty()
-        || target.contains('\\')
-        || target.contains('\0')
-        || target
-            .split('/')
-            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
-    {
-        return Err(PackError::Safety(format!(
-            "unsafe --override-layer1-bin target `{name}`"
-        )));
-    }
-    Ok(target.to_string())
-}
-
-fn build_dev_override_cpio(
-    extras: &PackExtras,
-    allow_host_binary: bool,
-) -> Result<Vec<u8>, PackError> {
-    let mut staged: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    for (name, path) in &extras.override_layer1_bins {
-        let target = layer1_override_cpio_path(name)?;
-        let bytes = read_regular_no_symlink(path, MAX_GUEST_OVERLAY_BYTES)?;
-        if !allow_host_binary && bytes.starts_with(b"\x7fELF") && !is_valid_arm32_elf(&bytes) {
-            return Err(PackError::Safety(format!(
-                "--override-layer1-bin `{name}` ({}) is not a 32-bit LE ARM ELF",
-                path.display()
-            )));
-        }
-        staged.insert(target, bytes);
-    }
-    if let Some(ref init_dir) = extras.override_init_dir {
-        let meta = fs::symlink_metadata(init_dir)
-            .map_err(|e| PackError::Io(format!("stat {}: {e}", init_dir.display())))?;
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err(PackError::Safety(format!(
-                "--override-init-dir must be a non-symlink directory: {}",
-                init_dir.display()
-            )));
-        }
-        let init_bin = init_dir.join("init");
-        if init_bin.exists() {
-            staged.insert(
-                "init".to_string(),
-                read_regular_no_symlink(&init_bin, 2 * 1024 * 1024)?,
-            );
-        }
-        let mut names: Vec<String> = fs::read_dir(init_dir)
-            .map_err(|e| PackError::Io(format!("read_dir {}: {e}", init_dir.display())))?
-            .filter_map(|e| e.ok())
-            .filter_map(|e| e.file_name().into_string().ok())
-            .filter(|n| n.ends_with(".sh"))
-            .collect();
-        names.sort();
-        for name in names {
-            let bytes = read_regular_no_symlink(&init_dir.join(&name), 2 * 1024 * 1024)?;
-            staged.insert(format!("etc/mzd/init/{name}"), bytes);
-        }
-    }
-    if staged.is_empty() {
-        return Ok(Vec::new());
-    }
-    let entries: Vec<CpioEntry<'_>> = staged
-        .iter()
-        .map(|(k, v)| CpioEntry {
-            name: k.as_str(),
-            mode: CPIO_MODE_REG_EXEC,
-            data: v.as_slice(),
-        })
-        .collect();
-    build_newc_archive(&entries)
-        .map_err(|e| PackError::Safety(format!("dev override CPIO build failed: {e}")))
 }
 
 struct ResolvedBootPayloadsRaw {
@@ -420,18 +326,12 @@ fn load_guest_lock_and_base(
     let mut guest = parse_guest_manifest_with_options(guest_text, opts.allow_bench_cmdline)?;
     if let Some(ref ver) = extras.version_override {
         let trimmed = ver.trim();
-        if trimmed.is_empty()
-            || trimmed.len() > MAX_VERSION_BYTES
-            || !trimmed.is_ascii()
-            || trimmed
-                .bytes()
-                .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
-        {
-            return Err(PackError::Safety(format!(
+        let validated = validate_bundle_version(Some(trimmed))?.ok_or_else(|| {
+            PackError::Safety(format!(
                 "invalid --version `{ver}` (expected 1..={MAX_VERSION_BYTES} non-whitespace ASCII)"
-            )));
-        }
-        guest.version = Some(trimmed.to_string());
+            ))
+        })?;
+        guest.version = Some(validated);
     }
     let lock_raw = read_regular_no_symlink(&opts.lock_path, 64 * 1024)?;
     let lock_text = std::str::from_utf8(&lock_raw)
@@ -446,17 +346,11 @@ fn load_guest_lock_and_base(
             .unwrap_or_else(|| Path::new("."))
             .join(&lock.base_bundle),
     };
-    let mut base = extract_and_verify_base(&bundle_path, &lock)?;
-    if let Some(ref kpath) = extras.override_kernel {
-        base.zimage = read_regular_no_symlink(kpath, 64 * 1024 * 1024)?;
-    }
-    if let Some(ref dpath) = extras.override_dtb {
-        base.dtb = read_regular_no_symlink(dpath, 2 * 1024 * 1024)?;
-    }
+    let base = extract_and_verify_base(&bundle_path, &lock)?;
     Ok((guest_raw, guest, lock, base))
 }
 
-/// Execute the single-pass `.mzd` guest pack pipeline with optional dev overrides.
+/// Execute the single-pass `.mzd` guest pack pipeline with optional version/compression overrides.
 pub fn pack_guest_with_extras(
     opts: &PackOptions,
     extras: &PackExtras,
@@ -481,15 +375,11 @@ pub fn pack_guest_with_extras(
         opts.allow_host_binary,
     )?;
     let guest_overlay_cpio_bytes = overlay_cpio.len();
-    let mut combined_overlay = if layers_cpio.is_empty() {
+    let combined_overlay = if layers_cpio.is_empty() {
         overlay_cpio
     } else {
         append_overlay_to_initramfs(&layers_cpio, &overlay_cpio)
     };
-    let dev_cpio = build_dev_override_cpio(extras, opts.allow_host_binary)?;
-    if !dev_cpio.is_empty() {
-        combined_overlay = append_overlay_to_initramfs(&combined_overlay, &dev_cpio);
-    }
     let boot_raw = resolve_boot_payloads_raw(opts, &base)?;
     let validated = validate_boot_payloads(opts, &base, boot_raw)?;
     let final_initramfs =

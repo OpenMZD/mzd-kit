@@ -3,18 +3,14 @@
 //! on [`super::DrmEglDisplay`].
 
 use super::atomic::{drm_gem_close, AtomicCommitBuilder, DrmPrimeHandle, RegisteredOverlaySlot};
-use super::ffi::{
-    drm_ioctl, PageFlipState, DRM_IOCTL_PRIME_FD_TO_HANDLE, DRM_MODE_ATOMIC_NONBLOCK,
-    DRM_MODE_PAGE_FLIP_EVENT,
-};
+use super::ffi::{DRM_IOCTL_PRIME_FD_TO_HANDLE, DRM_MODE_ATOMIC_NONBLOCK};
 use super::DrmEglDisplay;
 use crate::drm_common::{
     dedup_overlay_gem_handles, validate_direct_overlay_slot, DirectOverlaySlotDesc, FlipSubmission,
 };
 use crate::error::DisplayError;
-use std::io;
+use crate::linux_drm_uapi::{drm_ioctl, drm_mode_addfb2, drm_mode_rmfb, DRM_MODE_PAGE_FLIP_EVENT};
 use std::os::unix::io::AsRawFd;
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 impl DrmEglDisplay {
@@ -33,12 +29,7 @@ impl DrmEglDisplay {
         let fd = self.drm_file.as_raw_fd();
         let gbm_handles = self.active_gbm_gem_handles();
         for s in slots {
-            if s.fb_id != 0 {
-                // SAFETY: `s.fb_id` was created by `drmModeAddFB2` on `fd`.
-                unsafe {
-                    let _ = (self.libs.drm.rm_fb)(fd, s.fb_id);
-                }
-            }
+            let _ = drm_mode_rmfb(fd, s.fb_id);
         }
         for h in dedup_overlay_gem_handles(handles, &gbm_handles) {
             drm_gem_close(fd, h);
@@ -120,28 +111,24 @@ impl DrmEglDisplay {
             } else {
                 [prime.handle, 0, 0, 0]
             };
-            let mut fb_id: u32 = 0;
-            let rc = unsafe {
-                (self.libs.drm.add_fb2)(
-                    fd,
-                    desc.width,
-                    desc.height,
-                    desc.fourcc,
-                    handles.as_ptr(),
-                    pitches.as_ptr(),
-                    offsets.as_ptr(),
-                    &mut fb_id,
-                    0,
-                )
+            let fb_id = match drm_mode_addfb2(
+                fd,
+                desc.width,
+                desc.height,
+                desc.fourcc,
+                handles,
+                pitches,
+                offsets,
+            ) {
+                Ok(id) => id,
+                Err(err) => {
+                    self.cleanup_overlay_resources(created_slots, &created_handles);
+                    return Err(DisplayError::Drm(format!(
+                        "DRM_IOCTL_MODE_ADDFB2(fourcc=0x{:08x} {}x{} strides={:?} offsets={:?}) failed: {err}",
+                        desc.fourcc, desc.width, desc.height, pitches, offsets
+                    )));
+                }
             };
-            if rc != 0 {
-                let err = io::Error::last_os_error();
-                self.cleanup_overlay_resources(created_slots, &created_handles);
-                return Err(DisplayError::Drm(format!(
-                    "drmModeAddFB2(fourcc=0x{:08x} {}x{} strides={:?} offsets={:?}) failed: {err}",
-                    desc.fourcc, desc.width, desc.height, pitches, offsets
-                )));
-            }
 
             created_slots.push(RegisteredOverlaySlot {
                 fb_id,
@@ -184,38 +171,34 @@ impl DrmEglDisplay {
 
         let t_submit = Instant::now();
         let fd = self.drm_file.as_raw_fd();
+        let overlay_plane_id = caps.overlay.plane_id;
+        let slot_fb_id = slot.fb_id;
         let mut builder = AtomicCommitBuilder::new();
         builder.push_plane_enable(
             &caps.overlay,
             self.crtc_id,
-            slot.fb_id,
+            slot_fb_id,
             (slot.width, slot.height),
             (self.width, self.height),
             true,
         );
 
-        self.flip_state.waiting.store(true, Ordering::Release);
-        self.flip_state.vsync_us.store(0, Ordering::Release);
-        self.pending_submit_instant = Some(t_submit);
-        let user_data = (&*self.flip_state) as *const PageFlipState as usize as u64;
-
+        let cookie = self.next_flip_cookie();
         match builder.commit(
             fd,
             DRM_MODE_ATOMIC_NONBLOCK | DRM_MODE_PAGE_FLIP_EVENT,
-            user_data,
+            cookie,
         ) {
             Ok(()) => {
+                self.pending_flip_cookie = Some(cookie);
+                self.pending_vsync_us = None;
+                self.pending_submit_instant = Some(t_submit);
                 self.overlay_flip.on_overlay_flip_submitted();
                 Ok(FlipSubmission::Pending)
             }
-            Err(e) => {
-                self.flip_state.waiting.store(false, Ordering::Release);
-                self.pending_submit_instant = None;
-                Err(DisplayError::Drm(format!(
-                    "atomic DP-FG overlay flip(plane={}, fb={}) failed: {e}",
-                    caps.overlay.plane_id, slot.fb_id
-                )))
-            }
+            Err(e) => Err(DisplayError::Drm(format!(
+                "atomic DP-FG overlay flip(plane={overlay_plane_id}, fb={slot_fb_id}) failed: {e}",
+            ))),
         }
     }
 }

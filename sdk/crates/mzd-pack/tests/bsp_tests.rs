@@ -1,63 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Unit & CLI tests for `mzd-pack` BSP subcommands (`stage1`, `stage2-overlay`, `slot-initramfs`,
-//! `base-bundle`, `layer`, `lock-info`), single-pass `.mzd` packing, and `verify --strict-consumer`.
+//! Unit & CLI tests for `mzd-pack` BSP packers (`stage1`, `stage2-overlay`, `slot-initramfs`,
+//! `base-bundle`), `extract-bootstrap`, single-pass `.mzd` packing, and `verify --strict-consumer`.
 
+mod common;
+
+use common::{TempDir, make_minimal_fdt, make_static_arm32_elf, write_layer_tar_zst};
 use mzd_boot_layout::mzd1::MZD1_CAPS_DEFAULT;
 use mzd_pack::{
     BOOTSTRAP_BIN_TAR_PATH, BaseBundleOptions, PackExtras, PackOptions, SlotInitramfsOptions,
     Stage1PackOptions, decode_initramfs_stream, extract_bootstrap_from_base, pack_base_bundle,
-    pack_guest_with_extras, pack_layer_tarball, pack_slot_initramfs, pack_stage1_bin,
-    pack_stage2_overlay, parse_all_newc_entries, verify_mzd_bundle_file_strict, verify_stage1_bin,
+    pack_guest_with_extras, pack_slot_initramfs, pack_stage1_bin, pack_stage2_overlay,
+    parse_all_newc_entries, verify_mzd_bundle_file_strict, verify_stage1_bin,
     write_lock_for_bundle_and_layers,
 };
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-
-struct TempDir(PathBuf);
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let p = std::env::temp_dir().join(format!(
-            "mzd-pack-bsp-test-{tag}-{}-{id}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&p);
-        fs::create_dir_all(&p).unwrap();
-        Self(p)
-    }
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn make_static_arm32_elf(total_len: usize) -> Vec<u8> {
-    let mut b = vec![0u8; total_len.max(128)];
-    b[0..4].copy_from_slice(b"\x7fELF");
-    b[4] = 1; // ELFCLASS32
-    b[5] = 1; // ELFDATA2LSB
-    b[6] = 1; // EV_CURRENT
-    b[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
-    b[18..20].copy_from_slice(&40u16.to_le_bytes()); // EM_ARM
-    b[20..24].copy_from_slice(&1u32.to_le_bytes());
-    b[28..32].copy_from_slice(&52u32.to_le_bytes()); // e_phoff
-    b[36..40].copy_from_slice(&0x0500_0400u32.to_le_bytes());
-    b[40..42].copy_from_slice(&52u16.to_le_bytes()); // e_ehsize
-    b[42..44].copy_from_slice(&32u16.to_le_bytes()); // e_phentsize
-    b[44..46].copy_from_slice(&1u16.to_le_bytes()); // e_phnum = 1 (PT_LOAD)
-    // PT_LOAD at offset 52
-    b[52..56].copy_from_slice(&1u32.to_le_bytes());
-    b
-}
 
 fn make_arm32_et_rel_elf(total_len: usize) -> Vec<u8> {
     let mut b = vec![0u8; total_len.max(64)];
@@ -134,27 +93,15 @@ fn make_cprxd_arm32_elf(with_dbus: bool, with_markers: bool) -> Vec<u8> {
     b
 }
 
-fn make_minimal_fdt(strings: &[u8]) -> Vec<u8> {
-    let total = (56 + strings.len() + 3) & !3;
-    let mut dtb = vec![0u8; total.max(64)];
-    let dtb_len = dtb.len() as u32;
-    dtb[0..4].copy_from_slice(&0xD00D_FEEDu32.to_be_bytes());
-    dtb[4..8].copy_from_slice(&dtb_len.to_be_bytes());
-    dtb[8..12].copy_from_slice(&40u32.to_be_bytes());
-    dtb[12..16].copy_from_slice(&56u32.to_be_bytes());
-    dtb[16..20].copy_from_slice(&40u32.to_be_bytes());
-    dtb[20..24].copy_from_slice(&17u32.to_be_bytes());
-    dtb[24..28].copy_from_slice(&16u32.to_be_bytes());
-    dtb[32..36].copy_from_slice(&(strings.len() as u32).to_be_bytes());
-    dtb[36..40].copy_from_slice(&16u32.to_be_bytes());
-    dtb[40..44].copy_from_slice(&1u32.to_be_bytes());
-    dtb[48..52].copy_from_slice(&2u32.to_be_bytes());
-    dtb[52..56].copy_from_slice(&9u32.to_be_bytes());
-    dtb[56..56 + strings.len()].copy_from_slice(strings);
-    dtb
+fn build_synthetic_two_stage_base_bundle(root: &Path) -> PathBuf {
+    build_synthetic_two_stage_base_bundle_with_dtb(root, b"", "mzd-kit-base-0.4.9.tar.zst")
 }
 
-fn build_synthetic_two_stage_base_bundle(root: &Path) -> PathBuf {
+fn build_synthetic_two_stage_base_bundle_with_dtb(
+    root: &Path,
+    dtb_strings: &[u8],
+    out_name: &str,
+) -> PathBuf {
     let stub = root.join("stub.bin");
     let uboot = root.join("u-boot.bin");
     let s1_out = root.join("mzd-stage1.bin");
@@ -201,6 +148,7 @@ fn build_synthetic_two_stage_base_bundle(root: &Path) -> PathBuf {
     fs::write(fw_dir.join("ti-connectivity/wl128x-fw-5-sr.bin"), b"SRFW").unwrap();
     fs::write(fw_dir.join("vpu_fw_imx6q.bin"), b"VPUFW").unwrap();
     fs::write(fw_dir.join("regulatory.db"), b"REGDB").unwrap();
+    let _ = fs::remove_dir_all(fw_dir.join("rtw88"));
     fs::create_dir_all(fw_dir.join("rtw88")).unwrap();
     fs::write(fw_dir.join("rtw88/rtw8821a_fw.bin"), b"DONGLE").unwrap();
     std::os::unix::fs::symlink("rtw8821a_fw.bin", fw_dir.join("rtw88/alias.bin")).unwrap();
@@ -209,7 +157,6 @@ fn build_synthetic_two_stage_base_bundle(root: &Path) -> PathBuf {
     let slot_lz4 = root.join("slot-initramfs.cpio.lz4");
     let slot_rep = pack_slot_initramfs(&SlotInitramfsOptions {
         base_initramfs: None,
-        busybox_bin: None,
         firmware_dir: Some(fw_dir),
         slot_init: slot_elf,
         out_path: slot_lz4.clone(),
@@ -236,7 +183,7 @@ fn build_synthetic_two_stage_base_bundle(root: &Path) -> PathBuf {
     let mut zimage_bytes = vec![0xAA; 2048];
     zimage_bytes[0x24..0x28].copy_from_slice(&0x016f_2818u32.to_le_bytes());
     fs::write(&zimage, &zimage_bytes).unwrap();
-    fs::write(&dtb, make_minimal_fdt(b"")).unwrap();
+    fs::write(&dtb, make_minimal_fdt(dtb_strings)).unwrap();
     let base_cpio =
         option_a2_ffx00::cpio::build_newc_archive(&[option_a2_ffx00::cpio::CpioEntry {
             name: "init",
@@ -253,7 +200,7 @@ fn build_synthetic_two_stage_base_bundle(root: &Path) -> PathBuf {
     let bootstrap_bin = root.join("mzd-bootstrap");
     fs::write(&bootstrap_bin, make_static_arm32_elf(768)).unwrap();
 
-    let base_bundle = root.join("mzd-kit-base-0.4.9.tar.zst");
+    let base_bundle = root.join(out_name);
     pack_base_bundle(&BaseBundleOptions {
         kit_version: "0.4.9".to_string(),
         profile: "fastboot-emmc-boot1".to_string(),
@@ -277,15 +224,12 @@ fn bsp_stage1_stage2_slot_base_bundle_and_guest_zip_strict_verify() {
     let tmp = TempDir::new("e2e");
     let base_bundle = build_synthetic_two_stage_base_bundle(tmp.path());
 
-    let layer_src = tmp.path().join("layer-cprxd");
-    fs::create_dir_all(layer_src.join("usr/bin")).unwrap();
-    fs::write(
-        layer_src.join("usr/bin/cprxd"),
-        make_cprxd_arm32_elf(true, true),
-    )
-    .unwrap();
+    let cprxd_elf = make_cprxd_arm32_elf(true, true);
     let layer_tar = tmp.path().join("cprxd-0.4.9.tar.zst");
-    pack_layer_tarball(&layer_src, "cprxd", Some("0.4.9"), &layer_tar).unwrap();
+    write_layer_tar_zst(
+        &[("cprxd-0.4.9/usr/bin/cprxd", 0o755, &cprxd_elf)],
+        &layer_tar,
+    );
 
     let guest_dir = tmp.path().join("guest");
     let guest_rootfs = guest_dir.join("rootfs");
@@ -313,21 +257,6 @@ fn bsp_stage1_stage2_slot_base_bundle_and_guest_zip_strict_verify() {
     )
     .unwrap();
 
-    // Test CLI `mzd-pack lock-info --field`
-    let pack_bin = env!("CARGO_BIN_EXE_mzd-pack");
-    let info_out = Command::new(pack_bin)
-        .args([
-            "lock-info",
-            "--lock",
-            lock_path.to_str().unwrap(),
-            "--field",
-            "kit_version",
-        ])
-        .output()
-        .unwrap();
-    assert!(info_out.status.success());
-    assert_eq!(String::from_utf8_lossy(&info_out.stdout).trim(), "0.4.9");
-
     let mzd_out = tmp.path().join("demo.mzd");
     pack_guest_with_extras(
         &PackOptions {
@@ -335,7 +264,7 @@ fn bsp_stage1_stage2_slot_base_bundle_and_guest_zip_strict_verify() {
             guest_manifest_path: guest_toml.clone(),
             lock_path: lock_path.clone(),
             binary_override: Some(guest_bin.clone()),
-            base_bundle_override: Some(base_bundle.clone()),
+            base_bundle_override: Some(base_bundle),
             layer_overrides: BTreeMap::from([("cprxd".to_string(), layer_tar.clone())]),
             out_bundle: mzd_out.clone(),
             stage1_bin: None,
@@ -348,10 +277,6 @@ fn bsp_stage1_stage2_slot_base_bundle_and_guest_zip_strict_verify() {
         &PackExtras {
             version_override: Some("v2.0.0-test".to_string()),
             fast: true,
-            override_layer1_bins: BTreeMap::new(),
-            override_init_dir: None,
-            override_kernel: None,
-            override_dtb: None,
         },
     )
     .unwrap();
@@ -377,16 +302,28 @@ fn bsp_stage1_stage2_slot_base_bundle_and_guest_zip_strict_verify() {
     }
 
     // Packing a DTB that contains mzd.bench=1 MUST fail strict consumer verification
-    let bad_dtb = tmp.path().join("bench.dtb");
-    fs::write(&bad_dtb, make_minimal_fdt(b"mzd.bench=1\0")).unwrap();
+    let bench_base = build_synthetic_two_stage_base_bundle_with_dtb(
+        tmp.path(),
+        b"mzd.bench=1\0",
+        "mzd-kit-base-bench.tar.zst",
+    );
+    let bench_lock = guest_dir.join("mzd-kit-bench.lock");
+    write_lock_for_bundle_and_layers(
+        &bench_base,
+        "0.4.9",
+        "fastboot-emmc-boot1",
+        &[("cprxd".to_string(), layer_tar.clone())],
+        &bench_lock,
+    )
+    .unwrap();
     let bad_mzd = tmp.path().join("demo-bench.mzd");
     pack_guest_with_extras(
         &PackOptions {
             guest_dir,
             guest_manifest_path: guest_toml,
-            lock_path,
+            lock_path: bench_lock,
             binary_override: Some(guest_bin),
-            base_bundle_override: Some(base_bundle),
+            base_bundle_override: Some(bench_base),
             layer_overrides: BTreeMap::from([("cprxd".to_string(), layer_tar)]),
             out_bundle: bad_mzd.clone(),
             stage1_bin: None,
@@ -396,13 +333,11 @@ fn bsp_stage1_stage2_slot_base_bundle_and_guest_zip_strict_verify() {
             allow_bench_cmdline: false,
             allow_live_only_no_rootfs: false,
         },
-        &PackExtras {
-            override_dtb: Some(bad_dtb),
-            ..PackExtras::default()
-        },
+        &PackExtras::default(),
     )
     .unwrap();
-    assert!(verify_mzd_bundle_file_strict(&bad_mzd, false, true).is_err());
+    let bench_err = verify_mzd_bundle_file_strict(&bad_mzd, false, true).unwrap_err();
+    assert!(bench_err.to_string().contains("mzd.bench=1"), "{bench_err}");
 }
 
 #[test]
@@ -448,15 +383,12 @@ fn strict_consumer_rejects_lobotomized_cprxd_and_zip_symlink_dest() {
     let tmp = TempDir::new("strict-neg");
     let base_bundle = build_synthetic_two_stage_base_bundle(tmp.path());
 
-    let layer_src = tmp.path().join("layer-bad-cprxd");
-    fs::create_dir_all(layer_src.join("usr/bin")).unwrap();
-    fs::write(
-        layer_src.join("usr/bin/cprxd"),
-        make_cprxd_arm32_elf(false, true), // missing DT_NEEDED libdbus-1.so.3!
-    )
-    .unwrap();
+    let bad_cprxd_elf = make_cprxd_arm32_elf(false, true); // missing DT_NEEDED libdbus-1.so.3!
     let layer_tar = tmp.path().join("cprxd-bad.tar.zst");
-    pack_layer_tarball(&layer_src, "cprxd", Some("0.4.9"), &layer_tar).unwrap();
+    write_layer_tar_zst(
+        &[("cprxd-0.4.9/usr/bin/cprxd", 0o755, &bad_cprxd_elf)],
+        &layer_tar,
+    );
 
     let guest_dir = tmp.path().join("guest");
     fs::create_dir_all(&guest_dir).unwrap();

@@ -142,29 +142,7 @@ fn build_dbus(jobs: &str) -> Result<(), String> {
     run_status(
         armhf_cmd("make", dbus_dir).args(["DESTDIR=/tmp/prefix", "install"]),
         "dbus install",
-    )?;
-
-    let pc_path = Path::new("/tmp/prefix/usr/lib/arm-linux-gnueabihf/pkgconfig/dbus-1.pc");
-    let pc = fs::read_to_string(pc_path).map_err(|e| format!("read dbus-1.pc: {e}"))?;
-    let rewritten: String = pc
-        .lines()
-        .map(|l| {
-            if let Some(rest) = l.strip_prefix("prefix=/usr") {
-                format!("prefix=/tmp/prefix/usr{rest}")
-            } else if let Some(rest) = l.strip_prefix("exec_prefix=/usr") {
-                format!("exec_prefix=/tmp/prefix/usr{rest}")
-            } else if let Some(rest) = l.strip_prefix("libdir=/usr/") {
-                format!("libdir=/tmp/prefix/usr/{rest}")
-            } else if let Some(rest) = l.strip_prefix("includedir=/usr/") {
-                format!("includedir=/tmp/prefix/usr/{rest}")
-            } else {
-                l.to_string()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-        + "\n";
-    fs::write(pc_path, rewritten).map_err(|e| format!("write dbus-1.pc: {e}"))
+    )
 }
 
 fn build_bluez(jobs: &str) -> Result<(), String> {

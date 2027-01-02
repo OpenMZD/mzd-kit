@@ -379,7 +379,8 @@ impl CooperativeDrmYield {
                     self.phase = YieldPhase::Yielded {
                         acked_at: now,
                         saw_failover: false,
-                        claim_through_non_reverse_failover: false,
+                        claim_through_non_reverse_failover: claim_through_non_reverse_failover
+                            && ack.status != AckStatus::InhibitedByReverse,
                     };
                     Ok(false)
                 }

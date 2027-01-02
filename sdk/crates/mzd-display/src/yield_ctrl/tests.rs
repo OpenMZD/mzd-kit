@@ -443,3 +443,47 @@ fn for_startup_handles_normal_reverse_boot_prompt_and_non_master() {
     assert!(!ctrl_nomaster.is_yielded());
     assert!(disp.is_master());
 }
+
+#[test]
+fn for_startup_boot_prompt_claim_retries_after_non_reverse_ack_rejection() {
+    let mut lb = LoopbackHal::new("for-startup-retry");
+    let t0 = Instant::now();
+    let failover_only = snap_with_flags(MzdFlags::DRM_FAILOVER);
+    let mut disp = MockDisplay::new();
+    disp.master = false;
+    let mut ctrl_retry = CooperativeDrmYield::for_startup(&failover_only, &disp);
+    assert!(ctrl_retry
+        .poll_reclaim_at(&failover_only, &mut disp, &lb.cli, 50, t0)
+        .unwrap());
+    let _ = lb.peer.recv().unwrap();
+    let transient_blocked = HalAck {
+        status: AckStatus::BlockedByInterlock,
+        detail: "retry".to_owned(),
+        persisted: false,
+    };
+    assert!(!ctrl_retry
+        .on_ack_at(
+            50,
+            &transient_blocked,
+            &mut disp,
+            t0 + Duration::from_millis(5)
+        )
+        .unwrap());
+    assert!(ctrl_retry
+        .poll_reclaim_at(
+            &failover_only,
+            &mut disp,
+            &lb.cli,
+            51,
+            t0 + Duration::from_millis(300)
+        )
+        .unwrap());
+    assert_eq!(
+        lb.peer.recv().unwrap(),
+        HalFrame::Command {
+            id: 51,
+            want_ack: true,
+            cmd: HalCommand::ClaimDrmMaster,
+        }
+    );
+}

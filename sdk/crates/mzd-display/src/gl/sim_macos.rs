@@ -4,7 +4,7 @@
 //! Zero external crates, zero window-server dependency (works both inside `mzd-vm --gui` and
 //! headless `mzd-vm screenshot` / CI), zero hot-loop heap allocations.
 
-use super::util::{cstr_to_string, flip_rgba_rows_in_place, with_c_symbol};
+use super::util::{cstr_to_string, dlsym_req, flip_rgba_rows_in_place, with_c_symbol};
 use super::GlConfig;
 use crate::drm_common::{
     compute_swap_telemetry, SwapTelemetry, DEFAULT_HEIGHT, DEFAULT_WIDTH, PIXEL_COUNT,
@@ -64,7 +64,6 @@ struct MacGlLibs {
     destroy_context: unsafe extern "C" fn(CGLContextObj) -> CGLError,
 
     get_string: unsafe extern "C" fn(c_uint) -> *const u8,
-    get_error: unsafe extern "C" fn() -> c_uint,
     get_integerv: unsafe extern "C" fn(c_uint, *mut c_int),
     pixel_storei: unsafe extern "C" fn(c_uint, c_int),
     read_pixels: unsafe extern "C" fn(c_int, c_int, c_int, c_int, c_uint, c_uint, *mut c_void),
@@ -104,34 +103,6 @@ unsafe impl Sync for MacGlLibs {}
 
 static MAC_GL_LIBS: OnceLock<Result<MacGlLibs, String>> = OnceLock::new();
 
-unsafe fn dlsym_req<T: Copy>(lib: *mut c_void, sym: &[u8]) -> Result<T, String> {
-    let p = libc::dlsym(lib, sym.as_ptr() as *const c_char);
-    if p.is_null() {
-        let name = core::str::from_utf8(&sym[..sym.len().saturating_sub(1)]).unwrap_or("?");
-        return Err(format!("OpenGL.framework missing required symbol: {name}"));
-    }
-    Ok(core::mem::transmute_copy(&p))
-}
-
-unsafe fn dlsym_fallback<T: Copy>(
-    lib: *mut c_void,
-    core_sym: &[u8],
-    ext_sym: &[u8],
-) -> Result<T, String> {
-    let p = libc::dlsym(lib, core_sym.as_ptr() as *const c_char);
-    let p = if p.is_null() {
-        libc::dlsym(lib, ext_sym.as_ptr() as *const c_char)
-    } else {
-        p
-    };
-    if p.is_null() {
-        let name =
-            core::str::from_utf8(&core_sym[..core_sym.len().saturating_sub(1)]).unwrap_or("?");
-        return Err(format!("OpenGL.framework missing required symbol: {name}"));
-    }
-    Ok(core::mem::transmute_copy(&p))
-}
-
 fn load_mac_gl_libs() -> Result<&'static MacGlLibs, DisplayError> {
     let res = MAC_GL_LIBS.get_or_init(|| unsafe {
         let lib = libc::dlopen(
@@ -146,74 +117,33 @@ fn load_mac_gl_libs() -> Result<&'static MacGlLibs, DisplayError> {
 
         Ok(MacGlLibs {
             lib,
-            choose_pixel_format: dlsym_req(lib, b"CGLChoosePixelFormat\0")?,
-            destroy_pixel_format: dlsym_req(lib, b"CGLDestroyPixelFormat\0")?,
-            create_context: dlsym_req(lib, b"CGLCreateContext\0")?,
-            set_current_context: dlsym_req(lib, b"CGLSetCurrentContext\0")?,
-            destroy_context: dlsym_req(lib, b"CGLDestroyContext\0")?,
+            choose_pixel_format: dlsym_req(lib, "CGLChoosePixelFormat")?,
+            destroy_pixel_format: dlsym_req(lib, "CGLDestroyPixelFormat")?,
+            create_context: dlsym_req(lib, "CGLCreateContext")?,
+            set_current_context: dlsym_req(lib, "CGLSetCurrentContext")?,
+            destroy_context: dlsym_req(lib, "CGLDestroyContext")?,
 
-            get_string: dlsym_req(lib, b"glGetString\0")?,
-            get_error: dlsym_req(lib, b"glGetError\0")?,
-            get_integerv: dlsym_req(lib, b"glGetIntegerv\0")?,
-            pixel_storei: dlsym_req(lib, b"glPixelStorei\0")?,
-            read_pixels: dlsym_req(lib, b"glReadPixels\0")?,
-            finish: dlsym_req(lib, b"glFinish\0")?,
-            viewport: dlsym_req(lib, b"glViewport\0")?,
-            gen_textures: dlsym_req(lib, b"glGenTextures\0")?,
-            bind_texture: dlsym_req(lib, b"glBindTexture\0")?,
-            tex_parameteri: dlsym_req(lib, b"glTexParameteri\0")?,
-            tex_image_2d: dlsym_req(lib, b"glTexImage2D\0")?,
-            delete_textures: dlsym_req(lib, b"glDeleteTextures\0")?,
-            gen_framebuffers: dlsym_fallback(
-                lib,
-                b"glGenFramebuffers\0",
-                b"glGenFramebuffersEXT\0",
-            )?,
-            bind_framebuffer: dlsym_fallback(
-                lib,
-                b"glBindFramebuffer\0",
-                b"glBindFramebufferEXT\0",
-            )?,
-            framebuffer_texture_2d: dlsym_fallback(
-                lib,
-                b"glFramebufferTexture2D\0",
-                b"glFramebufferTexture2DEXT\0",
-            )?,
-            check_framebuffer_status: dlsym_fallback(
-                lib,
-                b"glCheckFramebufferStatus\0",
-                b"glCheckFramebufferStatusEXT\0",
-            )?,
-            delete_framebuffers: dlsym_fallback(
-                lib,
-                b"glDeleteFramebuffers\0",
-                b"glDeleteFramebuffersEXT\0",
-            )?,
-            gen_renderbuffers: dlsym_fallback(
-                lib,
-                b"glGenRenderbuffers\0",
-                b"glGenRenderbuffersEXT\0",
-            )?,
-            bind_renderbuffer: dlsym_fallback(
-                lib,
-                b"glBindRenderbuffer\0",
-                b"glBindRenderbufferEXT\0",
-            )?,
-            renderbuffer_storage: dlsym_fallback(
-                lib,
-                b"glRenderbufferStorage\0",
-                b"glRenderbufferStorageEXT\0",
-            )?,
-            framebuffer_renderbuffer: dlsym_fallback(
-                lib,
-                b"glFramebufferRenderbuffer\0",
-                b"glFramebufferRenderbufferEXT\0",
-            )?,
-            delete_renderbuffers: dlsym_fallback(
-                lib,
-                b"glDeleteRenderbuffers\0",
-                b"glDeleteRenderbuffersEXT\0",
-            )?,
+            get_string: dlsym_req(lib, "glGetString")?,
+            get_integerv: dlsym_req(lib, "glGetIntegerv")?,
+            pixel_storei: dlsym_req(lib, "glPixelStorei")?,
+            read_pixels: dlsym_req(lib, "glReadPixels")?,
+            finish: dlsym_req(lib, "glFinish")?,
+            viewport: dlsym_req(lib, "glViewport")?,
+            gen_textures: dlsym_req(lib, "glGenTextures")?,
+            bind_texture: dlsym_req(lib, "glBindTexture")?,
+            tex_parameteri: dlsym_req(lib, "glTexParameteri")?,
+            tex_image_2d: dlsym_req(lib, "glTexImage2D")?,
+            delete_textures: dlsym_req(lib, "glDeleteTextures")?,
+            gen_framebuffers: dlsym_req(lib, "glGenFramebuffers")?,
+            bind_framebuffer: dlsym_req(lib, "glBindFramebuffer")?,
+            framebuffer_texture_2d: dlsym_req(lib, "glFramebufferTexture2D")?,
+            check_framebuffer_status: dlsym_req(lib, "glCheckFramebufferStatus")?,
+            delete_framebuffers: dlsym_req(lib, "glDeleteFramebuffers")?,
+            gen_renderbuffers: dlsym_req(lib, "glGenRenderbuffers")?,
+            bind_renderbuffer: dlsym_req(lib, "glBindRenderbuffer")?,
+            renderbuffer_storage: dlsym_req(lib, "glRenderbufferStorage")?,
+            framebuffer_renderbuffer: dlsym_req(lib, "glFramebufferRenderbuffer")?,
+            delete_renderbuffers: dlsym_req(lib, "glDeleteRenderbuffers")?,
         })
     });
 
@@ -410,7 +340,6 @@ impl SimMacosGl {
             };
 
             (libs.viewport)(0, 0, DEFAULT_WIDTH as c_int, DEFAULT_HEIGHT as c_int);
-            let _ = (libs.get_error)();
 
             let renderer_info = format!(
                 "CGL | {} | {} | {}",

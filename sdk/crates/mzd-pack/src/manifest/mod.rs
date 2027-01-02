@@ -302,29 +302,6 @@ impl GuestManifest {
             }),
         }
     }
-
-    /// Resolve the host binary path and optional target rootfs path without failing on missing files.
-    ///
-    /// Honors `[guest] binary` first, then `<guest_root>/<rootfs>/<target_rel>` when present,
-    /// otherwise falls back to `host_entrypoint_path(guest_root)`.
-    pub fn resolve_entrypoint_source(&self, guest_root: &Path) -> (PathBuf, Option<String>) {
-        let root = normalize_guest_root(guest_root);
-        if let Some(ref bin_rel) = self.binary {
-            return (root.join(bin_rel), None);
-        }
-        if let Some(ref rf) = self.rootfs {
-            let target_rel = self
-                .entrypoint
-                .strip_prefix("/")
-                .unwrap_or(&self.entrypoint);
-            let in_rootfs = root.join(rf).join(target_rel);
-            if in_rootfs.exists() {
-                let abs = format!("/{}", target_rel.to_string_lossy());
-                return (in_rootfs, Some(abs));
-            }
-        }
-        (self.host_entrypoint_path(root), None)
-    }
 }
 
 /// Pinned optional sidecar layer entry inside `mzd-kit.lock` (`[[layers]]`).

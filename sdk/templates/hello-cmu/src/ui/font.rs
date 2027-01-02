@@ -294,12 +294,7 @@ pub(super) fn draw_text_right_i32(
     );
 }
 
-pub(super) fn draw_text_centered_i32(
-    pixels: &mut [u32],
-    rect: RectI32,
-    text: &str,
-    style: TextStyle,
-) {
+pub(super) fn draw_text_centered(pixels: &mut [u32], rect: RectI32, text: &str, style: TextStyle) {
     let eng = FontEngine::global();
     let clamped_cap = style.cap_px.max(ISO15008_MIN_TEXT_PX as f32);
     let tw = eng.measure_width(text, clamped_cap, style.weight).round() as i32;
@@ -319,19 +314,4 @@ pub(super) fn draw_text_centered_i32(
             ..style
         },
     );
-}
-
-pub(super) fn draw_text_clipped(
-    pixels: &mut [u32],
-    x: usize,
-    top_y: usize,
-    max_x: usize,
-    text: &str,
-    style: TextStyle,
-) -> f32 {
-    draw_text_i32(pixels, x as i32, top_y as i32, max_x as i32, text, style)
-}
-
-pub(super) fn draw_text_centered(pixels: &mut [u32], rect: RectI32, text: &str, style: TextStyle) {
-    draw_text_centered_i32(pixels, rect, text, style);
 }

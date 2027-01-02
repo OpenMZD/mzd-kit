@@ -1,18 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! `mzdctl` — Zero-bloat CLI for `/run/mzd/{state.shm,input.sock,hal.sock}`.
 
-pub mod bt_info;
-pub mod cli;
-pub mod fmt;
-mod fmt_layer1;
+mod bt_info;
+mod cli;
+mod fmt;
 
-pub use bt_info::{
-    decode_mgmt_read_info_frame, format_bt_info_json, format_bt_info_text,
-    parse_mgmt_read_info_reply, run_bt_info, run_bt_info_with_controller, BtControllerMgmtInfo,
-    BtInfoSnapshot, MGMT_SETTING_BONDABLE, MGMT_SETTING_CONNECTABLE, MGMT_SETTING_DISCOVERABLE,
-    MGMT_SETTING_FAST_CONNECTABLE, MGMT_SETTING_POWERED,
-};
-
+use bt_info::run_bt_info;
 use cli::{parse_args, usage_text, Action, ParsedCli};
 use fmt::{
     ack_status_name, format_ack_json, format_ack_text, format_hal_frame_json,
@@ -69,81 +62,130 @@ pub fn run_from_args<W1: Write, W2: Write>(
     }
 }
 
-pub fn resolve_run_dir(cli: &ParsedCli) -> PathBuf {
-    cli.run_dir.clone().unwrap_or_else(runtime_dir)
+pub(crate) fn connect_hal_nonblocking(run_dir: &Path) -> Result<HalClient, String> {
+    let path = endpoint_path(run_dir, HAL_SOCK_FILE);
+    let client = HalClient::connect(&path)
+        .map_err(|e| format!("failed to connect to {}: {e}", path.display()))?;
+    client
+        .set_nonblocking(true)
+        .map_err(|e| format!("failed to set hal.sock non-blocking: {e}"))?;
+    Ok(client)
 }
 
-pub fn execute<W1: Write, W2: Write>(
-    cli: &ParsedCli,
-    stdout: &mut W1,
-    stderr: &mut W2,
+pub(crate) fn poll_hal_readable(
+    fd: RawFd,
+    deadline: Instant,
+    timeout: Duration,
+    waiting_for: &str,
 ) -> Result<(), String> {
-    match &cli.action {
-        Action::Help => {
-            let _ = write!(stdout, "{}", usage_text());
-            Ok(())
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(format!(
+                "timed out after {} ms waiting for {waiting_for}",
+                timeout.as_millis()
+            ));
         }
-        Action::Version => {
-            let _ = writeln!(stdout, "mzdctl {}", env!("CARGO_PKG_VERSION"));
-            Ok(())
+        let rem_ms = rem.as_millis().min(250) as libc::c_int;
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` references a valid stack `pollfd` with an open `hal.sock` descriptor.
+        let rc = unsafe { libc::poll(&mut pfd, 1, rem_ms.max(1)) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(format!("poll(hal.sock) failed: {err}"));
         }
-        Action::Status => {
-            let run_dir = resolve_run_dir(cli);
-            run_status(&run_dir, cli.json, stdout)
+        if rc == 0 {
+            continue;
         }
-        Action::Diag => {
-            let run_dir = resolve_run_dir(cli);
-            let timeout = Duration::from_millis(cli.timeout_ms);
-            run_diag(&run_dir, timeout, cli.json, stdout)
+        if (pfd.revents & libc::POLLIN) != 0 {
+            return Ok(());
         }
-        Action::BtInfo => {
-            let run_dir = resolve_run_dir(cli);
-            let timeout = Duration::from_millis(cli.timeout_ms);
-            run_bt_info(&run_dir, timeout, cli.json, stdout)
-        }
-        Action::Watch { hal, input, count } => {
-            let run_dir = resolve_run_dir(cli);
-            install_signal_handlers();
-            run_watch(&run_dir, *hal, *input, *count, cli.json, stdout, stderr)
-        }
-        Action::Commands(cmds) => {
-            let run_dir = resolve_run_dir(cli);
-            let timeout = Duration::from_millis(cli.timeout_ms);
-            run_commands(&run_dir, cmds, timeout, cli.json, stdout)
+        if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+            return Err(format!(
+                "hal.sock closed before {waiting_for} arrived (revents=0x{:x})",
+                pfd.revents
+            ));
         }
     }
 }
 
+pub(crate) fn write_stdout_checked<W: Write>(
+    stdout: &mut W,
+    write_op: impl FnOnce(&mut W) -> io::Result<()>,
+) -> Result<(), String> {
+    match write_op(stdout) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(e) => Err(format!("stdout write failed: {e}")),
+    }
+}
+
+fn is_skippable_forward_compat(err: &ProtocolError) -> bool {
+    matches!(
+        err,
+        ProtocolError::InvalidField(_) | ProtocolError::UnknownOpcode(_) | ProtocolError::Tlv(_)
+    )
+}
+
+fn resolve_run_dir(cli: &ParsedCli) -> PathBuf {
+    cli.run_dir.clone().unwrap_or_else(runtime_dir)
+}
+
+fn execute<W1: Write, W2: Write>(
+    cli: &ParsedCli,
+    stdout: &mut W1,
+    stderr: &mut W2,
+) -> Result<(), String> {
+    let run_dir = || resolve_run_dir(cli);
+    let timeout = Duration::from_millis(cli.timeout_ms);
+    match &cli.action {
+        Action::Help => write_stdout_checked(stdout, |w| write!(w, "{}", usage_text())),
+        Action::Version => write_stdout_checked(stdout, |w| {
+            writeln!(w, "mzdctl {}", env!("CARGO_PKG_VERSION"))
+        }),
+        Action::Status => run_status(&run_dir(), cli.json, stdout),
+        Action::Diag => run_diag(&run_dir(), timeout, cli.json, stdout),
+        Action::BtInfo => run_bt_info(&run_dir(), timeout, cli.json, stdout),
+        Action::Watch { hal, input, count } => {
+            install_signal_handlers();
+            run_watch(&run_dir(), *hal, *input, *count, cli.json, stdout, stderr)
+        }
+        Action::Command(cmd) => run_command(&run_dir(), cmd, timeout, cli.json, stdout),
+    }
+}
+
 /// Read the 64-byte `state.shm` seqlock snapshot (`< 50 ns`) and format it.
-pub fn run_status<W: Write>(run_dir: &Path, json: bool, stdout: &mut W) -> Result<(), String> {
+fn run_status<W: Write>(run_dir: &Path, json: bool, stdout: &mut W) -> Result<(), String> {
     let path = endpoint_path(run_dir, STATE_SHM_FILE);
     let reader = StateShmReader::open(&path)
         .map_err(|e| format!("failed to open {}: {e}", path.display()))?;
     let snap = reader
         .try_read()
         .ok_or_else(|| format!("{} is uninitialized or invalid MZDS header", path.display()))?;
-    if json {
-        let _ = writeln!(stdout, "{}", format_status_json(&snap));
-    } else {
-        let _ = write!(stdout, "{}", format_status_text(&snap));
-    }
-    Ok(())
+    write_stdout_checked(stdout, |w| {
+        if json {
+            writeln!(w, "{}", format_status_json(&snap))
+        } else {
+            write!(w, "{}", format_status_text(&snap))
+        }
+    })
 }
 
 /// Request and print `mzdd`'s bounded 64 KiB in-memory flight recorder (`CmdDumpFlightRecorder`).
-pub fn run_diag<W: Write>(
+fn run_diag<W: Write>(
     run_dir: &Path,
     timeout: Duration,
     json: bool,
     stdout: &mut W,
 ) -> Result<(), String> {
-    let path = endpoint_path(run_dir, HAL_SOCK_FILE);
-    let mut client = HalClient::connect(&path)
-        .map_err(|e| format!("failed to connect to {}: {e}", path.display()))?;
-    client
-        .set_nonblocking(true)
-        .map_err(|e| format!("failed to set hal.sock non-blocking: {e}"))?;
-
+    let mut client = connect_hal_nonblocking(run_dir)?;
     let req_id: u32 = 1;
     client
         .send_cmd(req_id, true, HalCommand::DumpFlightRecorder)
@@ -157,125 +199,85 @@ pub fn run_diag<W: Write>(
     loop {
         loop {
             match client.try_recv() {
-                Ok(Some(frame)) => match frame {
-                    HalFrame::Event(HalEvent::FlightRecorder {
-                        chunk_index,
-                        total_entries: tot,
-                        dropped_entries: drp,
-                        text,
-                        ..
-                    }) => {
-                        total_entries = tot;
-                        dropped_entries = drp;
-                        chunks.push((chunk_index, text));
+                Ok(Some(HalFrame::Event(HalEvent::FlightRecorder {
+                    chunk_index,
+                    total_entries: tot,
+                    dropped_entries: drp,
+                    text,
+                    ..
+                }))) => {
+                    total_entries = tot;
+                    dropped_entries = drp;
+                    chunks.push((chunk_index, text));
+                }
+                Ok(Some(HalFrame::Ack { id, ack })) if id == req_id => {
+                    if ack.status != AckStatus::Ok {
+                        return Err(format!(
+                            "diag rejected ({}: {})",
+                            ack_status_name(ack.status),
+                            ack.detail
+                        ));
                     }
-                    HalFrame::Ack { id, ack } if id == req_id => {
-                        if ack.status != AckStatus::Ok {
-                            return Err(format!(
-                                "diag rejected ({}: {})",
-                                ack_status_name(ack.status),
-                                ack.detail
-                            ));
-                        }
-                        chunks.sort_by_key(|(idx, _)| *idx);
-                        let mut full = String::new();
-                        for (_, t) in chunks {
-                            full.push_str(&t);
-                        }
+                    chunks.sort_by_key(|(idx, _)| *idx);
+                    let full: String = chunks.into_iter().map(|(_, t)| t).collect();
+                    return write_stdout_checked(stdout, |w| {
                         if json {
-                            let _ = writeln!(
-                                stdout,
+                            writeln!(
+                                w,
                                 "{{\"total_entries\":{total_entries},\"dropped_entries\":{dropped_entries},\"log\":{}}}",
                                 json_escape(&full)
-                            );
+                            )
                         } else {
-                            let _ = writeln!(
-                                stdout,
+                            writeln!(
+                                w,
                                 "# mzdd flight recorder (total_entries={total_entries} dropped_entries={dropped_entries})"
-                            );
-                            let _ = write!(stdout, "{full}");
+                            )?;
+                            write!(w, "{full}")
                         }
-                        return Ok(());
-                    }
-                    _ => {}
-                },
-                Ok(None) => break,
-                Err(
-                    ProtocolError::InvalidField(_)
-                    | ProtocolError::UnknownOpcode(_)
-                    | ProtocolError::Tlv(_),
-                ) => {
-                    // Forward-compat: skip unrelated connect-burst / newer-daemon frames whose
-                    // schema or opcode is unknown to this build (`try_recv()` already drained the
-                    // complete wire frame from the socket/buffer).
-                    continue;
+                    });
                 }
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(ref e) if is_skippable_forward_compat(e) => continue,
                 Err(e) => return Err(format!("hal.sock recv failed: {e}")),
             }
         }
-
-        let now = Instant::now();
-        if now >= deadline {
-            return Err(format!(
-                "timed out after {} ms waiting for flight recorder dump",
-                timeout.as_millis()
-            ));
-        }
-        let rem_ms = (deadline - now).as_millis().min(250) as libc::c_int;
-        let mut pfd = libc::pollfd {
-            fd: client.raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let rc = unsafe { libc::poll(&mut pfd, 1, rem_ms.max(1)) };
-        if rc < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(format!("poll(hal.sock) failed: {err}"));
-        }
+        poll_hal_readable(client.raw_fd(), deadline, timeout, "flight recorder dump")?;
     }
 }
 
-/// Send one or more commands over `hal.sock` (`want_ack = true`) and wait for each matching `Ack`.
-pub fn run_commands<W: Write>(
+/// Send one command over `hal.sock` (`want_ack = true`) and wait for its matching `Ack`.
+fn run_command<W: Write>(
     run_dir: &Path,
-    cmds: &[HalCommand],
+    cmd: &HalCommand,
     timeout: Duration,
     json: bool,
     stdout: &mut W,
 ) -> Result<(), String> {
-    let path = endpoint_path(run_dir, HAL_SOCK_FILE);
-    let mut client = HalClient::connect(&path)
-        .map_err(|e| format!("failed to connect to {}: {e}", path.display()))?;
-    client
-        .set_nonblocking(true)
-        .map_err(|e| format!("failed to set hal.sock non-blocking: {e}"))?;
-
-    for (idx, cmd) in cmds.iter().enumerate() {
-        let id = (idx as u32) + 1;
-        let ack = send_and_wait_ack(&mut client, id, cmd.clone(), timeout)?;
+    let mut client = connect_hal_nonblocking(run_dir)?;
+    let id = 1u32;
+    let ack = send_and_wait_ack(&mut client, id, cmd.clone(), timeout)?;
+    write_stdout_checked(stdout, |w| {
         if json {
-            let _ = writeln!(stdout, "{}", format_ack_json(id, &ack));
+            writeln!(w, "{}", format_ack_json(id, &ack))
         } else {
-            let _ = writeln!(stdout, "{}", format_ack_text(id, &ack));
+            writeln!(w, "{}", format_ack_text(id, &ack))
         }
-        if ack.status != AckStatus::Ok {
-            let reason = if ack.detail.is_empty() {
-                ack_status_name(ack.status).to_string()
-            } else {
-                format!("{}: {}", ack_status_name(ack.status), ack.detail)
-            };
-            return Err(format!("command rejected ({reason})"));
-        }
+    })?;
+    if ack.status != AckStatus::Ok {
+        let reason = if ack.detail.is_empty() {
+            ack_status_name(ack.status).to_string()
+        } else {
+            format!("{}: {}", ack_status_name(ack.status), ack.detail)
+        };
+        return Err(format!("command rejected ({reason})"));
     }
     Ok(())
 }
 
 /// Send `cmd` with `want_ack = true` and poll until the matching `HalFrame::Ack { id, .. }` arrives,
-/// skipping any connect-burst `Hello` / `Event` frames.
-pub fn send_and_wait_ack(
+/// skipping any connect-burst `Hello` / `Event` / forward-compat frames.
+fn send_and_wait_ack(
     client: &mut HalClient,
     id: u32,
     cmd: HalCommand,
@@ -286,44 +288,23 @@ pub fn send_and_wait_ack(
         .map_err(|e| format!("failed to send HAL command: {e}"))?;
 
     let deadline = Instant::now() + timeout;
+    let waiting_for = format!("HAL ack id={id}");
     loop {
-        while let Some(frame) = client
-            .try_recv()
-            .map_err(|e| format!("hal.sock recv failed: {e}"))?
-        {
-            if let HalFrame::Ack { id: ack_id, ack } = frame {
-                if ack_id == id {
-                    return Ok(ack);
-                }
+        loop {
+            match client.try_recv() {
+                Ok(Some(HalFrame::Ack { id: ack_id, ack })) if ack_id == id => return Ok(ack),
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(ref e) if is_skippable_forward_compat(e) => continue,
+                Err(e) => return Err(format!("hal.sock recv failed: {e}")),
             }
         }
-
-        let now = Instant::now();
-        if now >= deadline {
-            return Err(format!(
-                "timed out after {} ms waiting for HAL ack id={id}",
-                timeout.as_millis()
-            ));
-        }
-        let rem_ms = (deadline - now).as_millis().min(250) as libc::c_int;
-        let mut pfd = libc::pollfd {
-            fd: client.raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let rc = unsafe { libc::poll(&mut pfd, 1, rem_ms.max(1)) };
-        if rc < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(format!("poll(hal.sock) failed: {err}"));
-        }
+        poll_hal_readable(client.raw_fd(), deadline, timeout, &waiting_for)?;
     }
 }
 
 /// Stream decoded frames from `hal.sock` and/or `input.sock` using zero-spin `poll()`.
-pub fn run_watch<W1: Write, W2: Write>(
+fn run_watch<W1: Write, W2: Write>(
     run_dir: &Path,
     want_hal: bool,
     want_input: bool,
@@ -333,22 +314,20 @@ pub fn run_watch<W1: Write, W2: Write>(
     stderr: &mut W2,
 ) -> Result<(), String> {
     let mut hal_client = if want_hal {
-        let path = endpoint_path(run_dir, HAL_SOCK_FILE);
-        match HalClient::connect(&path) {
+        match connect_hal_nonblocking(run_dir) {
             Ok(cli) => {
-                cli.set_nonblocking(true)
-                    .map_err(|e| format!("failed to set hal.sock non-blocking: {e}"))?;
                 // Identify as a read-only utility peer so disconnecting `watch` with 0 Guests
                 // connected never increments Guest crash-loop recovery (`want_ack = false` avoids
                 // injecting an Ack line into watch stdout).
-                let _ = cli.send_cmd(0, false, HalCommand::Ping);
+                cli.send_cmd(0, false, HalCommand::Ping)
+                    .map_err(|e| format!("failed to send utility ping on hal.sock: {e}"))?;
                 Some(cli)
             }
             Err(e) => {
                 if !want_input {
-                    return Err(format!("failed to connect to {}: {e}", path.display()));
+                    return Err(e);
                 }
-                let _ = writeln!(stderr, "warn: skipping {} ({e})", path.display());
+                let _ = writeln!(stderr, "warn: skipping hal.sock ({e})");
                 None
             }
         }
@@ -382,55 +361,33 @@ pub fn run_watch<W1: Write, W2: Write>(
     let mut emitted: usize = 0;
 
     while !STOP_REQUESTED.load(Ordering::SeqCst) {
-        if let Some(max) = limit {
-            if emitted >= max {
-                break;
-            }
+        if limit.is_some_and(|max| emitted >= max) {
+            break;
         }
-
-        // Drain any already-buffered frames first before sleeping in poll().
         if let Some(hal) = hal_client.as_mut() {
-            match drain_hal(hal, limit, &mut emitted, json, stdout) {
-                Ok(DrainOutcome::Continue) => {}
-                Ok(DrainOutcome::Eof) => hal_client = None,
-                Ok(DrainOutcome::BrokenPipe) => return Ok(()),
-                Err(e) => return Err(e),
+            match drain_hal(hal, limit, &mut emitted, json, stdout)? {
+                DrainOutcome::Continue => {}
+                DrainOutcome::Eof => hal_client = None,
+                DrainOutcome::BrokenPipe => return Ok(()),
             }
         }
-        if let Some(max) = limit {
-            if emitted >= max {
-                break;
-            }
+        if limit.is_some_and(|max| emitted >= max) {
+            break;
         }
         if let Some(inp) = input_client.as_mut() {
-            match drain_input(inp, limit, &mut emitted, json, stdout) {
-                Ok(DrainOutcome::Continue) => {}
-                Ok(DrainOutcome::Eof) => input_client = None,
-                Ok(DrainOutcome::BrokenPipe) => return Ok(()),
-                Err(e) => return Err(e),
+            match drain_input(inp, limit, &mut emitted, json, stdout)? {
+                DrainOutcome::Continue => {}
+                DrainOutcome::Eof => input_client = None,
+                DrainOutcome::BrokenPipe => return Ok(()),
             }
         }
-        if let Some(max) = limit {
-            if emitted >= max {
-                break;
-            }
-        }
-        if hal_client.is_none() && input_client.is_none() {
+        if limit.is_some_and(|max| emitted >= max)
+            || (hal_client.is_none() && input_client.is_none())
+        {
             break;
         }
 
-        let mut pfds: [libc::pollfd; 2] = [
-            libc::pollfd {
-                fd: -1,
-                events: 0,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: -1,
-                events: 0,
-                revents: 0,
-            },
-        ];
+        let mut pfds = [make_pollfd(-1); 2];
         let mut nfds = 0usize;
         if let Some(hal) = hal_client.as_ref() {
             pfds[nfds] = make_pollfd(hal.raw_fd());
@@ -457,12 +414,7 @@ pub fn run_watch<W1: Write, W2: Write>(
         }
     }
 
-    if let Err(e) = stdout.flush() {
-        if e.kind() != io::ErrorKind::BrokenPipe {
-            return Err(format!("stdout flush failed: {e}"));
-        }
-    }
-    Ok(())
+    write_stdout_checked(stdout, Write::flush)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -496,10 +448,8 @@ fn drain_hal<W: Write>(
     stdout: &mut W,
 ) -> Result<DrainOutcome, String> {
     loop {
-        if let Some(max) = limit {
-            if *emitted >= max {
-                return Ok(DrainOutcome::Continue);
-            }
+        if limit.is_some_and(|max| *emitted >= max) {
+            return Ok(DrainOutcome::Continue);
         }
         match hal.try_recv() {
             Ok(Some(HalFrame::Ack { id: 0, ref ack }))
@@ -537,10 +487,8 @@ fn drain_input<W: Write>(
     stdout: &mut W,
 ) -> Result<DrainOutcome, String> {
     loop {
-        if let Some(max) = limit {
-            if *emitted >= max {
-                return Ok(DrainOutcome::Continue);
-            }
+        if limit.is_some_and(|max| *emitted >= max) {
+            return Ok(DrainOutcome::Continue);
         }
         match inp.try_recv() {
             Ok(Some(ev)) => {

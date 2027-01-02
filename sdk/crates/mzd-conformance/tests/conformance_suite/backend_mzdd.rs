@@ -21,11 +21,13 @@ use mzd_protocol::{
 };
 use mzdd_core::bus::HwBusEvent;
 use mzdd_core::engine::{
-    EngineConfig, EngineStepOutput, MzdCoreEngine, WARNING_SET_DEBOUNCE_DEFAULT_MS,
+    BtBackendUpdate, BtHwCommand, EngineConfig, EngineStepOutput, MzdCoreEngine,
+    WARNING_SET_DEBOUNCE_DEFAULT_MS,
 };
 use mzdd_core::power::{PowerConfig, ACC_OFF_DEBOUNCE_MS};
 use mzdd_core::reverse::DualSourceReverse;
 use mzdd_core::server::{merge_step, MzdRuntimeServer};
+use mzdd_core::tuner::OemBusTxPolicy;
 use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -35,6 +37,8 @@ use std::thread::{self, JoinHandle};
 
 pub enum TraceHwStim {
     VipWire([u8; VIP_FRAME_LEN]),
+    BusEvent(HwBusEvent),
+    BtUpdate(BtBackendUpdate),
     GpioReverse(bool),
     GpioAcc(bool),
     WheelSpeed(u16),
@@ -72,6 +76,14 @@ fn apply_trace_hw_stim(
             let now_ms = server.monotonic_ms();
             let bus_events = vip_link.handle_rx(msg, now_ms);
             merge_step(agg, server.engine.on_bus_events(&bus_events, now_ms));
+        }
+        TraceHwStim::BusEvent(ev) => {
+            let now_ms = server.monotonic_ms();
+            merge_step(agg, server.engine.on_bus_events(&[ev], now_ms));
+        }
+        TraceHwStim::BtUpdate(upd) => {
+            let now_ms = server.monotonic_ms();
+            merge_step(agg, server.engine.on_bt_backend_update(upd, now_ms));
         }
         TraceHwStim::GpioReverse(engaged) => {
             let now_ms = server.monotonic_ms();
@@ -154,6 +166,23 @@ fn run_mzdd_server_loop(
 
         let now_ms = server.monotonic_ms();
         merge_step(&mut agg, server.engine.tick(now_ms));
+        // Mirror live BlueZ D-Bus adapter confirmations for issued pairing commands.
+        for bt_cmd in std::mem::take(&mut agg.bt_commands) {
+            let confirm = match bt_cmd {
+                BtHwCommand::StartPairing { .. } => Some(BtBackendUpdate::AdapterState {
+                    discoverable: true,
+                    pairable: true,
+                }),
+                BtHwCommand::CancelPairing => Some(BtBackendUpdate::AdapterState {
+                    discoverable: false,
+                    pairable: false,
+                }),
+                _ => None,
+            };
+            if let Some(upd) = confirm {
+                merge_step(&mut agg, server.engine.on_bt_backend_update(upd, now_ms));
+            }
+        }
         if let Some(pid) = agg.evict_guest_pid.take() {
             // In single-process conformance tests all clients share the test process
             // PID, so drop the evicted primary peer connection rather than SIGKILLing self.
@@ -171,6 +200,14 @@ fn run_mzdd_server_loop(
 
 impl RealMzddBackend {
     pub fn start() -> Self {
+        Self::start_with_config(true, false, false)
+    }
+
+    pub fn start_with_config(
+        init_acc_on: bool,
+        prewake_enabled: bool,
+        bcm_live_tx_enabled: bool,
+    ) -> Self {
         let run_dir = unique_run_dir();
         let guest_dir = run_dir.join("guest");
         let rev = Arc::new(DualSourceReverse::new());
@@ -181,16 +218,22 @@ impl RealMzddBackend {
             allow_sim_inject: false, // STRICT real-car hardware mode!
             guest_storage_path: guest_dir.to_string_lossy().into_owned(),
             power: PowerConfig {
-                prewake_enabled: false,
-                init_acc_on: true,
+                prewake_enabled,
+                init_acc_on,
                 ..PowerConfig::default()
+            },
+            oem_policy: OemBusTxPolicy {
+                bcm_live_tx: bcm_live_tx_enabled,
+                ..OemBusTxPolicy::default()
             },
             stock_backup_verified: true,
             ..EngineConfig::default()
         };
         let mut engine = MzdCoreEngine::new(cfg, rev);
         engine.set_hal_ready(true);
-        let _ = engine.power.on_ignition(IgnitionState::Run, 0);
+        if init_acc_on {
+            let _ = engine.power.on_ignition(IgnitionState::Run, 0);
+        }
         let _ = engine.power.on_battery_mv(12_600, 0);
         let _ = engine.on_bus_alive(0);
 
@@ -564,6 +607,10 @@ impl ConformanceBackend for RealMzddBackend {
         false
     }
 
+    fn bt_ready_on_boot(&self) -> bool {
+        false
+    }
+
     fn name(&self) -> &'static str {
         "real_mzdd_trace_driven"
     }
@@ -619,6 +666,13 @@ impl ConformanceBackend for RealMzddBackend {
             }
             CarStimulus::UsbBundle(info) => {
                 self.push_stim(TraceHwStim::UsbBundle(info));
+            }
+            CarStimulus::BtColdBootHydrate(devices) => {
+                self.push_stim(TraceHwStim::BtUpdate(BtBackendUpdate::Devices(devices)));
+                self.push_stim(TraceHwStim::BtUpdate(BtBackendUpdate::Ready(true)));
+            }
+            CarStimulus::BtDevices(devices) => {
+                self.push_stim(TraceHwStim::BtUpdate(BtBackendUpdate::Devices(devices)));
             }
             CarStimulus::PowertrainThrottle { .. }
             | CarStimulus::PowertrainCoolantBaro { .. }

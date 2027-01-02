@@ -12,25 +12,18 @@
 use crate::PackError;
 use crate::archive::decompress_gzip_bounded;
 use crate::bsp::{
-    OwnedCpioEntry, decode_initramfs_stream, parse_all_newc_entries, verify_static_arm32_elf,
+    CpioFileMap, CpioLinkMap, SLOT_INITRAMFS_REQUIRED_FW, WL128X_NVS, contains_bytes,
+    decode_initramfs_stream, index_cpio_entries, norm_rel_posix, parse_all_newc_entries,
+    resolve_confined_link, verify_required_firmware, verify_static_arm32_elf,
 };
 use goblin::elf::Elf;
 use goblin::elf::header::{EM_ARM, ET_REL};
 use option_a2_ffx00::cpio::{CPIO_CRC_MAGIC, CPIO_NEWC_MAGIC};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 const MAX_DECOMPRESSED_BYTES: usize = 512 * 1024 * 1024;
-const WL128X_NVS: &str = "lib/firmware/ti-connectivity/wl128x-nvs.bin";
 const WL128X_FW_MR: &str = "lib/firmware/ti-connectivity/wl128x-fw-5-mr.bin";
 const WL128X_FW_SR: &str = "lib/firmware/ti-connectivity/wl128x-fw-5-sr.bin";
-const WL128X_NVS_BYTES: usize = 1113;
-
-const SLOT_INITRAMFS_REQUIRED_FW: &[&str] = &[
-    WL128X_NVS,
-    "lib/firmware/ti-connectivity/TIInit_10.6.15.bts",
-    "lib/firmware/v4l-coda960-imx6q.bin",
-    "lib/firmware/regulatory.db",
-];
 
 const CPRXD_CANONICAL_PATHS: &[&str] = &[
     "usr/bin/cprxd",
@@ -47,115 +40,6 @@ const MESA_PROFILE_PATHS: &[&str] = &[
 
 const CPRXD_MANIFEST_PATH: &str = "etc/mzd/services.d/cprxd.toml";
 const RETIRED_CPRXD_SH_PATH: &str = "etc/mzd/services.d/cprxd.sh";
-
-fn norm_rel(raw: &str) -> Option<String> {
-    let mut parts: Vec<&str> = Vec::new();
-    for seg in raw.trim_start_matches('/').split('/') {
-        match seg {
-            "" | "." => continue,
-            ".." => {
-                parts.pop()?;
-            }
-            other => parts.push(other),
-        }
-    }
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join("/"))
-    }
-}
-
-fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
-    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
-}
-
-type CpioFileMap = BTreeMap<String, Vec<u8>>;
-type CpioLinkMap = BTreeMap<String, String>;
-
-fn index_cpio_entries(
-    entries: Vec<OwnedCpioEntry>,
-) -> Result<(CpioFileMap, CpioLinkMap), PackError> {
-    let mut files = BTreeMap::new();
-    let mut symlinks = BTreeMap::new();
-    for e in entries {
-        let Some(rel) = norm_rel(&e.name) else {
-            continue;
-        };
-        let ftype = e.mode & 0o170_000;
-        if ftype == 0o100_000 {
-            files.insert(rel.clone(), e.data);
-            symlinks.remove(&rel);
-        } else if ftype == 0o120_000 {
-            let tgt = std::str::from_utf8(&e.data)
-                .map_err(|_| PackError::Integrity(format!("non-UTF-8 CPIO symlink `{rel}`")))?
-                .to_string();
-            symlinks.insert(rel.clone(), tgt);
-            files.remove(&rel);
-        }
-    }
-    Ok((files, symlinks))
-}
-
-fn resolve_confined_link<'a>(
-    start: &str,
-    prefix: &str,
-    files: &'a BTreeMap<String, Vec<u8>>,
-    symlinks: &BTreeMap<String, String>,
-) -> Result<(String, &'a [u8]), String> {
-    let mut cur = start.to_string();
-    let mut seen = BTreeSet::new();
-    for _ in 0..8 {
-        if !prefix.is_empty() && !cur.starts_with(prefix) {
-            return Err(format!("/{start} escapes /{prefix}"));
-        }
-        if let Some(blob) = files.get(&cur) {
-            return Ok((cur, blob.as_slice()));
-        }
-        let Some(tgt) = symlinks.get(&cur) else {
-            return if symlinks.contains_key(start) {
-                Err(format!("/{start} is a dangling symlink"))
-            } else {
-                Err(format!("/{start} missing"))
-            };
-        };
-        if !seen.insert(cur.clone()) {
-            return Err(format!("/{start} symlink cycle"));
-        }
-        let joined = if tgt.starts_with('/') {
-            tgt.clone()
-        } else {
-            let dir = cur.rsplit_once('/').map_or("", |(d, _)| d);
-            format!("{dir}/{tgt}")
-        };
-        cur = norm_rel(&joined).ok_or_else(|| format!("/{start} escapes root -> `{tgt}`"))?;
-    }
-    Err(format!("/{start} symlink chain > 8 hops"))
-}
-
-fn verify_required_firmware(
-    files: &BTreeMap<String, Vec<u8>>,
-    symlinks: &BTreeMap<String, String>,
-    required: &[&str],
-    label: &str,
-) -> Result<(), PackError> {
-    for &req in required {
-        let (tgt, blob) = resolve_confined_link(req, "lib/firmware/", files, symlinks)
-            .map_err(|e| PackError::Safety(format!("{label}: firmware check failed: {e}")))?;
-        if blob.is_empty() {
-            return Err(PackError::Safety(format!(
-                "{label}: firmware /{req} resolved to empty /{tgt}"
-            )));
-        }
-        if req == WL128X_NVS && blob.len() != WL128X_NVS_BYTES {
-            return Err(PackError::Safety(format!(
-                "{label}: /{req} resolved to /{tgt} ({} B, expected {WL128X_NVS_BYTES} B)",
-                blob.len()
-            )));
-        }
-    }
-    Ok(())
-}
 
 /// Strictly verify `stage2-overlay.cpio.gz` (or raw CPIO): valid archive, static ARM32
 /// `/mzd-boot` + `/bin/mzd-carrier`, and ARM32 relocatable `/lib/mzd-boot/oc_kexec_jump.ko`.
@@ -192,9 +76,10 @@ pub fn verify_stage2_overlay_strict(ov_bytes: &[u8]) -> Result<(), PackError> {
                 .to_string(),
         ));
     }
-    if let Some(carrier) = files.get("bin/mzd-carrier") {
-        verify_static_arm32_elf(carrier, "stage2_overlay:/bin/mzd-carrier")?;
-    }
+    let carrier = files.get("bin/mzd-carrier").ok_or_else(|| {
+        PackError::Safety("stage2_overlay missing required /bin/mzd-carrier binary".to_string())
+    })?;
+    verify_static_arm32_elf(carrier, "stage2_overlay:/bin/mzd-carrier")?;
 
     if symlinks.contains_key("lib/mzd-boot/oc_kexec_jump.ko") {
         return Err(PackError::Safety(
@@ -249,9 +134,7 @@ pub fn verify_slot_initramfs_strict(si_bytes: &[u8]) -> Result<(), PackError> {
             "slot_initramfs:/init is empty".to_string(),
         ));
     }
-    if init.starts_with(b"\x7fELF") {
-        verify_static_arm32_elf(init, "slot_initramfs:/init")?;
-    }
+    verify_static_arm32_elf(init, "slot_initramfs:/init")?;
     verify_required_firmware(
         &files,
         &symlinks,
@@ -289,8 +172,8 @@ fn verify_cprxd_elf_bytes(bytes: &[u8], label: &str) -> Result<(), PackError> {
 }
 
 fn verify_cprxd_manifest(
-    files: &BTreeMap<String, Vec<u8>>,
-    symlinks: &BTreeMap<String, String>,
+    files: &CpioFileMap,
+    symlinks: &CpioLinkMap,
     require_manifest: bool,
 ) -> Result<(), PackError> {
     if files.contains_key(RETIRED_CPRXD_SH_PATH) || symlinks.contains_key(RETIRED_CPRXD_SH_PATH) {
@@ -380,8 +263,8 @@ fn verify_cprxd_manifest(
 }
 
 fn verify_mesa_profile_if_drivers_present(
-    files: &BTreeMap<String, Vec<u8>>,
-    symlinks: &BTreeMap<String, String>,
+    files: &CpioFileMap,
+    symlinks: &CpioLinkMap,
 ) -> Result<(), PackError> {
     let has_mesa = files.keys().chain(symlinks.keys()).any(|p| {
         let base = p.rsplit('/').next().unwrap_or(p);
@@ -435,13 +318,13 @@ fn validate_required_initramfs_path(raw: &str) -> Result<String, PackError> {
             "invalid --require-initramfs-file path `{raw}`"
         )));
     }
-    norm_rel(raw)
+    norm_rel_posix(raw)
         .ok_or_else(|| PackError::Safety(format!("invalid --require-initramfs-file path `{raw}`")))
 }
 
 fn verify_required_initramfs_files(
-    files: &BTreeMap<String, Vec<u8>>,
-    symlinks: &BTreeMap<String, String>,
+    files: &CpioFileMap,
+    symlinks: &CpioLinkMap,
     required: &[impl AsRef<str>],
 ) -> Result<(), PackError> {
     for raw in required {
@@ -579,7 +462,7 @@ mod tests {
 
     #[test]
     fn verifies_wl128x_sr_firmware_and_nvs_in_guest_initramfs() {
-        let valid_nvs = vec![0x11u8; super::WL128X_NVS_BYTES];
+        let valid_nvs = vec![0x11u8; crate::bsp::WL128X_NVS_BYTES];
         let ok_cpio = build_newc_archive(&[
             CpioEntry {
                 name: super::WL128X_NVS,
@@ -829,5 +712,75 @@ mod tests {
                 "expected invalid-path error for `{bad}`, got: {err}"
             );
         }
+    }
+
+    #[test]
+    fn stage2_overlay_and_slot_initramfs_strict_verifiers_fail_closed() {
+        let mut static_arm32 = vec![0u8; 128];
+        static_arm32[0..4].copy_from_slice(b"\x7fELF");
+        static_arm32[4] = 1;
+        static_arm32[5] = 1;
+        static_arm32[6] = 1;
+        static_arm32[16..18].copy_from_slice(&2u16.to_le_bytes());
+        static_arm32[18..20].copy_from_slice(&40u16.to_le_bytes());
+        static_arm32[20..24].copy_from_slice(&1u32.to_le_bytes());
+        static_arm32[40..42].copy_from_slice(&52u16.to_le_bytes());
+
+        // Missing /bin/mzd-carrier in stage2-overlay MUST fail closed.
+        let mut ko = static_arm32.clone();
+        ko[16..18].copy_from_slice(&1u16.to_le_bytes()); // ET_REL
+        ko.extend_from_slice(b"glkx_abi=v2_cached\0glkx_stock_pid1=1\0");
+        let missing_carrier = build_newc_archive(&[
+            CpioEntry {
+                name: "mzd-boot",
+                mode: 0o100_755,
+                data: &static_arm32,
+            },
+            CpioEntry {
+                name: "lib/mzd-boot/oc_kexec_jump.ko",
+                mode: 0o100_644,
+                data: &ko,
+            },
+        ])
+        .unwrap();
+        let err = super::verify_stage2_overlay_strict(&missing_carrier)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("/bin/mzd-carrier"), "got: {err}");
+
+        // Non-ELF /init in slot-initramfs MUST fail closed.
+        let nvs = vec![0x11u8; crate::bsp::WL128X_NVS_BYTES];
+        let shell_slot_init = build_newc_archive(&[
+            CpioEntry {
+                name: "init",
+                mode: 0o100_755,
+                data: b"#!/bin/sh\necho hi\n",
+            },
+            CpioEntry {
+                name: crate::bsp::WL128X_NVS,
+                mode: 0o100_644,
+                data: &nvs,
+            },
+            CpioEntry {
+                name: "lib/firmware/ti-connectivity/TIInit_10.6.15.bts",
+                mode: 0o100_644,
+                data: b"BTS",
+            },
+            CpioEntry {
+                name: "lib/firmware/v4l-coda960-imx6q.bin",
+                mode: 0o100_644,
+                data: b"VPU",
+            },
+            CpioEntry {
+                name: "lib/firmware/regulatory.db",
+                mode: 0o100_644,
+                data: b"REG",
+            },
+        ])
+        .unwrap();
+        let err = super::verify_slot_initramfs_strict(&shell_slot_init)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not a valid ELF"), "got: {err}");
     }
 }

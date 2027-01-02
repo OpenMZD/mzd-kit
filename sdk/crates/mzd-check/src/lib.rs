@@ -13,9 +13,5 @@ pub use elf::{
     check_elf_bytes_with_options, check_elf_file, check_elf_file_abi_only,
     check_elf_file_with_options, check_static_arm32_elf_bytes, check_static_arm32_elf_file,
 };
-pub use glsl::{
-    GC2000_MAX_FRAG_SAMPLERS, GC2000_MAX_FRAG_UNIFORM_VECS, GC2000_MAX_VARYINGS,
-    GC2000_MAX_VERT_UNIFORM_VECS, GlslCheckReport, check_glsl_file, check_glsl_shader,
-};
-pub use mzd_protocol;
+pub use glsl::{GlslCheckReport, check_glsl_file, check_glsl_shader};
 pub use runtime::{DEFAULT_MAX_SHM_NS, LiveCheckOptions, LiveCheckReport, run_live_checks};

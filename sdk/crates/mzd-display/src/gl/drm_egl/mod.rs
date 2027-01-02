@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Linux DRM/KMS + GBM + EGL/GLES 2.0 backend (`imx-drm` + Vivante GC2000 `etnaviv` kmsro).
 //!
-//! Zero build-time `.so` links: dynamically loads `libdrm.so.2`, `libgbm.so.1`, `libEGL.so.1`,
-//! and `libGLESv2.so.2` via `libc::dlopen`/`dlsym`. Exposes non-blocking VSync page-flip
+//! Pure kernel UAPI ioctls for DRM/KMS (zero `libdrm.so.2` dependency) plus runtime-loaded
+//! `libgbm.so.1`, `libEGL.so.1`, and `libGLESv2.so.2`. Exposes non-blocking VSync page-flip
 //! primitives (`drm_fd()` + `begin_flip()` / `poll_flip()`) and clean `drop_master()` /
 //! `reclaim_master()` with zero hot-loop heap allocations.
 
@@ -12,21 +12,22 @@ mod overlay;
 mod page_flip;
 mod setup;
 
+use super::egl_common::{
+    EglContext, EglDisplay, EglSurface, EGL_FALSE, EGL_NO_CONTEXT, EGL_NO_SURFACE,
+};
 use super::util::with_c_symbol;
 use crate::drm_common::{OverlayFlipState, PageFlipTracker};
 use crate::error::DisplayError;
+use crate::linux_drm_uapi::{
+    drm_ioctl_noarg, drm_restore_crtc, DrmModeCrtc, DrmModeModeInfo, DRM_IOCTL_DROP_MASTER,
+    DRM_IOCTL_SET_MASTER,
+};
 use atomic::{AtomicOverlayCaps, RegisteredOverlaySlot};
 use core::ffi::c_void;
-use ffi::{
-    drm_ioctl_noarg, DrmModeCrtc, DrmModeModeInfo, EglContext, EglDisplay, EglSurface, GbmBo,
-    GbmDevice, GbmSurface, PageFlipState, PlatformLibs, DRM_IOCTL_DROP_MASTER,
-    DRM_IOCTL_SET_MASTER, EGL_FALSE, EGL_NO_CONTEXT, EGL_NO_SURFACE,
-};
+use ffi::{GbmBo, GbmDevice, GbmSurface, PlatformLibs};
 use std::fs::File;
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
-use std::ptr;
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 pub(super) struct DrmEglDisplay {
@@ -40,8 +41,10 @@ pub(super) struct DrmEglDisplay {
     crtc_id: u32,
     connector_id: u32,
     mode: DrmModeModeInfo,
-    saved_crtc: *mut DrmModeCrtc,
-    flip_state: Box<PageFlipState>,
+    saved_crtc: Option<DrmModeCrtc>,
+    flip_seq: u64,
+    pending_flip_cookie: Option<u64>,
+    pending_vsync_us: Option<u64>,
     flip_tracker: PageFlipTracker<*mut GbmBo>,
     atomic_overlay: Option<AtomicOverlayCaps>,
     overlay_slots: Vec<RegisteredOverlaySlot>,
@@ -90,7 +93,13 @@ impl DrmEglDisplay {
 
     #[inline]
     pub(super) fn is_flip_pending(&self) -> bool {
-        self.flip_state.waiting.load(Ordering::Acquire)
+        self.pending_flip_cookie.is_some()
+    }
+
+    #[inline]
+    pub(super) fn next_flip_cookie(&mut self) -> u64 {
+        self.flip_seq = self.flip_seq.wrapping_add(1).max(1);
+        self.flip_seq
     }
 
     #[inline]
@@ -120,7 +129,7 @@ impl DrmEglDisplay {
 
     pub(super) fn get_proc_address(&self, name: &str) -> *const c_void {
         with_c_symbol(name, |cname| unsafe {
-            let p = (self.libs.egl.get_proc_address)(cname);
+            let p = (self.libs.egl.core.get_proc_address)(cname);
             if !p.is_null() {
                 return p;
             }
@@ -130,7 +139,7 @@ impl DrmEglDisplay {
 
     pub(super) fn make_current(&mut self) -> Result<(), DisplayError> {
         let ok = unsafe {
-            (self.libs.egl.make_current)(
+            (self.libs.egl.core.make_current)(
                 self.egl_display,
                 self.egl_surface,
                 self.egl_surface,
@@ -140,7 +149,7 @@ impl DrmEglDisplay {
         if ok == EGL_FALSE {
             Err(DisplayError::Gl(format!(
                 "eglMakeCurrent failed (eglError=0x{:x})",
-                unsafe { (self.libs.egl.get_error)() }
+                unsafe { (self.libs.egl.core.get_error)() }
             )))
         } else {
             Ok(())
@@ -189,28 +198,13 @@ impl Drop for DrmEglDisplay {
         self.clear_direct_overlay_pool();
         let fd = self.drm_file.as_raw_fd();
 
-        unsafe {
-            if !self.saved_crtc.is_null() {
-                if self.master_held
-                    && (*self.saved_crtc).mode_valid != 0
-                    && (*self.saved_crtc).buffer_id != 0
-                {
-                    let mut conn_id = self.connector_id;
-                    let _ = (self.libs.drm.set_crtc)(
-                        fd,
-                        (*self.saved_crtc).crtc_id,
-                        (*self.saved_crtc).buffer_id,
-                        (*self.saved_crtc).x,
-                        (*self.saved_crtc).y,
-                        &mut conn_id,
-                        1,
-                        &mut (*self.saved_crtc).mode,
-                    );
-                }
-                (self.libs.drm.free_crtc)(self.saved_crtc);
-                self.saved_crtc = ptr::null_mut();
+        if self.master_held {
+            if let Some(saved) = self.saved_crtc.take() {
+                drm_restore_crtc(fd, self.connector_id, saved);
             }
+        }
 
+        unsafe {
             let (front_bo, pending_bo) = self.flip_tracker.take_all();
             if let Some(bo) = front_bo {
                 (self.libs.gbm.surface_release_buffer)(self.gbm_surface, bo);
@@ -219,31 +213,23 @@ impl Drop for DrmEglDisplay {
                 (self.libs.gbm.surface_release_buffer)(self.gbm_surface, bo);
             }
 
-            let _ = (self.libs.egl.make_current)(
+            let _ = (self.libs.egl.core.make_current)(
                 self.egl_display,
                 EGL_NO_SURFACE,
                 EGL_NO_SURFACE,
                 EGL_NO_CONTEXT,
             );
-            let _ = (self.libs.egl.destroy_surface)(self.egl_display, self.egl_surface);
-            let _ = (self.libs.egl.destroy_context)(self.egl_display, self.egl_context);
+            let _ = (self.libs.egl.core.destroy_surface)(self.egl_display, self.egl_surface);
+            let _ = (self.libs.egl.core.destroy_context)(self.egl_display, self.egl_context);
             // Destroy GBM surface BEFORE eglTerminate/gbm_device_destroy/drm_file close so
-            // per-BO `drm_fb_destroy_callback` invokes `drmModeRmFB` on a live DRM fd.
+            // per-BO `drm_fb_destroy_callback` invokes `DRM_IOCTL_MODE_RMFB` on a live DRM fd.
             (self.libs.gbm.surface_destroy)(self.gbm_surface);
-            let _ = (self.libs.egl.terminate)(self.egl_display);
+            let _ = (self.libs.egl.core.terminate)(self.egl_display);
             (self.libs.gbm.device_destroy)(self.gbm_device);
         }
 
         if self.master_held {
             let _ = drm_ioctl_noarg(fd, DRM_IOCTL_DROP_MASTER);
-        }
-
-        // If a wedged kernel still holds a pending flip pointer after 250 ms drain, intentionally
-        // leak the 16-byte PageFlipState rather than risk kernel callback UAF.
-        if self.flip_state.waiting.load(Ordering::Acquire) {
-            let leaked =
-                core::mem::replace(&mut self.flip_state, Box::new(PageFlipState::default()));
-            let _ = Box::into_raw(leaked);
         }
     }
 }

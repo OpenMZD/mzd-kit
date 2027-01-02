@@ -9,7 +9,7 @@ use crate::bsp::{
     copy_file_mode, elf_needed_libs, elf_verdefs, elf_verneeds, resolve_jailed_file, run_capture,
     run_status,
 };
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fs;
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
@@ -137,10 +137,12 @@ fn strip_stage_elfs_preserving_hardlinks(elfs: &[PathBuf]) -> Result<(usize, u64
             continue;
         }
         let before = meta.len();
-        let _ = Command::new("arm-linux-gnueabihf-strip")
-            .args(["--strip-unneeded"])
-            .arg(p)
-            .status();
+        run_status(
+            Command::new("arm-linux-gnueabihf-strip")
+                .args(["--strip-unneeded"])
+                .arg(p),
+            &format!("strip {}", p.display()),
+        )?;
         let after = fs::symlink_metadata(p).map_or(before, |m| m.len());
         saved_bytes += before.saturating_sub(after);
         stripped_count += 1;
@@ -148,20 +150,15 @@ fn strip_stage_elfs_preserving_hardlinks(elfs: &[PathBuf]) -> Result<(usize, u64
     Ok((stripped_count, saved_bytes))
 }
 
-fn check_forbidden_stage_elfs(
-    elfs: &[PathBuf],
-    include_slim_radio: bool,
-    bench_mode: bool,
-) -> Result<(), String> {
+fn check_forbidden_stage_elfs(elfs: &[PathBuf], bench_mode: bool) -> Result<(), String> {
     let mut slim_leaks = BTreeSet::new();
     let mut retired_leaks = BTreeSet::new();
     let mut bench_leaks = BTreeSet::new();
     for p in elfs {
         let bn = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        if include_slim_radio
-            && FORBIDDEN_SLIM_PREFIXES
-                .iter()
-                .any(|pfx| bn.starts_with(pfx))
+        if FORBIDDEN_SLIM_PREFIXES
+            .iter()
+            .any(|pfx| bn.starts_with(pfx))
         {
             slim_leaks.insert(bn.to_string());
         }
@@ -202,7 +199,6 @@ pub fn populate_and_verify_initramfs_elfs(
     stage: &Path,
     ovl: &Path,
     root: &Path,
-    include_slim_radio: bool,
     bench_mode: bool,
 ) -> Result<(), String> {
     let ovl_canon = fs::canonicalize(ovl).map_err(|e| format!("canonicalize ovl: {e}"))?;
@@ -210,26 +206,28 @@ pub fn populate_and_verify_initramfs_elfs(
     let stage_lib_dir = stage.join("lib/arm-linux-gnueabihf");
     let mut copied_libs = 0usize;
 
-    loop {
-        let mut added = false;
-        for elf in collect_stage_elfs(stage) {
-            for dep in elf_needed_libs(&elf)? {
-                if dep.starts_with("ld-linux") || find_staged_lib(stage, &dep).is_some() {
-                    continue;
-                }
-                if let Some(src) = resolve_src_lib_jailed(&ovl_canon, &root_canon, &dep) {
-                    copy_file_mode(&src, &stage_lib_dir.join(&dep), 0o755)?;
-                    copied_libs += 1;
-                    added = true;
-                }
+    let mut queue: VecDeque<PathBuf> = collect_stage_elfs(stage).into();
+    let mut scanned = HashSet::new();
+    let mut elfs = Vec::with_capacity(queue.len());
+    while let Some(elf) = queue.pop_front() {
+        if !scanned.insert(elf.clone()) {
+            continue;
+        }
+        for dep in elf_needed_libs(&elf)? {
+            if dep.starts_with("ld-linux") || find_staged_lib(stage, &dep).is_some() {
+                continue;
+            }
+            if let Some(src) = resolve_src_lib_jailed(&ovl_canon, &root_canon, &dep) {
+                let dst = stage_lib_dir.join(&dep);
+                copy_file_mode(&src, &dst, 0o755)?;
+                copied_libs += 1;
+                queue.push_back(dst);
             }
         }
-        if !added {
-            break;
-        }
+        elfs.push(elf);
     }
+    elfs.sort();
 
-    let elfs = collect_stage_elfs(stage);
     let (stripped_count, saved_bytes) = strip_stage_elfs_preserving_hardlinks(&elfs)?;
 
     let mut missing_libs = BTreeSet::new();
@@ -277,7 +275,7 @@ pub fn populate_and_verify_initramfs_elfs(
             missing_vers.into_iter().collect::<Vec<_>>().join(" ")
         ));
     }
-    check_forbidden_stage_elfs(&elfs, include_slim_radio, bench_mode)?;
+    check_forbidden_stage_elfs(&elfs, bench_mode)?;
     println!(
         "T=0 RAM initramfs ELF closure PASS ({} ELFs, +{copied_libs} transitive libs, stripped={stripped_count}, saved={} KiB, 0 missing DT_NEEDED, 0 VERNEED mismatches)",
         elfs.len(),
@@ -294,7 +292,12 @@ fn fdtget_props(dtb: &Path, node: &str) -> Result<BTreeSet<String>, String> {
         .output()
         .map_err(|e| format!("spawn fdtget -p {node}: {e}"))?;
     if !out.status.success() {
-        return Ok(BTreeSet::new());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+            "fdtget -p {node} failed (exit {:?}): {}",
+            out.status.code(),
+            stderr.trim()
+        ));
     }
     Ok(String::from_utf8_lossy(&out.stdout)
         .lines()
@@ -303,17 +306,19 @@ fn fdtget_props(dtb: &Path, node: &str) -> Result<BTreeSet<String>, String> {
         .collect())
 }
 
-fn fdtget_val(dtb: &Path, fmt: &str, node: &str, prop: &str) -> Option<String> {
+fn fdtget_val(dtb: &Path, fmt: &str, node: &str, prop: &str) -> Result<Option<String>, String> {
     let out = Command::new("fdtget")
         .args(["-t", fmt])
         .arg(dtb)
         .args([node, prop])
         .output()
-        .ok()?;
+        .map_err(|e| format!("spawn fdtget {node}/{prop}: {e}"))?;
     if !out.status.success() {
-        return None;
+        return Ok(None);
     }
-    Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    Ok(Some(
+        String::from_utf8_lossy(&out.stdout).trim().to_string(),
+    ))
 }
 
 fn has_tokens_in_order(haystack: &str, tokens: &[&str]) -> bool {
@@ -330,8 +335,8 @@ fn has_tokens_in_order(haystack: &str, tokens: &[&str]) -> bool {
 
 fn verify_dtb_clocks_and_peripherals(dtb: &Path) -> Result<(), String> {
     let bt_node = "/soc/bus@2100000/serial@21f0000/bluetooth";
-    let bt_compat = fdtget_val(dtb, "s", bt_node, "compatible").unwrap_or_default();
-    let bt_speed = fdtget_val(dtb, "u", bt_node, "max-speed").unwrap_or_default();
+    let bt_compat = fdtget_val(dtb, "s", bt_node, "compatible")?.unwrap_or_default();
+    let bt_speed = fdtget_val(dtb, "u", bt_node, "max-speed")?.unwrap_or_default();
     if bt_compat != "ti,wl1285-st" || bt_speed != "3000000" {
         return Err(format!(
             "DTB_CONTRACT_VIOLATION: uart4/bluetooth compatible={bt_compat:?} max-speed={bt_speed:?}"
@@ -345,9 +350,9 @@ fn verify_dtb_clocks_and_peripherals(dtb: &Path) -> Result<(), String> {
     }
 
     let ccm = "/soc/bus@2000000/clock-controller@20c4000";
-    let clks = fdtget_val(dtb, "u", ccm, "assigned-clocks").unwrap_or_default();
-    let parents = fdtget_val(dtb, "u", ccm, "assigned-clock-parents").unwrap_or_default();
-    let rates = fdtget_val(dtb, "u", ccm, "assigned-clock-rates").unwrap_or_default();
+    let clks = fdtget_val(dtb, "u", ccm, "assigned-clocks")?.unwrap_or_default();
+    let parents = fdtget_val(dtb, "u", ccm, "assigned-clock-parents")?.unwrap_or_default();
+    let rates = fdtget_val(dtb, "u", ccm, "assigned-clock-rates")?.unwrap_or_default();
     if !has_tokens_in_order(&clks, &["57", "201", "198", "200"]) {
         return Err(format!(
             "DTB_CONTRACT_VIOLATION: CCM assigned-clocks={clks:?} missing CKO1_SEL(57), CKO(201), CKO2_SEL(198), CKO2(200)"
@@ -410,17 +415,14 @@ fn verify_dtb_clocks_and_peripherals(dtb: &Path) -> Result<(), String> {
             "DTB_CONTRACT_VIOLATION: gpio6/lvds-ms-hog missing gpio-hog or output-low".to_string(),
         );
     }
-    let gpio4_children = Command::new("fdtget")
-        .arg("-l")
-        .arg(dtb)
-        .arg("/soc/bus@2000000/gpio@20a8000")
-        .output()
-        .map_err(|e| format!("fdtget -l gpio4: {e}"))?;
-    if gpio4_children.status.success()
-        && !String::from_utf8_lossy(&gpio4_children.stdout)
-            .trim()
-            .is_empty()
-    {
+    let gpio4_children = run_capture(
+        Command::new("fdtget")
+            .arg("-l")
+            .arg(dtb)
+            .arg("/soc/bus@2000000/gpio@20a8000"),
+        "fdtget -l gpio4",
+    )?;
+    if !gpio4_children.is_empty() {
         return Err(
             "DTB_CONTRACT_VIOLATION: gpio4 must NOT hog DI_ACC_SENSE (gpio106)".to_string(),
         );
@@ -434,14 +436,14 @@ fn verify_zero_brick_dtb_locks(compiled_dtb: &Path, fastboot: bool) -> Result<()
         "/soc/nand-controller@112000",
         "/soc/bus@2100000/efuse@21bc000",
     ] {
-        let st = fdtget_val(compiled_dtb, "s", node, "status").unwrap_or_else(|| "missing".into());
+        let st = fdtget_val(compiled_dtb, "s", node, "status")?.unwrap_or_else(|| "missing".into());
         if st != "disabled" {
             return Err(format!("ZERO_BRICK_DTB_VIOLATION: {node} status={st:?}"));
         }
     }
     let usdhc3 = "/soc/bus@2100000/mmc@2198000";
     let usdhc3_st =
-        fdtget_val(compiled_dtb, "s", usdhc3, "status").unwrap_or_else(|| "missing".into());
+        fdtget_val(compiled_dtb, "s", usdhc3, "status")?.unwrap_or_else(|| "missing".into());
     if fastboot {
         if usdhc3_st != "okay" {
             return Err(format!(
@@ -488,7 +490,7 @@ pub fn verify_compiled_dtb_and_pack_zimage(
         );
     }
     let vault_node = "/reserved-memory/greenlight-vault@37ff2000";
-    let vault_reg = fdtget_val(compiled_dtb, "x", vault_node, "reg").unwrap_or_default();
+    let vault_reg = fdtget_val(compiled_dtb, "x", vault_node, "reg")?.unwrap_or_default();
     if vault_reg != "37ff2000 2000" || !fdtget_props(compiled_dtb, vault_node)?.contains("no-map") {
         return Err(format!(
             "DTB_CONTRACT_VIOLATION: {vault_node} reg={vault_reg:?} or missing no-map"

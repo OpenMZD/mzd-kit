@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Integration tests proving 1:1 canonical `mzd-protocol` (`PROTOCOL_V1`) parity between
-//! `mzd-vm`, `mzd-check`, and `mzdctl` (exact `CarKey` / `InputPhase` wire codes, Cortex-A9
-//! Docker cgroups, singular `/var/lib/mzd/guest/<id>`, and guest environment contract).
+//! `mzd-vm`, `mzd-check`, and `mzdctl` (exact `CarKey` / `InputPhase` wire codes,
+//! singular `/var/lib/mzd/guest/<id>`, and guest environment contract).
 
 use mzd_check::runtime::{LiveCheckOptions, run_live_checks};
 use mzd_protocol::{
@@ -14,13 +14,10 @@ use mzd_protocol::{
     MzdInputEvent, STATE_SHM_FILE, StateShmReader, endpoint_path,
 };
 use mzd_vm::cam_shm::{CAM_SHM_SIM_H, CAM_SHM_SIM_W, xrgb8888_to_rgb565};
-use mzd_vm::docker::{DockerRunSpec, build_docker_args, validate_container_name};
 use mzd_vm::inject::{parse_script, run_actions};
 use mzd_vm::render::{FrameSource, capture_screenshot};
 use mzd_vm::sim_server::{CAM_SHM_POST_REVERSE_COAST_MS, SimServerHandle};
-use mzd_vm::{
-    GuiLaunchPlan, VmAmpProfile, VmConfig, VmMode, plan_gui_launch, read_state_summary, run_vm,
-};
+use mzd_vm::{VmAmpProfile, VmConfig, VmMode, read_state_summary, run_vm};
 use std::fs::{self, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -190,9 +187,9 @@ fn mzdctl_cli_interoperates_1_to_1_with_mzd_vm_wire_protocol() {
     let (c, _, err) = run_ctl(&["eq", "audiopilot", "1"]);
     assert_eq!(c, 0, "mzdctl eq audiopilot 1 failed: {err}");
 
-    // 5. inject reverse on -> eq MUST fail closed with InhibitedByReverse
-    let (c, _, err) = run_ctl(&["inject", "reverse", "on"]);
-    assert_eq!(c, 0, "mzdctl inject reverse on failed: {err}");
+    // 5. inject reverse on via canonical mzd-vm injector -> eq MUST fail closed with InhibitedByReverse
+    let rev_actions = parse_script("reverse on\n").unwrap();
+    run_actions(&run_dir, &rev_actions, 2000).expect("inject reverse on");
     assert!(shm.read().has_flag(MzdFlags::REVERSE_ACTIVE));
     let (c, _, err) = run_ctl(&["eq", "bass", "2"]);
     assert_ne!(c, 0, "eq bass during Reverse must be inhibited");
@@ -316,33 +313,6 @@ fn inject_script_updates_shm_and_forwards_canonical_input_wire_codes() {
 }
 
 #[test]
-fn docker_args_enforce_cortex_a9_cgroups_and_guest_contract() {
-    let mut spec = DockerRunSpec::new(
-        "debian:trixie-slim".to_string(),
-        PathBuf::from("/tmp/mzd-run"),
-        PathBuf::from("/tmp/mzd-data"),
-        "hello-cmu".to_string(),
-    );
-    spec.platform = Some("linux/arm/v7".to_string());
-    spec.guest_cmd = vec!["/work/hello-cmu".to_string()];
-
-    let args = build_docker_args(&spec).expect("build docker args");
-    assert!(args.contains(&"--memory=1024m".to_string()));
-    assert!(args.contains(&"--memory-swap=1024m".to_string()));
-    assert!(args.contains(&"--cpus=2".to_string()));
-    assert!(args.contains(&"--pids-limit=256".to_string()));
-    assert!(args.contains(&"--security-opt=no-new-privileges".to_string()));
-    assert!(!args.contains(&"--cap-drop=SYS_TIME".to_string()));
-    assert!(!args.contains(&"--cap-add=SYS_TIME".to_string()));
-    assert!(args.contains(&"MZD_RUN_DIR=/run/mzd".to_string()));
-    assert!(args.contains(&"MZD_GUEST_ID=hello-cmu".to_string()));
-    assert!(args.contains(&"MZD_GUEST_DIR=/var/lib/mzd/guest/hello-cmu".to_string()));
-    assert!(args.contains(&"MZD_DRM_DEVICE=virtual:800x480@60".to_string()));
-    assert!(args.contains(&"MZD_SIM_DISPLAY_SHM=/run/mzd/display.shm".to_string()));
-    assert!(args.contains(&"linux/arm/v7".to_string()));
-}
-
-#[test]
 fn run_vm_executes_guest_with_contract_env_and_exits_cleanly() {
     let base = temp_dir("guest-exec");
     let run_dir = base.join("run");
@@ -360,8 +330,6 @@ fn run_vm_executes_guest_with_contract_env_and_exits_cleanly() {
             "-c".to_string(),
             "test -f \"$MZD_RUN_DIR/state.shm\" && test -f \"$MZD_SIM_DISPLAY_SHM\" && test -S \"$MZD_RUN_DIR/hal.sock\" && test -S \"$MZD_RUN_DIR/input.sock\" && test -d \"$MZD_GUEST_DIR\" && test \"$MZD_GUEST_ID\" = \"hello-cmu\" && test \"$MZD_DRM_DEVICE\" = \"virtual:800x480@60\" && printf ok > \"$MZD_GUEST_DIR/wrote.txt\"".to_string(),
         ],
-        docker: None,
-        dry_run: false,
         amp_profile: VmAmpProfile::Bose,
     };
 
@@ -496,16 +464,10 @@ fn headless_screenshot_captures_guest_display_shm_and_reverse_failover_test_card
     let _ = fs::remove_dir_all(&run_dir);
 }
 
-#[test]
-fn mzd_vm_cli_runs_c11_hello_cmu_with_script_and_screenshot_on_end() {
-    let base = temp_dir("hello-cmu-c11-vm");
-    let run_dir = base.join("run");
-    let data_dir = base.join("data");
+fn compile_c11_hello_cmu(out_bin: &std::path::Path) {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let include_dir = manifest_dir.join("../../include");
     let c_src = manifest_dir.join("../../templates/hello-cmu/c/hello_cmu.c");
-    let c_bin = base.join("hello_cmu_c");
-
     let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
     let compile = Command::new(&cc)
         .args([
@@ -518,7 +480,7 @@ fn mzd_vm_cli_runs_c11_hello_cmu_with_script_and_screenshot_on_end() {
             include_dir.to_str().unwrap(),
             c_src.to_str().unwrap(),
             "-o",
-            c_bin.to_str().unwrap(),
+            out_bin.to_str().unwrap(),
         ])
         .output()
         .expect("compile C11 hello_cmu.c");
@@ -527,6 +489,15 @@ fn mzd_vm_cli_runs_c11_hello_cmu_with_script_and_screenshot_on_end() {
         "C11 compile failed:\n{}",
         String::from_utf8_lossy(&compile.stderr)
     );
+}
+
+#[test]
+fn mzd_vm_cli_runs_c11_hello_cmu_with_script_and_screenshot_on_end() {
+    let base = temp_dir("hello-cmu-c11-vm");
+    let run_dir = base.join("run");
+    let data_dir = base.join("data");
+    let c_bin = base.join("hello_cmu_c");
+    compile_c11_hello_cmu(&c_bin);
 
     let day_png = base.join("c11_day.png");
     let rev_png = base.join("c11_rev.png");
@@ -608,104 +579,12 @@ fn mzd_vm_cli_runs_c11_hello_cmu_with_script_and_screenshot_on_end() {
 }
 
 #[test]
-fn gui_launch_plan_never_spawns_native_guest_under_docker_and_sets_reapable_name() {
-    let long_guest_id = "a".repeat(64);
-    let mut dspec = DockerRunSpec::new(
-        "debian:trixie-slim".to_string(),
-        PathBuf::from("/tmp/mzd-run"),
-        PathBuf::from("/tmp/mzd-data"),
-        long_guest_id.clone(),
-    );
-    dspec.guest_cmd = vec!["/work/hello-cmu".to_string()];
-
-    // Regression [P1-1] & [P1-2]: `cmd_run` populates BOTH `docker` and `guest_cmd`;
-    // `--gui --docker` MUST route strictly to DockerContainer with a bounded `--name` so
-    // host native spawn never runs and GUI exit can deterministically stop/reap the container.
-    let cfg_docker = VmConfig {
-        run_dir: PathBuf::from("/tmp/mzd-run"),
-        data_dir: PathBuf::from("/tmp/mzd-data"),
-        guest_id: long_guest_id,
-        script: None,
-        mode: VmMode::Gui,
-        screenshot_on_end: None,
-        guest_cmd: vec!["/work/hello-cmu".to_string()],
-        docker: Some(dspec),
-        dry_run: false,
-        amp_profile: VmAmpProfile::Bose,
-    };
-    match plan_gui_launch(&cfg_docker).expect("plan_gui_launch docker") {
-        GuiLaunchPlan::DockerContainer {
-            container_name,
-            docker_args,
-        } => {
-            assert!(
-                container_name.len() <= 64,
-                "container_name must stay <= 64 chars: {container_name}"
-            );
-            assert!(validate_container_name(&container_name).is_ok());
-            let name_idx = docker_args
-                .iter()
-                .position(|a| a == "--name")
-                .expect("--name must be passed for reapable GUI Docker container");
-            assert_eq!(docker_args.get(name_idx + 1), Some(&container_name));
-            assert!(docker_args.contains(&"MZD_SIM_DISPLAY_SHM=/run/mzd/display.shm".to_string()));
-            assert_eq!(
-                docker_args.last().map(String::as_str),
-                Some("/work/hello-cmu")
-            );
-        }
-        other => panic!("expected DockerContainer plan, got {other:?}"),
-    }
-
-    // Native GUI mode (`docker == None && !guest_cmd.is_empty()`).
-    let mut cfg_native = cfg_docker.clone();
-    cfg_native.docker = None;
-    assert_eq!(
-        plan_gui_launch(&cfg_native).expect("plan_gui_launch native"),
-        GuiLaunchPlan::NativeGuest(vec!["/work/hello-cmu".to_string()])
-    );
-
-    // Standalone GUI mode (`docker == None && guest_cmd.is_empty()`).
-    let mut cfg_standalone = cfg_native;
-    cfg_standalone.guest_cmd.clear();
-    assert_eq!(
-        plan_gui_launch(&cfg_standalone).expect("plan_gui_launch standalone"),
-        GuiLaunchPlan::Standalone
-    );
-
-    // Fail-closed invalid container name checks.
-    assert!(validate_container_name("").is_err());
-    assert!(validate_container_name("-bad").is_err());
-    assert!(validate_container_name("bad name").is_err());
-}
-
-#[test]
 fn script_wait_ready_and_exit_after_script_captures_live_screenshot_before_teardown() {
     let base = temp_dir("exit-after-script");
     let run_dir = base.join("run");
     let data_dir = base.join("data");
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let include_dir = manifest_dir.join("../../include");
-    let c_src = manifest_dir.join("../../templates/hello-cmu/c/hello_cmu.c");
     let c_bin = base.join("hello_cmu_c");
-
-    let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
-    let compile = Command::new(&cc)
-        .args([
-            "-std=c11",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-Wpedantic",
-            "-I",
-            include_dir.to_str().unwrap(),
-            c_src.to_str().unwrap(),
-            "-o",
-            c_bin.to_str().unwrap(),
-        ])
-        .output()
-        .expect("compile C11 hello_cmu.c");
-    assert!(compile.status.success());
+    compile_c11_hello_cmu(&c_bin);
 
     // Script uses wait-ready (zero blind startup sleep!) and omits `acc off`;
     // `--exit-after-script` MUST capture live Guest pixels into `--screenshot-on-end`
@@ -780,8 +659,6 @@ fn script_wait_ready_and_exit_after_script_captures_live_screenshot_before_teard
             "-c".to_string(),
             "exit 42".to_string(),
         ],
-        docker: None,
-        dry_run: false,
         amp_profile: VmAmpProfile::Bose,
     };
     let rc = run_vm(&crash_cfg).expect("run_vm early crash");

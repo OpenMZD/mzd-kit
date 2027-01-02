@@ -12,7 +12,7 @@ Single entry point for humans and AI coding agents building a personalized, grou
 4. **Hardware Stewardship & Footguns:** [`docs/HARDWARE_GUIDANCE.md`](HARDWARE_GUIDANCE.md): protecting the soldered internal eMMC (use `tmpfs` + removable SD/USB!), the `410 ms` ACC-OFF rail drop, `1970-01-01` cold-boot clock / TLS traps, thermal / `1 GiB` RAM discipline, and owning explicit safety opt-outs.
 5. **Non-Negotiable UX Laws:** [`docs/mazda-ux-invariants.md`](mazda-ux-invariants.md): Commander spatial grammar, Bose/TAU mute-latch, zero unsolicited Volume HUD popups, ISO 15008 `>= 22 px` sunlight legibility, GC2000 `60 fps` single-pass budget, and FMVSS 111 Reverse safety.
 6. **Working Starter Templates:**
-   - **Pure 2D CPU + C11:** [`sdk/templates/hello-cmu/`](../sdk/templates/hello-cmu/): concise `src/main.rs` runtime loop + `src/ui/` 3-page showcase UI (`Display::open()`, `CooperativeDrmYield`, `StateShmReader`, `InputClient`, `HalClient`) and C11 (`c/hello_cmu.c`).
+   - **Pure 2D CPU + C11:** [`sdk/templates/hello-cmu/`](../sdk/templates/hello-cmu/): concise `src/main.rs` runtime loop + `src/ui/` single-page ISO 15008 dashboard UI (`Display::open()`, `CooperativeDrmYield`, `StateShmReader`, `InputClient`, `HalClient`) and C11 (`c/hello_cmu.c`).
    - **60 fps GLES2 + Zero-Copy DMABUF:** [`sdk/templates/hello-gles2/`](../sdk/templates/hello-gles2/): minimal cross-platform (`macOS CGL` + `GC2000 GLES2`) `GlDisplay::open()` starter with `#ifdef GL_ES` shaders, `CooperativeDrmYield`, and `#[cfg(target_os = "linux")]` `/run/mzd/video.sock` `mzd-dmabuf-egl` binding.
 
 ---

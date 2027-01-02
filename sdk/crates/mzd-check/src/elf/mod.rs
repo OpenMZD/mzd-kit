@@ -14,10 +14,38 @@ use parse::{
 use std::fmt;
 use std::fs;
 use std::path::Path;
+use std::str::FromStr;
 
 /// Maximum permitted GLIBC version (`2.34.0` baseline).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct GlibcVersion(pub u32, pub u32, pub u32);
+
+impl FromStr for GlibcVersion {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let mut parts = raw.split('.');
+        let invalid = || format!("invalid glibc version `{raw}`");
+        let major = parts
+            .next()
+            .ok_or_else(invalid)?
+            .parse::<u32>()
+            .map_err(|_| invalid())?;
+        let minor = parts
+            .next()
+            .ok_or_else(invalid)?
+            .parse::<u32>()
+            .map_err(|_| invalid())?;
+        let patch = match parts.next() {
+            Some(p) => p.parse::<u32>().map_err(|_| invalid())?,
+            None => 0,
+        };
+        if parts.next().is_some() {
+            return Err(invalid());
+        }
+        Ok(Self(major, minor, patch))
+    }
+}
 
 impl fmt::Display for GlibcVersion {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -156,7 +184,7 @@ pub fn check_static_arm32_elf_bytes(
     let Some(elf) = parse_arm_elf(bytes, &mut report) else {
         return report;
     };
-    audit_dynamic_and_verneed(bytes, &elf, GlibcVersion(2, 34, 0), &mut report);
+    audit_dynamic_and_verneed(&elf, GlibcVersion(2, 34, 0), &mut report);
     audit_symbols_and_arm_attrs(bytes, &elf, &mut report);
     audit_static_elf_invariants(bytes, &elf, freestanding_slot_init, max_bytes, &mut report);
     report
@@ -172,7 +200,7 @@ fn check_elf_bytes_inner(
     let Some(elf) = parse_arm_elf(bytes, &mut report) else {
         return report;
     };
-    audit_dynamic_and_verneed(bytes, &elf, max_glibc, &mut report);
+    audit_dynamic_and_verneed(&elf, max_glibc, &mut report);
     audit_symbols_and_arm_attrs(bytes, &elf, &mut report);
     if scan_banned_paths {
         audit_banned_hardware_paths(bytes, layer1_daemon, &mut report);

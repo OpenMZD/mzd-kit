@@ -1,28 +1,83 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! RFC-8259 JSON formatters for `mzdctl` frames, ACKs, and input events.
+//! RFC-8259 JSON formatters for `mzdctl` status, frames, ACKs, and input events.
 
-use super::json_telemetry::{
-    format_body_lighting_json, format_energy_economy_json, format_gnss_fix_json,
-    format_hud_status_json, format_keyless_driver_json, format_maintenance_json,
-    format_parking_sensors_json, format_powertrain_json, format_safety_adas_json,
-    format_time_observation_json, format_usb_bundle_json, format_vehicle_capabilities_json,
-    format_vehicle_clock_json, format_vehicle_dynamics_json, format_vehicle_warnings_json,
-};
 use super::{
-    ack_status_name, band_name, camera_sig_name, car_key_name, display_power_mode_name,
-    eq_param_name, format_bt_bonded_json, format_bt_pairing_ended_json, gear_name, ignition_name,
-    interlock_name, json_escape, opt_json_str, opt_num, phase_name, power_phase_name, region_name,
-    reverse_src_name, shutdown_reason_name, storage_name, stream_name, video_std_name,
-    volume_origin_name, yield_reason_name,
+    ack_status_name, active_flag_names, band_name, boot_phase_name, bt_pairing_end_reason_name,
+    camera_sig_name, car_key_name, display_power_mode_name, eq_param_name, gear_name,
+    ignition_name, interlock_name, json_escape, opt_json_str, opt_num, phase_name,
+    power_phase_name, region_name, reverse_src_name, shutdown_reason_name, storage_name,
+    stream_name, time_source_name, video_std_name, volume_origin_name, yield_reason_name,
 };
 use mzd_protocol::{
-    AudioEqParam, BluetoothDevice, HalAck, HalEvent, HalFrame, InputKind, MzdInputEvent, RotaryId,
-    VehicleSettingValue,
+    AudioEqParam, BluetoothDevice, GnssFixObservation, GnssFixQuality, HalAck, HalEvent, HalFrame,
+    InputKind, MzdFlags, MzdInputEvent, PowerPhase, PowertrainTelemetry, RotaryId, StateSnapshot,
+    TimeObservation, UsbBundleInfo, VehicleSettingValue,
 };
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-pub fn format_ack_json(id: u32, ack: &HalAck) -> String {
+pub(crate) fn format_status_json(s: &StateSnapshot) -> String {
+    let mut out = String::with_capacity(560);
+    let batt = s
+        .battery_mv_opt()
+        .map_or_else(|| "null".to_string(), |mv| mv.to_string());
+    let flags = active_flag_names(s.flags);
+    let _ = write!(
+        out,
+        "{{\"version\":{},\"size_bytes\":{},\"seq\":{},\"mono_ms\":{},\"boot_phase\":{},\"flags_raw\":{},\"flags\":[",
+        s.version,
+        s.size_bytes,
+        s.seq,
+        s.mono_ms,
+        json_escape(boot_phase_name(s.boot_phase)),
+        s.flags
+    );
+    for (idx, name) in flags.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str(&json_escape(name));
+    }
+    let pphase = PowerPhase::try_from(s.power_phase)
+        .map(power_phase_name)
+        .unwrap_or("unknown");
+    let dpm = display_power_mode_name(s.display_power_mode());
+    let _ = write!(
+        out,
+        "],\"reverse\":{},\"acc_on\":{},\"night_mode\":{},\"screen_off\":{},\"muted\":{},\"ducked\":{},\"bose_amp\":{},\"audio_output_ready\":{},\"drm_failover\":{},\"hal_ready\":{},\"quiescing\":{},\"parking_brake\":{},\"camera_locked\":{},\"power_hold_active\":{},\"battery_fresh\":{},\"power_phase\":{},\"display_power_mode\":{},\"battery_mv\":{},\"speed_kph_x10\":{},\"steering_deg_x10\":{},\"backlight_pct\":{},\"scrim_alpha\":{},\"volume\":{},\"max_volume\":{},\"active_stream\":{},\"gear\":{},\"ignition\":{},\"camera_signal\":{}}}",
+        s.is_reverse(),
+        s.is_acc_on(),
+        s.is_night_mode(),
+        s.has_flag(MzdFlags::SCREEN_OFF),
+        s.has_flag(MzdFlags::MUTED),
+        s.has_flag(MzdFlags::DUCKED),
+        s.has_flag(MzdFlags::BOSE_AMP),
+        s.is_audio_output_ready(),
+        s.is_drm_failover(),
+        s.is_hal_ready(),
+        s.has_flag(MzdFlags::QUIESCING),
+        s.has_flag(MzdFlags::PARKING_BRAKE),
+        s.has_flag(MzdFlags::CAMERA_LOCKED),
+        s.is_power_hold_active(),
+        s.is_battery_fresh(),
+        json_escape(pphase),
+        json_escape(dpm),
+        batt,
+        s.speed_kph_x10,
+        s.steering_deg_x10,
+        s.backlight_pct,
+        s.scrim_alpha,
+        s.volume,
+        s.max_volume,
+        json_escape(stream_name(s.active_stream)),
+        json_escape(gear_name(s.gear)),
+        json_escape(ignition_name(s.ignition)),
+        json_escape(camera_sig_name(s.camera_sig_state)),
+    );
+    out
+}
+
+pub(crate) fn format_ack_json(id: u32, ack: &HalAck) -> String {
     format!(
         "{{\"source\":\"hal\",\"type\":\"ack\",\"id\":{id},\"status\":{},\"persisted\":{},\"detail\":{}}}",
         json_escape(ack_status_name(ack.status)),
@@ -31,7 +86,7 @@ pub fn format_ack_json(id: u32, ack: &HalAck) -> String {
     )
 }
 
-pub fn format_input_event_json(ev: &MzdInputEvent) -> String {
+pub(crate) fn format_input_event_json(ev: &MzdInputEvent) -> String {
     match InputKind::try_from(ev.kind) {
         Ok(InputKind::Rotary) => {
             let id = match RotaryId::try_from(ev.code) {
@@ -73,7 +128,7 @@ pub fn format_input_event_json(ev: &MzdInputEvent) -> String {
     }
 }
 
-pub fn format_hal_frame_json(frame: &HalFrame) -> String {
+pub(crate) fn format_hal_frame_json(frame: &HalFrame) -> String {
     match frame {
         HalFrame::Hello(h) => format!(
             "{{\"source\":\"hal\",\"type\":\"hello\",\"board_id\":{},\"region\":{},\"display\":[{},{}],\"max_volume\":{},\"bose_amp\":{},\"has_hud\":{},\"has_backup_camera\":{},\"has_carplay\":{},\"has_tuner\":{},\"boot1_bytes\":{},\"verified_eq_mask\":{},\"verified_bcm_mask\":{},\"storage_backing\":{},\"storage_path\":{},\"storage_quota_bytes\":{}}}",
@@ -115,7 +170,7 @@ fn format_eq_json(eq: &BTreeMap<AudioEqParam, i8>) -> String {
     eq_json
 }
 
-pub fn format_bt_devices_json(devices: &[BluetoothDevice]) -> String {
+pub(crate) fn format_bt_devices_json(devices: &[BluetoothDevice]) -> String {
     let mut devs = String::from("[");
     for (idx, d) in devices.iter().enumerate() {
         if idx > 0 {
@@ -134,7 +189,83 @@ pub fn format_bt_devices_json(devices: &[BluetoothDevice]) -> String {
     devs
 }
 
-fn format_av_display_event_json(ev: &HalEvent) -> String {
+fn format_time_observation_json(obs: &TimeObservation) -> String {
+    format!(
+        "{{\"source\":\"hal\",\"type\":\"time_observation\",\"time_source\":{},\"valid\":{},\"observed_mono_ms\":{},\"utc_ms\":{},\"utc_offset_min\":{},\"dst_offset_min\":{},\"uncertainty_ms\":{}}}",
+        json_escape(time_source_name(obs.source)),
+        obs.valid,
+        obs.observed_mono_ms,
+        opt_num(obs.utc_ms),
+        opt_num(obs.utc_offset_min),
+        opt_num(obs.dst_offset_min),
+        opt_num(obs.uncertainty_ms),
+    )
+}
+
+fn format_usb_bundle_json(b: &UsbBundleInfo) -> String {
+    format!(
+        "{{\"source\":\"hal\",\"type\":\"usb_bundle_ready\",\"present\":{},\"can_install\":{},\"has_initramfs\":{},\"schema\":{},\"kernel_bytes\":{},\"initramfs_bytes\":{},\"total_bytes\":{},\"name\":{},\"version\":{},\"board\":{},\"sha256\":{},\"bundle_dir\":{}}}",
+        b.present,
+        b.can_install,
+        b.has_initramfs,
+        b.schema,
+        b.kernel_bytes,
+        b.initramfs_bytes,
+        b.total_bytes,
+        json_escape(&b.name),
+        json_escape(&b.version),
+        json_escape(&b.board),
+        json_escape(&b.sha256),
+        json_escape(&b.bundle_dir),
+    )
+}
+
+fn format_powertrain_json(pt: &PowertrainTelemetry) -> String {
+    format!(
+        "{{\"source\":\"hal\",\"type\":\"powertrain\",\"valid_mask\":{},\"engine_rpm\":{},\"pcm_speed_kph_x100\":{},\"accel_pedal_raw\":{},\"coolant_temp_c\":{},\"baro_kpa\":{},\"odometer_km\":{},\"ambient_temp_c\":{},\"can_battery_mv\":{},\"fuel_level_raw\":{},\"steering_torque\":{},\"epas_assist_power\":{}}}",
+        pt.valid_mask(),
+        opt_num(pt.engine_rpm),
+        opt_num(pt.pcm_speed_kph_x100),
+        opt_num(pt.accel_pedal_raw),
+        opt_num(pt.coolant_temp_c),
+        opt_num(pt.baro_kpa),
+        opt_num(pt.odometer_km),
+        opt_num(pt.ambient_temp_c),
+        opt_num(pt.can_battery_mv),
+        opt_num(pt.fuel_level_raw),
+        opt_num(pt.steering_torque),
+        opt_num(pt.epas_assist_power),
+    )
+}
+
+fn format_gnss_fix_json(fix: &GnssFixObservation) -> String {
+    let q = match fix.fix_quality {
+        GnssFixQuality::Invalid => "invalid",
+        GnssFixQuality::Gps => "gps",
+        GnssFixQuality::Dgps => "dgps",
+        GnssFixQuality::DeadReckoning => "dead_reckoning",
+    };
+    let nmea_json: Vec<String> = fix.nmea_sentences.iter().map(|s| json_escape(s)).collect();
+    format!(
+        "{{\"source\":\"hal\",\"type\":\"gnss_fix\",\"observed_mono_ms\":{},\"utc_ms\":{},\"valid_mask\":{},\"fix_quality\":{},\"satellites\":{},\"lat_e7\":{},\"lon_e7\":{},\"alt_mm\":{},\"geoid_sep_mm\":{},\"speed_cm_s\":{},\"heading_mdeg\":{},\"hdop_e2\":{},\"nmea_sentences\":[{}]}}",
+        fix.observed_mono_ms,
+        opt_num(fix.utc_ms),
+        fix.valid_mask(),
+        json_escape(q),
+        fix.satellites,
+        opt_num(fix.lat_e7),
+        opt_num(fix.lon_e7),
+        opt_num(fix.alt_mm),
+        opt_num(fix.geoid_sep_mm),
+        opt_num(fix.speed_cm_s),
+        opt_num(fix.heading_mdeg),
+        opt_num(fix.hdop_e2),
+        nmea_json.join(","),
+    )
+}
+
+#[allow(clippy::too_many_lines)]
+fn format_hal_event_json(ev: &HalEvent) -> String {
     match ev {
         HalEvent::Reverse { engaged, source } => format!(
             "{{\"source\":\"hal\",\"type\":\"reverse\",\"engaged\":{engaged},\"reverse_source\":{}}}",
@@ -181,12 +312,6 @@ fn format_av_display_event_json(ev: &HalEvent) -> String {
             "{{\"source\":\"hal\",\"type\":\"display\",\"backlight_pct\":{backlight_pct},\"scrim_alpha\":{scrim_alpha},\"night_mode\":{night_mode},\"screen_off\":{screen_off},\"drm_failover\":{drm_failover},\"reverse_override\":{reverse_override},\"last_wake\":{}}}",
             opt_json_str(last_wake)
         ),
-        _ => unreachable!("non-AV/display event passed to format_av_display_event_json"),
-    }
-}
-
-fn format_power_watchdog_event_json(ev: &HalEvent) -> String {
-    match ev {
         HalEvent::Power {
             acc_on,
             ignition,
@@ -216,12 +341,6 @@ fn format_power_watchdog_event_json(ev: &HalEvent) -> String {
         HalEvent::WatchdogHeartbeat { seq, uptime_ms } => format!(
             "{{\"source\":\"hal\",\"type\":\"watchdog_heartbeat\",\"seq\":{seq},\"uptime_ms\":{uptime_ms}}}"
         ),
-        _ => unreachable!("non-power/watchdog event passed to format_power_watchdog_event_json"),
-    }
-}
-
-fn format_media_bt_event_json(ev: &HalEvent) -> String {
-    match ev {
         HalEvent::Vehicle {
             speed_kph_x10,
             gear,
@@ -249,6 +368,10 @@ fn format_media_bt_event_json(ev: &HalEvent) -> String {
             opt_json_str(radio_text),
             opt_json_str(pty),
             opt_num(*hd_subchannel)
+        ),
+        HalEvent::TunerState { state, freq_khz } => format!(
+            "{{\"source\":\"hal\",\"type\":\"tuner_state\",\"state\":{},\"freq_khz\":{freq_khz}}}",
+            json_escape(&format!("{state:?}"))
         ),
         HalEvent::Bluetooth {
             adapter_name,
@@ -279,8 +402,15 @@ fn format_media_bt_event_json(ev: &HalEvent) -> String {
             name,
             connected,
             repaired,
-        } => format_bt_bonded_json(mac, name, *connected, *repaired),
-        HalEvent::BtPairingEnded { reason } => format_bt_pairing_ended_json(*reason),
+        } => format!(
+            "{{\"source\":\"hal\",\"type\":\"bt_device_bonded\",\"mac\":{},\"name\":{},\"connected\":{connected},\"repaired\":{repaired}}}",
+            json_escape(mac),
+            json_escape(name),
+        ),
+        HalEvent::BtPairingEnded { reason } => format!(
+            "{{\"source\":\"hal\",\"type\":\"bt_pairing_ended\",\"reason\":{}}}",
+            json_escape(bt_pairing_end_reason_name(*reason)),
+        ),
         HalEvent::VehicleSetting { key_id, key, value } => {
             let v = match value {
                 VehicleSettingValue::Bool(b) => b.to_string(),
@@ -292,12 +422,6 @@ fn format_media_bt_event_json(ev: &HalEvent) -> String {
                 json_escape(key)
             )
         }
-        _ => unreachable!("non-media/BT event passed to format_media_bt_event_json"),
-    }
-}
-
-fn format_lifecycle_event_json(ev: &HalEvent) -> String {
-    match ev {
         HalEvent::Lifecycle {
             storage,
             can_reboot_stock,
@@ -337,49 +461,14 @@ fn format_lifecycle_event_json(ev: &HalEvent) -> String {
             "{{\"source\":\"hal\",\"type\":\"flight_recorder\",\"chunk_index\":{chunk_index},\"total_chunks\":{total_chunks},\"total_entries\":{total_entries},\"dropped_entries\":{dropped_entries},\"text\":{}}}",
             json_escape(text)
         ),
-        _ => unreachable!("non-lifecycle event passed to format_lifecycle_event_json"),
-    }
-}
-
-fn format_hal_event_json(ev: &HalEvent) -> String {
-    match ev {
-        HalEvent::Reverse { .. }
-        | HalEvent::Camera { .. }
-        | HalEvent::Audio { .. }
-        | HalEvent::Display { .. } => format_av_display_event_json(ev),
-        HalEvent::Power { .. }
-        | HalEvent::DoorUnlockWake
-        | HalEvent::ShutdownRequested { .. }
-        | HalEvent::WatchdogHeartbeat { .. } => format_power_watchdog_event_json(ev),
-        HalEvent::TunerState { state, freq_khz } => format!(
-            "{{\"source\":\"hal\",\"type\":\"tuner_state\",\"state\":\"{state:?}\",\"freq_khz\":{freq_khz}}}"
-        ),
-        HalEvent::Vehicle { .. }
-        | HalEvent::Tuner { .. }
-        | HalEvent::Bluetooth { .. }
-        | HalEvent::BtSspRequest { .. }
-        | HalEvent::BtSspCleared
-        | HalEvent::BtDeviceBonded { .. }
-        | HalEvent::BtPairingEnded { .. }
-        | HalEvent::VehicleSetting { .. } => format_media_bt_event_json(ev),
-        HalEvent::Lifecycle { .. }
-        | HalEvent::VolumeUi(_)
-        | HalEvent::YieldDrmMaster { .. }
-        | HalEvent::FlightRecorder { .. } => format_lifecycle_event_json(ev),
         HalEvent::TimeObservation(obs) => format_time_observation_json(obs),
         HalEvent::UsbBundleReady(b) => format_usb_bundle_json(b),
         HalEvent::Powertrain(pt) => format_powertrain_json(pt),
         HalEvent::GnssFix(fix) => format_gnss_fix_json(fix),
-        HalEvent::EnergyEconomy(eem) => format_energy_economy_json(eem),
-        HalEvent::Maintenance(m) => format_maintenance_json(m),
-        HalEvent::KeylessAndDriver(k) => format_keyless_driver_json(k),
-        HalEvent::BodyLightingWipers(b) => format_body_lighting_json(b),
-        HalEvent::SafetyAndAdas(s) => format_safety_adas_json(s),
-        HalEvent::VehicleClock(vc) => format_vehicle_clock_json(vc),
-        HalEvent::VehicleCapabilities(c) => format_vehicle_capabilities_json(c),
-        HalEvent::ParkingSensors(p) => format_parking_sensors_json(p),
-        HalEvent::VehicleDynamics(d) => format_vehicle_dynamics_json(d),
-        HalEvent::HudStatus(h) => format_hud_status_json(h),
-        HalEvent::VehicleWarnings(w) => format_vehicle_warnings_json(w),
+        // Opt-in `GUEST_CAP_EXTENDED_TELEMETRY` events are never subscribed to by read-only `mzdctl watch`.
+        extended => format!(
+            "{{\"source\":\"hal\",\"type\":\"extended\",\"detail\":{}}}",
+            json_escape(&format!("{extended:?}"))
+        ),
     }
 }

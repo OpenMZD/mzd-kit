@@ -62,21 +62,6 @@ pub fn wait_for_guest_ready(run_dir: &Path, timeout_ms: u64) -> Result<(), Strin
 
 /// Send a single `SimAction` to a running virtual CMU (`run_dir/hal.sock`).
 pub fn send_action(run_dir: &Path, action: &SimAction, timeout_ms: i32) -> Result<(), String> {
-    match action {
-        SimAction::SleepMs(ms) => {
-            thread::sleep(Duration::from_millis(*ms));
-            return Ok(());
-        }
-        SimAction::Screenshot(out_path) => {
-            let _ = capture_screenshot(run_dir, None, out_path)?;
-            return Ok(());
-        }
-        SimAction::WaitReady { timeout_ms: wms } => {
-            wait_for_guest_ready(run_dir, *wms)?;
-            return Ok(());
-        }
-        _ => {}
-    }
     let _ = run_actions(run_dir, std::slice::from_ref(action), timeout_ms)?;
     Ok(())
 }

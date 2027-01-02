@@ -14,64 +14,98 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use walkdir::WalkDir;
+
+fn walk_regular_tree(
+    root: &Path,
+    label: &str,
+    mut on_file: impl FnMut(&Path, &fs::Metadata, Vec<u8>) -> Result<(), PackError>,
+) -> Result<(), PackError> {
+    let meta = fs::symlink_metadata(root)
+        .map_err(|e| PackError::Io(format!("stat {label} {}: {e}", root.display())))?;
+    if meta.file_type().is_symlink() {
+        return Err(PackError::Safety(format!(
+            "refusing symlink in {label}: {}",
+            root.display()
+        )));
+    }
+    if meta.is_file() {
+        let data = read_regular_no_symlink(root, MAX_GUEST_OVERLAY_BYTES)?;
+        return on_file(Path::new(""), &meta, data);
+    }
+    if !meta.is_dir() {
+        return Err(PackError::Safety(format!(
+            "unsupported special file in {label}: {}",
+            root.display()
+        )));
+    }
+    for ent in WalkDir::new(root).follow_links(false).sort_by_file_name() {
+        let ent = ent.map_err(|e| PackError::Io(format!("walk {label}: {e}")))?;
+        if ent.path() == root || ent.file_type().is_dir() {
+            continue;
+        }
+        if ent.file_type().is_symlink() {
+            return Err(PackError::Safety(format!(
+                "refusing symlink in {label}: {}",
+                ent.path().display()
+            )));
+        }
+        if !ent.file_type().is_file() {
+            return Err(PackError::Safety(format!(
+                "unsupported special file in {label}: {}",
+                ent.path().display()
+            )));
+        }
+        let rel = ent
+            .path()
+            .strip_prefix(root)
+            .map_err(|e| PackError::Io(format!("strip_prefix {label}: {e}")))?;
+        let fmeta = ent
+            .metadata()
+            .map_err(|e| PackError::Io(format!("stat {label} {}: {e}", ent.path().display())))?;
+        let data = read_regular_no_symlink(ent.path(), MAX_GUEST_OVERLAY_BYTES)?;
+        on_file(rel, &fmeta, data)?;
+    }
+    Ok(())
+}
 
 fn collect_asset_files(
     guest_root: &Path,
-    rel: &Path,
+    rel_base: &Path,
     guest_id: &str,
     out: &mut BTreeMap<String, Vec<u8>>,
     total_bytes: &mut usize,
 ) -> Result<(), PackError> {
-    let full = guest_root.join(rel);
-    let meta = fs::symlink_metadata(&full)
-        .map_err(|e| PackError::Io(format!("stat asset {}: {e}", full.display())))?;
-    if meta.file_type().is_symlink() {
-        return Err(PackError::Safety(format!(
-            "refusing symlink in guest assets: {}",
-            full.display()
-        )));
-    }
-    if meta.is_file() {
-        if out.len() >= MAX_GUEST_ASSET_FILES {
-            return Err(PackError::Safety(format!(
-                "guest assets exceed cap of {MAX_GUEST_ASSET_FILES} files"
-            )));
-        }
-        let data = read_regular_no_symlink(&full, MAX_GUEST_OVERLAY_BYTES)?;
-        *total_bytes = total_bytes.saturating_add(data.len());
-        if *total_bytes > MAX_GUEST_OVERLAY_BYTES {
-            return Err(PackError::Safety(format!(
-                "guest overlay exceeds {} bytes cap",
-                MAX_GUEST_OVERLAY_BYTES
-            )));
-        }
-        let rel_str = rel
-            .to_str()
-            .ok_or_else(|| PackError::Safety("non-UTF-8 asset path".to_string()))?;
-        let cpio_path = format!("usr/share/mzd/guest/{guest_id}/{rel_str}");
-        out.insert(cpio_path, data);
-        return Ok(());
-    }
-    if meta.is_dir() {
-        let mut children: Vec<PathBuf> = fs::read_dir(&full)
-            .map_err(|e| PackError::Io(format!("read_dir {}: {e}", full.display())))?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| PackError::Io(format!("read_dir entry {}: {e}", full.display())))?
-            .into_iter()
-            .map(|e| e.file_name().into())
-            .collect();
-        children.sort();
-        for name in children {
-            let child_rel = rel.join(&name);
-            collect_asset_files(guest_root, &child_rel, guest_id, out, total_bytes)?;
-        }
-        return Ok(());
-    }
-    Err(PackError::Safety(format!(
-        "unsupported special file in guest assets: {}",
-        full.display()
-    )))
+    walk_regular_tree(
+        &guest_root.join(rel_base),
+        "guest assets",
+        |sub, _, data| {
+            if out.len() >= MAX_GUEST_ASSET_FILES {
+                return Err(PackError::Safety(format!(
+                    "guest assets exceed cap of {MAX_GUEST_ASSET_FILES} files"
+                )));
+            }
+            *total_bytes = total_bytes.saturating_add(data.len());
+            if *total_bytes > MAX_GUEST_OVERLAY_BYTES {
+                return Err(PackError::Safety(format!(
+                    "guest overlay exceeds {} bytes cap",
+                    MAX_GUEST_OVERLAY_BYTES
+                )));
+            }
+            let rel_path = if sub.as_os_str().is_empty() {
+                rel_base.to_path_buf()
+            } else {
+                rel_base.join(sub)
+            };
+            let rel_str = rel_path
+                .to_str()
+                .ok_or_else(|| PackError::Safety("non-UTF-8 asset path".to_string()))?
+                .replace('\\', "/");
+            out.insert(format!("usr/share/mzd/guest/{guest_id}/{rel_str}"), data);
+            Ok(())
+        },
+    )
 }
 
 /// Enforce Layer-1 zero-brick / init integrity: neither `[[layers]]` sidecars nor Guest `rootfs/`
@@ -183,18 +217,20 @@ fn normalize_layer_entries(
     Ok(out)
 }
 
+fn is_exec_cpio_path(cpio_path: &str) -> bool {
+    cpio_path.starts_with("bin/")
+        || cpio_path.starts_with("sbin/")
+        || cpio_path.starts_with("usr/bin/")
+        || cpio_path.starts_with("usr/sbin/")
+}
+
 fn file_cpio_mode(meta: &fs::Metadata, cpio_path: &str) -> u32 {
     #[cfg(unix)]
     let host_exec = (meta.permissions().mode() & 0o111) != 0;
     #[cfg(not(unix))]
     let host_exec = false;
 
-    if host_exec
-        || cpio_path.starts_with("bin/")
-        || cpio_path.starts_with("sbin/")
-        || cpio_path.starts_with("usr/bin/")
-        || cpio_path.starts_with("usr/sbin/")
-    {
+    if host_exec || is_exec_cpio_path(cpio_path) {
         CPIO_MODE_REG_EXEC
     } else {
         CPIO_MODE_REG_RO
@@ -203,24 +239,10 @@ fn file_cpio_mode(meta: &fs::Metadata, cpio_path: &str) -> u32 {
 
 fn collect_rootfs_files(
     rootfs_root: &Path,
-    rel: &Path,
     out: &mut BTreeMap<String, (u32, Vec<u8>)>,
     total_bytes: &mut usize,
 ) -> Result<(), PackError> {
-    let full = if rel.as_os_str().is_empty() {
-        rootfs_root.to_path_buf()
-    } else {
-        rootfs_root.join(rel)
-    };
-    let meta = fs::symlink_metadata(&full)
-        .map_err(|e| PackError::Io(format!("stat rootfs {}: {e}", full.display())))?;
-    if meta.file_type().is_symlink() {
-        return Err(PackError::Safety(format!(
-            "refusing symlink in guest rootfs: {}",
-            full.display()
-        )));
-    }
-    if meta.is_file() {
+    walk_regular_tree(rootfs_root, "guest rootfs", |rel, meta, data| {
         if out.len() >= MAX_GUEST_ASSET_FILES {
             return Err(PackError::Safety(format!(
                 "guest rootfs exceeds cap of {MAX_GUEST_ASSET_FILES} files"
@@ -228,9 +250,9 @@ fn collect_rootfs_files(
         }
         let rel_str = rel
             .to_str()
-            .ok_or_else(|| PackError::Safety("non-UTF-8 rootfs path".to_string()))?;
-        validate_overlay_target_path(rel_str)?;
-        let data = read_regular_no_symlink(&full, MAX_GUEST_OVERLAY_BYTES)?;
+            .ok_or_else(|| PackError::Safety("non-UTF-8 rootfs path".to_string()))?
+            .replace('\\', "/");
+        validate_overlay_target_path(&rel_str)?;
         *total_bytes = total_bytes.saturating_add(data.len());
         if *total_bytes > MAX_GUEST_OVERLAY_BYTES {
             return Err(PackError::Safety(format!(
@@ -238,33 +260,10 @@ fn collect_rootfs_files(
                 MAX_GUEST_OVERLAY_BYTES
             )));
         }
-        let mode = file_cpio_mode(&meta, rel_str);
-        out.insert(rel_str.to_string(), (mode, data));
-        return Ok(());
-    }
-    if meta.is_dir() {
-        let mut children: Vec<PathBuf> = fs::read_dir(&full)
-            .map_err(|e| PackError::Io(format!("read_dir {}: {e}", full.display())))?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| PackError::Io(format!("read_dir entry {}: {e}", full.display())))?
-            .into_iter()
-            .map(|e| e.file_name().into())
-            .collect();
-        children.sort();
-        for name in children {
-            let child_rel = if rel.as_os_str().is_empty() {
-                name
-            } else {
-                rel.join(&name)
-            };
-            collect_rootfs_files(rootfs_root, &child_rel, out, total_bytes)?;
-        }
-        return Ok(());
-    }
-    Err(PackError::Safety(format!(
-        "unsupported special file in guest rootfs: {}",
-        full.display()
-    )))
+        let mode = file_cpio_mode(meta, &rel_str);
+        out.insert(rel_str, (mode, data));
+        Ok(())
+    })
 }
 
 /// Extract, SHA-256-verify, and pack all declared `[[layers]]` sidecars into one deterministic CPIO.
@@ -356,10 +355,7 @@ pub fn build_layers_overlay_cpio(
                     MAX_GUEST_OVERLAY_BYTES
                 )));
             }
-            let mode = if (tf.mode & 0o111) != 0
-                || target.starts_with("usr/bin/")
-                || target.starts_with("bin/")
-            {
+            let mode = if (tf.mode & 0o111) != 0 || is_exec_cpio_path(&target) {
                 CPIO_MODE_REG_EXEC
             } else {
                 CPIO_MODE_REG_RO
@@ -408,7 +404,7 @@ fn collect_validated_guest_rootfs(
             rf_dir.display()
         )));
     }
-    collect_rootfs_files(&rf_dir, Path::new(""), &mut rootfs_files, total_bytes)?;
+    collect_rootfs_files(&rf_dir, &mut rootfs_files, total_bytes)?;
     if rootfs_exec_target.is_none() {
         let ep_rel = guest
             .entrypoint
@@ -557,17 +553,6 @@ pub fn append_overlay_to_initramfs(base_initramfs: &[u8], overlay_cpio: &[u8]) -
     combined.resize(base_initramfs.len() + pad, 0u8);
     combined.extend_from_slice(overlay_cpio);
     combined
-}
-
-/// Append a Linux `newc` CPIO overlay behind `base_initramfs`: when `base_initramfs` is Zstandard
-/// (`28 b5 2f fd`), compresses `overlay_cpio` deterministically (`zstd -19 -T1 --zstd=wlog=21`)
-/// and concatenates with zero gap (standard RFC 8878 multi-frame Zstd); otherwise falls back to
-/// 4-byte-aligned raw CPIO concatenation.
-pub fn append_compressed_overlay_to_initramfs(
-    base_initramfs: &[u8],
-    overlay_cpio: &[u8],
-) -> Result<Vec<u8>, PackError> {
-    append_compressed_overlay_with_speed(base_initramfs, overlay_cpio, false)
 }
 
 /// Append a Linux `newc` CPIO overlay behind `base_initramfs` with optional fast local Zstd mode.

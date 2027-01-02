@@ -46,15 +46,10 @@ fn load_package_lock(
 
     let sibling_lock = base_dir.join("mzd-kit.lock");
     if fs::symlink_metadata(&sibling_lock).is_ok() {
-        match read_toml_bounded(&sibling_lock).and_then(|t| {
-            parse_kit_lock(&t).map_err(|e| format!("invalid {}: {e}", sibling_lock.display()))
-        }) {
-            Ok(l) => Ok(Some(l)),
-            Err(e) => {
-                eprintln!("MZD_COMPAT_WARN: [LOCK_PARSE] {e}");
-                Ok(None)
-            }
-        }
+        let lock_text = read_toml_bounded(&sibling_lock)?;
+        let lock = parse_kit_lock(&lock_text)
+            .map_err(|e| format!("invalid {}: {e}", sibling_lock.display()))?;
+        Ok(Some(lock))
     } else {
         Ok(None)
     }

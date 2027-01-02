@@ -4474,19 +4474,9 @@ mzdctl eq bass <span class="c-num">-2</span>
 mzdctl tune fm <span class="c-num">89900</span>
 mzdctl seek up
 mzdctl bt pair
-mzdctl set-radio-coex wifi
+mzdctl coex wifi
 mzdctl diag
-mzdctl reboot-stock
-
-<span class="c-com"># Simulator injection (0x0F00; honored by mzd-vm, rejected by in-car mzdd)</span>
-mzdctl inject reverse on
-mzdctl inject acc on run
-mzdctl inject speed <span class="c-num">54.5</span> --steer <span class="c-num">-12.0</span> --gear drive
-mzdctl inject battery <span class="c-num">13850</span>
-mzdctl inject bose on
-mzdctl inject dial commander <span class="c-num">-3</span>
-mzdctl inject key home tap
-mzdctl inject touch down <span class="c-num">400</span> <span class="c-num">240</span> --slot <span class="c-num">0</span></pre>
+mzdctl reboot-stock</pre>
           </div>
         </div>
 

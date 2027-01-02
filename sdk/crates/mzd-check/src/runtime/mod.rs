@@ -206,32 +206,42 @@ fn check_sim_interlocks(
                 param: AudioEqParam::Bass,
                 value: 2,
             };
-            if hal.send_cmd(9011, true, eq_cmd).is_ok() {
-                match recv_until_ack(hal, 9011, timeout) {
-                    Ok(ack) if ack.status == AckStatus::InhibitedByReverse => {
-                        rep.passed.push(
-                            "FMVSS 111 Reverse interlock verified (state.shm REVERSE_ACTIVE=1, CmdSetEq -> InhibitedByReverse=3)"
-                                .to_string(),
-                        );
-                    }
-                    Ok(ack) => rep.failures.push(format!(
-                        "CmdSetEq during Reverse returned status={:?} (expected InhibitedByReverse)",
-                        ack.status
-                    )),
-                    Err(e) => rep.failures.push(format!("Reverse interlock Ack failed: {e}")),
+            match hal
+                .send_cmd(9011, true, eq_cmd)
+                .map_err(|e| format!("CmdSetEq send failed: {e}"))
+                .and_then(|()| recv_until_ack(hal, 9011, timeout))
+            {
+                Ok(ack) if ack.status == AckStatus::InhibitedByReverse => {
+                    rep.passed.push(
+                        "FMVSS 111 Reverse interlock verified (state.shm REVERSE_ACTIVE=1, CmdSetEq -> InhibitedByReverse=3)"
+                            .to_string(),
+                    );
                 }
+                Ok(ack) => rep.failures.push(format!(
+                    "CmdSetEq during Reverse returned status={:?} (expected InhibitedByReverse)",
+                    ack.status
+                )),
+                Err(e) => rep
+                    .failures
+                    .push(format!("Reverse interlock check failed: {e}")),
             }
         } else {
             rep.failures
                 .push("SimInject Reverse=ON did not set state.shm REVERSE_ACTIVE".to_string());
         }
-        // Clear Reverse cleanly
+        // Clear Reverse cleanly and fail loud if cleanup fails.
         let rev_off = HalCommand::SimInject(SimInject::Reverse {
             engaged: false,
             source: ReverseSource::Sim,
         });
-        let _ = hal.send_cmd(9012, true, rev_off);
-        let _ = recv_until_ack(hal, 9012, timeout);
+        if let Err(e) = hal
+            .send_cmd(9012, true, rev_off)
+            .map_err(|e| format!("SimInject Reverse=OFF send failed: {e}"))
+            .and_then(|()| recv_until_ack(hal, 9012, timeout))
+        {
+            rep.failures
+                .push(format!("SimInject Reverse=OFF cleanup failed: {e}"));
+        }
     } else {
         rep.failures
             .push("SimInject Reverse=ON rejected or timed out".to_string());
@@ -240,30 +250,33 @@ fn check_sim_interlocks(
     // 3b. Inject 16-byte Rotary input -> measure end-to-end input.sock round-trip latency
     let ev = MzdInputEvent::rotary(1234, RotaryId::Commander, 1, 42);
     let t_in = Instant::now();
-    if hal
-        .send_cmd(9013, true, HalCommand::SimInject(SimInject::Input(ev)))
-        .is_ok()
-    {
-        match recv_input_with_timeout(inp, timeout) {
-            Ok(got) if got.kind == InputKind::Rotary as u8 && got.x == 1 => {
-                let rtt = t_in.elapsed();
-                let rtt_us = rtt.as_micros() as u64;
-                rep.input_rtt_us = Some(rtt_us);
-                if rtt <= Duration::from_millis(50) {
-                    rep.passed.push(format!(
-                        "input.sock 16-byte event round-trip verified ({rtt_us} us)"
-                    ));
-                } else {
-                    rep.failures
-                        .push(format!("input.sock latency too high: {rtt_us} us"));
-                }
+    if let Err(e) = hal.send_cmd(9013, true, HalCommand::SimInject(SimInject::Input(ev))) {
+        rep.failures
+            .push(format!("SimInject Input send failed: {e}"));
+        return;
+    }
+    match recv_input_with_timeout(inp, timeout) {
+        Ok(got) if got.kind == InputKind::Rotary as u8 && got.x == 1 => {
+            let rtt = t_in.elapsed();
+            let rtt_us = rtt.as_micros() as u64;
+            rep.input_rtt_us = Some(rtt_us);
+            if rtt <= Duration::from_millis(50) {
+                rep.passed.push(format!(
+                    "input.sock 16-byte event round-trip verified ({rtt_us} us)"
+                ));
+            } else {
+                rep.failures
+                    .push(format!("input.sock latency too high: {rtt_us} us"));
             }
-            Ok(got) => rep
-                .failures
-                .push(format!("unexpected input event: {got:?}")),
-            Err(e) => rep.failures.push(e),
         }
-        let _ = recv_until_ack(hal, 9013, timeout);
+        Ok(got) => rep
+            .failures
+            .push(format!("unexpected input event: {got:?}")),
+        Err(e) => rep.failures.push(e),
+    }
+    if let Err(e) = recv_until_ack(hal, 9013, timeout) {
+        rep.failures
+            .push(format!("SimInject Input Ack failed: {e}"));
     }
 }
 

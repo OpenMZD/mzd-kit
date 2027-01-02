@@ -10,8 +10,6 @@
 
 #[cfg(target_os = "linux")]
 mod linux_drm;
-#[cfg(target_os = "linux")]
-mod linux_uapi;
 
 use crate::drm_common::{env_sim_display_shm, DisplayBackendKind, DEFAULT_HEIGHT, DEFAULT_WIDTH};
 use crate::error::DisplayError;

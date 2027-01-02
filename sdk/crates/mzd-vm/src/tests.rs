@@ -5,9 +5,7 @@ use crate::inject::ScriptRunSummary;
 use crate::render::{self, FrameSource};
 use crate::runner::finalize_exit_after_script;
 use crate::sim_server::SimServerHandle;
-use crate::{
-    DiagnosticLogContext, GuestController, GuestProcessState, GuiLaunchPlan, dump_diagnostic_log,
-};
+use crate::{DiagnosticLogContext, GuestController, GuestProcessState, dump_diagnostic_log};
 use mzd_protocol::{
     DISPLAY_SHM_FILE, DISPLAY_SHM_PIXEL_COUNT, DisplayShmGuest, DisplayShmHost, endpoint_path,
 };
@@ -37,13 +35,13 @@ fn guest_controller_detects_exit_clears_display_shm_and_restarts() {
     let _ = guest_disp.present_xrgb8888(&frame).expect("present frame");
     assert_eq!(disp_host.current_seq(), 2);
 
-    let plan = GuiLaunchPlan::NativeGuest(vec![
+    let guest_cmd = vec![
         "/bin/sh".to_string(),
         "-c".to_string(),
         "exit 7".to_string(),
-    ]);
+    ];
     let mut ctrl = GuestController::start(
-        plan,
+        guest_cmd,
         dir.clone(),
         dir.join("data"),
         "test-guest".to_string(),

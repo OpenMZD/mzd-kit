@@ -134,7 +134,7 @@ fn rust_starter_e2e_against_mock_mzdd() {
         cmds
     });
 
-    run_guest_with_display(&dir, None, false, None)
+    run_guest_with_display(&dir, None, false)
         .expect("rust starter must exit cleanly on ShutdownRequested");
     let cmds = srv_handle.join().unwrap();
 
@@ -199,7 +199,7 @@ fn rust_starter_renders_visual_dashboard_into_display_shm() {
             .unwrap();
     });
 
-    run_guest_with_display(&dir, GuestDisplay::open_sim_shm(&disp_path), false, None)
+    run_guest_with_display(&dir, GuestDisplay::open_sim_shm(&disp_path), false)
         .expect("hello-cmu must render dashboard and exit cleanly on ShutdownRequested");
     srv_handle.join().unwrap();
 
@@ -325,7 +325,7 @@ fn rust_starter_yields_and_reclaims_mzd_display_master_across_reverse_failover()
             .unwrap();
     });
 
-    run_guest_with_display(&dir, GuestDisplay::open_sim_shm(&disp_path), false, None)
+    run_guest_with_display(&dir, GuestDisplay::open_sim_shm(&disp_path), false)
         .expect("hello-cmu must complete Reverse yield/reclaim lifecycle cleanly");
     srv_handle.join().unwrap();
 

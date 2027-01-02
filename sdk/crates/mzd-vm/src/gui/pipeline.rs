@@ -5,8 +5,8 @@
 
 use super::media::{FpsMeter, FrameCacheKey, RgbaBufferPool, rgba_to_xrgb};
 use super::theme::{NativeTokens, adwaita_theme, resolve_env_theme_override};
-use super::watch::check_healthy_file;
 use super::{Message, ToastTone};
+use crate::diag::check_healthy_file;
 use crate::render::{
     CMU_H, CMU_W, FrameSource, capture_screenshot, compose_from_snapshot, render_stopped_screen,
 };
@@ -189,23 +189,6 @@ impl FramePipeline {
         } else {
             self.displayed_fps = self.fps_meter.prune(now);
         }
-    }
-
-    pub(super) fn optimistic_reverse_update(
-        &mut self,
-        now: Instant,
-        run_dir: &Path,
-        display_reader: Option<&DisplayShmHost>,
-        snap: &MzdStateShm,
-        guest_state: GuestProcessState,
-    ) -> bool {
-        let key = FrameCacheKey::from_state(0, snap, guest_state);
-        if self.last_frame_key == Some(key) {
-            return false;
-        }
-        let source = compose_from_snapshot(run_dir, display_reader, snap, &mut self.screen_xrgb);
-        self.record_frame(now, key, source);
-        true
     }
 }
 

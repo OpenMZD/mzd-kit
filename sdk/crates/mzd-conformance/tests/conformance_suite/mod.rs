@@ -7,10 +7,11 @@ pub mod client_helpers;
 pub mod scenarios_core;
 pub mod scenarios_display_power;
 pub mod scenarios_hw_quirks;
+pub mod scenarios_layer1;
 pub mod scenarios_telemetry;
 pub mod scenarios_usb_boot;
 
-use mzd_protocol::{CarKey, GnssFixObservation, TimeObservation, UsbBundleInfo};
+use mzd_protocol::{BluetoothDevice, CarKey, GnssFixObservation, TimeObservation, UsbBundleInfo};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -49,6 +50,8 @@ pub enum CarStimulus {
     TimeObservation(TimeObservation),
     GnssFix(GnssFixObservation),
     UsbBundle(UsbBundleInfo),
+    BtColdBootHydrate(Vec<BluetoothDevice>),
+    BtDevices(Vec<BluetoothDevice>),
     PowertrainThrottle {
         pcm_speed_kph_x100: u16,
         rpm: u16,
@@ -88,6 +91,7 @@ pub enum CarStimulus {
 
 pub trait ConformanceBackend {
     fn simulates_tuner(&self) -> bool;
+    fn bt_ready_on_boot(&self) -> bool;
     fn name(&self) -> &'static str;
     fn run_dir(&self) -> &Path;
     fn stimulate(&mut self, stim: CarStimulus);
