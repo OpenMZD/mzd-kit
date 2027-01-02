@@ -35,7 +35,6 @@ pub const MGMT_OP_SET_PUBLIC_ADDRESS: u16 = 0x0039;
 pub const MGMT_EV_CMD_COMPLETE: u16 = 0x0001;
 pub const MGMT_EV_CMD_STATUS: u16 = 0x0002;
 pub const MGMT_EV_INDEX_ADDED: u16 = 0x0004;
-pub const MGMT_EV_UNCONF_INDEX_ADDED: u16 = 0x001d;
 
 /// MGMT status codes (`include/net/bluetooth/mgmt.h`, Linux 7.3.7).
 pub const MGMT_STATUS_SUCCESS: u8 = 0x00;

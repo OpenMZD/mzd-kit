@@ -127,8 +127,10 @@ impl VipIrqPin {
         Self::open_at_with_edge(sys_gpio_root, gpio, aliases, false)
     }
 
-    /// Resolve `VIP_IRQ`, configure `direction = in` and `edge = falling` (best-effort), and
-    /// pre-open `value` under `sys_gpio_root` for `POLLPRI` edge wakeup.
+    /// Resolve `VIP_IRQ`, configure `direction = in` and assertion `edge` (`"falling"` when
+    /// `active_low = 0`, `"rising"` when `active_low = 1`), and pre-open `value` under
+    /// `sys_gpio_root` for `POLLPRI` edge wakeup. Fails over cleanly to blind-poll
+    /// (`is_open() == false`) if `edge` is absent or unwritable (Zero-Brick Invariant #5).
     pub fn open_falling_edge_at(sys_gpio_root: &Path, gpio: u32, aliases: &[&str]) -> Self {
         Self::open_at_with_edge(sys_gpio_root, gpio, aliases, true)
     }
@@ -161,26 +163,47 @@ impl VipIrqPin {
         if dir_attr.exists() {
             if let Err(e) = write_existing_sysfs_attr(&dir_attr, b"in\n") {
                 eprintln!("MZD_BOOT_GPIO_IN_WARN: {}: {e}", dir.display());
-            }
-        }
-        if falling_edge {
-            let edge_attr = dir.join("edge");
-            if edge_attr.exists() {
-                if let Err(e) = write_existing_sysfs_attr(&edge_attr, b"falling\n") {
-                    eprintln!("MZD_BOOT_GPIO_EDGE_WARN: {}: {e}", dir.display());
+                if falling_edge
+                    && !matches!(
+                        std::fs::read_to_string(&dir_attr).as_deref().map(str::trim),
+                        Ok("in")
+                    )
+                {
+                    return Self {
+                        file: None,
+                        asserted_byte: b'0',
+                    };
                 }
             }
         }
         // Raw hardware `GPIO42` (`VIP_IRQ`) is active-LOW (`0` = asserted). If a boardfile alias
-        // sets sysfs `active_low = 1`, the kernel inverts `value` so `1` = asserted.
-        let asserted_byte = if std::fs::read_to_string(dir.join("active_low"))
+        // sets sysfs `active_low = 1`, the kernel inverts both `value` (`1` = asserted) and `edge`
+        // (`"rising"` triggers on physical HIGH -> LOW assertion).
+        let active_low = std::fs::read_to_string(dir.join("active_low"))
             .ok()
-            .is_some_and(|s| s.trim() == "1")
-        {
-            b'1'
-        } else {
-            b'0'
-        };
+            .is_some_and(|s| s.trim() == "1");
+        let asserted_byte = if active_low { b'1' } else { b'0' };
+        if falling_edge {
+            let edge_attr = dir.join("edge");
+            let edge_val: &[u8] = if active_low {
+                b"rising\n"
+            } else {
+                b"falling\n"
+            };
+            if let Err(e) = write_existing_sysfs_attr(&edge_attr, edge_val) {
+                // Zero-Brick Invariant #5: never keep `file: Some(_)` without a verified edge
+                // trigger, or `wait_falling_or_poll()` will sleep on POLLPRI without waking and
+                // starve the Renesas VIP 0x0030 watchdog while VIP_IRQ is idle.
+                eprintln!(
+                    "MZD_BOOT_GPIO_EDGE_WARN: {} (falling back to blind poll): {e}",
+                    edge_attr.display()
+                );
+                return Self {
+                    file: None,
+                    asserted_byte,
+                };
+            }
+        }
         let val_path = dir.join("value");
         if std::fs::symlink_metadata(&val_path)
             .map(|m| m.file_type().is_symlink())
@@ -914,6 +937,95 @@ mod tests {
             std::os::unix::fs::symlink(VIP_SPI_DEV, other_fd.join("4")).unwrap();
             assert!(another_process_owns_device(&base, 100, VIP_SPI_DEV));
         }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vip_irq_pin_falling_edge_falls_back_on_missing_or_unwritable_edge_and_matches_active_low() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!(
+            "mzd-boot-kexec-vip-edge-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+
+        // 1. Missing `edge` attribute -> must fail over to blind-poll (`!is_open()`).
+        let missing_edge = base.join("missing/gpio42");
+        std::fs::create_dir_all(&missing_edge).unwrap();
+        std::fs::write(missing_edge.join("direction"), "in\n").unwrap();
+        std::fs::write(missing_edge.join("value"), "1\n").unwrap();
+        let pin =
+            VipIrqPin::open_falling_edge_at(&base.join("missing"), VIP_IRQ_GPIO, &VIP_IRQ_ALIASES);
+        assert!(!pin.is_open());
+        assert!(!pin.is_asserted());
+
+        // 2. Unwritable (symlink and read-only) `edge` attribute -> must fail over (`!is_open()`).
+        let sym_edge_root = base.join("sym-edge");
+        let sym_edge = sym_edge_root.join("gpio42");
+        std::fs::create_dir_all(&sym_edge).unwrap();
+        std::fs::write(sym_edge_root.join("real_edge"), "none\n").unwrap();
+        std::os::unix::fs::symlink(sym_edge_root.join("real_edge"), sym_edge.join("edge")).unwrap();
+        std::fs::write(sym_edge.join("value"), "1\n").unwrap();
+        let pin = VipIrqPin::open_falling_edge_at(&sym_edge_root, VIP_IRQ_GPIO, &VIP_IRQ_ALIASES);
+        assert!(!pin.is_open());
+
+        let ro_edge_root = base.join("ro-edge");
+        let ro_edge = ro_edge_root.join("gpio42");
+        std::fs::create_dir_all(&ro_edge).unwrap();
+        std::fs::write(ro_edge.join("edge"), "none\n").unwrap();
+        std::fs::set_permissions(ro_edge.join("edge"), std::fs::Permissions::from_mode(0o444))
+            .unwrap();
+        std::fs::write(ro_edge.join("value"), "1\n").unwrap();
+        // SAFETY: `geteuid` has no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            let pin =
+                VipIrqPin::open_falling_edge_at(&ro_edge_root, VIP_IRQ_GPIO, &VIP_IRQ_ALIASES);
+            assert!(!pin.is_open());
+        }
+        let _ =
+            std::fs::set_permissions(ro_edge.join("edge"), std::fs::Permissions::from_mode(0o644));
+
+        // 3. Normal `active_low = 0` -> writes `"falling\n"`, asserted on `'0'`.
+        let normal_root = base.join("normal");
+        let normal = normal_root.join("gpio42");
+        std::fs::create_dir_all(&normal).unwrap();
+        std::fs::write(normal.join("direction"), "out\n").unwrap();
+        std::fs::write(normal.join("active_low"), "0\n").unwrap();
+        std::fs::write(normal.join("edge"), "none\n").unwrap();
+        std::fs::write(normal.join("value"), "0\n").unwrap();
+        let pin = VipIrqPin::open_falling_edge_at(&normal_root, VIP_IRQ_GPIO, &VIP_IRQ_ALIASES);
+        assert!(pin.is_open());
+        assert_eq!(
+            std::fs::read_to_string(normal.join("edge")).unwrap(),
+            "falling\n"
+        );
+        assert!(pin.is_asserted());
+        std::fs::write(normal.join("value"), "1\n").unwrap();
+        assert!(!pin.is_asserted());
+
+        // 4. Inverted boardfile alias `active_low = 1` -> writes `"rising\n"`, asserted on `'1'`.
+        let inv_root = base.join("inverted");
+        let inv = inv_root.join("VIP Interrupt");
+        std::fs::create_dir_all(&inv).unwrap();
+        std::fs::write(inv.join("active_low"), "1\n").unwrap();
+        std::fs::write(inv.join("edge"), "none\n").unwrap();
+        std::fs::write(inv.join("value"), "1\n").unwrap();
+        let pin = VipIrqPin::open_falling_edge_at(&inv_root, VIP_IRQ_GPIO, &VIP_IRQ_ALIASES);
+        assert!(pin.is_open());
+        assert_eq!(
+            std::fs::read_to_string(inv.join("edge")).unwrap(),
+            "rising\n"
+        );
+        assert!(pin.is_asserted());
+        std::fs::write(inv.join("value"), "0\n").unwrap();
+        assert!(!pin.is_asserted());
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

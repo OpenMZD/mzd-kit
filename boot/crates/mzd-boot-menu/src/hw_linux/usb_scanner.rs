@@ -286,7 +286,9 @@ impl LiveUsbScanner {
     }
 
     fn refresh_parts_and_check_unplug(&mut self) -> Result<Vec<String>, UsbScanEvent> {
-        let parts = list_removable_usb_parts(true);
+        // Keep `probe_empty_readers = false` on the 4 Hz VIP UI thread so we never run
+        // synchronous SCSI `open()` on Mazda's permanently attached empty card reader (`sda`).
+        let parts = list_removable_usb_parts(false);
         self.ignored_devs.retain(|d| parts.contains(d));
         if let Some(ref active) = self.mounted_dev {
             if !parts.contains(active) {

@@ -226,10 +226,10 @@ pub(crate) fn is_mountpoint_active(target: &str) -> bool {
     let Ok(txt) = std::fs::read_to_string("/proc/mounts") else {
         return false;
     };
-    let norm = target.trim_end_matches('/');
+    let norm = mzd_boot_kexec::proc_mounts::normalize_mount_path(target);
     mzd_boot_kexec::proc_mounts::parse_proc_mounts(&txt)
         .into_iter()
-        .any(|entry| entry.mountpoint.trim_end_matches('/') == norm)
+        .any(|entry| entry.mountpoint == norm)
 }
 
 pub(super) fn umount_strict(target: &str, ctx: &str) -> Result<(), OptionA2Error> {
