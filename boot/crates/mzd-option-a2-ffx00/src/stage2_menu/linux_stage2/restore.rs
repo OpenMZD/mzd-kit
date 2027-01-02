@@ -10,7 +10,7 @@ use crate::pid1_helper::linux_sys::{
 };
 use crate::stage2_menu::Stage2ActionOutcome;
 use crate::stage2_menu::error_report::{ERR_RST_EXEC, ERR_RST_MOUNT, ERR_RST_VIP};
-use mzd_boot_layout::two_stage_mbr::STAGE2_FACTORY_SECTOR0_REL;
+use mzd_boot_layout::os_meta::FACTORY_SECTOR0_REL_PATH;
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
@@ -79,7 +79,7 @@ pub(super) fn execute_restore_factory(
     }
 
     let s0_fallback = hw.paths.factory_sector0_fallback.clone().or_else(|| {
-        let p = hw.paths.p3_dir.join(STAGE2_FACTORY_SECTOR0_REL);
+        let p = hw.paths.p3_dir.join(FACTORY_SECTOR0_REL_PATH);
         p.is_file().then_some(p)
     });
 

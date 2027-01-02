@@ -1,13 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! `/dev/ffx00` `inspect` and `revert` CLI subcommands.
+//! `/dev/ffx00` `inspect` and `revert` CLI subcommands for `option-a2-ffx00`.
 
-use super::next_val;
 use option_a2_ffx00::mzf1::{FactorySector0Source, resolve_factory_sector0_with_fallback};
 use option_a2_ffx00::sha256::Digest;
 use option_a2_ffx00::{
     RevertOptions, WriteSafetyAuth, inspect_target, revert_to_factory, revert_to_factory_from_bytes,
 };
 use std::path::PathBuf;
+
+fn next_val(args: &[String], i: &mut usize, flag: &str) -> Result<String, String> {
+    *i += 1;
+    args.get(*i)
+        .cloned()
+        .ok_or_else(|| format!("missing value for `{flag}`"))
+}
 
 pub(crate) fn cmd_inspect(args: &[String]) -> i32 {
     let mut target: Option<PathBuf> = None;
@@ -71,7 +77,6 @@ pub(crate) fn cmd_inspect(args: &[String]) -> i32 {
 pub(crate) fn cmd_revert(args: &[String]) -> i32 {
     let mut target: Option<PathBuf> = None;
     let mut factory_s0: Option<PathBuf> = None;
-    let mut stock_toob_fallback: Option<PathBuf> = None;
     let mut opts = RevertOptions {
         dry_run: false,
         auth: WriteSafetyAuth::default(),
@@ -88,13 +93,6 @@ pub(crate) fn cmd_revert(args: &[String]) -> i32 {
                 }
                 "--boot1" => {
                     opts.boot1_path = Some(PathBuf::from(next_val(args, &mut i, "--boot1")?))
-                }
-                "--stock-toob-fallback" => {
-                    stock_toob_fallback = Some(PathBuf::from(next_val(
-                        args,
-                        &mut i,
-                        "--stock-toob-fallback",
-                    )?))
                 }
                 "--expected-stock-sha256" => {
                     let h = next_val(args, &mut i, "--expected-stock-sha256")?;
@@ -130,11 +128,8 @@ pub(crate) fn cmd_revert(args: &[String]) -> i32 {
 
     let (res, s0_src) = if let Some(ref f_s0) = factory_s0 {
         (revert_to_factory(&target, f_s0, &opts), "file")
-    } else if opts.boot1_path.is_some() || stock_toob_fallback.is_some() {
-        match resolve_factory_sector0_with_fallback(
-            opts.boot1_path.as_deref(),
-            stock_toob_fallback.as_deref(),
-        ) {
+    } else if let Some(b1) = opts.boot1_path.as_deref() {
+        match resolve_factory_sector0_with_fallback(Some(b1), None) {
             Ok(resolved) => {
                 if opts.expected_stock_sha256.is_none() {
                     opts.expected_stock_sha256 = resolved.stock_protected_sha256;
@@ -154,9 +149,7 @@ pub(crate) fn cmd_revert(args: &[String]) -> i32 {
             }
         }
     } else {
-        eprintln!(
-            "REVERT_FAIL: provide `--factory-sector0 <FILE>` or `--boot1 <PATH>` / `--stock-toob-fallback <FILE>`"
-        );
+        eprintln!("REVERT_FAIL: provide `--factory-sector0 <FILE>` or `--boot1 <PATH>`");
         return 1;
     };
 

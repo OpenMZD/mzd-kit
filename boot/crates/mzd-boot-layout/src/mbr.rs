@@ -207,33 +207,42 @@ pub(crate) fn encode_mbr_entry(part: &MbrPartition) -> Result<[u8; MBR_ENTRY_SIZ
     Ok(out)
 }
 
-/// Parse a raw 512-byte MBR sector into a validated `FactoryMbrLayout`.
-pub fn parse_factory_mbr_sector(
+pub(crate) fn decode_mbr_sector_entries(
     sector0: &[u8; 512],
-    disk: DiskGeometry,
-) -> Result<FactoryMbrLayout, LayoutError> {
+) -> Result<[Option<MbrPartition>; 4], LayoutError> {
     if sector0[MBR_SIG_OFFSET..512] != MBR_SIGNATURE {
         return Err(LayoutError::InvalidFactoryLayout(
             "missing 0x55AA MBR boot signature",
         ));
     }
-    let e1 = decode_mbr_entry(
-        &sector0[MBR_TABLE_OFFSET..MBR_TABLE_OFFSET + MBR_ENTRY_SIZE],
-        1,
-    );
-    let e2 = decode_mbr_entry(
-        &sector0[MBR_TABLE_OFFSET + MBR_ENTRY_SIZE..MBR_TABLE_OFFSET + 2 * MBR_ENTRY_SIZE],
-        2,
-    );
-    let e3 = decode_mbr_entry(
-        &sector0[MBR_TABLE_OFFSET + 2 * MBR_ENTRY_SIZE..MBR_TABLE_OFFSET + 3 * MBR_ENTRY_SIZE],
-        3,
-    );
-    let e4 = decode_mbr_entry(
-        &sector0[MBR_TABLE_OFFSET + 3 * MBR_ENTRY_SIZE..MBR_TABLE_OFFSET + 4 * MBR_ENTRY_SIZE],
-        4,
-    );
+    let mut parts = [None; 4];
+    for (idx, slot) in parts.iter_mut().enumerate() {
+        let off = MBR_TABLE_OFFSET + idx * MBR_ENTRY_SIZE;
+        *slot = decode_mbr_entry(&sector0[off..off + MBR_ENTRY_SIZE], (idx + 1) as u8);
+    }
+    Ok(parts)
+}
 
+pub(crate) fn validate_parts_non_overlapping(
+    parts: &[MbrPartition],
+    label: &'static str,
+) -> Result<(), LayoutError> {
+    for i in 0..parts.len() {
+        for j in (i + 1)..parts.len() {
+            if parts[i].overlaps(&parts[j])? {
+                return Err(LayoutError::OverlappingPartitions(label));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Parse a raw 512-byte MBR sector into a validated `FactoryMbrLayout`.
+pub fn parse_factory_mbr_sector(
+    sector0: &[u8; 512],
+    disk: DiskGeometry,
+) -> Result<FactoryMbrLayout, LayoutError> {
+    let [e1, e2, e3, e4] = decode_mbr_sector_entries(sector0)?;
     let p1 = e1.ok_or(LayoutError::InvalidFactoryLayout("missing MBR entry p1"))?;
     let p2 = e2.ok_or(LayoutError::InvalidFactoryLayout("missing MBR entry p2"))?;
     let layout = FactoryMbrLayout {

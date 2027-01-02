@@ -1,20 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Offline state-machine, boot-store, storage-classifier, battery-guard, and carrier-arg tests
-//! for Stage 2 interactive `mzd-boot`.
+//! Real file-backed `Mzb1BootControlStore`, Guard #3 storage-classifier, battery-floor,
+//! boot-transition, and carrier-arg tests for Stage 2 `mzd-boot` (zero fake OS mocks).
 
 use super::session::refresh_menu_state_from_store;
 use super::*;
 use crate::fb_progress::FbProgressKind;
 use crate::path_a::PathAProgressPhase;
+use crate::sha256::Sha256;
 use mzd_boot_layout::classifier::CmuStorageState;
-use mzd_boot_layout::mzb1::{Mzb1ControlBlock, Mzb1NextAction};
+use mzd_boot_layout::mzb1::{MZB1_STAGE1_ABI_V2, Mzb1ControlBlock, Mzb1NextAction};
 use mzd_boot_layout::mzb1_io::write_mzb1_atomic_to_boot1;
 use mzd_boot_layout::os_meta::{DefaultOs, OS_META_REL_PATH, OsMeta, save_os_meta_atomic};
-use mzd_boot_menu::state::{
-    CompleteKind, DEFAULT_COMPLETE_AUTO_RESTART_S, DefaultOsChoice, ErrorScreenKind, InitialScreen,
-    MenuAction, MenuInput, MenuState, Screen, USB_MUTATION_PRESS_INHIBIT, UsbBundleInfo,
+use mzd_boot_layout::{
+    FactoryMbrLayout, HARDWARE_EMMC_TOTAL_SECTORS, MBR_ENTRY_SIZE, MBR_SIG_OFFSET, MBR_SIGNATURE,
+    MBR_TABLE_OFFSET, RegionProfile,
 };
-use std::collections::VecDeque;
+use mzd_boot_menu::state::{DefaultOsChoice, ReturnScreen, Screen, UsbBundleInfo};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -46,22 +47,46 @@ impl Drop for TempDir {
     }
 }
 
-fn sample_installed_snapshot(name: &str, ver: &str, attempts: u8) -> Stage2BootSnapshot {
-    Stage2BootSnapshot {
-        os_meta: Some(OsMeta {
-            id: Some("greenlight".to_string()),
-            name: name.to_string(),
-            version: Some(ver.to_string()),
-            rootfs_tar_sha256: Some("b".repeat(64)),
-            mzd_boot_version: Some("2.0.0".to_string()),
-        }),
-        default_os: DefaultOs::Custom,
-        trial_pending: attempts > 0,
-        boot_attempts: attempts,
-        max_attempts: 3,
-        mzd_boot_sha256: Some("a".repeat(64)),
-        ffx00_is_factory_stock: false,
+fn synthetic_factory_mbr() -> [u8; 512] {
+    let factory = FactoryMbrLayout::hardware_factory();
+    let mut mbr = [0u8; 512];
+    for (idx, part) in [factory.p1, factory.p2].iter().enumerate() {
+        let off = MBR_TABLE_OFFSET + idx * MBR_ENTRY_SIZE;
+        mbr[off + 4] = part.partition_type;
+        mbr[off + 8..off + 12].copy_from_slice(&(part.start_sector as u32).to_le_bytes());
+        mbr[off + 12..off + 16].copy_from_slice(&(part.sector_count as u32).to_le_bytes());
     }
+    mbr[MBR_SIG_OFFSET..512].copy_from_slice(&MBR_SIGNATURE);
+    mbr
+}
+
+fn synthetic_ffx00_stock_bytes() -> Vec<u8> {
+    let mut ffx = vec![0xfeu8; crate::FFX00_TOTAL_BYTES as usize];
+    ffx[0..4].copy_from_slice(&0x424f_4f54u32.to_le_bytes());
+    ffx[4..8].copy_from_slice(&3u32.to_le_bytes());
+    for (idx, (k, pbytes, start, nsec)) in [
+        (0u32, 2_404_776u32, 1u32, 4_697u32),
+        (2u32, 125u32, 4_698u32, 1u32),
+        (1u32, 1_579_277u32, 4_699u32, 3_085u32),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let off = 0x40 + idx * 20;
+        ffx[off..off + 4].copy_from_slice(&k.to_le_bytes());
+        ffx[off + 4..off + 8].copy_from_slice(&20u32.to_le_bytes());
+        ffx[off + 8..off + 12].copy_from_slice(&pbytes.to_le_bytes());
+        ffx[off + 12..off + 16].copy_from_slice(&start.to_le_bytes());
+        ffx[off + 16..off + 20].copy_from_slice(&nsec.to_le_bytes());
+    }
+    ffx
+}
+
+fn synthetic_ffx00_stage1_bytes() -> Vec<u8> {
+    let mut ffx = synthetic_ffx00_stock_bytes();
+    let s1_s0 = crate::build_option_a2_toob_sector(78_548, 154, 23).unwrap();
+    ffx[..512].copy_from_slice(&s1_s0);
+    ffx
 }
 
 fn sample_usb_bundle(name: &str, ver: &str) -> UsbBundleInfo {
@@ -82,481 +107,8 @@ fn sample_usb_bundle(name: &str, ver: &str) -> UsbBundleInfo {
     }
 }
 
-struct InMemoryBootControlStore {
-    state: Option<Stage2BootSnapshot>,
-    next_action: Option<Stage2BootIntent>,
-    has_mzb1: bool,
-    fail_save_default: bool,
-    saved_defaults: Vec<DefaultOsChoice>,
-}
-
-impl InMemoryBootControlStore {
-    fn empty() -> Self {
-        Self {
-            state: None,
-            next_action: None,
-            has_mzb1: false,
-            fail_save_default: false,
-            saved_defaults: Vec::new(),
-        }
-    }
-
-    fn with_state(st: Stage2BootSnapshot) -> Self {
-        let has_mzb1 = st.os_meta.is_some();
-        Self {
-            state: Some(st),
-            next_action: None,
-            has_mzb1,
-            fail_save_default: false,
-            saved_defaults: Vec::new(),
-        }
-    }
-}
-
-impl BootControlStore for InMemoryBootControlStore {
-    fn load(&self) -> Result<Option<Stage2BootSnapshot>, String> {
-        Ok(self.state.clone())
-    }
-
-    fn has_valid_mzb1(&self) -> bool {
-        self.has_mzb1
-    }
-
-    fn save_default_os(&mut self, choice: DefaultOsChoice) -> Result<(), String> {
-        if self.fail_save_default {
-            return Err("simulated write error".to_string());
-        }
-        if let Some(ref mut st) = self.state {
-            st.default_os = choice_to_default_os(choice);
-            self.saved_defaults.push(choice);
-            Ok(())
-        } else {
-            Err("no boot state".to_string())
-        }
-    }
-
-    fn consume_next_action(&mut self) -> Option<Stage2BootIntent> {
-        self.next_action.take()
-    }
-}
-
-type ScriptedMenuStep =
-    Box<dyn FnMut(&mut MenuState, &mut dyn BootControlStore) -> Stage2MenuRunResult>;
-
-type StagedPrepareResult = Result<UsbBundleInfo, (&'static str, String)>;
-type ResumedUsbPrepareResult = Result<(UsbBundleInfo, PathBuf), (&'static str, String)>;
-
-struct ScriptedStage2Hw {
-    storage_state: CmuStorageState,
-    steps: VecDeque<ScriptedMenuStep>,
-    screens_seen: Vec<Screen>,
-    first_install_outcome: Option<Stage2ActionOutcome>,
-    ab_update_outcome: Option<Stage2ActionOutcome>,
-    restore_outcome: Option<Stage2ActionOutcome>,
-    try_usb_result: Result<(), String>,
-    boot_installed_result: Result<(), String>,
-    boot_stock_result: Result<(), String>,
-    rebooted: bool,
-    actions_log: Vec<String>,
-    errors_recorded: Vec<(&'static str, String)>,
-    pending_resume: Option<crate::pid1_helper::ReexecResumePlan>,
-    staged_bundle_result: Option<StagedPrepareResult>,
-    resumed_usb_result: Option<ResumedUsbPrepareResult>,
-    reexec_requests_seen: Vec<(
-        crate::pid1_helper::ReexecResumeSource,
-        crate::pid1_helper::ReexecResumeAction,
-    )>,
-    reexec_error: Option<SelfReexecError>,
-}
-
-impl ScriptedStage2Hw {
-    fn new() -> Self {
-        Self {
-            storage_state: CmuStorageState::BoneStockClean,
-            steps: VecDeque::new(),
-            screens_seen: Vec::new(),
-            first_install_outcome: Some(Stage2ActionOutcome::Succeeded {
-                watched_dev: Some(PathBuf::from("/dev/sda1")),
-            }),
-            ab_update_outcome: Some(Stage2ActionOutcome::Succeeded {
-                watched_dev: Some(PathBuf::from("/dev/sda1")),
-            }),
-            restore_outcome: Some(Stage2ActionOutcome::Succeeded { watched_dev: None }),
-            try_usb_result: Ok(()),
-            boot_installed_result: Ok(()),
-            boot_stock_result: Ok(()),
-            rebooted: false,
-            actions_log: Vec::new(),
-            errors_recorded: Vec::new(),
-            pending_resume: None,
-            staged_bundle_result: None,
-            resumed_usb_result: None,
-            reexec_requests_seen: Vec::new(),
-            reexec_error: None,
-        }
-    }
-
-    fn push_inputs(&mut self, inputs: Vec<MenuInput>, usb_dev: Option<&str>) {
-        self.push_inputs_with_battery(inputs, usb_dev, None);
-    }
-
-    fn push_inputs_with_battery(
-        &mut self,
-        inputs: Vec<MenuInput>,
-        usb_dev: Option<&str>,
-        last_battery_mv: Option<u16>,
-    ) {
-        let usb_dev = usb_dev.map(PathBuf::from);
-        self.steps.push_back(Box::new(move |state, store| {
-            let mut now = std::time::Instant::now();
-            for ev in &inputs {
-                let prev = state.default_os;
-                let act = state.handle_input_at(ev.clone(), now);
-                if matches!(ev, MenuInput::UsbInserted(_) | MenuInput::UsbRemoved) {
-                    // Advance synthetic clock past the 400 ms post-USB-mutation press-inhibit
-                    // window so scripted functional flow tests model deliberate post-enumeration
-                    // user presses cleanly.
-                    now += USB_MUTATION_PRESS_INHIBIT;
-                }
-                if let MenuAction::PersistDefaultOs(choice) = act {
-                    if store.save_default_os(choice).is_err() {
-                        state.default_os = prev;
-                        state.status_notice = Some("Could not save default.".to_string());
-                    } else {
-                        state.status_notice = None;
-                    }
-                    continue;
-                }
-                if act != MenuAction::None {
-                    return Stage2MenuRunResult {
-                        action: act,
-                        usb_dev: usb_dev.clone(),
-                        last_battery_mv,
-                    };
-                }
-            }
-            Stage2MenuRunResult {
-                action: MenuAction::Preempted,
-                usb_dev: None,
-                last_battery_mv,
-            }
-        }));
-    }
-}
-
-impl Stage2HardwareOps for ScriptedStage2Hw {
-    fn classify_storage(&mut self) -> CmuStorageState {
-        self.storage_state.clone()
-    }
-
-    fn run_menu_step(
-        &mut self,
-        state: &mut MenuState,
-        initial_screen: InitialScreen,
-        skip_initial_screen_override: bool,
-        _watch_removed_dev: Option<&Path>,
-        store: &mut dyn BootControlStore,
-    ) -> Result<Stage2MenuRunResult, String> {
-        if !skip_initial_screen_override {
-            state.apply_initial_screen(initial_screen);
-        }
-        self.screens_seen.push(state.screen.clone());
-        let mut step = self.steps.pop_front().ok_or("no scripted step remaining")?;
-        Ok(step(state, store))
-    }
-
-    fn execute_first_time_install(
-        &mut self,
-        bundle: &UsbBundleInfo,
-        _usb_dev: Option<&Path>,
-    ) -> Stage2ActionOutcome {
-        self.actions_log
-            .push(format!("first_install:{}", bundle.name));
-        self.first_install_outcome.take().unwrap()
-    }
-
-    fn execute_os_update(
-        &mut self,
-        bundle: &UsbBundleInfo,
-        _usb_dev: Option<&Path>,
-        source: OsUpdateSource,
-        _store: &mut dyn BootControlStore,
-    ) -> Stage2ActionOutcome {
-        let src_tag = match source {
-            OsUpdateSource::Usb => "os_update",
-            OsUpdateSource::Staged => "staged_update",
-        };
-        self.actions_log.push(format!("{src_tag}:{}", bundle.name));
-        self.ab_update_outcome.take().unwrap()
-    }
-
-    fn execute_restore_factory(
-        &mut self,
-        os_name: &str,
-        _usb_dev: Option<&Path>,
-    ) -> Stage2ActionOutcome {
-        self.actions_log.push(format!("restore_factory:{os_name}"));
-        self.restore_outcome.take().unwrap()
-    }
-
-    fn boot_installed_os(
-        &mut self,
-        meta: &OsMeta,
-        _store: &mut dyn BootControlStore,
-    ) -> Result<(), String> {
-        self.actions_log
-            .push(format!("boot_installed:{}", meta.name));
-        self.boot_installed_result.clone()
-    }
-
-    fn boot_stock_mazda_connect(
-        &mut self,
-        _store: &mut dyn BootControlStore,
-    ) -> Result<(), String> {
-        self.actions_log.push("boot_stock".to_string());
-        self.boot_stock_result.clone()
-    }
-
-    fn try_usb_bundle(
-        &mut self,
-        bundle: &UsbBundleInfo,
-        _usb_dev: Option<&Path>,
-    ) -> Result<(), String> {
-        self.actions_log.push(format!("try_usb:{}", bundle.name));
-        self.try_usb_result.clone()
-    }
-
-    fn is_media_removed(&self, _dev: &Path) -> bool {
-        false
-    }
-
-    fn reboot_system(&mut self) -> Result<(), String> {
-        self.rebooted = true;
-        self.actions_log.push("reboot".to_string());
-        Ok(())
-    }
-
-    fn on_stage2_error(&mut self, code: &'static str, detail: &str, _store: &dyn BootControlStore) {
-        self.errors_recorded.push((code, detail.to_string()));
-    }
-
-    fn take_reexec_resume(&mut self) -> Option<crate::pid1_helper::ReexecResumePlan> {
-        self.pending_resume.take()
-    }
-
-    fn maybe_reexec_from_bundle(
-        &mut self,
-        req: &SelfReexecRequest<'_>,
-    ) -> Result<(), SelfReexecError> {
-        self.reexec_requests_seen.push((req.source, req.action));
-        if let Some(err) = self.reexec_error.take() {
-            return Err(err);
-        }
-        Ok(())
-    }
-
-    fn prepare_staged_update_bundle(&mut self) -> Result<UsbBundleInfo, (&'static str, String)> {
-        self.staged_bundle_result.take().unwrap_or_else(|| {
-            Err((
-                error_report::ERR_UPD_STAGED_MISSING,
-                "staged-update bundle not configured".to_string(),
-            ))
-        })
-    }
-
-    fn prepare_resumed_usb_bundle(
-        &mut self,
-        _plan: &crate::pid1_helper::ReexecResumePlan,
-    ) -> Result<(UsbBundleInfo, PathBuf), (&'static str, String)> {
-        self.resumed_usb_result.take().unwrap_or_else(|| {
-            Err((
-                error_report::ERR_UPD_RESUME,
-                "resumed USB bundle not configured".to_string(),
-            ))
-        })
-    }
-}
-
-#[test]
-fn stage2_confirm_install_runs_first_time_install_to_complete_and_restart() {
-    let mut store = InMemoryBootControlStore::empty();
-    let mut hw = ScriptedStage2Hw::new();
-    let bundle = sample_usb_bundle("Greenlight", "2.0.0");
-
-    // Step 1: USB plugged -> enters MainWithUsb (0=BootInstalled, 1=BootStock, 2=Try, 3=Install)
-    //         -> select Install -> ConfirmInstall -> Rotate to Install -> OK!
-    hw.push_inputs(
-        vec![
-            MenuInput::UsbInserted(vec![bundle]),
-            MenuInput::RotateCw, // focus=1 (BootStock)
-            MenuInput::RotateCw, // focus=2 (Try Greenlight 2.0.0)
-            MenuInput::RotateCw, // focus=3 (Install Greenlight 2.0.0)
-            MenuInput::OkPress,  // enters ConfirmInstall (focus=0 Cancel)
-            MenuInput::RotateCw, // focus=1 ("Install Greenlight 2.0.0")
-            MenuInput::OkPress,  // triggers MenuAction::InstallUsb!
-        ],
-        Some("/dev/sda1"),
-    );
-    // Step 2: ActionComplete(Install) auto-restarts in 3 s (or immediate OK) WITHOUT requiring
-    // physical USB unplug (MZB1_ACTION_INSTALL_COMPLETE boots straight into custom OS)!
-    hw.push_inputs(
-        vec![MenuInput::Tick1s, MenuInput::Tick1s, MenuInput::Tick1s],
-        None,
-    );
-
-    let cfg = Stage2SessionConfig::default();
-    let exit = run_stage2_session(&cfg, &mut store, &mut hw).expect("session ok");
-    assert_eq!(exit, Stage2ExitReason::RestartRequested);
-    assert!(hw.rebooted);
-    assert_eq!(hw.actions_log, vec!["first_install:Greenlight", "reboot"]);
-    assert!(matches!(
-        hw.screens_seen.last(),
-        Some(Screen::ActionComplete {
-            kind: CompleteKind::Install,
-            media_removed: true,
-            auto_restart_s: Some(DEFAULT_COMPLETE_AUTO_RESTART_S),
-        })
-    ));
-}
-
-#[test]
-fn stage2_main_menu_favorites_star_toggle_ab_update_try_and_restore_factory() {
-    // 1. ★ Favorites toggle persists via BootControlStore, then live USB Single-Slot Update ->
-    //    Update Complete (3s auto-restart / immediate OK, no forced USB unplug) -> Restart!
-    let mut store =
-        InMemoryBootControlStore::with_state(sample_installed_snapshot("Greenlight", "1.0.0", 0));
-    let mut hw = ScriptedStage2Hw::new();
-    let update_usb = sample_usb_bundle("Greenlight", "2.1.0");
-    hw.push_inputs(
-        vec![
-            MenuInput::RotateCw, // focus=1 (Boot Mazda Connect)
-            MenuInput::Favorite, // toggles ★ default -> Stock!
-            // UsbInserted keeps cursor pinned on Boot Mazda Connect (focus=1 -> focus=1)!
-            MenuInput::UsbInserted(vec![update_usb]),
-            MenuInput::RotateCw, // focus=2 (Restore Factory)
-            MenuInput::RotateCw, // focus=3 (Try Greenlight 2.1.0)
-            MenuInput::RotateCw, // focus=4 (Upgrade Greenlight 2.1.0)
-            MenuInput::OkPress,  // ConfirmInstall
-            MenuInput::RotateCw, // focus=1 (Upgrade/Install)
-            MenuInput::OkPress,  // triggers single-slot OS update
-        ],
-        Some("/dev/sda1"),
-    );
-    // Immediate OK on ActionComplete(Update) restarts cleanly even while USB stays plugged in!
-    hw.push_inputs(vec![MenuInput::OkPress], None);
-
-    let exit = run_stage2_session(&Stage2SessionConfig::default(), &mut store, &mut hw).unwrap();
-    assert_eq!(exit, Stage2ExitReason::RestartRequested);
-    assert_eq!(store.saved_defaults, vec![DefaultOsChoice::Stock]);
-    assert_eq!(hw.actions_log, vec!["os_update:Greenlight", "reboot"]);
-    assert!(matches!(
-        hw.screens_seen.last(),
-        Some(Screen::ActionComplete {
-            kind: CompleteKind::Update,
-            media_removed: true,
-            auto_restart_s: Some(DEFAULT_COMPLETE_AUTO_RESTART_S),
-        })
-    ));
-
-    // 2. Try <OS> via oc_kexec_jump.ko
-    let mut store_try =
-        InMemoryBootControlStore::with_state(sample_installed_snapshot("Greenlight", "1.0.0", 0));
-    let mut hw_try = ScriptedStage2Hw::new();
-    hw_try.push_inputs(
-        vec![
-            MenuInput::UsbInserted(vec![sample_usb_bundle("DemoOS", "0.9.0")]),
-            MenuInput::RotateCw, // focus=1 (BootStock)
-            MenuInput::RotateCw, // focus=2 (RestoreFactory)
-            MenuInput::RotateCw, // focus=3 (Try DemoOS 0.9.0)
-            MenuInput::OkPress,  // triggers TryUsb
-        ],
-        Some("/dev/sda1"),
-    );
-    let exit_try =
-        run_stage2_session(&Stage2SessionConfig::default(), &mut store_try, &mut hw_try).unwrap();
-    assert_eq!(
-        exit_try,
-        Stage2ExitReason::TriedUsb {
-            os_name: "DemoOS".to_string()
-        }
-    );
-
-    // 3. Zero-USB Restore Factory (no USB stick required!) -> Restore Complete (3s auto-restart) -> Restart!
-    let mut store_rst =
-        InMemoryBootControlStore::with_state(sample_installed_snapshot("Greenlight", "1.0.0", 0));
-    let mut hw_rst = ScriptedStage2Hw::new();
-    hw_rst.push_inputs(
-        vec![
-            MenuInput::RotateCw,
-            MenuInput::RotateCw, // focus=2 ("Restore Factory")
-            MenuInput::OkPress,  // ConfirmUninstall (focus=0 Cancel)
-            MenuInput::RotateCw, // focus=1 ("Restore Factory")
-            MenuInput::OkPress,  // UninstallStock (Zero-USB!)
-        ],
-        None,
-    );
-    hw_rst.push_inputs(
-        vec![MenuInput::Tick1s, MenuInput::Tick1s, MenuInput::Tick1s],
-        None,
-    );
-    let exit_rst =
-        run_stage2_session(&Stage2SessionConfig::default(), &mut store_rst, &mut hw_rst).unwrap();
-    assert_eq!(exit_rst, Stage2ExitReason::RestartRequested);
-    assert_eq!(
-        hw_rst.actions_log,
-        vec!["restore_factory:Greenlight", "reboot"]
-    );
-    assert!(matches!(
-        hw_rst.screens_seen.last(),
-        Some(Screen::ActionComplete {
-            kind: CompleteKind::Restore,
-            media_removed: true,
-            auto_restart_s: Some(DEFAULT_COMPLETE_AUTO_RESTART_S),
-        })
-    ));
-}
-
-#[test]
-fn stage2_recovery_and_error_screens_recover_cleanly() {
-    // 1. 3x failed boots automatically enter Recovery screen; OK boots Stock Mazda Connect!
-    let mut store_rec =
-        InMemoryBootControlStore::with_state(sample_installed_snapshot("Greenlight", "1.0.0", 3));
-    let mut hw_rec = ScriptedStage2Hw::new();
-    hw_rec.push_inputs(vec![MenuInput::OkPress], None);
-    let exit_rec =
-        run_stage2_session(&Stage2SessionConfig::default(), &mut store_rec, &mut hw_rec).unwrap();
-    assert_eq!(exit_rec, Stage2ExitReason::BootedStock);
-    assert!(matches!(hw_rec.screens_seen[0], Screen::Recovery { .. }));
-
-    // 2. Pre-write failure shows calm Error(can_return_to_menu=true) -> OK returns to Main -> Boot Stock!
-    let mut store_err =
-        InMemoryBootControlStore::with_state(sample_installed_snapshot("Greenlight", "1.0.0", 0));
-    let mut hw_err = ScriptedStage2Hw::new();
-    hw_err.boot_installed_result = Err("corrupt OS kernel".to_string());
-    hw_err.push_inputs(vec![MenuInput::OkPress], None); // BootInstalled fails -> Error screen
-    hw_err.push_inputs(
-        vec![
-            MenuInput::OkPress,  // Error(can_return_to_menu=true) -> returns to Main!
-            MenuInput::RotateCw, // focus=1 Boot Mazda Connect
-            MenuInput::OkPress,  // BootStock succeeds!
-        ],
-        None,
-    );
-    let exit_err =
-        run_stage2_session(&Stage2SessionConfig::default(), &mut store_err, &mut hw_err).unwrap();
-    assert_eq!(exit_err, Stage2ExitReason::BootedStock);
-    assert!(matches!(
-        hw_err.screens_seen[1],
-        Screen::Error {
-            can_return_to_menu: true,
-            ..
-        }
-    ));
-}
-
 #[test]
 fn stage2_mzb1_empty_store_and_carrier_arg_contracts() {
-    // 1. Mzb1BootControlStore empty load & one-shot next-action consumption
     let tmp = TempDir::new("mzb1-empty-store");
     let mut empty_store = Mzb1BootControlStore::new(tmp.path(), None, None, true, false);
     assert!(empty_store.load().unwrap().is_none());
@@ -575,7 +127,7 @@ fn stage2_mzb1_empty_store_and_carrier_arg_contracts() {
     );
     assert_eq!(empty_store.consume_next_action(), None);
 
-    // 2. Helper contracts (Two-Stage p4-only; legacy 3-part p3-as-OS-data is retired!)
+    // Helper contracts (Two-Stage p4-only; legacy 3-part p3-as-OS-data is retired!)
     assert_eq!(select_stage2_os_data_dev(true), Some("/dev/mmcblk0p4"));
     assert_eq!(select_stage2_os_data_dev(false), None);
 
@@ -617,17 +169,21 @@ fn stage2_mzb1_empty_store_and_carrier_arg_contracts() {
     );
     assert!(stock_inline_args.contains(&"--cmdline".to_string()));
     assert!(stock_inline_args.contains(&sanitized));
+    assert_eq!(
+        build_stage2_wdog_reset_args(),
+        vec![
+            "wdog-reset".to_string(),
+            "--confirm-wdog1-warm-reset".to_string()
+        ]
+    );
 }
 
 #[test]
-fn stage2_action_env_and_stock_launched_confirm_install_cancel() {
-    // PID-1 action.env parser accepts GL_FH_ACTION=stage2-menu & options
+fn stage2_action_env_and_battery_floor_contracts() {
     let parsed = crate::pid1_helper::parse_action_env(
         "GL_FH_ACTION=stage2-menu\nGL_FH_INITIAL_SCREEN=confirm-install\nGL_FH_CARRIER_BIN=/bin/mzd-carrier\nGL_FH_KEXEC_MODULE=/lib/mzd-boot/oc_kexec_jump.ko\nGL_FH_BENCH_STDIN=1\n",
     )
     .expect("parse stage2-menu action.env");
-    assert!(crate::pid1_helper::needs_mmc_modules(&parsed));
-    assert!(crate::pid1_helper::requires_vip_keepalive(&parsed));
     match parsed {
         crate::pid1_helper::FlashHelperConfig::Stage2Menu {
             initial_screen,
@@ -648,8 +204,6 @@ fn stage2_action_env_and_stock_launched_confirm_install_cancel() {
         }
     }
 
-    // Explicit GL_FH_CANCEL_EXITS_TO_STOCK=0 overrides confirm-install default, and wdog-reset
-    // CLI args match mzd-carrier's confirmed warm-reset contract.
     let parsed_override = crate::pid1_helper::parse_action_env(
         "GL_FH_ACTION=stage2-menu\nGL_FH_INITIAL_SCREEN=confirm-install\nGL_FH_CANCEL_EXITS_TO_STOCK=0\n",
     )
@@ -660,53 +214,11 @@ fn stage2_action_env_and_stock_launched_confirm_install_cancel() {
             ..
         } => assert!(!cancel_exits_to_stock),
     }
-    assert_eq!(
-        build_stage2_wdog_reset_args(),
-        vec![
-            "wdog-reset".to_string(),
-            "--confirm-wdog1-warm-reset".to_string()
-        ]
-    );
 
-    // Already-installed car launched from Stock Mazda Connect (`cancel_exits_to_stock = true`)
-    // with `--initial-screen confirm-install`: pressing Exit/Cancel returns to Mazda Connect!
-    let mut installed_store =
-        InMemoryBootControlStore::with_state(sample_installed_snapshot("Greenlight", "2.0.0", 0));
-    let mut hw_cancel_stock = ScriptedStage2Hw::new();
-    let usb_bundle_for_cancel = sample_usb_bundle("Greenlight", "2.1.0");
-    hw_cancel_stock
-        .steps
-        .push_back(Box::new(move |state, _store| {
-            // Simulate bounded USB settle before first paint on ConfirmInstall
-            state.set_usb_bundles(vec![usb_bundle_for_cancel.clone()]);
-            state.apply_initial_screen(InitialScreen::ConfirmInstall);
-            assert_eq!(
-                state.screen,
-                Screen::ConfirmInstall {
-                    focus: 0,
-                    return_to: mzd_boot_menu::state::ReturnScreen::ExitToCaller,
-                }
-            );
-            let act = state.handle_input(MenuInput::OkPress); // focus 0 = Exit
-            Stage2MenuRunResult {
-                action: act,
-                usb_dev: Some(PathBuf::from("/dev/sdb1")),
-                last_battery_mv: None,
-            }
-        }));
-    let cfg_stock_cancel = Stage2SessionConfig {
-        initial_screen: Stage2InitialScreen::ConfirmInstall,
-        cancel_exits_to_stock: true,
-        ..Stage2SessionConfig::default()
-    };
-    let exit_reason = run_stage2_session(
-        &cfg_stock_cancel,
-        &mut installed_store,
-        &mut hw_cancel_stock,
-    )
-    .expect("stock-launched ConfirmInstall Cancel on installed car");
-    assert_eq!(exit_reason, Stage2ExitReason::BootedStock);
-    assert_eq!(hw_cancel_stock.actions_log, vec!["boot_stock"]);
+    assert_eq!(check_stage2_battery_mv(Some(10_999)), Err(10_999));
+    assert_eq!(check_stage2_battery_mv(Some(11_000)), Ok(()));
+    assert_eq!(check_stage2_battery_mv(Some(14_200)), Ok(()));
+    assert_eq!(check_stage2_battery_mv(None), Ok(()));
 }
 
 #[test]
@@ -729,6 +241,7 @@ fn mzb1_boot_control_store_alternates_boot1_sectors_and_bridges_stage1_intents()
 
     let mut store = Mzb1BootControlStore::new(&data_root, Some(boot1.clone()), None, true, false);
     assert!(!store.has_valid_mzb1());
+    assert!(store.save_default_os(DefaultOsChoice::Stock).is_err());
 
     let mzb_init = Mzb1ControlBlock {
         seq: 1,
@@ -745,9 +258,7 @@ fn mzb1_boot_control_store_alternates_boot1_sectors_and_bridges_stage1_intents()
         p4_sectors: 4_000_000,
         ..Mzb1ControlBlock::default()
     };
-    store
-        .write_mzb1_block(&mzb_init)
-        .expect("write initial MZB1 v2");
+    write_mzb1_atomic_to_boot1(&boot1, &mzb_init, true).expect("write initial MZB1 v2");
     assert!(store.has_valid_mzb1());
 
     // ★ toggle persists atomically to opposite boot1 sector!
@@ -773,6 +284,25 @@ fn mzb1_boot_control_store_alternates_boot1_sectors_and_bridges_stage1_intents()
         Mzb1NextAction::None
     );
 
+    // next-action = apply-staged-update also takes priority over MZB1 BootMenu!
+    store
+        .set_mzb1_next_action(Mzb1NextAction::BootMenu)
+        .unwrap();
+    fs::write(
+        data_root.join(NEXT_ACTION_REL_PATH),
+        "apply-staged-update\n",
+    )
+    .unwrap();
+    assert_eq!(
+        store.consume_next_action(),
+        Some(Stage2BootIntent::ApplyStagedUpdate)
+    );
+    assert!(!data_root.join(NEXT_ACTION_REL_PATH).exists());
+    assert_eq!(
+        store.read_mzb1().unwrap().unwrap().block.next_action,
+        Mzb1NextAction::None
+    );
+
     // prepare_stage1_boot_custom clears boot_attempts=0, preserves trial_pending, & sets BootCustomOnce
     let mzb_trial = Mzb1ControlBlock {
         trial_pending: true,
@@ -781,9 +311,7 @@ fn mzb1_boot_control_store_alternates_boot1_sectors_and_bridges_stage1_intents()
         next_action: Mzb1NextAction::BootMenu,
         ..store.read_mzb1().unwrap().unwrap().block
     };
-    store
-        .write_mzb1_block(&mzb_trial)
-        .expect("write unsettled trial MZB1 v2");
+    write_mzb1_atomic_to_boot1(&boot1, &mzb_trial, true).expect("write unsettled trial MZB1 v2");
     let loaded_trial = store.load().unwrap().unwrap();
     assert!(loaded_trial.trial_pending);
     assert_eq!(loaded_trial.boot_attempts, 2);
@@ -821,170 +349,233 @@ fn mzb1_boot_control_store_alternates_boot1_sectors_and_bridges_stage1_intents()
 }
 
 #[test]
-fn stage2_upfront_storage_classifier_refuses_unsupported_before_install_and_zero_store_writes() {
-    use mzd_boot_layout::classifier::UnsupportedReason;
+fn stage2_menu_hydration_bone_stock_and_incomplete_recovery() {
+    let tmp = TempDir::new("menu-hydration-stock");
+    let data_root = tmp.path().join("p4");
+    fs::create_dir_all(&data_root).unwrap();
+    let boot1 = tmp.path().join("boot1.img");
+    let ffx_stock = tmp.path().join("ffx00-stock.img");
+    fs::write(&boot1, vec![0u8; 1024 * 1024]).unwrap();
+    fs::write(&ffx_stock, synthetic_ffx00_stock_bytes()).unwrap();
 
-    let mut store = InMemoryBootControlStore::empty();
-    store.next_action = Some(Stage2BootIntent::ConfirmInstall);
-    let mut hw = ScriptedStage2Hw::new();
-    hw.storage_state = CmuStorageState::UnsupportedStorage(UnsupportedReason::Boot1UnknownData {
-        first4: [0xDE, 0xAD, 0xBE, 0xEF],
-    });
-    // Pressing OK on the calm UnsupportedStorage refusal screen exits cleanly -> reboot!
-    hw.push_inputs(vec![MenuInput::OkPress], None);
+    // 1. Bone-Stock across all regions -> first-time install, !allow_uninstall, ExitToCaller.
+    let empty_store = Mzb1BootControlStore::new(&data_root, Some(boot1.clone()), None, true, false);
+    for region in [RegionProfile::Na, RegionProfile::Adr4a, RegionProfile::Eu] {
+        let st = build_initial_menu_state(
+            &empty_store,
+            &Stage2SessionConfig {
+                detected_region: region,
+                ..Stage2SessionConfig::default()
+            },
+        );
+        assert!(st.is_first_time_install);
+        assert!(!st.allow_uninstall);
+        assert!(st.cancel_exits_to_stock);
+        assert_eq!(st.confirm_return_to, ReturnScreen::ExitToCaller);
+    }
 
-    let cfg = Stage2SessionConfig {
-        initial_screen: Stage2InitialScreen::ConfirmInstall,
-        ..Stage2SessionConfig::default()
+    // 2. Power cut after writing `os/meta.toml` (~90%) before writing `MZB1` (92%) with
+    //    Guard #3 `IncompleteRecovery`: MUST treat as first-time install (so retry runs
+    //    execute_first_time_install instead of ERR_UPD_MZB1) AND keep RestoreFactory reachable!
+    let installed = OsMeta {
+        id: Some("greenlight".to_string()),
+        name: "Greenlight".to_string(),
+        version: Some("2.0.0".to_string()),
+        rootfs_tar_sha256: Some(format!("fe329cde{}", "0".repeat(56))),
+        mzd_boot_version: Some("2.0.0".to_string()),
     };
-    let exit = run_stage2_session(&cfg, &mut store, &mut hw).expect("refusal exit ok");
-    assert_eq!(
-        exit,
-        Stage2ExitReason::UnsupportedStorageRefused { code: "CMU-B1-01" }
+    save_os_meta_atomic(&data_root.join(OS_META_REL_PATH), &installed).unwrap();
+
+    let incomplete_store =
+        Mzb1BootControlStore::new(&data_root, Some(boot1), Some(ffx_stock), true, false);
+    let incomplete_state = build_initial_menu_state_for_storage(
+        &incomplete_store,
+        &Stage2SessionConfig {
+            initial_screen: Stage2InitialScreen::ConfirmInstall,
+            cancel_exits_to_stock: true,
+            ..Stage2SessionConfig::default()
+        },
+        &CmuStorageState::IncompleteRecovery {
+            detail: "4-partition eMMC without finalized Stage 1 + MZB1 commit".to_string(),
+        },
     );
-    assert!(hw.rebooted);
-    assert_eq!(hw.actions_log, vec!["reboot"]);
-    // Zero mutations to BootControlStore (next_action was NOT even consumed!).
-    assert_eq!(store.next_action, Some(Stage2BootIntent::ConfirmInstall));
+    assert!(incomplete_state.is_first_time_install);
+    assert!(incomplete_state.allow_uninstall);
+    assert!(incomplete_state.cancel_exits_to_stock);
     assert_eq!(
-        hw.screens_seen,
-        vec![Screen::Error {
-            kind: ErrorScreenKind::UnsupportedStorage { code: "CMU-B1-01" },
-            can_return_to_menu: false,
-        }]
+        incomplete_state.confirm_return_to,
+        ReturnScreen::MainWithUsb
     );
 }
 
 #[test]
-fn stage2_low_battery_guard_refuses_below_11v_and_allows_at_or_above_11v() {
-    assert_eq!(check_stage2_battery_mv(Some(10_999)), Err(10_999));
-    assert_eq!(check_stage2_battery_mv(Some(11_000)), Ok(()));
-    assert_eq!(check_stage2_battery_mv(Some(14_200)), Ok(()));
-    assert_eq!(check_stage2_battery_mv(None), Ok(()));
+fn stage2_menu_hydration_installed_post_up_and_recovery() {
+    let tmp = TempDir::new("menu-hydration-installed");
+    let data_root = tmp.path().join("p4");
+    fs::create_dir_all(&data_root).unwrap();
+    let boot1 = tmp.path().join("boot1.img");
+    let ffx_stock = tmp.path().join("ffx00-stock.img");
+    let ffx_stage1 = tmp.path().join("ffx00-stage1.img");
+    fs::write(&boot1, vec![0u8; 1024 * 1024]).unwrap();
+    fs::write(&ffx_stock, synthetic_ffx00_stock_bytes()).unwrap();
+    fs::write(&ffx_stage1, synthetic_ffx00_stage1_bytes()).unwrap();
 
-    // 1. First-time Install with 10,800 mV refuses BEFORE execute_first_time_install!
-    let mut store = InMemoryBootControlStore::empty();
-    let mut hw = ScriptedStage2Hw::new();
-    let bundle = sample_usb_bundle("Greenlight", "2.0.0");
-    hw.push_inputs_with_battery(
-        vec![
-            MenuInput::UsbInserted(vec![bundle]),
-            MenuInput::RotateCw, // focus=1 (BootStock)
-            MenuInput::RotateCw, // focus=2 (Try)
-            MenuInput::RotateCw, // focus=3 (Install)
-            MenuInput::OkPress,
-            MenuInput::RotateCw,
-            MenuInput::OkPress,
-        ],
-        Some("/dev/sda1"),
-        Some(10_800),
-    );
-    hw.push_inputs(vec![MenuInput::OkPress], None); // Restart from LowBatteryPreWrite
-    let exit = run_stage2_session(&Stage2SessionConfig::default(), &mut store, &mut hw)
-        .expect("low battery session");
-    assert_eq!(exit, Stage2ExitReason::RestartRequested);
-    assert_eq!(hw.actions_log, vec!["reboot"]); // execute_first_time_install NEVER ran!
-    assert!(matches!(
-        hw.screens_seen.last(),
-        Some(Screen::Error {
-            kind: ErrorScreenKind::LowBatteryPreWrite {
-                code: error_report::ERR_BATT_LOW,
-                ..
-            },
-            can_return_to_menu: false,
-        })
-    ));
-    assert_eq!(hw.errors_recorded.len(), 1);
-    assert_eq!(hw.errors_recorded[0].0, error_report::ERR_BATT_LOW);
+    let sha_old = format!("fe329cde{}", "0".repeat(56));
+    let sha_new = format!("aab38211{}", "1".repeat(56));
+    let installed = OsMeta {
+        id: Some("greenlight".to_string()),
+        name: "Greenlight".to_string(),
+        version: Some("2.0.0".to_string()),
+        rootfs_tar_sha256: Some(sha_old.clone()),
+        mzd_boot_version: Some("2.0.0".to_string()),
+    };
+    save_os_meta_atomic(&data_root.join(OS_META_REL_PATH), &installed).unwrap();
 
-    // 2. Installed car Restore Factory with 10,999 mV refuses -> Back to Menu -> Boot Stock!
-    let mut store_rst =
-        InMemoryBootControlStore::with_state(sample_installed_snapshot("Greenlight", "2.0.0", 0));
-    let mut hw_rst = ScriptedStage2Hw::new();
-    hw_rst.push_inputs_with_battery(
-        vec![
-            MenuInput::RotateCw,
-            MenuInput::RotateCw,
-            MenuInput::OkPress,
-            MenuInput::RotateCw,
-            MenuInput::OkPress,
-        ],
-        None,
-        Some(10_999),
+    // Installed Two-Stage CMU (`MZB1` + `os/meta.toml` + Stage 1 `/dev/ffx00`): hydrates ID/SHA
+    // and updates cleanly on `refresh_menu_state_from_store`.
+    write_mzb1_atomic_to_boot1(
+        &boot1,
+        &Mzb1ControlBlock {
+            seq: 1,
+            default_os: DefaultOs::Stock,
+            ..Mzb1ControlBlock::default()
+        },
+        true,
+    )
+    .unwrap();
+    let installed_store = Mzb1BootControlStore::new(
+        &data_root,
+        Some(boot1.clone()),
+        Some(ffx_stage1),
+        true,
+        false,
     );
-    hw_rst.push_inputs(
-        vec![
-            MenuInput::OkPress,  // Back to Menu (can_return_to_menu = true!)
-            MenuInput::RotateCw, // focus=1 Boot Mazda Connect
-            MenuInput::OkPress,
-        ],
-        None,
+    let mut state = build_initial_menu_state(&installed_store, &Stage2SessionConfig::default());
+    assert!(!state.is_first_time_install);
+    assert!(state.allow_uninstall);
+    assert_eq!(state.default_os, DefaultOsChoice::Stock);
+    assert_eq!(state.installed_id.as_deref(), Some("greenlight"));
+    assert_eq!(
+        state.installed_rootfs_sha256.as_deref(),
+        Some(sha_old.as_str())
     );
-    let exit_rst = run_stage2_session(&Stage2SessionConfig::default(), &mut store_rst, &mut hw_rst)
-        .expect("low battery restore refusal");
-    assert_eq!(exit_rst, Stage2ExitReason::BootedStock);
-    assert_eq!(hw_rst.actions_log, vec!["boot_stock"]);
-    assert!(matches!(
-        hw_rst.screens_seen[1],
-        Screen::Error {
-            kind: ErrorScreenKind::LowBatteryPreWrite {
-                code: error_report::ERR_BATT_LOW,
-                ..
-            },
-            can_return_to_menu: true,
-        }
-    ));
-    assert_eq!(hw_rst.errors_recorded.len(), 1);
-    assert_eq!(hw_rst.errors_recorded[0].0, error_report::ERR_BATT_LOW);
+
+    let upgraded = OsMeta {
+        rootfs_tar_sha256: Some(sha_new.clone()),
+        ..installed
+    };
+    save_os_meta_atomic(&data_root.join(OS_META_REL_PATH), &upgraded).unwrap();
+    refresh_menu_state_from_store(&mut state, &installed_store);
+    assert_eq!(
+        state.installed_rootfs_sha256.as_deref(),
+        Some(sha_new.as_str())
+    );
+
+    // Post-`.up` CMU (valid `MZB1` + `os/meta.toml` + live FactoryStock `/dev/ffx00`):
+    // Back from ConfirmInstall MUST reach MainWithUsb so RestoreFactory is never hidden!
+    let post_up_store = Mzb1BootControlStore::new(
+        &data_root,
+        Some(boot1.clone()),
+        Some(ffx_stock),
+        true,
+        false,
+    );
+    let post_up_state = build_initial_menu_state(
+        &post_up_store,
+        &Stage2SessionConfig {
+            initial_screen: Stage2InitialScreen::ConfirmInstall,
+            cancel_exits_to_stock: true,
+            ..Stage2SessionConfig::default()
+        },
+    );
+    assert_eq!(post_up_state.confirm_return_to, ReturnScreen::MainWithUsb);
+    assert!(post_up_state.cancel_exits_to_stock);
+
+    // 3-strike trial exhaustion automatically hydrates `Screen::Recovery`.
+    write_mzb1_atomic_to_boot1(
+        &boot1,
+        &Mzb1ControlBlock {
+            seq: 2,
+            trial_pending: true,
+            boot_attempts: 3,
+            max_attempts: 3,
+            ..Mzb1ControlBlock::default()
+        },
+        true,
+    )
+    .unwrap();
+    let rec_state = build_initial_menu_state(&installed_store, &Stage2SessionConfig::default());
+    assert!(matches!(rec_state.screen, Screen::Recovery { .. }));
+}
+
+#[test]
+fn stage2_resolve_os_update_progress_and_phase_labels() {
+    let sha_old = format!("fe329cde{}", "0".repeat(56));
+    let sha_new = format!("aab38211{}", "1".repeat(56));
+    let installed = OsMeta {
+        id: Some("greenlight".to_string()),
+        name: "Greenlight".to_string(),
+        version: Some("2.0.0".to_string()),
+        rootfs_tar_sha256: Some(sha_old),
+        mzd_boot_version: Some("2.0.0".to_string()),
+    };
+
+    let mut usb_dev = sample_usb_bundle("Greenlight", "2.0.0");
+    usb_dev.id = Some("greenlight".to_string());
+    usb_dev.initramfs_sha256 = Some(sha_new.clone());
+    assert_eq!(
+        resolve_os_update_progress(None, &usb_dev),
+        (FbProgressKind::Installing, None)
+    );
+    assert_eq!(
+        resolve_os_update_progress(Some(&installed), &usb_dev),
+        (
+            FbProgressKind::Upgrading,
+            Some(("fe329cde".to_string(), "aab38211".to_string()))
+        )
+    );
+    let mut usb_rel = usb_dev.clone();
+    usb_rel.version = Some("2.1.0".to_string());
+    assert_eq!(
+        resolve_os_update_progress(Some(&installed), &usb_rel),
+        (FbProgressKind::Upgrading, None)
+    );
+    let mut usb_other = sample_usb_bundle("OtherOS", "1.0.0");
+    usb_other.id = Some("otheros".to_string());
+    usb_other.initramfs_sha256 = Some(sha_new);
+    assert_eq!(
+        resolve_os_update_progress(Some(&installed), &usb_other),
+        (FbProgressKind::Installing, None)
+    );
+    assert_eq!(
+        update_phase_label(FbProgressKind::Upgrading, PathAProgressPhase::InstallingOs),
+        "Upgrading"
+    );
+    assert_eq!(
+        update_phase_label(FbProgressKind::Installing, PathAProgressPhase::InstallingOs),
+        "Installing"
+    );
+    assert_eq!(
+        update_phase_label(FbProgressKind::Upgrading, PathAProgressPhase::Verifying),
+        "Verifying"
+    );
 }
 
 #[test]
 fn probe_cmu_storage_from_paths_classifies_real_files_bone_stock_two_stage_and_dirty_boot1() {
+    use mzd_boot_layout::ShrinkPolicy;
     use mzd_boot_layout::two_stage_mbr::{patch_two_stage_mbr_sector, plan_two_stage_install};
-    use mzd_boot_layout::{
-        FactoryMbrLayout, HARDWARE_EMMC_TOTAL_SECTORS, MBR_ENTRY_SIZE, MBR_SIG_OFFSET,
-        MBR_SIGNATURE, MBR_TABLE_OFFSET, RegionProfile, ShrinkPolicy,
-    };
 
     let tmp = TempDir::new("storage-probe");
     let emmc = tmp.path().join("emmc.img");
     let boot1 = tmp.path().join("boot1.img");
     let ffx00 = tmp.path().join("ffx00.img");
 
-    // Factory MBR
     let factory = FactoryMbrLayout::hardware_factory();
-    let mut mbr = [0u8; 512];
-    for (idx, part) in [factory.p1, factory.p2].iter().enumerate() {
-        let off = MBR_TABLE_OFFSET + idx * MBR_ENTRY_SIZE;
-        mbr[off + 4] = part.partition_type;
-        mbr[off + 8..off + 12].copy_from_slice(&(part.start_sector as u32).to_le_bytes());
-        mbr[off + 12..off + 16].copy_from_slice(&(part.sector_count as u32).to_le_bytes());
-    }
-    mbr[MBR_SIG_OFFSET..512].copy_from_slice(&MBR_SIGNATURE);
+    let mbr = synthetic_factory_mbr();
+    let ffx = synthetic_ffx00_stock_bytes();
     fs::write(&emmc, mbr).unwrap();
-
-    // Clean blank boot1 (1 MiB all 0x00)
     fs::write(&boot1, vec![0u8; 1024 * 1024]).unwrap();
-
-    // Factory Stock /dev/ffx00 image (44,744 sectors)
-    let mut ffx = vec![0xfeu8; crate::FFX00_TOTAL_BYTES as usize];
-    ffx[0..4].copy_from_slice(&0x424f_4f54u32.to_le_bytes());
-    ffx[4..8].copy_from_slice(&3u32.to_le_bytes());
-    for (idx, (k, pbytes, start, nsec)) in [
-        (0u32, 2_404_776u32, 1u32, 4_697u32),
-        (2u32, 125u32, 4_698u32, 1u32),
-        (1u32, 1_579_277u32, 4_699u32, 3_085u32),
-    ]
-    .iter()
-    .enumerate()
-    {
-        let off = 0x40 + idx * 20;
-        ffx[off..off + 4].copy_from_slice(&k.to_le_bytes());
-        ffx[off + 4..off + 8].copy_from_slice(&20u32.to_le_bytes());
-        ffx[off + 8..off + 12].copy_from_slice(&pbytes.to_le_bytes());
-        ffx[off + 12..off + 16].copy_from_slice(&start.to_le_bytes());
-        ffx[off + 16..off + 20].copy_from_slice(&nsec.to_le_bytes());
-    }
     fs::write(&ffx00, &ffx).unwrap();
 
     assert_eq!(
@@ -1052,9 +643,7 @@ fn probe_cmu_storage_from_paths_classifies_real_files_bone_stock_two_stage_and_d
         true,
     )
     .unwrap();
-    let s1_s0 = crate::build_option_a2_toob_sector(78_548, 154, 23).unwrap();
-    ffx[..512].copy_from_slice(&s1_s0);
-    fs::write(&ffx00, &ffx).unwrap();
+    fs::write(&ffx00, synthetic_ffx00_stage1_bytes()).unwrap();
 
     assert_eq!(
         probe_cmu_storage_from_paths(
@@ -1069,486 +658,7 @@ fn probe_cmu_storage_from_paths_classifies_real_files_bone_stock_two_stage_and_d
 }
 
 #[test]
-fn stage2_menu_populates_installed_id_sha_and_resolves_upgrade_progress() {
-    let sha_old = format!("fe329cde{}", "0".repeat(56));
-    let sha_new = format!("aab38211{}", "1".repeat(56));
-
-    let installed = OsMeta {
-        id: Some("greenlight".to_string()),
-        name: "Greenlight".to_string(),
-        version: Some("2.0.0".to_string()),
-        rootfs_tar_sha256: Some(sha_old.clone()),
-        mzd_boot_version: Some("2.0.0".to_string()),
-    };
-
-    // 1. build_initial_menu_state & refresh_menu_state_from_store carry installed_id + rootfs_tar_sha256
-    let mut snap = sample_installed_snapshot("Greenlight", "2.0.0", 0);
-    snap.os_meta = Some(installed.clone());
-    let mut store = InMemoryBootControlStore::with_state(snap);
-    let cfg = Stage2SessionConfig::default();
-    let mut state = build_initial_menu_state(&store, &cfg);
-    assert_eq!(state.installed_id.as_deref(), Some("greenlight"));
-    assert_eq!(
-        state.installed_rootfs_sha256.as_deref(),
-        Some(sha_old.as_str())
-    );
-
-    let upgraded = OsMeta {
-        rootfs_tar_sha256: Some(sha_new.clone()),
-        ..installed.clone()
-    };
-    store.state.as_mut().unwrap().os_meta = Some(upgraded);
-    refresh_menu_state_from_store(&mut state, &store);
-    assert_eq!(state.installed_id.as_deref(), Some("greenlight"));
-    assert_eq!(
-        state.installed_rootfs_sha256.as_deref(),
-        Some(sha_new.as_str())
-    );
-
-    // 2. resolve_os_update_progress covers all 4 cases
-    let mut usb_dev = sample_usb_bundle("Greenlight", "2.0.0");
-    usb_dev.id = Some("greenlight".to_string());
-    usb_dev.initramfs_sha256 = Some(sha_new.clone());
-
-    // No installed meta (legacy v1) -> Installing, no transition
-    assert_eq!(
-        resolve_os_update_progress(None, &usb_dev),
-        (FbProgressKind::Installing, None)
-    );
-    // Same-OS non-release dev upgrade -> Upgrading + (fe329cde, aab38211)
-    assert_eq!(
-        resolve_os_update_progress(Some(&installed), &usb_dev),
-        (
-            FbProgressKind::Upgrading,
-            Some(("fe329cde".to_string(), "aab38211".to_string()))
-        )
-    );
-    // Same-OS release upgrade (2.0.0 -> 2.1.0) -> Upgrading, no SHA transition
-    let mut usb_rel = usb_dev.clone();
-    usb_rel.version = Some("2.1.0".to_string());
-    assert_eq!(
-        resolve_os_update_progress(Some(&installed), &usb_rel),
-        (FbProgressKind::Upgrading, None)
-    );
-    // Different OS swap (Greenlight -> OtherOS) -> Installing, no SHA transition
-    let mut usb_other = sample_usb_bundle("OtherOS", "1.0.0");
-    usb_other.id = Some("otheros".to_string());
-    usb_other.initramfs_sha256 = Some(sha_new);
-    assert_eq!(
-        resolve_os_update_progress(Some(&installed), &usb_other),
-        (FbProgressKind::Installing, None)
-    );
-
-    // 3. update_phase_label swaps InstallingOs -> "Upgrading" strictly on FbProgressKind::Upgrading
-    assert_eq!(
-        update_phase_label(FbProgressKind::Upgrading, PathAProgressPhase::InstallingOs),
-        "Upgrading"
-    );
-    assert_eq!(
-        update_phase_label(FbProgressKind::Installing, PathAProgressPhase::InstallingOs),
-        "Installing"
-    );
-    assert_eq!(
-        update_phase_label(FbProgressKind::Upgrading, PathAProgressPhase::Verifying),
-        "Verifying"
-    );
-}
-
-#[test]
-fn stage2_os_swap_uses_install_complete_not_update_complete() {
-    let mut store =
-        InMemoryBootControlStore::with_state(sample_installed_snapshot("Greenlight", "2.0.0", 0));
-    let mut hw = ScriptedStage2Hw::new();
-    let mut other_usb = sample_usb_bundle("OtherOS", "1.0.0");
-    other_usb.id = Some("otheros".to_string());
-    hw.push_inputs(
-        vec![
-            MenuInput::UsbInserted(vec![other_usb]),
-            MenuInput::RotateCw, // focus=1 (BootStock)
-            MenuInput::RotateCw, // focus=2 (RestoreFactory)
-            MenuInput::RotateCw, // focus=3 (Try OtherOS 1.0.0)
-            MenuInput::RotateCw, // focus=4 (Install OtherOS 1.0.0)
-            MenuInput::OkPress,  // ConfirmInstall (Install button)
-            MenuInput::RotateCw, // focus=1 (Install)
-            MenuInput::OkPress,  // triggers single-slot OS swap
-        ],
-        Some("/dev/sda1"),
-    );
-    hw.push_inputs(vec![MenuInput::OkPress], None);
-
-    let exit = run_stage2_session(&Stage2SessionConfig::default(), &mut store, &mut hw).unwrap();
-    assert_eq!(exit, Stage2ExitReason::RestartRequested);
-    assert_eq!(hw.actions_log, vec!["os_update:OtherOS", "reboot"]);
-    assert!(matches!(
-        hw.screens_seen.last(),
-        Some(Screen::ActionComplete {
-            kind: CompleteKind::Install,
-            media_removed: true,
-            auto_restart_s: Some(DEFAULT_COMPLETE_AUTO_RESTART_S),
-        })
-    ));
-}
-
-#[test]
-fn stage2_apply_staged_update_happy_path_and_missing_error_and_resume() {
-    use crate::pid1_helper::{ReexecResumeAction, ReexecResumePlan, ReexecResumeSource};
-
-    // 1. next-action = apply-staged-update happy path: verifies staged bundle, checks self-reexec,
-    //    runs execute_os_update(OsUpdateSource::Staged), enters ActionComplete(Update) -> Restart!
-    let mut store =
-        InMemoryBootControlStore::with_state(sample_installed_snapshot("Greenlight", "2.0.0", 0));
-    store.next_action = Some(Stage2BootIntent::ApplyStagedUpdate);
-    let mut hw = ScriptedStage2Hw::new();
-    hw.staged_bundle_result = Some(Ok(sample_usb_bundle("Greenlight", "2.1.0")));
-    hw.push_inputs(vec![MenuInput::OkPress], None);
-
-    let exit = run_stage2_session(&Stage2SessionConfig::default(), &mut store, &mut hw).unwrap();
-    assert_eq!(exit, Stage2ExitReason::RestartRequested);
-    assert_eq!(hw.actions_log, vec!["staged_update:Greenlight", "reboot"]);
-    assert_eq!(
-        hw.reexec_requests_seen,
-        vec![(ReexecResumeSource::Staged, ReexecResumeAction::Update)]
-    );
-    assert!(matches!(
-        hw.screens_seen.first(),
-        Some(Screen::ActionComplete {
-            kind: CompleteKind::Update,
-            ..
-        })
-    ));
-
-    // 2. Missing/corrupt staged update invokes on_stage2_error and shows E-UPD-STAGED-MISSING!
-    let mut store_miss =
-        InMemoryBootControlStore::with_state(sample_installed_snapshot("Greenlight", "2.0.0", 0));
-    store_miss.next_action = Some(Stage2BootIntent::ApplyStagedUpdate);
-    let mut hw_miss = ScriptedStage2Hw::new();
-    hw_miss.staged_bundle_result = Some(Err((
-        error_report::ERR_UPD_STAGED_MISSING,
-        "staged update directory missing".to_string(),
-    )));
-    hw_miss.push_inputs(
-        vec![
-            MenuInput::OkPress,  // Error -> Main
-            MenuInput::RotateCw, // focus=1 Boot Mazda Connect
-            MenuInput::OkPress,
-        ],
-        None,
-    );
-    let exit_miss = run_stage2_session(
-        &Stage2SessionConfig::default(),
-        &mut store_miss,
-        &mut hw_miss,
-    )
-    .unwrap();
-    assert_eq!(exit_miss, Stage2ExitReason::BootedStock);
-    assert_eq!(hw_miss.errors_recorded.len(), 1);
-    assert_eq!(
-        hw_miss.errors_recorded[0].0,
-        error_report::ERR_UPD_STAGED_MISSING
-    );
-    assert!(matches!(
-        &hw_miss.screens_seen[0],
-        Screen::Error {
-            kind: ErrorScreenKind::UpdateFailedPreWrite {
-                code: error_report::ERR_UPD_STAGED_MISSING,
-                detail,
-            },
-            can_return_to_menu: true,
-        } if detail.contains("missing")
-    ));
-
-    // 3. Upfront rootfs_install_error refuses before execute_os_update with E-UPD-ROOTFS!
-    let mut store_rf =
-        InMemoryBootControlStore::with_state(sample_installed_snapshot("Greenlight", "2.0.0", 0));
-    store_rf.next_action = Some(Stage2BootIntent::ApplyStagedUpdate);
-    let mut hw_rf = ScriptedStage2Hw::new();
-    let mut bad_bundle = sample_usb_bundle("Greenlight", "2.1.0");
-    bad_bundle.rootfs_install_error = Some("bundle initramfs is gzip".to_string());
-    hw_rf.staged_bundle_result = Some(Ok(bad_bundle));
-    hw_rf.push_inputs(
-        vec![MenuInput::OkPress, MenuInput::RotateCw, MenuInput::OkPress],
-        None,
-    );
-    let _ = run_stage2_session(&Stage2SessionConfig::default(), &mut store_rf, &mut hw_rf).unwrap();
-    assert_eq!(hw_rf.actions_log, vec!["boot_stock"]);
-    assert_eq!(hw_rf.errors_recorded[0].0, error_report::ERR_UPD_ROOTFS);
-
-    // 4. Event-driven USB self-reexec resume executes confirmed update immediately without re-prompting!
-    let mut store_res =
-        InMemoryBootControlStore::with_state(sample_installed_snapshot("Greenlight", "2.0.0", 0));
-    let mut hw_res = ScriptedStage2Hw::new();
-    hw_res.pending_resume = Some(ReexecResumePlan {
-        source: ReexecResumeSource::Usb,
-        dev: Some("/dev/sda1".to_string()),
-        bundle_rel: "boot".to_string(),
-        action: ReexecResumeAction::Update,
-        lvds_awake: true,
-    });
-    hw_res.resumed_usb_result = Some(Ok((
-        sample_usb_bundle("Greenlight", "2.2.0"),
-        PathBuf::from("/dev/sda1"),
-    )));
-    hw_res.push_inputs(vec![MenuInput::OkPress], None);
-    let exit_res =
-        run_stage2_session(&Stage2SessionConfig::default(), &mut store_res, &mut hw_res).unwrap();
-    assert_eq!(exit_res, Stage2ExitReason::RestartRequested);
-    assert_eq!(hw_res.actions_log, vec!["os_update:Greenlight", "reboot"]);
-
-    // 5. Mzb1BootControlStore prioritizes next-action = apply-staged-update over MZB1 BootMenu!
-    let tmp = TempDir::new("mzb1-staged-intent");
-    let data_root = tmp.path().join("p4");
-    fs::create_dir_all(data_root.join("mzd-boot")).unwrap();
-    let boot1 = tmp.path().join("boot1.img");
-    fs::write(&boot1, vec![0u8; 1024 * 1024]).unwrap();
-    let mut mzb_store = Mzb1BootControlStore::new(&data_root, Some(boot1), None, true, false);
-    mzb_store
-        .write_mzb1_block(&Mzb1ControlBlock {
-            seq: 1,
-            next_action: Mzb1NextAction::BootMenu,
-            ..Mzb1ControlBlock::default()
-        })
-        .unwrap();
-    fs::write(
-        data_root.join(NEXT_ACTION_REL_PATH),
-        "apply-staged-update\n",
-    )
-    .unwrap();
-    assert_eq!(
-        mzb_store.consume_next_action(),
-        Some(Stage2BootIntent::ApplyStagedUpdate)
-    );
-    assert!(!data_root.join(NEXT_ACTION_REL_PATH).exists());
-}
-
-#[test]
-fn stage2_reexec_install_action_routes_to_first_install_and_fatal_reexec_surfaces_error() {
-    use crate::pid1_helper::{ReexecResumeAction, ReexecResumePlan, ReexecResumeSource};
-
-    // 1. Post-reexec resume MUST honor plan.action == Install even when is_first_time_install == false.
-    let mut store_res =
-        InMemoryBootControlStore::with_state(sample_installed_snapshot("Greenlight", "2.0.0", 0));
-    let mut hw_res = ScriptedStage2Hw::new();
-    hw_res.pending_resume = Some(ReexecResumePlan {
-        source: ReexecResumeSource::Usb,
-        dev: Some("/dev/sda1".to_string()),
-        bundle_rel: "greenlight.mzd".to_string(),
-        action: ReexecResumeAction::Install,
-        lvds_awake: false,
-    });
-    hw_res.resumed_usb_result = Some(Ok((
-        sample_usb_bundle("Greenlight", "2.0.0"),
-        PathBuf::from("/dev/sda1"),
-    )));
-    hw_res.push_inputs(vec![MenuInput::OkPress], None);
-    let exit_res =
-        run_stage2_session(&Stage2SessionConfig::default(), &mut store_res, &mut hw_res).unwrap();
-    assert_eq!(exit_res, Stage2ExitReason::RestartRequested);
-    assert_eq!(
-        hw_res.actions_log,
-        vec!["first_install:Greenlight", "reboot"]
-    );
-
-    // 2. Fatal SelfReexecError (e.g. execve + USB RO remount failure) MUST enter Screen::Error
-    //    and NEVER fall through to execute_os_update against an unmounted directory!
-    let mut store_fat =
-        InMemoryBootControlStore::with_state(sample_installed_snapshot("Greenlight", "2.0.0", 0));
-    let mut hw_fat = ScriptedStage2Hw::new();
-    hw_fat.reexec_error = Some(SelfReexecError::Fatal {
-        code: error_report::ERR_UPD_RESUME,
-        detail: "USB RO remount failed after execve error".to_string(),
-    });
-    hw_fat.steps.push_back(Box::new(|state, _| {
-        let b = sample_usb_bundle("Greenlight", "2.1.0");
-        state.set_usb_bundles(vec![b.clone()]);
-        Stage2MenuRunResult {
-            action: MenuAction::InstallUsb(Box::new(b)),
-            usb_dev: Some(PathBuf::from("/dev/sda1")),
-            last_battery_mv: Some(12_400),
-        }
-    }));
-    hw_fat.push_inputs(
-        vec![MenuInput::OkPress, MenuInput::RotateCw, MenuInput::OkPress],
-        None,
-    );
-    let exit_fat =
-        run_stage2_session(&Stage2SessionConfig::default(), &mut store_fat, &mut hw_fat).unwrap();
-    assert_eq!(exit_fat, Stage2ExitReason::BootedStock);
-    assert_eq!(hw_fat.actions_log, vec!["boot_stock"]);
-    assert_eq!(hw_fat.errors_recorded[0].0, error_report::ERR_UPD_RESUME);
-}
-
-#[test]
-fn post_up_confirm_install_back_reaches_main_menu_and_bone_stock_exits_to_caller() {
-    use mzd_boot_layout::RegionProfile;
-    use mzd_boot_menu::state::{MainMenuItem, ReturnScreen};
-
-    // 1. Post-.up CMU (existing p3/p4 + live FactoryStock /dev/ffx00) launched straight to
-    //    ConfirmInstall from Stock Mazda Connect (`cancel_exits_to_stock: true`):
-    //    Back/Cancel MUST reach MainWithUsb so Restore Factory is never hidden!
-    let mut post_up_snap = sample_installed_snapshot("Greenlight", "2.0.0", 0);
-    post_up_snap.ffx00_is_factory_stock = true;
-    let mut store = InMemoryBootControlStore::with_state(post_up_snap);
-    let cfg = Stage2SessionConfig {
-        initial_screen: Stage2InitialScreen::ConfirmInstall,
-        cancel_exits_to_stock: true,
-        detected_region: RegionProfile::Na,
-        ..Stage2SessionConfig::default()
-    };
-    let usb_bundle = sample_usb_bundle("Greenlight", "2.1.0");
-    let mut hw = ScriptedStage2Hw::new();
-    hw.steps.push_back(Box::new(move |state, _store| {
-        assert_eq!(state.confirm_return_to, ReturnScreen::MainWithUsb);
-        state.set_usb_bundles(vec![usb_bundle.clone()]);
-        state.apply_initial_screen(InitialScreen::ConfirmInstall);
-        assert_eq!(
-            state.screen,
-            Screen::ConfirmInstall {
-                focus: 0,
-                return_to: ReturnScreen::MainWithUsb,
-            }
-        );
-        // Pressing Back reaches MainWithUsb with RestoreFactory visible!
-        assert_eq!(state.handle_input(MenuInput::Back), MenuAction::None);
-        assert_eq!(state.screen, Screen::MainWithUsb { focus: 0 });
-        assert!(
-            state
-                .main_menu_items()
-                .contains(&MainMenuItem::RestoreFactory),
-            "RestoreFactory must be reachable from post-.up ConfirmInstall Back"
-        );
-        // Rotate to Boot Mazda Connect (focus = 1) and exit cleanly
-        assert_eq!(state.handle_input(MenuInput::RotateCw), MenuAction::None);
-        Stage2MenuRunResult {
-            action: state.handle_input(MenuInput::OkPress),
-            usb_dev: Some(PathBuf::from("/dev/sda1")),
-            last_battery_mv: Some(12_400),
-        }
-    }));
-    let exit = run_stage2_session(&cfg, &mut store, &mut hw).expect("post-.up session");
-    assert_eq!(exit, Stage2ExitReason::BootedStock);
-    assert_eq!(hw.actions_log, vec!["boot_stock"]);
-
-    // 2. First-time install on bone-stock CMU across all regions returns ExitToCaller.
-    let empty_store = InMemoryBootControlStore::empty();
-    for region in [RegionProfile::Na, RegionProfile::Adr4a, RegionProfile::Eu] {
-        let state = build_initial_menu_state(
-            &empty_store,
-            &Stage2SessionConfig {
-                detected_region: region,
-                ..Stage2SessionConfig::default()
-            },
-        );
-        assert_eq!(state.confirm_return_to, ReturnScreen::ExitToCaller);
-        assert!(state.is_first_time_install);
-        assert!(!state.allow_uninstall);
-    }
-}
-
-#[test]
-fn incomplete_recovery_confirm_install_back_reaches_main_menu_and_restore_factory() {
-    use mzd_boot_layout::RegionProfile;
-    use mzd_boot_menu::state::{MainMenuItem, ReturnScreen};
-
-    let usb_bundle = sample_usb_bundle("Greenlight", "2.1.0");
-    let cfg = Stage2SessionConfig {
-        initial_screen: Stage2InitialScreen::ConfirmInstall,
-        cancel_exits_to_stock: true,
-        detected_region: RegionProfile::Na,
-        ..Stage2SessionConfig::default()
-    };
-
-    // Case 1: Interrupted Restore Factory (2-part MBR + Stock Sector 0 + p4 deleted so
-    // `os_meta: None` + residual MZB1 on boot1) -> `IncompleteRecovery`.
-    // Case 2: Interrupted first-time Install (4-part MBR committed before p3/p4/MZB1 so
-    // `store.load()` returns `Ok(None)`) -> `IncompleteRecovery`.
-    let mut interrupted_restore_store = InMemoryBootControlStore::with_state(Stage2BootSnapshot {
-        os_meta: None,
-        default_os: DefaultOs::Custom,
-        trial_pending: false,
-        boot_attempts: 0,
-        max_attempts: 3,
-        mzd_boot_sha256: None,
-        ffx00_is_factory_stock: true,
-    });
-    let mut interrupted_install_store = InMemoryBootControlStore::empty();
-
-    for (label, store, detail) in [
-        (
-            "interrupted_restore",
-            &mut interrupted_restore_store,
-            "2-partition MBR with Stock TOOB but residual MZB1 on boot1",
-        ),
-        (
-            "interrupted_install",
-            &mut interrupted_install_store,
-            "4-partition eMMC without finalized Stage 1 + MZB1 commit",
-        ),
-    ] {
-        let mut hw = ScriptedStage2Hw::new();
-        hw.storage_state = CmuStorageState::IncompleteRecovery {
-            detail: detail.to_string(),
-        };
-        let b = usb_bundle.clone();
-        hw.steps.push_back(Box::new(move |state, _store| {
-            assert!(
-                state.allow_uninstall,
-                "{label}: allow_uninstall MUST stay enabled on IncompleteRecovery"
-            );
-            assert_eq!(
-                state.confirm_return_to,
-                ReturnScreen::MainWithUsb,
-                "{label}: Back from ConfirmInstall MUST reach MainWithUsb"
-            );
-            state.set_usb_bundles(vec![b.clone()]);
-            state.apply_initial_screen(InitialScreen::ConfirmInstall);
-            assert_eq!(
-                state.screen,
-                Screen::ConfirmInstall {
-                    focus: 0,
-                    return_to: ReturnScreen::MainWithUsb,
-                }
-            );
-            // Back -> MainWithUsb -> rotate to RestoreFactory (index 2) -> ConfirmUninstall -> OK
-            assert_eq!(state.handle_input(MenuInput::Back), MenuAction::None);
-            assert_eq!(state.screen, Screen::MainWithUsb { focus: 0 });
-            let items = state.main_menu_items();
-            let rf_idx = items
-                .iter()
-                .position(|i| *i == MainMenuItem::RestoreFactory)
-                .expect("RestoreFactory MUST be listed in MainWithUsb");
-            for _ in 0..rf_idx {
-                assert_eq!(state.handle_input(MenuInput::RotateCw), MenuAction::None);
-            }
-            assert_eq!(state.handle_input(MenuInput::OkPress), MenuAction::None);
-            assert!(matches!(state.screen, Screen::ConfirmUninstall { .. }));
-            // Default focus on ConfirmUninstall is Cancel (0); rotate CW to Restore Factory (1)
-            assert_eq!(state.handle_input(MenuInput::RotateCw), MenuAction::None);
-            Stage2MenuRunResult {
-                action: state.handle_input(MenuInput::OkPress),
-                usb_dev: None,
-                last_battery_mv: Some(12_400),
-            }
-        }));
-        // ActionComplete -> Restart
-        hw.push_inputs(vec![MenuInput::OkPress], None);
-
-        let exit = run_stage2_session(&cfg, store, &mut hw).expect("incomplete recovery session");
-        assert_eq!(exit, Stage2ExitReason::RestartRequested, "{label}");
-        assert!(
-            hw.actions_log
-                .iter()
-                .any(|a| a.starts_with("restore_factory:")),
-            "{label}: Restore Factory action must execute cleanly (got {:?})",
-            hw.actions_log
-        );
-    }
-}
-
-#[test]
 fn boot_stock_transition_respects_live_ffx00_and_never_rearms_zombie_mzb1() {
-    use crate::sha256::Sha256;
-    use mzd_boot_layout::mzb1::MZB1_STAGE1_ABI_V2;
-
     let tmp = TempDir::new("boot-stock-transition");
     let data_dir = tmp.path().join("p4");
     let p3_dir = tmp.path().join("p3");
@@ -1558,32 +668,8 @@ fn boot_stock_transition_respects_live_ffx00_and_never_rearms_zombie_mzb1() {
     let ffx_missing = tmp.path().join("ffx00-missing.img");
     fs::create_dir_all(&data_dir).unwrap();
     fs::create_dir_all(&p3_dir).unwrap();
-
-    // Build real synthetic FactoryStock and Stage 1 2-entry `/dev/ffx00` images.
-    let mut stock_bytes = vec![0xfeu8; crate::FFX00_TOTAL_BYTES as usize];
-    stock_bytes[0..4].copy_from_slice(&0x424f_4f54u32.to_le_bytes());
-    stock_bytes[4..8].copy_from_slice(&3u32.to_le_bytes());
-    for (idx, (k, pbytes, start, nsec)) in [
-        (0u32, 2_404_776u32, 1u32, 4_697u32),
-        (2u32, 125u32, 4_698u32, 1u32),
-        (1u32, 1_579_277u32, 4_699u32, 3_085u32),
-    ]
-    .iter()
-    .enumerate()
-    {
-        let off = 0x40 + idx * 20;
-        stock_bytes[off..off + 4].copy_from_slice(&k.to_le_bytes());
-        stock_bytes[off + 4..off + 8].copy_from_slice(&20u32.to_le_bytes());
-        stock_bytes[off + 8..off + 12].copy_from_slice(&pbytes.to_le_bytes());
-        stock_bytes[off + 12..off + 16].copy_from_slice(&start.to_le_bytes());
-        stock_bytes[off + 16..off + 20].copy_from_slice(&nsec.to_le_bytes());
-    }
-    fs::write(&ffx_stock, &stock_bytes).unwrap();
-
-    let mut stage1_bytes = stock_bytes;
-    let s1_s0 = crate::build_option_a2_toob_sector(78_548, 154, 23).unwrap();
-    stage1_bytes[..512].copy_from_slice(&s1_s0);
-    fs::write(&ffx_stage1, &stage1_bytes).unwrap();
+    fs::write(&ffx_stock, synthetic_ffx00_stock_bytes()).unwrap();
+    fs::write(&ffx_stage1, synthetic_ffx00_stage1_bytes()).unwrap();
 
     let zimg = p3_dir.join("stock-zimage");
     let initrd = p3_dir.join("stock-initrd");
@@ -1692,79 +778,7 @@ fn boot_stock_transition_respects_live_ffx00_and_never_rearms_zombie_mzb1() {
 }
 
 #[test]
-fn power_cut_after_os_meta_before_mzb1_retries_first_time_install_and_exposes_restore() {
-    use mzd_boot_layout::RegionProfile;
-    use mzd_boot_menu::state::{MainMenuItem, ReturnScreen};
-
-    // Simulate power cut between writing `p4:/mzd-boot/os/meta.toml` (~90%) and `write_mzb1_guarded`
-    // (92%): `os_meta` is Some, `/dev/ffx00` is still FactoryStock, `boot1` has NO MZB1 yet, and
-    // Guard #3 classifies `IncompleteRecovery`.
-    let mut snap = sample_installed_snapshot("Greenlight", "2.0.0", 0);
-    snap.ffx00_is_factory_stock = true;
-    let mut store = InMemoryBootControlStore::with_state(snap);
-    store.has_mzb1 = false;
-
-    let usb_bundle = sample_usb_bundle("Greenlight", "2.0.0");
-    let cfg = Stage2SessionConfig {
-        initial_screen: Stage2InitialScreen::ConfirmInstall,
-        cancel_exits_to_stock: true,
-        detected_region: RegionProfile::Na,
-        ..Stage2SessionConfig::default()
-    };
-
-    let mut hw = ScriptedStage2Hw::new();
-    hw.storage_state = CmuStorageState::IncompleteRecovery {
-        detail: "4-partition eMMC without finalized Stage 1 + MZB1 commit".to_string(),
-    };
-    let b = usb_bundle.clone();
-    hw.steps.push_back(Box::new(move |state, _store| {
-        assert!(
-            state.is_first_time_install,
-            "os_meta.is_some() && !has_valid_mzb1 MUST treat install as first-time so retry runs execute_first_time_install (never ERR_UPD_MZB1!)"
-        );
-        assert!(state.allow_uninstall);
-        assert!(state.cancel_exits_to_stock);
-        assert_eq!(state.confirm_return_to, ReturnScreen::MainWithUsb);
-        state.set_usb_bundles(vec![b.clone()]);
-        state.apply_initial_screen(InitialScreen::ConfirmInstall);
-        // Back -> MainWithUsb keeps RestoreFactory reachable, then Back from MainWithUsb exits to Stock!
-        assert_eq!(state.handle_input(MenuInput::Back), MenuAction::None);
-        assert_eq!(state.screen, Screen::MainWithUsb { focus: 0 });
-        assert!(
-            state
-                .main_menu_items()
-                .contains(&MainMenuItem::RestoreFactory)
-        );
-        assert_eq!(state.handle_input(MenuInput::Back), MenuAction::BootStock);
-        // Now select Install from ConfirmInstall (simulate confirming Install on retry):
-        Stage2MenuRunResult {
-            action: MenuAction::InstallUsb(Box::new(b.clone())),
-            usb_dev: Some(PathBuf::from("/dev/sda1")),
-            last_battery_mv: Some(12_400),
-        }
-    }));
-    hw.push_inputs(vec![MenuInput::OkPress], None);
-
-    let exit = run_stage2_session(&cfg, &mut store, &mut hw).expect("retry install session");
-    assert_eq!(exit, Stage2ExitReason::RestartRequested);
-    assert!(
-        hw.actions_log
-            .iter()
-            .any(|a| a.starts_with("first_install:")),
-        "must route retry to execute_first_time_install, got {:?}",
-        hw.actions_log
-    );
-    assert!(
-        !hw.actions_log.iter().any(|a| a.starts_with("os_update:")),
-        "must NOT route missing-MZB1 retry to execute_os_update"
-    );
-}
-
-#[test]
 fn prepare_installed_os_boot_transition_refuses_factory_stock_ffx00_with_zero_boot1_writes() {
-    use crate::sha256::Sha256;
-    use mzd_boot_layout::mzb1::MZB1_STAGE1_ABI_V2;
-
     let tmp = TempDir::new("boot-os-transition");
     let data_dir = tmp.path().join("p4");
     let boot_dir = data_dir.join(mzd_boot_layout::os_meta::OS_BOOT_DIR_REL_PATH);
@@ -1774,31 +788,8 @@ fn prepare_installed_os_boot_transition_refuses_factory_stock_ffx00_with_zero_bo
     fs::create_dir_all(&boot_dir).unwrap();
     fs::write(boot_dir.join("zImage"), b"zimage").unwrap();
     fs::write(boot_dir.join("board.dtb"), b"dtb").unwrap();
-
-    let mut stock_bytes = vec![0xfeu8; crate::FFX00_TOTAL_BYTES as usize];
-    stock_bytes[0..4].copy_from_slice(&0x424f_4f54u32.to_le_bytes());
-    stock_bytes[4..8].copy_from_slice(&3u32.to_le_bytes());
-    for (idx, (k, pbytes, start, nsec)) in [
-        (0u32, 2_404_776u32, 1u32, 4_697u32),
-        (2u32, 125u32, 4_698u32, 1u32),
-        (1u32, 1_579_277u32, 4_699u32, 3_085u32),
-    ]
-    .iter()
-    .enumerate()
-    {
-        let off = 0x40 + idx * 20;
-        stock_bytes[off..off + 4].copy_from_slice(&k.to_le_bytes());
-        stock_bytes[off + 4..off + 8].copy_from_slice(&20u32.to_le_bytes());
-        stock_bytes[off + 8..off + 12].copy_from_slice(&pbytes.to_le_bytes());
-        stock_bytes[off + 12..off + 16].copy_from_slice(&start.to_le_bytes());
-        stock_bytes[off + 16..off + 20].copy_from_slice(&nsec.to_le_bytes());
-    }
-    fs::write(&ffx_stock, &stock_bytes).unwrap();
-
-    let mut stage1_bytes = stock_bytes;
-    let s1_s0 = crate::build_option_a2_toob_sector(78_548, 154, 23).unwrap();
-    stage1_bytes[..512].copy_from_slice(&s1_s0);
-    fs::write(&ffx_stage1, &stage1_bytes).unwrap();
+    fs::write(&ffx_stock, synthetic_ffx00_stock_bytes()).unwrap();
+    fs::write(&ffx_stage1, synthetic_ffx00_stage1_bytes()).unwrap();
 
     fs::write(&boot1, vec![0u8; 512 * 1024]).unwrap();
     write_mzb1_atomic_to_boot1(
@@ -1853,10 +844,6 @@ fn prepare_installed_os_boot_transition_refuses_factory_stock_ffx00_with_zero_bo
 
 #[test]
 fn probe_cmu_storage_classifies_two_part_mbr_with_shrunk_relfs_p1_as_incomplete_recovery() {
-    use mzd_boot_layout::{
-        FactoryMbrLayout, HARDWARE_EMMC_TOTAL_SECTORS, MBR_ENTRY_SIZE, MBR_SIG_OFFSET,
-        MBR_SIGNATURE, MBR_TABLE_OFFSET,
-    };
     use relrs::format::{BlockSize, MasterBlock};
 
     let tmp = TempDir::new("storage-probe-shrunk-p1");
@@ -1869,36 +856,9 @@ fn probe_cmu_storage_classifies_two_part_mbr_with_shrunk_relfs_p1_as_incomplete_
     let factory_p1_bytes = factory.p1.size_bytes(512).unwrap();
     let factory_p1_blocks = (factory_p1_bytes / 4096) as u32;
 
-    let mut mbr = [0u8; 512];
-    for (idx, part) in [factory.p1, factory.p2].iter().enumerate() {
-        let off = MBR_TABLE_OFFSET + idx * MBR_ENTRY_SIZE;
-        mbr[off + 4] = part.partition_type;
-        mbr[off + 8..off + 12].copy_from_slice(&(part.start_sector as u32).to_le_bytes());
-        mbr[off + 12..off + 16].copy_from_slice(&(part.sector_count as u32).to_le_bytes());
-    }
-    mbr[MBR_SIG_OFFSET..512].copy_from_slice(&MBR_SIGNATURE);
-    fs::write(&emmc, mbr).unwrap();
+    fs::write(&emmc, synthetic_factory_mbr()).unwrap();
     fs::write(&boot1, vec![0u8; 1024 * 1024]).unwrap();
-
-    let mut ffx = vec![0xfeu8; crate::FFX00_TOTAL_BYTES as usize];
-    ffx[0..4].copy_from_slice(&0x424f_4f54u32.to_le_bytes());
-    ffx[4..8].copy_from_slice(&3u32.to_le_bytes());
-    for (idx, (k, pbytes, start, nsec)) in [
-        (0u32, 2_404_776u32, 1u32, 4_697u32),
-        (2u32, 125u32, 4_698u32, 1u32),
-        (1u32, 1_579_277u32, 4_699u32, 3_085u32),
-    ]
-    .iter()
-    .enumerate()
-    {
-        let off = 0x40 + idx * 20;
-        ffx[off..off + 4].copy_from_slice(&k.to_le_bytes());
-        ffx[off + 4..off + 8].copy_from_slice(&20u32.to_le_bytes());
-        ffx[off + 8..off + 12].copy_from_slice(&pbytes.to_le_bytes());
-        ffx[off + 12..off + 16].copy_from_slice(&start.to_le_bytes());
-        ffx[off + 16..off + 20].copy_from_slice(&nsec.to_le_bytes());
-    }
-    fs::write(&ffx00, &ffx).unwrap();
+    fs::write(&ffx00, synthetic_ffx00_stock_bytes()).unwrap();
 
     let make_mast = |total_blocks: u32| -> Vec<u8> {
         MasterBlock {

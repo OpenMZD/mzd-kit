@@ -3,7 +3,7 @@
 
 use super::next_val;
 use mzd_carrier::platform::{
-    PlatformConfig, ReversePolarity, native_platform, trigger_imx6q_wdog1_warm_reset,
+    CarrierPlatform, PlatformConfig, ReversePolarity, trigger_imx6q_wdog1_warm_reset,
 };
 use mzd_carrier::{
     BootOutcome, DryRunOutcome, VerifyError, dry_run, execute_boot, verify_mzd_streaming,
@@ -26,16 +26,13 @@ fn parse_common_boot_args(
     let mut module_params = String::new();
 
     if let Ok(p) = std::env::var("MZD_CARRIER_REVERSE_GPIO_PATH")
-        .or_else(|_| std::env::var("GREENLIGHT_BOOT_REVERSE_GPIO_PATH"))
         && !p.is_empty()
     {
         platform_cfg.reverse_gpio_paths = vec![PathBuf::from(p)];
         platform_cfg.explicit_reverse_gpio = true;
         platform_cfg.reverse_gpio_export_num = None;
     }
-    if std::env::var("MZD_CARRIER_REVERSE_ACTIVE_HIGH").as_deref() == Ok("1")
-        || std::env::var("GREENLIGHT_BOOT_REVERSE_ACTIVE_HIGH").as_deref() == Ok("1")
-    {
+    if std::env::var("MZD_CARRIER_REVERSE_ACTIVE_HIGH").as_deref() == Ok("1") {
         platform_cfg.reverse_polarity = ReversePolarity::ActiveHigh;
     }
 
@@ -154,8 +151,8 @@ pub(crate) fn cmd_dry_run(args: &[String]) -> i32 {
         }
     };
 
-    let mut platform = native_platform(parsed.platform_cfg);
-    match dry_run(&parsed.bundle_path, platform.as_mut()) {
+    let mut platform = CarrierPlatform::new(parsed.platform_cfg);
+    match dry_run(&parsed.bundle_path, &mut platform) {
         DryRunOutcome::WouldChainload { manifest, report } => {
             println!(
                 "DRY_RUN: WOULD_CHAINLOAD name={:?} board={:?} kexec_mode={} total_bytes={}",
@@ -191,12 +188,8 @@ pub(crate) fn cmd_boot(args: &[String]) -> i32 {
         }
     };
 
-    let mut platform = native_platform(parsed.platform_cfg);
-    match execute_boot(
-        &parsed.bundle_path,
-        &parsed.module_params,
-        platform.as_mut(),
-    ) {
+    let mut platform = CarrierPlatform::new(parsed.platform_cfg);
+    match execute_boot(&parsed.bundle_path, &parsed.module_params, &mut platform) {
         BootOutcome::Chainloaded {
             manifest,
             staged_summary,
@@ -204,13 +197,12 @@ pub(crate) fn cmd_boot(args: &[String]) -> i32 {
         } => {
             if let Some(st) = staged_summary {
                 println!(
-                    "BOOT_HANDOFF_COMPLETE: name={:?} kexec_mode={} staged_phys=0x{:08x} staged_bytes={} fnv1a=0x{:08x} cached_v2={} inplace={}",
+                    "BOOT_HANDOFF_COMPLETE: name={:?} kexec_mode={} staged_phys=0x{:08x} staged_bytes={} fnv1a=0x{:08x} inplace={}",
                     manifest.name,
                     manifest.kexec_mode,
                     st.phys_addr,
                     st.payload_bytes,
                     st.fnv1a,
-                    usize::from(st.cached_v2),
                     usize::from(st.in_place_boot),
                 );
             } else {
@@ -231,25 +223,15 @@ pub(crate) fn cmd_boot(args: &[String]) -> i32 {
 pub(crate) fn cmd_wdog_reset(args: &[String]) -> i32 {
     let mut confirm = false;
     let mut dry_run = false;
-    let mut dev_mem: Option<PathBuf> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
+    for arg in args {
+        match arg.as_str() {
             "--confirm-wdog1-warm-reset" => confirm = true,
             "--dry-run" => dry_run = true,
-            "--dev-mem" => match next_val(args, &mut i, "--dev-mem") {
-                Ok(v) => dev_mem = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    return 1;
-                }
-            },
             other => {
                 eprintln!("error: unknown argument `{other}` for wdog-reset");
                 return 1;
             }
         }
-        i += 1;
     }
     if !confirm && !dry_run {
         eprintln!(
@@ -257,7 +239,7 @@ pub(crate) fn cmd_wdog_reset(args: &[String]) -> i32 {
         );
         return 1;
     }
-    match trigger_imx6q_wdog1_warm_reset(dev_mem.as_deref(), dry_run) {
+    match trigger_imx6q_wdog1_warm_reset(dry_run) {
         Ok(msg) => {
             println!("{msg}");
             0

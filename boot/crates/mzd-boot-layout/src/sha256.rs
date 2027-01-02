@@ -59,15 +59,6 @@ impl Digest {
         out
     }
 
-    /// Constant-time digest comparison.
-    pub fn ct_eq(&self, other: &Self) -> bool {
-        let mut diff = 0u8;
-        for (a, b) in self.0.iter().zip(other.0.iter()) {
-            diff |= a ^ b;
-        }
-        diff == 0
-    }
-
     /// Borrow the raw 32-byte digest array.
     pub const fn as_bytes(&self) -> &[u8; 32] {
         &self.0
@@ -174,15 +165,15 @@ mod tests {
         let mut cur = io::Cursor::new(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq");
         let (rd_digest, n) = Sha256::hash_reader(&mut cur).unwrap();
         assert_eq!(n, 56);
-        assert!(rd_digest.ct_eq(&streamed));
+        assert_eq!(rd_digest, streamed);
     }
 
     #[test]
     fn digest_hex_parsing_strict_and_trimmed() {
         let hex = "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD";
         let d = Digest::from_hex_strict(hex).unwrap();
-        assert!(d.ct_eq(&Sha256::hash_bytes(b"abc")));
-        assert!(!d.ct_eq(&Sha256::hash_bytes(b"abd")));
+        assert_eq!(d, Sha256::hash_bytes(b"abc"));
+        assert_ne!(d, Sha256::hash_bytes(b"abd"));
         assert_eq!(Digest::from_hex(&format!("  {hex}\n")).unwrap(), d);
         assert_eq!(
             Digest::from_hex_strict(&format!(" {hex}")),

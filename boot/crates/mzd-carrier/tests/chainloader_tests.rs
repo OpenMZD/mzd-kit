@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Exhaustive unit & end-to-end integration tests for `mzd-carrier` v1.
+//! Unit & end-to-end integration tests for `mzd-carrier`.
 
-#[path = "chainloader/bt_mgmt.rs"]
-mod bt_mgmt;
 #[path = "chainloader/common.rs"]
 mod common;
 #[path = "chainloader/engine_boot.rs"]

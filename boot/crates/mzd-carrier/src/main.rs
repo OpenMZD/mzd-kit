@@ -5,7 +5,6 @@
 //!   verify       - Validate `.mzd` OS bundle manifest and stream-verify SHA-256 of all payloads
 //!   dry-run      - Run full preflight (`.mzd` + interlocks + SHA-256) with zero writes
 //!   boot         - Execute the chainload contract (interlocks -> verify -> quiesce -> kexec)
-//!   bt-addr      - Native AF_BLUETOOTH MGMT BD_ADDR + radio config (replaces btmgmt)
 //!   kexec-stock  - Pure-Rust Stock 3.0.35 kexec / `oc_kexec_jump.ko` Stock PID-1 handoff
 //!   wdog-reset   - Immediate i.MX6Q WDOG1 warm reset
 
@@ -28,7 +27,6 @@ fn main() -> ExitCode {
         "verify" => cli::boot::cmd_verify(&args[1..]),
         "dry-run" => cli::boot::cmd_dry_run(&args[1..]),
         "boot" => cli::boot::cmd_boot(&args[1..]),
-        "bt-addr" => cli::bt_addr::cmd_bt_addr(&args[1..]),
         "kexec-stock" => cli::kexec_stock::cmd_kexec_stock(&args[1..]),
         "wdog-reset" => cli::boot::cmd_wdog_reset(&args[1..]),
         other => {
@@ -47,12 +45,11 @@ fn print_usage() {
 mzd-carrier {} — Zero-Brick `.mzd` OS Bundle Chainloader
 
 USAGE:
-  mzd-carrier verify    --bundle <FILE.mzd>
-  mzd-carrier dry-run   --bundle <FILE.mzd> [PLATFORM OPTIONS]
-  mzd-carrier boot      --bundle <FILE.mzd> [PLATFORM OPTIONS] [--module-params <STR>]
-  mzd-carrier bt-addr      [--index 0] [--timeout-ms 3000] [--info | [--set] <XX:XX:XX:XX:XX:XX>] [--power on|off] [--connectable on|off] [--fast-conn on|off]
+  mzd-carrier verify       --bundle <FILE.mzd>
+  mzd-carrier dry-run      --bundle <FILE.mzd> [PLATFORM OPTIONS]
+  mzd-carrier boot         --bundle <FILE.mzd> [PLATFORM OPTIONS] [--module-params <STR>]
   mzd-carrier kexec-stock  (--ffx00-image <FILE> | --zimage <FILE> [--initrd <FILE>]) [--cmdline <STR> | --cmdline-file <FILE>] [--zimage-sha256 <HEX>] [--initrd-sha256 <HEX>] [--mach-type 0x0efd] [--revision 0x63000] [--mem-size-mib 1024] [--via-kexec-module <oc_kexec_jump.ko>] [--stage2-overlay <FILE> [--expected-stage2-overlay-sha256 <HEX>] [--stage2-action <stage2-menu>] [--initial-screen <menu|confirm-install|confirm-restore|recovery>] [--expected-stock-sha256 <HEX>] [--stock-cmdline <STR>] [--bench-stdin]] [--dry-run | --load-only]
-  mzd-carrier wdog-reset   (--confirm-wdog1-warm-reset | --dry-run) [--dev-mem <PATH>]
+  mzd-carrier wdog-reset   (--confirm-wdog1-warm-reset | --dry-run)
 
 PLATFORM OPTIONS (dry-run / boot):
   --reverse-gpio <PATH>     Override sysfs Reverse GPIO path (default: /sys/class/gpio/Reverse/value)

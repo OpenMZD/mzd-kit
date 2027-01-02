@@ -5,14 +5,15 @@
 
 use crate::{parse_u64_flag, print_usage, require_str, CmdResult};
 use mzd_boot_kexec::toob::{
-    parse_mbr_sector0, read_ro_prefix_exact, verify_bootloader_preflight_ro,
-    BootloaderPreflightReport, TOOB_SECTOR_SIZE,
+    read_ro_prefix_exact, verify_bootloader_preflight_ro, BootloaderPreflightReport,
+    TOOB_SECTOR_SIZE,
 };
 use mzd_boot_layout::two_stage_mbr::{
     plan_two_stage_factory_revert, plan_two_stage_install, TwoStageInstallPlan, TwoStageRevertPlan,
 };
 use mzd_boot_layout::{
-    FactoryMbrLayout, RegionProfile, ShrinkPolicy, HARDWARE_EMMC_TOTAL_SECTORS, MIB, SECTOR_SIZE,
+    parse_factory_mbr_sector, DiskGeometry, FactoryMbrLayout, RegionProfile, ShrinkPolicy,
+    HARDWARE_EMMC_TOTAL_SECTORS, MIB, SECTOR_SIZE,
 };
 use std::path::PathBuf;
 
@@ -361,7 +362,15 @@ pub(crate) fn run_preflight(args: &[String]) -> Result<CmdResult, String> {
     let mbr_layout = match parsed.mbr_path {
         Some(ref p) => {
             let s0 = read_ro_prefix_exact(p, TOOB_SECTOR_SIZE).map_err(|e| e.to_string())?;
-            Some(parse_mbr_sector0(&s0, parsed.total_sectors).map_err(|e| e.to_string())?)
+            let sector0: &[u8; 512] = s0
+                .as_slice()
+                .try_into()
+                .map_err(|_| "MBR sector 0 length mismatch".to_string())?;
+            let geom = DiskGeometry {
+                sector_size: SECTOR_SIZE,
+                total_sectors: parsed.total_sectors,
+            };
+            Some(parse_factory_mbr_sector(sector0, geom).map_err(|e| e.to_string())?)
         }
         None => None,
     };

@@ -1,30 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! `mzd-carrier` — Zero-Brick `.mzd` OS Bundle Chainloader for Mazda Connect Gen-1 CMUs.
 
-pub mod bt_mgmt;
 pub mod engine;
 pub mod flash_helper;
 pub mod kexec_stock;
-pub mod manifest;
+pub use mzd_boot_kexec::manifest;
 pub mod platform;
 pub use mzd_boot_kexec::sha256;
 pub mod stager;
 pub mod verify;
 pub use mzd_boot_kexec::vip as vip_keepalive;
 
-pub use bt_mgmt::{
-    AF_BLUETOOTH, BTPROTO_HCI, BdAddr, BtMgmtError, ControllerInfo, ControllerProbe,
-    ControllerSettingsUpdate, DEFAULT_BT_TIMEOUT_MS, HCI_CHANNEL_CONTROL, HCI_DEV_NONE,
-    MAX_BT_TIMEOUT_MS, MGMT_EV_CMD_COMPLETE, MGMT_EV_CMD_STATUS, MGMT_EV_INDEX_ADDED,
-    MGMT_EV_UNCONF_INDEX_ADDED, MGMT_HDR_SIZE, MGMT_OP_READ_CONFIG_INFO, MGMT_OP_READ_INFO,
-    MGMT_OP_SET_CONNECTABLE, MGMT_OP_SET_FAST_CONNECTABLE, MGMT_OP_SET_POWERED,
-    MGMT_OP_SET_PUBLIC_ADDRESS, MGMT_OPTION_EXTERNAL_CONFIG, MGMT_OPTION_PUBLIC_ADDRESS,
-    MGMT_SETTING_CONNECTABLE, MGMT_SETTING_FAST_CONNECTABLE, MGMT_SETTING_POWERED,
-    MGMT_STATUS_INVALID_INDEX, MGMT_STATUS_INVALID_PARAMS, MGMT_STATUS_NOT_SUPPORTED,
-    MGMT_STATUS_REJECTED, MGMT_STATUS_SUCCESS, MgmtFrame, MgmtTransport, SetAddrOutcome,
-    apply_controller_settings, decode_mgmt_frame, encode_mgmt_cmd, ensure_public_address,
-    open_native_mgmt, probe_controller_once, validate_mgmt_write_len, wait_for_controller,
-};
 pub use engine::{BootOutcome, DryRunOutcome, FallthroughReason, dry_run, execute_boot};
 pub use flash_helper::{
     FLASH_HELPER_DATA_DIR, MAX_STAGE2_OVERLAY_BYTES, STAGE2_INIT_PATH, Stage2OverlayAction,
@@ -35,43 +21,38 @@ pub use kexec_stock::{
     ARM_SHIM_BYTES, ATAG_CMDLINE, ATAG_CORE, ATAG_INITRD2, ATAG_MEM, ATAG_NONE, ATAG_RAMDISK,
     ATAG_REVISION, ATAGS_PAGE_OFFSET, DEFAULT_EMMC_USER_DEV, DEFAULT_STOCK_ATAG_REVISION,
     DEFAULT_STOCK_MACH_TYPE, DEFAULT_STOCK_MEM_SIZE_BYTES, ExtractedToobStock, KEXEC_ARCH_ARM,
-    KEXEC_PAGE_SIZE, KexecError, KexecPlan, KexecSegmentSpec, KexecTransport,
-    LINUX_REBOOT_CMD_KEXEC, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2, MAX_STOCK_CMDLINE_BYTES,
-    MAX_STOCK_INITRD_BYTES, MAX_STOCK_ZIMAGE_SOLO, MAX_STOCK_ZIMAGE_WITH_INITRD,
-    MAX_TOOB_IMAGE_BYTES, PHYS_ATAGS_ADDR, PHYS_ATAGS_PAGE, PHYS_DRAM_BASE, PHYS_SHIM_PAGE,
-    PHYS_STOCK_INITRD, PHYS_STOCK_ZIMAGE, StockKexecInputs, align_up_page, build_arm_kexec_shim,
-    build_ibc_atags_page, execute_stock_kexec, execute_stock_pid1_via_module,
-    extract_stock_from_toob_bytes, extract_stock_from_toob_image, native_kexec_transport,
-    plan_stock_kexec, read_regular_bounded, switch_emmc_to_user_area, validate_kexec_segments,
+    KEXEC_PAGE_SIZE, KexecError, KexecPlan, KexecSegmentSpec, LINUX_REBOOT_CMD_KEXEC,
+    LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2, MAX_STOCK_CMDLINE_BYTES, MAX_STOCK_INITRD_BYTES,
+    MAX_STOCK_ZIMAGE_SOLO, MAX_STOCK_ZIMAGE_WITH_INITRD, MAX_TOOB_IMAGE_BYTES, PHYS_ATAGS_ADDR,
+    PHYS_ATAGS_PAGE, PHYS_DRAM_BASE, PHYS_SHIM_PAGE, PHYS_STOCK_INITRD, PHYS_STOCK_ZIMAGE,
+    StockKexecInputs, align_up_page, build_arm_kexec_shim, build_ibc_atags_page,
+    execute_stock_kexec, execute_stock_pid1_via_module, extract_stock_from_toob_bytes,
+    extract_stock_from_toob_image, plan_stock_kexec, read_regular_bounded,
+    switch_emmc_to_user_area, validate_kexec_segments,
 };
 pub use manifest::{
     BUNDLE_MANIFEST_FILENAME, BootManifest, EscapeHatch, KexecMode, MANIFEST_SCHEMA_V2,
     ManifestError, PayloadKind, SafeRelPath, SafetyPolicy, Sha256Manifest,
 };
-pub use platform::{
-    ChainloadPlatform, KexecRequest, PlatformConfig, PlatformError, ReversePolarity,
-};
+pub use platform::{CarrierPlatform, KexecRequest, PlatformConfig, PlatformError, ReversePolarity};
 pub use sha256::{Digest, DigestParseError, Sha256};
 pub use stager::{
-    AlignedStagePayload, DTB_INPLACE_ZRELADDR_PROP, Fnv1a32Words, GLK2_HDR_XOR_MASK,
-    GLK2_INITRD_HEADROOM_BYTES, GLK2_MAGIC, GLKX_DTB_R2_ABI_MARKER, GLKX_FLAG_INPLACE_BOOT,
-    GLKX_FLAG_STOCK_PID1, GLKX_FLAGS_ALLOWED, GLKX_STOCK_PID1_ABI_MARKER, GLKX_V2_ABI_MARKER,
-    HDR_MAP_BYTES, MAX_STAGED_JUMP_MODULE_BYTES, MAX_STAGED_PAYLOAD_BYTES,
-    MAX_STOCK_PID1_PAYLOAD_BYTES, MIN_STAGED_PAYLOAD_BYTES, PHYS_LEGACY_ZIMAGE, PHYS_STAGING,
-    PHYS_TRAMP, PreparedCachedPayload, SP1H_ATAGS_OFF, SP1H_HDR_XOR_MASK, SP1H_MAGIC,
-    SP1H_MAX_ATAGS_BYTES, SP1H_ZIMAGE_OFF, StageError, StagedPayloadPlan, StagedSummary,
-    StagingRegion, USER_VADDR_LIMIT_32, ZIMAGE_MAGIC, align_up_4096, clear_handoff_header,
-    compute_glk2_header_check, compute_sp1h_header_check, dtb_has_chosen_property,
-    module_supports_glk2_cached, module_supports_glk2_dtb_r2, module_supports_stock_pid1,
-    plan_staged_payload, plan_staged_payload_from_slices, prepare_cached_stage_payload,
+    AlignedStagePayload, DTB_INPLACE_ZRELADDR_PROP, GLK2_HDR_XOR_MASK, GLK2_INITRD_HEADROOM_BYTES,
+    GLK2_MAGIC, GLKX_DTB_R2_ABI_MARKER, GLKX_FLAG_INPLACE_BOOT, GLKX_FLAG_STOCK_PID1,
+    GLKX_FLAGS_ALLOWED, GLKX_STOCK_PID1_ABI_MARKER, GLKX_V2_ABI_MARKER, HDR_MAP_BYTES,
+    MAX_STAGED_JUMP_MODULE_BYTES, MAX_STAGED_PAYLOAD_BYTES, MAX_STOCK_PID1_PAYLOAD_BYTES,
+    MIN_STAGED_PAYLOAD_BYTES, PHYS_LEGACY_ZIMAGE, PHYS_STAGING, PHYS_TRAMP, PreparedCachedPayload,
+    SP1H_ATAGS_OFF, SP1H_HDR_XOR_MASK, SP1H_MAGIC, SP1H_MAX_ATAGS_BYTES, SP1H_ZIMAGE_OFF,
+    StageError, StagedPayloadPlan, StagedSummary, USER_VADDR_LIMIT_32, ZIMAGE_MAGIC, align_up_32,
+    align_up_4096, build_glk2_handoff_header, compute_glk2_header_check, compute_sp1h_header_check,
+    dtb_has_chosen_property, module_supports_glk2_cached, module_supports_glk2_dtb_r2,
+    module_supports_stock_pid1, plan_staged_payload_from_slices, prepare_cached_stage_payload,
     prepare_cached_stage_payload_with_initramfs, prepare_stock_pid1_stage_payload,
-    resolve_glk2_flags, validate_glk2_flags, write_glk2_handoff_header,
-    write_glk2_handoff_header_with_flags,
+    resolve_glk2_flags, validate_glk2_flags,
 };
 pub use verify::{
     MAX_DTB_BYTES, MAX_INITRAMFS_BYTES, MAX_KERNEL_BYTES, MAX_KEXEC_MODULE_BYTES,
     StagedBootBuffers, VerificationReport, VerifiedBootPayloads, VerifiedPayload, VerifyError,
-    max_bytes_for_manifest_payload, max_bytes_for_payload, verify_and_load_mzd_boot_payloads,
-    verify_mzd_streaming,
+    verify_and_load_mzd_boot_payloads, verify_mzd_streaming,
 };
 pub use vip_keepalive::{VipHeartbeatGuard, VipHeartbeatStats};

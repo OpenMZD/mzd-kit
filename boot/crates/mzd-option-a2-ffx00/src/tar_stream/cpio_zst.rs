@@ -10,6 +10,10 @@ use super::writeback::WritebackPacer;
 use super::{MAX_LONG_NAME_BYTES, TarWritebackMode};
 use crate::OptionA2Error;
 use crate::sha256::Digest;
+use mzd_boot_layout::cpio::{
+    CPIO_CRC_MAGIC, CPIO_NEWC_HDR_LEN, CPIO_NEWC_MAGIC, CPIO_TRAILER_NAME, CpioHeader,
+    parse_newc_header,
+};
 use ruzstd::decoding::{FrameDecoder, StreamingDecoder};
 use std::cell::Cell;
 use std::fs::{self, File};
@@ -26,10 +30,6 @@ pub const MAX_ZSTD_WINDOW_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_INITRAMFS_FRAMES: usize = 32;
 
 const ZSTD_FRAME_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
-const CPIO_NEWC_MAGIC: [u8; 6] = *b"070701";
-const CPIO_CRC_MAGIC: [u8; 6] = *b"070702";
-const CPIO_HDR_LEN: usize = 110;
-const CPIO_TRAILER: &str = "TRAILER!!!";
 
 /// Summary produced when extracting or verifying a unified `.cpio.zst` / `.cpio` OS initramfs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -242,55 +242,21 @@ pub fn has_cpio_zst_or_newc_magic(path: &Path) -> Result<bool, OptionA2Error> {
         filled += n;
     }
     Ok((filled >= 4 && head[..4] == ZSTD_FRAME_MAGIC)
-        || (filled >= 6 && (head == CPIO_NEWC_MAGIC || head == CPIO_CRC_MAGIC)))
-}
-
-pub(super) struct CpioHeader {
-    pub(super) ino: u32,
-    pub(super) mode: u32,
-    pub(super) nlink: u32,
-    pub(super) filesize: u64,
-    pub(super) devmajor: u32,
-    pub(super) devminor: u32,
-    pub(super) rdevmajor: u32,
-    pub(super) rdevminor: u32,
-}
-
-fn parse_hex_u32(field: &[u8], label: &str) -> Result<u32, OptionA2Error> {
-    let s = std::str::from_utf8(field)
-        .map_err(|_| OptionA2Error::InvalidInput(format!("non-ASCII CPIO {label} field")))?;
-    u32::from_str_radix(s, 16)
-        .map_err(|_| OptionA2Error::InvalidInput(format!("invalid hex CPIO {label} `{s}`")))
+        || (filled >= 6 && (&head == CPIO_NEWC_MAGIC || &head == CPIO_CRC_MAGIC)))
 }
 
 fn read_cpio_header<R: Read>(
     reader: &mut BoundedCpioReader<'_, R>,
 ) -> Result<(CpioHeader, String), OptionA2Error> {
-    let mut raw = [0u8; CPIO_HDR_LEN];
+    let mut raw = [0u8; CPIO_NEWC_HDR_LEN];
     reader.read_exact_required(&mut raw, "header")?;
-    let magic = &raw[0..6];
-    if magic != CPIO_NEWC_MAGIC && magic != CPIO_CRC_MAGIC {
-        return Err(OptionA2Error::InvalidInput(format!(
-            "unsupported CPIO magic {:02x} {:02x} {:02x} {:02x} {:02x} {:02x}",
-            magic[0], magic[1], magic[2], magic[3], magic[4], magic[5]
-        )));
-    }
-    let namesize = parse_hex_u32(&raw[94..102], "namesize")? as usize;
-    if namesize == 0 || namesize > MAX_LONG_NAME_BYTES {
+    let hdr = parse_newc_header(&raw).map_err(|e| OptionA2Error::InvalidInput(e.0))?;
+    let namesize = hdr.namesize as usize;
+    if namesize > MAX_LONG_NAME_BYTES {
         return Err(OptionA2Error::InvalidInput(format!(
             "invalid CPIO namesize {namesize}"
         )));
     }
-    let hdr = CpioHeader {
-        ino: parse_hex_u32(&raw[6..14], "ino")?,
-        mode: parse_hex_u32(&raw[14..22], "mode")?,
-        nlink: parse_hex_u32(&raw[38..46], "nlink")?,
-        filesize: u64::from(parse_hex_u32(&raw[54..62], "filesize")?),
-        devmajor: parse_hex_u32(&raw[62..70], "devmajor")?,
-        devminor: parse_hex_u32(&raw[70..78], "devminor")?,
-        rdevmajor: parse_hex_u32(&raw[78..86], "rdevmajor")?,
-        rdevminor: parse_hex_u32(&raw[86..94], "rdevminor")?,
-    };
 
     let mut name_buf = vec![0u8; namesize];
     reader.read_exact_required(&mut name_buf, "filename")?;
@@ -299,7 +265,7 @@ fn read_cpio_header<R: Read>(
             "CPIO filename missing trailing NUL".to_string(),
         ));
     }
-    reader.skip_align4(CPIO_HDR_LEN + namesize)?;
+    reader.skip_align4(CPIO_NEWC_HDR_LEN + namesize)?;
     let name = std::str::from_utf8(&name_buf[..namesize - 1])
         .map_err(|_| OptionA2Error::InvalidInput("non-UTF-8 CPIO entry filename".to_string()))?
         .to_string();
@@ -313,7 +279,7 @@ fn read_one_cpio_archive<R: Read, F: FnMut(u64, u64)>(
 ) -> Result<(), OptionA2Error> {
     loop {
         let (hdr, raw_name) = read_cpio_header(reader)?;
-        if raw_name == CPIO_TRAILER {
+        if raw_name == CPIO_TRAILER_NAME {
             if hdr.filesize != 0 {
                 return Err(OptionA2Error::InvalidInput(format!(
                     "CPIO TRAILER!!! has non-zero payload size {}",
@@ -425,7 +391,7 @@ where
                 &mut progress,
             )?;
         } else if magic.len() >= 6
-            && (magic[..6] == CPIO_NEWC_MAGIC || magic[..6] == CPIO_CRC_MAGIC)
+            && (&magic[..6] == CPIO_NEWC_MAGIC || &magic[..6] == CPIO_CRC_MAGIC)
         {
             let mut raw_reader =
                 BoundedCpioReader::new(&mut source, &mut uncompressed_bytes, max_uncompressed, 0);

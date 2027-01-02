@@ -118,13 +118,3 @@ pub fn should_auto_run_pid1(argv0: Option<&str>) -> bool {
         false
     }
 }
-
-/// Return `true` when `cfg` needs `/dev/mmcblk0*` eMMC block devices in PID-1.
-pub fn needs_mmc_modules(cfg: &FlashHelperConfig) -> bool {
-    matches!(cfg, FlashHelperConfig::Stage2Menu { .. })
-}
-
-/// Return `true` when `cfg` requires active Renesas VIP SPI keepalive in PID-1.
-pub fn requires_vip_keepalive(cfg: &FlashHelperConfig) -> bool {
-    matches!(cfg, FlashHelperConfig::Stage2Menu { .. })
-}

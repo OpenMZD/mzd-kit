@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Stage 2 action handlers: Boot Installed, Install/Upgrade USB, Apply Staged Update,
+//! Live Linux Stage 2 action handlers: Boot Installed, Install/Upgrade USB, Apply Staged Update,
 //! Re-exec Resume, and Restore Factory with structured error codes and zero discarded failures.
 
 use super::error_report::{ERR_BATT_LOW, ERR_BOOT_OS, ERR_INS_ROOTFS, ERR_UPD_ROOTFS};
+use super::linux_stage2::LinuxStage2Hardware;
 use super::session::refresh_menu_state_from_store;
 use super::{
-    BootControlStore, OsUpdateSource, SelfReexecError, SelfReexecRequest, Stage2ActionOutcome,
-    Stage2ExitReason, Stage2HardwareOps, Stage2MenuRunResult, check_stage2_battery_mv,
+    Mzb1BootControlStore, OsUpdateSource, SelfReexecError, SelfReexecRequest, Stage2ActionOutcome,
+    Stage2ExitReason, Stage2MenuRunResult, check_stage2_battery_mv,
 };
 use crate::pid1_helper::{ReexecResumeAction, ReexecResumePlan, ReexecResumeSource};
 use mzd_boot_menu::state::{
@@ -15,13 +16,13 @@ use mzd_boot_menu::state::{
 };
 use std::path::PathBuf;
 
-pub(super) fn enter_stage2_error<S: BootControlStore, H: Stage2HardwareOps>(
+pub(super) fn enter_stage2_error(
     state: &mut MenuState,
     watch_removed_dev: &mut Option<PathBuf>,
     kind: ErrorScreenKind,
     can_return_to_menu: bool,
-    store: &S,
-    hw: &mut H,
+    store: &Mzb1BootControlStore,
+    hw: &mut LinuxStage2Hardware,
 ) {
     let code = kind.diagnostic_code().unwrap_or("E-STAGE2");
     let detail = kind.diagnostic_detail().unwrap_or(kind.body()).to_string();
@@ -33,11 +34,105 @@ pub(super) fn enter_stage2_error<S: BootControlStore, H: Stage2HardwareOps>(
     };
 }
 
-pub(super) fn handle_boot_installed<S: BootControlStore, H: Stage2HardwareOps>(
+fn reject_low_battery_if_below_floor(
+    battery_mv: Option<u16>,
+    action_tag: &str,
     state: &mut MenuState,
     watch_removed_dev: &mut Option<PathBuf>,
-    store: &mut S,
-    hw: &mut H,
+    store: &Mzb1BootControlStore,
+    hw: &mut LinuxStage2Hardware,
+) -> bool {
+    let Err(mv) = check_stage2_battery_mv(battery_mv) else {
+        return false;
+    };
+    let detail = format!(
+        "Battery {:.1} V is below {:.1} V minimum",
+        f32::from(mv) / 1000.0,
+        f32::from(mzd_boot_layout::MIN_SAFE_BATTERY_MV) / 1000.0
+    );
+    mzd_boot_menu::diag_log::log_stderr(&format!(
+        "STAGE2_LOW_BATTERY_REFUSED: action={action_tag} battery_mv={mv} min_mv={}",
+        mzd_boot_layout::MIN_SAFE_BATTERY_MV
+    ));
+    enter_stage2_error(
+        state,
+        watch_removed_dev,
+        ErrorScreenKind::LowBatteryPreWrite {
+            code: ERR_BATT_LOW,
+            detail,
+        },
+        !state.is_first_time_install,
+        store,
+        hw,
+    );
+    true
+}
+
+fn prewrite_install_or_update_error(
+    is_same_os_upgrade: bool,
+    code: &'static str,
+    detail: String,
+) -> ErrorScreenKind {
+    if is_same_os_upgrade {
+        ErrorScreenKind::UpdateFailedPreWrite { code, detail }
+    } else {
+        ErrorScreenKind::InstallFailedPreWrite { code, detail }
+    }
+}
+
+fn run_self_reexec_or_error(
+    req: &SelfReexecRequest<'_>,
+    is_same_os_upgrade: bool,
+    state: &mut MenuState,
+    watch_removed_dev: &mut Option<PathBuf>,
+    store: &Mzb1BootControlStore,
+    hw: &mut LinuxStage2Hardware,
+) -> bool {
+    match hw.maybe_reexec_from_bundle(req) {
+        Ok(()) => true,
+        Err(SelfReexecError::Skipped(err)) => {
+            mzd_boot_menu::diag_log::log_stderr(&format!(
+                "STAGE2_SELF_REEXEC_WARN: {} reexec skipped: {err}",
+                req.source.as_str()
+            ));
+            true
+        }
+        Err(SelfReexecError::Fatal { code, detail }) => {
+            mzd_boot_menu::diag_log::log_stderr(&format!(
+                "STAGE2_SELF_REEXEC_FAIL: code={code} {detail}"
+            ));
+            let kind = prewrite_install_or_update_error(is_same_os_upgrade, code, detail);
+            enter_stage2_error(state, watch_removed_dev, kind, true, store, hw);
+            false
+        }
+    }
+}
+
+fn check_unextractable_rootfs_error(
+    bundle: &UsbBundleInfo,
+    is_first_time: bool,
+    is_same_os_upgrade: bool,
+    log_tag: &str,
+) -> Option<ErrorScreenKind> {
+    let reason = bundle.rootfs_install_error.as_deref()?;
+    let code = if is_first_time {
+        ERR_INS_ROOTFS
+    } else {
+        ERR_UPD_ROOTFS
+    };
+    mzd_boot_menu::diag_log::log_stderr(&format!("{log_tag}: code={code} reason={reason}"));
+    Some(prewrite_install_or_update_error(
+        is_same_os_upgrade,
+        code,
+        reason.to_string(),
+    ))
+}
+
+pub(super) fn handle_boot_installed(
+    state: &mut MenuState,
+    watch_removed_dev: &mut Option<PathBuf>,
+    store: &mut Mzb1BootControlStore,
+    hw: &mut LinuxStage2Hardware,
 ) -> Option<Stage2ExitReason> {
     let target = match store.load() {
         Ok(Some(snap)) => match snap.os_meta {
@@ -67,47 +162,34 @@ pub(super) fn handle_boot_installed<S: BootControlStore, H: Stage2HardwareOps>(
     }
 }
 
-pub(super) fn handle_install_usb<S: BootControlStore, H: Stage2HardwareOps>(
+pub(super) fn handle_install_usb(
     bundle: &UsbBundleInfo,
     res: &Stage2MenuRunResult,
     state: &mut MenuState,
     watch_removed_dev: &mut Option<PathBuf>,
-    store: &mut S,
-    hw: &mut H,
+    store: &mut Mzb1BootControlStore,
+    hw: &mut LinuxStage2Hardware,
 ) {
     handle_install_usb_with_action(bundle, res, None, state, watch_removed_dev, store, hw);
 }
 
-fn handle_install_usb_with_action<S: BootControlStore, H: Stage2HardwareOps>(
+fn handle_install_usb_with_action(
     bundle: &UsbBundleInfo,
     res: &Stage2MenuRunResult,
     forced_action: Option<ReexecResumeAction>,
     state: &mut MenuState,
     watch_removed_dev: &mut Option<PathBuf>,
-    store: &mut S,
-    hw: &mut H,
+    store: &mut Mzb1BootControlStore,
+    hw: &mut LinuxStage2Hardware,
 ) {
-    if let Err(mv) = check_stage2_battery_mv(res.last_battery_mv) {
-        let detail = format!(
-            "Battery {:.1} V is below {:.1} V minimum",
-            f32::from(mv) / 1000.0,
-            f32::from(mzd_boot_layout::MIN_SAFE_BATTERY_MV) / 1000.0
-        );
-        mzd_boot_menu::diag_log::log_stderr(&format!(
-            "STAGE2_LOW_BATTERY_REFUSED: action=install battery_mv={mv} min_mv={}",
-            mzd_boot_layout::MIN_SAFE_BATTERY_MV
-        ));
-        enter_stage2_error(
-            state,
-            watch_removed_dev,
-            ErrorScreenKind::LowBatteryPreWrite {
-                code: ERR_BATT_LOW,
-                detail,
-            },
-            !state.is_first_time_install,
-            store,
-            hw,
-        );
+    if reject_low_battery_if_below_floor(
+        res.last_battery_mv,
+        "install",
+        state,
+        watch_removed_dev,
+        store,
+        hw,
+    ) {
         return;
     }
 
@@ -131,49 +213,23 @@ fn handle_install_usb_with_action<S: BootControlStore, H: Stage2HardwareOps>(
             ReexecResumeAction::Update
         },
     };
-    match hw.maybe_reexec_from_bundle(&reexec_req) {
-        Ok(()) => {}
-        Err(SelfReexecError::Skipped(err)) => {
-            mzd_boot_menu::diag_log::log_stderr(&format!(
-                "STAGE2_SELF_REEXEC_WARN: usb reexec skipped: {err}"
-            ));
-        }
-        Err(SelfReexecError::Fatal { code, detail }) => {
-            mzd_boot_menu::diag_log::log_stderr(&format!(
-                "STAGE2_SELF_REEXEC_FAIL: code={code} {detail}"
-            ));
-            let kind = if is_same_os_upgrade {
-                ErrorScreenKind::UpdateFailedPreWrite { code, detail }
-            } else {
-                ErrorScreenKind::InstallFailedPreWrite { code, detail }
-            };
-            enter_stage2_error(state, watch_removed_dev, kind, true, store, hw);
-            return;
-        }
+    if !run_self_reexec_or_error(
+        &reexec_req,
+        is_same_os_upgrade,
+        state,
+        watch_removed_dev,
+        store,
+        hw,
+    ) {
+        return;
     }
 
-    // Upfront rootfs extractability gate: fail loudly with E-UPD-ROOTFS / E-INS-ROOTFS instead of
-    // dying mid-execution on a live-only gzip/lz4 stick or missing initramfs.
-    if let Some(ref reason) = bundle.rootfs_install_error {
-        let code = if is_first_time {
-            ERR_INS_ROOTFS
-        } else {
-            ERR_UPD_ROOTFS
-        };
-        mzd_boot_menu::diag_log::log_stderr(&format!(
-            "STAGE2_INSTALL_ROOTFS_REFUSED: code={code} reason={reason}"
-        ));
-        let kind = if is_same_os_upgrade {
-            ErrorScreenKind::UpdateFailedPreWrite {
-                code,
-                detail: reason.clone(),
-            }
-        } else {
-            ErrorScreenKind::InstallFailedPreWrite {
-                code,
-                detail: reason.clone(),
-            }
-        };
+    if let Some(kind) = check_unextractable_rootfs_error(
+        bundle,
+        is_first_time,
+        is_same_os_upgrade,
+        "STAGE2_INSTALL_ROOTFS_REFUSED",
+    ) {
         enter_stage2_error(state, watch_removed_dev, kind, true, store, hw);
         return;
     }
@@ -204,11 +260,11 @@ fn handle_install_usb_with_action<S: BootControlStore, H: Stage2HardwareOps>(
     );
 }
 
-pub(super) fn handle_apply_staged_update<S: BootControlStore, H: Stage2HardwareOps>(
+pub(super) fn handle_apply_staged_update(
     state: &mut MenuState,
     watch_removed_dev: &mut Option<PathBuf>,
-    store: &mut S,
-    hw: &mut H,
+    store: &mut Mzb1BootControlStore,
+    hw: &mut LinuxStage2Hardware,
 ) {
     let bundle = match hw.prepare_staged_update_bundle() {
         Ok(b) => b,
@@ -237,44 +293,17 @@ pub(super) fn handle_apply_staged_update<S: BootControlStore, H: Stage2HardwareO
         usb_dev: None,
         action: ReexecResumeAction::Update,
     };
-    match hw.maybe_reexec_from_bundle(&reexec_req) {
-        Ok(()) => {}
-        Err(SelfReexecError::Skipped(err)) => {
-            mzd_boot_menu::diag_log::log_stderr(&format!(
-                "STAGE2_SELF_REEXEC_WARN: staged reexec skipped: {err}"
-            ));
-        }
-        Err(SelfReexecError::Fatal { code, detail }) => {
-            mzd_boot_menu::diag_log::log_stderr(&format!(
-                "STAGE2_SELF_REEXEC_FAIL: code={code} {detail}"
-            ));
-            enter_stage2_error(
-                state,
-                watch_removed_dev,
-                ErrorScreenKind::UpdateFailedPreWrite { code, detail },
-                true,
-                store,
-                hw,
-            );
-            return;
-        }
+    if !run_self_reexec_or_error(&reexec_req, true, state, watch_removed_dev, store, hw) {
+        return;
     }
 
-    if let Some(ref reason) = bundle.rootfs_install_error {
-        mzd_boot_menu::diag_log::log_stderr(&format!(
-            "STAGE2_STAGED_UPDATE_ROOTFS_REFUSED: code={ERR_UPD_ROOTFS} reason={reason}"
-        ));
-        enter_stage2_error(
-            state,
-            watch_removed_dev,
-            ErrorScreenKind::UpdateFailedPreWrite {
-                code: ERR_UPD_ROOTFS,
-                detail: reason.clone(),
-            },
-            true,
-            store,
-            hw,
-        );
+    if let Some(kind) = check_unextractable_rootfs_error(
+        &bundle,
+        false,
+        true,
+        "STAGE2_STAGED_UPDATE_ROOTFS_REFUSED",
+    ) {
+        enter_stage2_error(state, watch_removed_dev, kind, true, store, hw);
         return;
     }
 
@@ -295,12 +324,12 @@ pub(super) fn handle_apply_staged_update<S: BootControlStore, H: Stage2HardwareO
     );
 }
 
-pub(super) fn handle_reexec_resume<S: BootControlStore, H: Stage2HardwareOps>(
+pub(super) fn handle_reexec_resume(
     plan: &ReexecResumePlan,
     state: &mut MenuState,
     watch_removed_dev: &mut Option<PathBuf>,
-    store: &mut S,
-    hw: &mut H,
+    store: &mut Mzb1BootControlStore,
+    hw: &mut LinuxStage2Hardware,
 ) {
     mzd_boot_menu::diag_log::log_stdout(&format!(
         "STAGE2_REEXEC_RESUME: source={} action={} dev={:?} rel={}",
@@ -335,11 +364,11 @@ pub(super) fn handle_reexec_resume<S: BootControlStore, H: Stage2HardwareOps>(
                 mzd_boot_menu::diag_log::log_stderr(&format!(
                     "STAGE2_USB_RESUME_FAIL: code={code} {detail}"
                 ));
-                let kind = if plan.action == ReexecResumeAction::Update {
-                    ErrorScreenKind::UpdateFailedPreWrite { code, detail }
-                } else {
-                    ErrorScreenKind::InstallFailedPreWrite { code, detail }
-                };
+                let kind = prewrite_install_or_update_error(
+                    plan.action == ReexecResumeAction::Update,
+                    code,
+                    detail,
+                );
                 enter_stage2_error(
                     state,
                     watch_removed_dev,
@@ -353,14 +382,14 @@ pub(super) fn handle_reexec_resume<S: BootControlStore, H: Stage2HardwareOps>(
     }
 }
 
-fn finish_install_or_update_outcome<S: BootControlStore, H: Stage2HardwareOps>(
+fn finish_install_or_update_outcome(
     outcome: Stage2ActionOutcome,
     is_first_time: bool,
     is_same_os_upgrade: bool,
     state: &mut MenuState,
     watch_removed_dev: &mut Option<PathBuf>,
-    store: &mut S,
-    hw: &mut H,
+    store: &mut Mzb1BootControlStore,
+    hw: &mut LinuxStage2Hardware,
 ) {
     match outcome {
         Stage2ActionOutcome::Succeeded { watched_dev: _ } => {
@@ -394,10 +423,8 @@ fn finish_install_or_update_outcome<S: BootControlStore, H: Stage2HardwareOps>(
             ));
             let kind = if recovery_in_progress {
                 ErrorScreenKind::OperationInterrupted { code, detail: err }
-            } else if is_same_os_upgrade {
-                ErrorScreenKind::UpdateFailedPreWrite { code, detail: err }
             } else {
-                ErrorScreenKind::InstallFailedPreWrite { code, detail: err }
+                prewrite_install_or_update_error(is_same_os_upgrade, code, err)
             };
             enter_stage2_error(
                 state,
@@ -411,34 +438,21 @@ fn finish_install_or_update_outcome<S: BootControlStore, H: Stage2HardwareOps>(
     }
 }
 
-pub(super) fn handle_uninstall_stock<S: BootControlStore, H: Stage2HardwareOps>(
+pub(super) fn handle_uninstall_stock(
     res: &Stage2MenuRunResult,
     state: &mut MenuState,
     watch_removed_dev: &mut Option<PathBuf>,
-    store: &S,
-    hw: &mut H,
+    store: &Mzb1BootControlStore,
+    hw: &mut LinuxStage2Hardware,
 ) {
-    if let Err(mv) = check_stage2_battery_mv(res.last_battery_mv) {
-        let detail = format!(
-            "Battery {:.1} V is below {:.1} V minimum",
-            f32::from(mv) / 1000.0,
-            f32::from(mzd_boot_layout::MIN_SAFE_BATTERY_MV) / 1000.0
-        );
-        mzd_boot_menu::diag_log::log_stderr(&format!(
-            "STAGE2_LOW_BATTERY_REFUSED: action=restore battery_mv={mv} min_mv={}",
-            mzd_boot_layout::MIN_SAFE_BATTERY_MV
-        ));
-        enter_stage2_error(
-            state,
-            watch_removed_dev,
-            ErrorScreenKind::LowBatteryPreWrite {
-                code: ERR_BATT_LOW,
-                detail,
-            },
-            !state.is_first_time_install,
-            store,
-            hw,
-        );
+    if reject_low_battery_if_below_floor(
+        res.last_battery_mv,
+        "restore",
+        state,
+        watch_removed_dev,
+        store,
+        hw,
+    ) {
         return;
     }
     let os_name = state.installed_name.clone();

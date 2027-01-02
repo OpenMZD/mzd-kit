@@ -6,8 +6,7 @@ use super::{
     mounted_devices_from_proc_mounts, parse_proc_mounts_for_target, snapshot_pending, FlushOutcome,
 };
 use crate::hw_linux::{
-    authorize_usb_devices_best_effort, ensure_dev_node_from_sysfs, probe_empty_removable_scsi_disk,
-    umount2_rcu_safe, SysfsDevKind, MNT_DETACH,
+    authorize_usb_devices_best_effort, list_removable_usb_parts, umount2_rcu_safe, MNT_DETACH,
 };
 use std::ffi::{c_char, c_int, c_ulong, c_void, CString};
 use std::fs;
@@ -103,66 +102,7 @@ impl Drop for TempDiagMountGuard<'_> {
 
 fn list_removable_usb_parts_linux() -> Vec<String> {
     authorize_usb_devices_best_effort();
-    let mut parts = Vec::new();
-    let Ok(rd) = fs::read_dir("/sys/block") else {
-        return parts;
-    };
-    let mut disks: Vec<String> = rd
-        .flatten()
-        .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|n| n.starts_with("sd") && n.len() <= 4)
-        .collect();
-    disks.sort();
-    for disk in disks {
-        let removable = fs::read_to_string(format!("/sys/block/{disk}/removable"))
-            .map(|s| s.trim() == "1")
-            .unwrap_or(false);
-        if !removable {
-            continue;
-        }
-        let mut size_sectors = fs::read_to_string(format!("/sys/block/{disk}/size"))
-            .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .unwrap_or(0);
-        if size_sectors == 0 {
-            // Actively probe empty removable SCSI card readers (e.g., clarion Ultra HS-COMBO)
-            // once per poll cycle so hot-inserted SD cards trigger check_disk_change() and
-            // expose partitions on Stock 3.0.35 without udev.
-            size_sectors = probe_empty_removable_scsi_disk(&disk);
-            if size_sectors == 0 {
-                continue;
-            }
-        }
-        let mut found_part = false;
-        for p in 1..=4u8 {
-            let cand = format!("/dev/{disk}{p}");
-            let sysfs_dev = format!("/sys/block/{disk}/{disk}{p}/dev");
-            if ensure_dev_node_from_sysfs(
-                Path::new(&cand),
-                Path::new(&sysfs_dev),
-                SysfsDevKind::Block,
-            )
-            .unwrap_or(false)
-            {
-                parts.push(cand);
-                found_part = true;
-            }
-        }
-        if !found_part {
-            let whole = format!("/dev/{disk}");
-            let sysfs_dev = format!("/sys/block/{disk}/dev");
-            if ensure_dev_node_from_sysfs(
-                Path::new(&whole),
-                Path::new(&sysfs_dev),
-                SysfsDevKind::Block,
-            )
-            .unwrap_or(false)
-            {
-                parts.push(whole);
-            }
-        }
-    }
-    parts
+    list_removable_usb_parts(true)
 }
 
 fn prepare_temp_diag_mount_dir() -> Result<PathBuf, String> {

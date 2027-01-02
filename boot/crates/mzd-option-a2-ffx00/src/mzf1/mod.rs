@@ -54,12 +54,8 @@ pub const MZF1_SLOT_A_OFFSET: u64 = 0x00400;
 /// Mirrored Copy B offset inside `mmcblk0boot1` control region (`0x00C00..0x00E4F`).
 pub const MZF1_SLOT_B_OFFSET: u64 = 0x00C00;
 /// Canonical hardware eMMC boot1 device path on Mazda Gen-1 CMU.
-pub const DEFAULT_BOOT1_DEVICE: &str = "/dev/mmcblk0boot1";
-/// Canonical read-only embedded Stock 3.0.35 fallback image inside Split-TOOB initramfs.
-pub const DEFAULT_STOCK_TOOB_FALLBACK: &str = "/lib/stock/ffx00-stock.bin";
-/// Post-`switch_root` writable-`/run` copy of the embedded Stock 3.0.35 image (preserved across
-/// Path A `mmcblk0p3` `switch_root` when the initramfs is freed).
-pub const POST_SWITCH_ROOT_STOCK_TOOB_FALLBACK: &str = "/run/mzd-boot/ffx00-stock.bin";
+pub use mzd_boot_layout::mzb1::crc32_ieee;
+pub use mzd_boot_layout::mzb1_io::DEFAULT_BOOT1_DEV as DEFAULT_BOOT1_DEVICE;
 
 /// Decoded and integrity-verified `MZF1` factory Sector-0 anchor.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,11 +119,6 @@ pub struct Boot1ScrubReport {
     pub size_bytes: u64,
     pub fill_byte: u8,
     pub full_boot1_sha256: Digest,
-}
-
-/// Standard IEEE 802.3 CRC-32 (`0xEDB88320` reflected polynomial, pure safe Rust).
-pub fn crc32_ieee(data: &[u8]) -> u32 {
-    crc32fast::hash(data)
 }
 
 impl Mzf1Anchor {

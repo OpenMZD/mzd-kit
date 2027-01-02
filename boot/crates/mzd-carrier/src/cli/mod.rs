@@ -2,7 +2,6 @@
 //! CLI subcommand modules and shared argument parsing helpers for `mzd-carrier`.
 
 pub(crate) mod boot;
-pub(crate) mod bt_addr;
 pub(crate) mod kexec_stock;
 mod kexec_stock_args;
 
@@ -19,15 +18,5 @@ pub(crate) fn parse_u32_hex_or_dec(raw: &str, flag: &str) -> Result<u32, String>
     } else {
         raw.parse::<u32>()
             .map_err(|_| format!("invalid integer value `{raw}` for `{flag}`"))
-    }
-}
-
-pub(crate) fn parse_on_off(flag: &str, raw: &str) -> Result<bool, String> {
-    match raw {
-        "on" | "1" | "true" => Ok(true),
-        "off" | "0" | "false" => Ok(false),
-        other => Err(format!(
-            "invalid value `{other}` for `{flag}` (expected on|off)"
-        )),
     }
 }

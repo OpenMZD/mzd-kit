@@ -12,8 +12,8 @@ use crate::zimage::{validate_zimage_header, MAX_ZIMAGE_BYTES};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Maximum bounded size for an optional Stock 3.0.35 `kexec_module` (`.ko`, 16 MiB).
-const MAX_KEXEC_MODULE_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum bounded size for an optional Stock 3.0.35 `kexec_module` (`.ko`, 512 KiB).
+const MAX_KEXEC_MODULE_BYTES: u64 = 512 * 1024;
 const MAX_STAGE2_OVERLAY_BYTES: u64 = 12 * 1024 * 1024;
 
 /// Validate gzip (`1f 8b`), zstd (`28 b5 2f fd`), Linux LZ4-legacy (`02 21 4c 18`),
@@ -46,9 +46,12 @@ pub fn validate_install_initramfs_magic(prefix: &[u8]) -> Result<(), String> {
 }
 
 /// Verified payload buffers optionally retained during bundle verification so host tools
-/// (`mzd-pack verify`) inspect the exact SHA-256-verified bytes in a single read pass.
+/// (`mzd-pack verify`) and kexec/carrier loaders inspect the exact SHA-256-verified bytes in a
+/// single read pass.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct RetainedBundlePayloads {
+    pub kexec_module: Option<Vec<u8>>,
+    pub kernel: Option<Vec<u8>>,
     pub dtb: Option<Vec<u8>>,
     pub initramfs: Option<Vec<u8>>,
     pub stage2_overlay: Option<Vec<u8>>,
@@ -103,6 +106,7 @@ pub struct VerifiedBundleReport {
 #[derive(Clone, Copy)]
 enum InitramfsMagicCheck {
     None,
+    ElfModule,
     StockCompatible,
     ModernAllowed,
 }
@@ -175,6 +179,12 @@ fn verify_optional_artifact(
         let info = reader.stream_hash_entry_bounded(rel_str, spec.max_bytes, cancel)?;
         (info.bytes, info.digest, info.prefix, info.prefix_len, None)
     };
+    if bytes == 0 {
+        return Err(KexecError::InvalidInput(format!(
+            "{} {rel} is empty (0 bytes)",
+            spec.label
+        )));
+    }
     if digest != *expected {
         return Err(KexecError::IntegrityMismatch(format!(
             "{} SHA-256 mismatch: got {digest}, expected {expected}",
@@ -184,6 +194,14 @@ fn verify_optional_artifact(
     let prefix_slice = &prefix[..prefix_len];
     match spec.magic_check {
         InitramfsMagicCheck::None => {}
+        InitramfsMagicCheck::ElfModule => {
+            if prefix_slice.len() < 4 || &prefix_slice[..4] != b"\x7fELF" {
+                return Err(KexecError::InvalidInput(format!(
+                    "{} {rel} missing ELF magic (\\x7fELF)",
+                    spec.label,
+                )));
+            }
+        }
         InitramfsMagicCheck::StockCompatible => {
             if !has_valid_initramfs_magic(prefix_slice, false) {
                 return Err(KexecError::InvalidInput(format!(
@@ -262,6 +280,7 @@ fn verify_stage1_bin_artifact(
 struct VerifiedKernelArtifact {
     bytes: usize,
     sha256: String,
+    data: Option<Vec<u8>>,
 }
 
 struct VerifiedDtbArtifact {
@@ -275,6 +294,7 @@ fn verify_kernel_artifact(
     reader: &mut MzdBundleReader,
     rel: &std::path::Path,
     expected: &Digest,
+    retain: bool,
     cancel: &AtomicBool,
 ) -> Result<VerifiedKernelArtifact, KexecError> {
     let kernel =
@@ -292,6 +312,7 @@ fn verify_kernel_artifact(
     Ok(VerifiedKernelArtifact {
         bytes: kernel.len(),
         sha256: actual_k.to_hex(),
+        data: retain.then_some(kernel),
     })
 }
 
@@ -334,7 +355,7 @@ struct VerifiedBundleArtifacts {
 
 fn assemble_verified_bundle(
     manifest: BootManifest,
-    retain_strict_extras: bool,
+    retain_dtb: bool,
     art: VerifiedBundleArtifacts,
 ) -> (VerifiedBundleReport, RetainedBundlePayloads) {
     let initramfs_install_error = if manifest.initramfs.is_some() {
@@ -347,7 +368,9 @@ fn assemble_verified_bundle(
     let mzd_boot_version = art.stage1.version.clone().or(manifest.mzd_boot_version);
 
     let retained = RetainedBundlePayloads {
-        dtb: retain_strict_extras.then_some(art.dtb.data),
+        kexec_module: art.kexec_mod.data,
+        kernel: art.kernel.data,
+        dtb: retain_dtb.then_some(art.dtb.data),
         initramfs: art.initramfs.data,
         stage2_overlay: art.stage2.data,
         slot_initramfs: art.slot_initramfs.data,
@@ -395,15 +418,32 @@ fn assemble_verified_bundle(
     (report, retained)
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum RetainMode {
+    Pack {
+        strict_extras: bool,
+        initramfs: bool,
+    },
+    BootPayloads {
+        initramfs: bool,
+    },
+}
+
 pub(super) fn verify_bundle_from_mzd(
     reader: &mut MzdBundleReader,
-    retain_strict_extras: bool,
-    retain_initramfs: bool,
+    retain: RetainMode,
     cancel: &AtomicBool,
 ) -> Result<(VerifiedBundleReport, RetainedBundlePayloads), KexecError> {
     if cancel.load(Ordering::Relaxed) {
         return Err(KexecError::Cancelled);
     }
+    let (retain_boot, retain_initramfs, retain_strict_extras) = match retain {
+        RetainMode::Pack {
+            strict_extras,
+            initramfs,
+        } => (false, initramfs, strict_extras),
+        RetainMode::BootPayloads { initramfs } => (true, initramfs, false),
+    };
     let manifest = reader.manifest().clone();
     let kexec_mod = verify_optional_artifact(
         reader,
@@ -412,9 +452,9 @@ pub(super) fn verify_bundle_from_mzd(
             rel: manifest.kexec_module.as_ref(),
             expected: manifest.sha256.kexec_module.as_ref(),
             max_bytes: MAX_KEXEC_MODULE_BYTES,
-            magic_check: InitramfsMagicCheck::None,
+            magic_check: InitramfsMagicCheck::ElfModule,
             match_v2_ext: false,
-            retain: false,
+            retain: retain_boot,
         },
         cancel,
     )?;
@@ -422,6 +462,7 @@ pub(super) fn verify_bundle_from_mzd(
         reader,
         manifest.kernel.as_ref(),
         &manifest.sha256.kernel,
+        retain_boot,
         cancel,
     )?;
     let dtb = verify_dtb_artifact(reader, manifest.dtb.as_ref(), &manifest.sha256.dtb, cancel)?;
@@ -473,7 +514,7 @@ pub(super) fn verify_bundle_from_mzd(
 
     Ok(assemble_verified_bundle(
         manifest,
-        retain_strict_extras,
+        retain_boot || retain_strict_extras,
         VerifiedBundleArtifacts {
             kexec_mod,
             kernel,

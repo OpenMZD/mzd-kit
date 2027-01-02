@@ -3,7 +3,7 @@
 
 use super::display_wait::{blank_lvds_display_best_effort, is_bench_cmdline, stop_vip_and_log};
 use super::{
-    MS_NOATIME, MS_RDONLY, VipKeepaliveGuard, execve, mount_fs, sync_all_filesystems,
+    MS_NOATIME, MS_RDONLY, VipKeepaliveGuard, mount_fs, sync_all_filesystems,
     sync_and_reboot_with_carrier, umount_path, wait_block_dev,
 };
 use crate::fb_progress::Fb0ProgressPresenter;
@@ -11,10 +11,10 @@ use crate::mzf1::DEFAULT_BOOT1_DEVICE;
 use crate::pid1_helper::ReexecResumePlan;
 use crate::sha256::Digest;
 use crate::stage2_menu::Stage2InitialScreen;
-use std::ffi::{CString, c_char};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -48,31 +48,14 @@ pub(crate) fn write_reexec_sentinel_atomic(
         .map_err(|e| format!("write sentinel {}: {e}", sentinel_path.display()))
 }
 
-/// Replace PID 1 in place via `execve(2)` preserving the current process environment.
+/// Replace PID 1 in place via `execve(2)` preserving `argv[0]` and the current environment.
 pub(crate) fn execve_in_place(exe_path: &Path, args: &[String]) -> Result<(), String> {
-    let c_path = CString::new(exe_path.to_string_lossy().as_bytes())
-        .map_err(|_| format!("invalid execve path {}", exe_path.display()))?;
-    let c_args: Vec<CString> = args
-        .iter()
-        .map(|a| CString::new(a.as_bytes()).map_err(|_| format!("invalid argv `{a}`")))
-        .collect::<Result<_, _>>()?;
-    let mut argv_ptrs: Vec<*const c_char> = c_args.iter().map(|s| s.as_ptr()).collect();
-    argv_ptrs.push(std::ptr::null());
-
-    let c_envs: Vec<CString> = std::env::vars()
-        .filter_map(|(k, v)| CString::new(format!("{k}={v}")).ok())
-        .collect();
-    let mut envp_ptrs: Vec<*const c_char> = c_envs.iter().map(|s| s.as_ptr()).collect();
-    envp_ptrs.push(std::ptr::null());
-
-    // SAFETY: `c_path`, `c_args`, `c_envs`, and both NULL-terminated pointer arrays live
-    // across `execve`. On success the process image is replaced and this never returns.
-    let _rc = unsafe { execve(c_path.as_ptr(), argv_ptrs.as_ptr(), envp_ptrs.as_ptr()) };
-    Err(format!(
-        "execve({}) failed: {}",
-        exe_path.display(),
-        std::io::Error::last_os_error()
-    ))
+    let mut cmd = std::process::Command::new(exe_path);
+    if let Some((a0, rest)) = args.split_first() {
+        cmd.arg0(a0).args(rest);
+    }
+    let err = cmd.exec();
+    Err(format!("execve({}) failed: {err}", exe_path.display()))
 }
 
 /// Parameters for launching the interactive Stage 2 `/dev/fb0` menu session as PID 1.

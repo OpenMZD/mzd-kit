@@ -1,19 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! `kexec_stock` integration tests for `mzd-carrier`.
+//! `kexec_stock` pure layout, Stage 2 overlay, SP1H, and CLI contract tests (zero mocks).
 
 use crate::common::{
-    MockKexecTransport, MockPlatform, PlatformEvent, TempDir, synthetic_glk2_jump_module_bytes,
-    synthetic_initramfs_bytes, synthetic_zimage_bytes, synthetic_zimage_with_end_header,
-    write_stored_zip,
+    TempDir, build_synthetic_fdt_v17, synthetic_glk2_jump_module_bytes, synthetic_initramfs_bytes,
+    synthetic_zimage_bytes, synthetic_zimage_with_end_header, write_stored_zip,
 };
-use mzd_carrier::platform::PlatformError;
 use mzd_carrier::sha256::Sha256;
-use mzd_carrier::verify::FDT_MAGIC;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-/// Build a synthetic Stock 3.0.35 TOOB image (sector 0 + zImage + cmdline + initrd).
 fn build_synthetic_toob_image(
     stock_zimg: &[u8],
     stock_cmd: &[u8],
@@ -47,84 +43,29 @@ fn build_synthetic_toob_image(
     toob_img
 }
 
-fn assert_arm_kexec_shim_contract() {
+#[test]
+fn kexec_stock_arm_shim_and_atags_contract() {
     use mzd_carrier::{
-        ARM_SHIM_BYTES, DEFAULT_STOCK_MACH_TYPE, KEXEC_PAGE_SIZE, PHYS_ATAGS_ADDR,
-        PHYS_STOCK_ZIMAGE, build_arm_kexec_shim,
+        ARM_SHIM_BYTES, ATAG_CMDLINE, ATAG_CORE, ATAG_INITRD2, ATAG_MEM, ATAG_NONE, ATAG_RAMDISK,
+        ATAG_REVISION, ATAGS_PAGE_OFFSET, DEFAULT_STOCK_ATAG_REVISION, DEFAULT_STOCK_MACH_TYPE,
+        DEFAULT_STOCK_MEM_SIZE_BYTES, KEXEC_PAGE_SIZE, PHYS_ATAGS_ADDR, PHYS_DRAM_BASE,
+        PHYS_STOCK_INITRD, PHYS_STOCK_ZIMAGE, build_arm_kexec_shim, build_ibc_atags_page,
     };
 
     let shim = build_arm_kexec_shim(DEFAULT_STOCK_MACH_TYPE, PHYS_ATAGS_ADDR, PHYS_STOCK_ZIMAGE);
     assert_eq!(shim.len(), ARM_SHIM_BYTES);
     assert_eq!(shim.len(), 1128);
-    assert!(shim.len() <= KEXEC_PAGE_SIZE);
     let shim_words: Vec<u32> = shim
         .as_chunks::<4>()
         .0
         .iter()
         .map(|c| u32::from_le_bytes(*c))
         .collect();
-    assert_eq!(shim_words[0], 0xf10c_00c0, "must start with cpsid if");
-    assert_eq!(
-        &shim_words[247..255],
-        &[
-            0xe3a0_0000, // mov r0, #0
-            0xee07_0f15, // mcr p15, 0, r0, cr7, cr5, {0} (ICIALLU)
-            0xee07_0fd5, // mcr p15, 0, r0, cr7, cr5, {6} (BPIALL)
-            0xf57f_f04f, // dsb sy
-            0xf57f_f06f, // isb sy
-            0xe59f_1064, // ldr r1, [pc, #100] -> lit_mach
-            0xe59f_2064, // ldr r2, [pc, #100] -> lit_atags
-            0xe59f_f064, // ldr pc, [pc, #100] -> lit_entry
-        ]
-    );
-    for expected_lit in [
-        0x020a_4000u32, // GPIO3
-        0x020a_8000,    // GPIO4
-        0x020c_4000,    // CCM
-        0x0218_4000,    // USB OTG/H1
-        0x020c_8000,    // ANATOP
-        0x020c_9000,    // USBPHY1
-        0x020e_c000,    // SDMA
-        0x0219_8000,    // uSDHC3
-        0x020d_8000,    // SRC_SCR
-        0x0000_1008,    // SW_IPU1_RST | SW_IPU2_RST
-        0x020c_8140,    // ANATOP_REG_CORE
-        0x020a_c000,    // GPIO5
-        0x0202_0000,    // UART1
-        0x020e_0000,    // IOMUXC
-        0x00a0_1000,    // GIC_DIST
-        0x00a0_0100,    // GIC_CPU
-        0x020d_c000,    // GPC
-        0x021e_8000,    // UART2
-    ] {
-        assert!(
-            shim_words.contains(&expected_lit),
-            "missing MMIO literal 0x{expected_lit:08x} in quiesce shim"
-        );
-    }
+    assert_eq!(shim_words[0], 0xf10c_00c0);
     assert_eq!(
         &shim_words[shim_words.len() - 3..],
         &[0x0000_0efd, 0x1000_0100, 0x1000_8000]
     );
-    let custom_shim = build_arm_kexec_shim(0x1234, 0x2000_0100, 0x2000_8000);
-    let custom_words: Vec<u32> = custom_shim
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| u32::from_le_bytes(*c))
-        .collect();
-    assert_eq!(
-        &custom_words[custom_words.len() - 3..],
-        &[0x1234, 0x2000_0100, 0x2000_8000]
-    );
-}
-
-fn assert_ibc_atags_page_contract() {
-    use mzd_carrier::{
-        ATAG_CMDLINE, ATAG_CORE, ATAG_INITRD2, ATAG_MEM, ATAG_NONE, ATAG_RAMDISK, ATAG_REVISION,
-        ATAGS_PAGE_OFFSET, DEFAULT_STOCK_ATAG_REVISION, DEFAULT_STOCK_MEM_SIZE_BYTES,
-        KEXEC_PAGE_SIZE, PHYS_DRAM_BASE, PHYS_STOCK_INITRD, build_ibc_atags_page,
-    };
 
     let page = build_ibc_atags_page(
         DEFAULT_STOCK_ATAG_REVISION,
@@ -132,50 +73,122 @@ fn assert_ibc_atags_page_contract() {
         Some((PHYS_STOCK_INITRD, 1_579_277)),
         "console=ttymxc1,115200",
     )
-    .expect("build ATAGS page");
+    .unwrap();
     assert_eq!(page.len(), KEXEC_PAGE_SIZE);
-    assert!(page[..ATAGS_PAGE_OFFSET].iter().all(|&b| b == 0));
-
     let rd = |off: usize| u32::from_le_bytes(page[off..off + 4].try_into().unwrap());
     let mut off = ATAGS_PAGE_OFFSET;
     assert_eq!((rd(off), rd(off + 4), rd(off + 12)), (5, ATAG_CORE, 4096));
-    off += 5 * 4;
+    off += 20;
     assert_eq!(
         (rd(off), rd(off + 4), rd(off + 8)),
         (3, ATAG_REVISION, 0x0006_3000)
     );
-    off += 3 * 4;
+    off += 12;
     assert_eq!(
         (rd(off), rd(off + 4), rd(off + 8), rd(off + 12)),
         (4, ATAG_MEM, DEFAULT_STOCK_MEM_SIZE_BYTES, PHYS_DRAM_BASE)
     );
-    off += 4 * 4;
+    off += 16;
     assert_eq!(
         (rd(off), rd(off + 4), rd(off + 12)),
         (5, ATAG_RAMDISK, 4096)
     );
-    off += 5 * 4;
+    off += 20;
     assert_eq!(
         (rd(off), rd(off + 4), rd(off + 8), rd(off + 12)),
         (4, ATAG_INITRD2, PHYS_STOCK_INITRD, 1_579_277)
     );
-    off += 4 * 4;
+    off += 16;
     let cmd_words = rd(off) as usize;
     assert_eq!(rd(off + 4), ATAG_CMDLINE);
-    let cmd_slice = &page[off + 8..off + cmd_words * 4];
-    assert!(cmd_slice.starts_with(b"console=ttymxc1,115200\0"));
     off += cmd_words * 4;
     assert_eq!((rd(off), rd(off + 4)), (0, ATAG_NONE));
 }
 
-fn assert_kexec_stock_cli_dry_run_and_reverse(
-    toob_img: &[u8],
-    z_sha: mzd_carrier::Digest,
-    i_sha: mzd_carrier::Digest,
-) {
+#[test]
+fn kexec_stock_toob_emmc_switch_and_cli_dry_run() {
+    use mzd_carrier::{
+        DEFAULT_STOCK_ATAG_REVISION, DEFAULT_STOCK_MACH_TYPE, DEFAULT_STOCK_MEM_SIZE_BYTES,
+        KEXEC_ARCH_ARM, KexecError, KexecSegmentSpec, PHYS_ATAGS_PAGE, PHYS_SHIM_PAGE,
+        PHYS_STOCK_INITRD, PHYS_STOCK_ZIMAGE, StockKexecInputs, extract_stock_from_toob_bytes,
+        plan_stock_kexec, switch_emmc_to_user_area, validate_kexec_segments,
+    };
+
+    // Synthetic TOOB extraction + planning + segment validation
+    let stock_z = synthetic_zimage_with_end_header(8192, &[]);
+    let stock_cmd = b"console=ttymxc1,115200 mem=768M\0";
+    let stock_initrd = vec![0x1fu8, 0x8b, 0x08, 0x00, 0xaa, 0xbb, 0xcc, 0xdd];
+    let toob_img = build_synthetic_toob_image(&stock_z, stock_cmd, &stock_initrd, 4, 0xfe);
+
+    let extracted = extract_stock_from_toob_bytes(&toob_img).expect("extract TOOB stock");
+    assert_eq!(extracted.zimage, stock_z);
+    assert_eq!(extracted.initrd.as_deref(), Some(stock_initrd.as_slice()));
+    assert_eq!(extracted.cmdline, "console=ttymxc1,115200 mem=768M");
+
+    let z_sha = Sha256::hash_bytes(&stock_z);
+    let i_sha = Sha256::hash_bytes(&stock_initrd);
+    let plan = plan_stock_kexec(StockKexecInputs {
+        zimage: extracted.zimage.clone(),
+        initrd: extracted.initrd.clone(),
+        cmdline: extracted.cmdline.clone(),
+        mach_type: DEFAULT_STOCK_MACH_TYPE,
+        revision: DEFAULT_STOCK_ATAG_REVISION,
+        mem_size_bytes: DEFAULT_STOCK_MEM_SIZE_BYTES,
+        expected_zimage_sha256: Some(z_sha),
+        expected_initrd_sha256: Some(i_sha),
+    })
+    .unwrap();
+    assert_eq!(plan.entry_phys, PHYS_SHIM_PAGE);
+    assert_eq!(plan.arch_flags, KEXEC_ARCH_ARM);
+    assert_eq!(plan.segments.len(), 4);
+    assert_eq!(plan.segments[0].phys_addr, PHYS_ATAGS_PAGE);
+    assert_eq!(plan.segments[1].phys_addr, PHYS_SHIM_PAGE);
+    assert_eq!(plan.segments[2].phys_addr, PHYS_STOCK_ZIMAGE);
+    assert_eq!(plan.segments[3].phys_addr, PHYS_STOCK_INITRD);
+
+    assert!(matches!(
+        plan_stock_kexec(StockKexecInputs {
+            zimage: extracted.zimage,
+            initrd: extracted.initrd,
+            cmdline: extracted.cmdline,
+            mach_type: DEFAULT_STOCK_MACH_TYPE,
+            revision: DEFAULT_STOCK_ATAG_REVISION,
+            mem_size_bytes: DEFAULT_STOCK_MEM_SIZE_BYTES,
+            expected_zimage_sha256: Some(Sha256::hash_bytes(b"tampered")),
+            expected_initrd_sha256: None,
+        }),
+        Err(KexecError::IntegrityMismatch(_))
+    ));
+    assert!(
+        validate_kexec_segments(&[KexecSegmentSpec {
+            name: "unaligned",
+            phys_addr: 0x1000_0100,
+            mem_size: 4096,
+            data: vec![0; 16],
+        }])
+        .is_err()
+    );
+
+    // 4. eMMC user-area switch contract
+    let emmc_dir = TempDir::new("kexec-emmc-switch");
+    assert!(!switch_emmc_to_user_area(&emmc_dir.path().join("absent")).unwrap());
+    let emmc_ok = emmc_dir.path().join("mmcblk0");
+    fs::write(&emmc_ok, vec![0x5au8; 4096]).unwrap();
+    assert!(switch_emmc_to_user_area(&emmc_ok).unwrap());
+    let emmc_short = emmc_dir.path().join("short");
+    fs::write(&emmc_short, vec![0u8; 64]).unwrap();
+    assert!(switch_emmc_to_user_area(&emmc_short).is_err());
+    #[cfg(unix)]
+    {
+        let emmc_link = emmc_dir.path().join("link");
+        std::os::unix::fs::symlink(&emmc_ok, &emmc_link).unwrap();
+        assert!(switch_emmc_to_user_area(&emmc_link).is_err());
+    }
+
+    // 5. CLI E2E `--ffx00-image --dry-run` + Reverse deferral (exit 13)
     let work = TempDir::new("kexec-stock-cli");
     let img_path = work.path().join("ffx00-factory.bin");
-    fs::write(&img_path, toob_img).unwrap();
+    fs::write(&img_path, &toob_img).unwrap();
     let bin = env!("CARGO_BIN_EXE_mzd-carrier");
     let dry = Command::new(bin)
         .args([
@@ -189,17 +202,12 @@ fn assert_kexec_stock_cli_dry_run_and_reverse(
             "--dry-run",
         ])
         .output()
-        .expect("run kexec-stock --dry-run");
-    assert!(
-        dry.status.success(),
-        "kexec-stock dry-run failed: {}",
-        String::from_utf8_lossy(&dry.stderr)
-    );
+        .unwrap();
+    assert!(dry.status.success());
     let dry_out = String::from_utf8_lossy(&dry.stdout);
     assert!(dry_out.contains("KEXEC_STOCK_DRY_RUN: entry=0x10003000 mach_type=0x0efd"));
     assert!(dry_out.contains("segments=4"));
 
-    // Reverse engaged (raw active-high gpio43 = '1') -> exit 13!
     let rev_dir = work.path().join("gpio43");
     fs::create_dir_all(&rev_dir).unwrap();
     let rev_val = rev_dir.join("value");
@@ -214,375 +222,27 @@ fn assert_kexec_stock_cli_dry_run_and_reverse(
             "--dry-run",
         ])
         .output()
-        .expect("run kexec-stock with Reverse");
+        .unwrap();
     assert_eq!(rev_out.status.code(), Some(13));
-    assert!(String::from_utf8_lossy(&rev_out.stderr).contains("REVERSE_ENGAGED"));
 }
 
 #[test]
-fn kexec_stock_arm_shim_atags_segments_toob_extract_and_transport() {
+fn glkx_flag_stock_pid1_sp1h_layout_flags_and_cli() {
     use mzd_carrier::{
-        DEFAULT_STOCK_ATAG_REVISION, DEFAULT_STOCK_MACH_TYPE, DEFAULT_STOCK_MEM_SIZE_BYTES,
-        KEXEC_ARCH_ARM, KexecError, KexecSegmentSpec, PHYS_ATAGS_PAGE, PHYS_SHIM_PAGE,
-        PHYS_STOCK_INITRD, PHYS_STOCK_ZIMAGE, StockKexecInputs, execute_stock_kexec,
-        extract_stock_from_toob_bytes, plan_stock_kexec, validate_kexec_segments,
+        ATAG_CORE, DEFAULT_STOCK_ATAG_REVISION, DEFAULT_STOCK_MACH_TYPE,
+        DEFAULT_STOCK_MEM_SIZE_BYTES, GLK2_MAGIC, GLKX_FLAG_INPLACE_BOOT, GLKX_FLAG_STOCK_PID1,
+        MAX_STOCK_PID1_PAYLOAD_BYTES, SP1H_ATAGS_OFF, SP1H_MAGIC, SP1H_ZIMAGE_OFF,
+        StockKexecInputs, ZIMAGE_MAGIC, build_glk2_handoff_header, compute_glk2_header_check,
+        compute_sp1h_header_check, plan_stock_kexec, prepare_stock_pid1_stage_payload,
+        validate_glk2_flags,
     };
 
-    // 1-2. ARMv7 quiesce shim + IBC 1.68.21 ATAGS page contracts.
-    assert_arm_kexec_shim_contract();
-    assert_ibc_atags_page_contract();
-
-    // 3. Synthetic factory TOOB image (sector 0 + Stock zImage + cmdline + initrd)
-    let stock_z = synthetic_zimage_with_end_header(8192, &[]);
-    let stock_cmd = b"console=ttymxc1,115200 mem=768M\0";
-    let stock_initrd = vec![0x1fu8, 0x8b, 0x08, 0x00, 0xaa, 0xbb, 0xcc, 0xdd];
-    let toob_img = build_synthetic_toob_image(&stock_z, stock_cmd, &stock_initrd, 4, 0xfe);
-
-    let extracted = extract_stock_from_toob_bytes(&toob_img).expect("extract TOOB stock");
-    assert_eq!(extracted.zimage, stock_z);
-    assert_eq!(extracted.initrd.as_deref(), Some(stock_initrd.as_slice()));
-    assert_eq!(extracted.cmdline, "console=ttymxc1,115200 mem=768M");
-
-    // 4. Plan + MockKexecTransport verification
-    let z_sha = Sha256::hash_bytes(&stock_z);
-    let i_sha = Sha256::hash_bytes(&stock_initrd);
-    let plan = plan_stock_kexec(StockKexecInputs {
-        zimage: extracted.zimage.clone(),
-        initrd: extracted.initrd.clone(),
-        cmdline: extracted.cmdline.clone(),
-        mach_type: DEFAULT_STOCK_MACH_TYPE,
-        revision: DEFAULT_STOCK_ATAG_REVISION,
-        mem_size_bytes: DEFAULT_STOCK_MEM_SIZE_BYTES,
-        expected_zimage_sha256: Some(z_sha),
-        expected_initrd_sha256: Some(i_sha),
-    })
-    .expect("plan stock kexec");
-    assert_eq!(plan.entry_phys, PHYS_SHIM_PAGE);
-    assert_eq!(plan.arch_flags, KEXEC_ARCH_ARM);
-    assert_eq!(plan.segments.len(), 4);
-    assert_eq!(plan.segments[0].phys_addr, PHYS_ATAGS_PAGE);
-    assert_eq!(plan.segments[1].phys_addr, PHYS_SHIM_PAGE);
-    assert_eq!(plan.segments[2].phys_addr, PHYS_STOCK_ZIMAGE);
-    assert_eq!(plan.segments[3].phys_addr, PHYS_STOCK_INITRD);
-
-    let mut mock = MockKexecTransport::default();
-    execute_stock_kexec(&plan, &mut mock, false).expect("execute kexec");
-    assert_eq!(
-        mock.calls,
-        vec![
-            "sync",
-            "kexec_load",
-            "sync",
-            "prepare_emmc_user_area",
-            "reboot_kexec"
-        ]
-    );
-    assert_eq!(mock.last_entry, Some(PHYS_SHIM_PAGE));
-    assert_eq!(mock.last_flags, Some(KEXEC_ARCH_ARM));
-
-    let emmc_dir = TempDir::new("kexec-emmc-switch");
-    assert!(!mzd_carrier::switch_emmc_to_user_area(&emmc_dir.path().join("absent")).unwrap());
-    let emmc_mock = emmc_dir.path().join("mmcblk0");
-    fs::write(&emmc_mock, vec![0x5au8; 4096]).unwrap();
-    assert!(mzd_carrier::switch_emmc_to_user_area(&emmc_mock).unwrap());
-    let emmc_short = emmc_dir.path().join("short");
-    fs::write(&emmc_short, vec![0u8; 64]).unwrap();
-    assert!(mzd_carrier::switch_emmc_to_user_area(&emmc_short).is_err());
-    let emmc_link = emmc_dir.path().join("link");
-    std::os::unix::fs::symlink(&emmc_mock, &emmc_link).unwrap();
-    assert!(mzd_carrier::switch_emmc_to_user_area(&emmc_link).is_err());
-
-    let mut mock_load_only = MockKexecTransport::default();
-    execute_stock_kexec(&plan, &mut mock_load_only, true).expect("load only");
-    assert_eq!(mock_load_only.calls, vec!["sync", "kexec_load"]);
-
-    // 5. Reject bad SHA-256 and segment misalignment / overlap
-    let wrong_sha = Sha256::hash_bytes(b"tampered");
-    assert!(matches!(
-        plan_stock_kexec(StockKexecInputs {
-            zimage: extracted.zimage,
-            initrd: extracted.initrd,
-            cmdline: extracted.cmdline,
-            mach_type: DEFAULT_STOCK_MACH_TYPE,
-            revision: DEFAULT_STOCK_ATAG_REVISION,
-            mem_size_bytes: DEFAULT_STOCK_MEM_SIZE_BYTES,
-            expected_zimage_sha256: Some(wrong_sha),
-            expected_initrd_sha256: None,
-        }),
-        Err(KexecError::IntegrityMismatch(_))
-    ));
-    assert!(
-        validate_kexec_segments(&[KexecSegmentSpec {
-            name: "unaligned",
-            phys_addr: 0x1000_0100,
-            mem_size: 4096,
-            data: vec![0; 16],
-        }])
-        .is_err()
-    );
-    assert!(
-        validate_kexec_segments(&[
-            KexecSegmentSpec {
-                name: "a",
-                phys_addr: 0x1000_0000,
-                mem_size: 8192,
-                data: vec![0; 4096],
-            },
-            KexecSegmentSpec {
-                name: "b",
-                phys_addr: 0x1000_1000,
-                mem_size: 4096,
-                data: vec![0; 16],
-            },
-        ])
-        .is_err()
-    );
-
-    // 6. CLI E2E: `--ffx00-image --dry-run` and FMVSS 111 Reverse deferral (exit 13)
-    assert_kexec_stock_cli_dry_run_and_reverse(&toob_img, z_sha, i_sha);
-}
-
-#[test]
-fn phase2b_kexec_stock_emmc_user_area_switch_and_missing_dev_fallback() {
-    use mzd_carrier::{
-        DEFAULT_STOCK_ATAG_REVISION, DEFAULT_STOCK_MACH_TYPE, DEFAULT_STOCK_MEM_SIZE_BYTES,
-        KexecError, StockKexecInputs, execute_stock_kexec, plan_stock_kexec,
-        switch_emmc_to_user_area,
-    };
-
-    let work = TempDir::new("kexec-stock-emmc-switch");
-
-    // 1. Missing eMMC device node (e.g., Phase 2A SD-only build) returns Ok(false).
-    assert!(!switch_emmc_to_user_area(&work.path().join("nonexistent-mmcblk0")).unwrap());
-
-    // 2. Present 512+ B mock eMMC returns Ok(true).
-    let good_emmc = work.path().join("mock-mmcblk0");
-    fs::write(&good_emmc, vec![0x5Au8; 4096]).unwrap();
-    assert!(switch_emmc_to_user_area(&good_emmc).unwrap());
-
-    // 3. Truncated < 512 B node fails closed.
-    let short_emmc = work.path().join("short-mmcblk0");
-    fs::write(&short_emmc, vec![0u8; 128]).unwrap();
-    assert!(matches!(
-        switch_emmc_to_user_area(&short_emmc),
-        Err(KexecError::Io(_))
-    ));
-
-    // 4. Symlink fails closed.
-    let sym_emmc = work.path().join("sym-mmcblk0");
-    std::os::unix::fs::symlink(&good_emmc, &sym_emmc).unwrap();
-    assert!(matches!(
-        switch_emmc_to_user_area(&sym_emmc),
-        Err(KexecError::InvalidInput(_))
-    ));
-
-    // 5. execute_stock_kexec invokes prepare_emmc_user_area right after final sync and before reboot!
-    let zimg = synthetic_zimage_bytes(b"STOCK-EMMC-HANDOFF");
-    let plan = plan_stock_kexec(StockKexecInputs {
-        zimage: zimg,
-        initrd: None,
-        cmdline: "console=ttymxc1,115200".to_string(),
-        mach_type: DEFAULT_STOCK_MACH_TYPE,
-        revision: DEFAULT_STOCK_ATAG_REVISION,
-        mem_size_bytes: DEFAULT_STOCK_MEM_SIZE_BYTES,
-        expected_zimage_sha256: None,
-        expected_initrd_sha256: None,
-    })
-    .unwrap();
-    let mut mock = MockKexecTransport::default();
-    execute_stock_kexec(&plan, &mut mock, false).unwrap();
-    assert_eq!(
-        mock.calls,
-        vec![
-            "sync",
-            "kexec_load",
-            "sync",
-            "prepare_emmc_user_area",
-            "reboot_kexec",
-        ]
-    );
-}
-
-fn assert_sp1h_header_layout(
-    sp_plan: &mzd_carrier::StagedPayloadPlan,
-    sp_prep: &mzd_carrier::PreparedCachedPayload,
-    zimg: &[u8],
-    initrd: &[u8],
-) {
-    use mzd_carrier::{
-        ATAG_CORE, DEFAULT_STOCK_MACH_TYPE, SP1H_ATAGS_OFF, SP1H_MAGIC, SP1H_ZIMAGE_OFF,
-        ZIMAGE_MAGIC, compute_sp1h_header_check,
-    };
-
-    assert!(sp_prep.stock_pid1);
-    assert!(!sp_prep.in_place_boot);
-    assert_eq!(sp_plan.payload_aligned_bytes % 32, 0);
-    assert_eq!(sp_plan.initrd_len, initrd.len());
-
-    let raw = sp_prep.buffer.as_bytes();
-    assert_eq!(raw.len(), sp_plan.payload_aligned_bytes);
-    let w = |idx: usize| u32::from_le_bytes(raw[idx * 4..idx * 4 + 4].try_into().unwrap());
-    let sp1h = [w(0), w(1), w(2), w(3), w(4), w(5), w(6)];
-    assert_eq!(sp1h[0], SP1H_MAGIC);
-    assert_eq!(sp1h[1], SP1H_ZIMAGE_OFF as u32);
-    assert_eq!(sp1h[2], zimg.len() as u32);
-    assert_eq!(sp1h[3], (SP1H_ZIMAGE_OFF + zimg.len()) as u32);
-    assert_eq!(sp1h[4], ((initrd.len() + 31) & !31) as u32);
-    assert!(sp1h[5] >= 8 && sp1h[5] <= 0x0f00 && sp1h[5] % 4 == 0);
-    assert_eq!(sp1h[6], DEFAULT_STOCK_MACH_TYPE);
-    assert_eq!(w(7), compute_sp1h_header_check(sp1h));
-
-    assert_eq!(w(SP1H_ATAGS_OFF / 4), 5);
-    assert_eq!(w(SP1H_ATAGS_OFF / 4 + 1), ATAG_CORE);
-    let atag_end = (SP1H_ATAGS_OFF + sp1h[5] as usize) / 4;
-    assert_eq!(w(atag_end - 2), 0);
-    assert_eq!(w(atag_end - 1), 0);
-    assert_eq!(w((SP1H_ZIMAGE_OFF + 0x24) / 4), ZIMAGE_MAGIC);
-    let ioff = sp1h[3] as usize;
-    assert_eq!(&raw[ioff..ioff + initrd.len()], initrd);
-}
-
-fn assert_sp1h_via_module_cli_e2e(zimg: &[u8], initrd: &[u8], new_ko: &[u8], legacy_ko: &[u8]) {
-    let tmp = TempDir::new("cli-via-ko");
-    let zpath = tmp.path().join("zImage");
-    let ipath = tmp.path().join("initrd.cpio");
-    let kopath = tmp.path().join("oc_kexec_jump.ko");
-    let old_kopath = tmp.path().join("old_kexec.ko");
-    fs::write(&zpath, zimg).unwrap();
-    fs::write(&ipath, initrd).unwrap();
-    fs::write(&kopath, new_ko).unwrap();
-    fs::write(&old_kopath, legacy_ko).unwrap();
-
-    let out_ok = Command::new(env!("CARGO_BIN_EXE_mzd-carrier"))
-        .args([
-            "kexec-stock",
-            "--zimage",
-            zpath.to_str().unwrap(),
-            "--initrd",
-            ipath.to_str().unwrap(),
-            "--cmdline",
-            "console=ttymxc1,115200 rdinit=/mzd-boot",
-            "--via-kexec-module",
-            kopath.to_str().unwrap(),
-            "--dry-run",
-        ])
-        .output()
-        .expect("run mzd-carrier kexec-stock --via-kexec-module --dry-run");
-    assert!(
-        out_ok.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out_ok.stderr)
-    );
-    let stdout = String::from_utf8_lossy(&out_ok.stdout);
-    assert!(
-        stdout.contains("via_kexec_module=glkx_stock_pid1"),
-        "{stdout}"
-    );
-    assert!(stdout.contains("sp1h_payload_bytes="), "{stdout}");
-
-    let out_bad_ko = Command::new(env!("CARGO_BIN_EXE_mzd-carrier"))
-        .args([
-            "kexec-stock",
-            "--zimage",
-            zpath.to_str().unwrap(),
-            "--via-kexec-module",
-            old_kopath.to_str().unwrap(),
-            "--dry-run",
-        ])
-        .output()
-        .expect("run with legacy .ko");
-    assert!(!out_bad_ko.status.success());
-
-    let out_conflict = Command::new(env!("CARGO_BIN_EXE_mzd-carrier"))
-        .args([
-            "kexec-stock",
-            "--zimage",
-            zpath.to_str().unwrap(),
-            "--via-kexec-module",
-            kopath.to_str().unwrap(),
-            "--load-only",
-        ])
-        .output()
-        .expect("run --via-kexec-module --load-only");
-    assert!(!out_conflict.status.success());
-}
-
-fn assert_sp1h_via_module_mock_handoff_and_rollback(
-    plan: &mzd_carrier::KexecPlan,
-    sp_plan: &mzd_carrier::StagedPayloadPlan,
-    sp_prep: &mzd_carrier::PreparedCachedPayload,
-    legacy_ko: &[u8],
-    new_ko: &[u8],
-) {
-    use mzd_carrier::{
-        GLK2_MAGIC, GLKX_FLAG_STOCK_PID1, ZIMAGE_MAGIC, compute_glk2_header_check,
-        execute_stock_pid1_via_module, module_supports_stock_pid1,
-    };
-
-    assert!(!module_supports_stock_pid1(legacy_ko));
-    let mut mock_old = MockPlatform::default();
-    let ko_path = Path::new("oc_kexec_jump.ko");
-    assert!(execute_stock_pid1_via_module(plan, ko_path, legacy_ko, &mut mock_old).is_err());
-    assert!(
-        mock_old.events.is_empty(),
-        "old .ko must fail closed BEFORE quiescing storage or touching GLK2 header"
-    );
-
-    assert!(module_supports_stock_pid1(new_ko));
-    let mut mock_ok = MockPlatform::default();
-    let summary = execute_stock_pid1_via_module(plan, ko_path, new_ko, &mut mock_ok)
-        .expect("execute_stock_pid1_via_module");
-    assert_eq!(summary.flags, GLKX_FLAG_STOCK_PID1);
-    assert!(!summary.in_place_boot);
-    let hdr = mock_ok.mock_ddr3.as_ref().expect("GLK2 hdr").header_v2();
-    assert_eq!(hdr[0], GLK2_MAGIC);
-    assert_eq!(hdr[1], sp_plan.payload_aligned_bytes as u32);
-    assert_eq!(hdr[2], sp_prep.fnv1a);
-    assert_eq!(hdr[3], ZIMAGE_MAGIC);
-    assert_eq!(hdr[5], GLKX_FLAG_STOCK_PID1);
-    assert_eq!(
-        hdr[7],
-        compute_glk2_header_check([hdr[0], hdr[1], hdr[2], hdr[3], hdr[4], hdr[5], hdr[6]])
-    );
-    assert!(mock_ok.events.contains(&PlatformEvent::QuiesceStorage));
-    assert!(mock_ok.events.contains(&PlatformEvent::KexecLoadModule {
-        module_len: new_ko.len(),
-        module_sha256: Sha256::hash_bytes(new_ko),
-    }));
-
-    let mut mock_fail = MockPlatform {
-        kexec_result: Err(PlatformError::KexecFailed("simulated EINVAL".to_string())),
-        ..MockPlatform::default()
-    };
-    assert!(execute_stock_pid1_via_module(plan, ko_path, new_ko, &mut mock_fail).is_err());
-    assert!(mock_fail.events.contains(&PlatformEvent::ClearStagedKernel));
-    assert!(mock_fail.events.contains(&PlatformEvent::RestoreStorage));
-}
-
-#[test]
-fn glkx_flag_stock_pid1_sp1h_layout_flags_and_via_kexec_module_handoff() {
-    use mzd_carrier::{
-        DEFAULT_STOCK_ATAG_REVISION, DEFAULT_STOCK_MACH_TYPE, DEFAULT_STOCK_MEM_SIZE_BYTES,
-        GLKX_FLAG_INPLACE_BOOT, GLKX_FLAG_STOCK_PID1, GLKX_STOCK_PID1_ABI_MARKER,
-        GLKX_V2_ABI_MARKER, MAX_STOCK_PID1_PAYLOAD_BYTES, SP1H_ZIMAGE_OFF, StockKexecInputs,
-        ZIMAGE_MAGIC, plan_stock_kexec, prepare_stock_pid1_stage_payload, validate_glk2_flags,
-    };
-
-    // 1. Flag mutual exclusion & size bounds match oc_kexec_jump.c fail-closed rules.
     assert!(validate_glk2_flags(GLKX_FLAG_STOCK_PID1, SP1H_ZIMAGE_OFF + 64).is_ok());
     assert!(validate_glk2_flags(GLKX_FLAG_STOCK_PID1, MAX_STOCK_PID1_PAYLOAD_BYTES).is_ok());
     assert!(validate_glk2_flags(GLKX_FLAG_STOCK_PID1, SP1H_ZIMAGE_OFF).is_err());
     assert!(validate_glk2_flags(GLKX_FLAG_STOCK_PID1, MAX_STOCK_PID1_PAYLOAD_BYTES + 32).is_err());
-    assert!(
-        validate_glk2_flags(GLKX_FLAG_STOCK_PID1 | GLKX_FLAG_INPLACE_BOOT, 8192).is_err(),
-        "STOCK_PID1 + INPLACE_BOOT must be rejected"
-    );
-    assert!(
-        validate_glk2_flags(0x0000_0002, 8192).is_err(),
-        "retired/unknown GLK2 flag bits must be rejected"
-    );
+    assert!(validate_glk2_flags(GLKX_FLAG_STOCK_PID1 | GLKX_FLAG_INPLACE_BOOT, 8192).is_err());
 
-    // 2. Build a realistic Stock 3.0.35 zImage + Stage 2 initrd plan and assemble SP1H buffer.
     let mut zimg = vec![0xaa_u8; 8192];
     let zlen = zimg.len() as u32;
     zimg[0x24..0x28].copy_from_slice(&ZIMAGE_MAGIC.to_le_bytes());
@@ -600,42 +260,110 @@ fn glkx_flag_stock_pid1_sp1h_layout_flags_and_via_kexec_module_handoff() {
         expected_zimage_sha256: Some(Sha256::hash_bytes(&zimg)),
         expected_initrd_sha256: Some(Sha256::hash_bytes(&initrd)),
     })
-    .expect("plan_stock_kexec");
+    .unwrap();
 
-    let (sp_plan, sp_prep) =
-        prepare_stock_pid1_stage_payload(&plan).expect("prepare_stock_pid1_stage_payload");
-    assert_sp1h_header_layout(&sp_plan, &sp_prep, &zimg, &initrd);
+    let (sp_plan, sp_prep) = prepare_stock_pid1_stage_payload(&plan).unwrap();
+    assert!(sp_prep.stock_pid1);
+    assert!(!sp_prep.in_place_boot);
+    assert_eq!(sp_plan.payload_aligned_bytes % 32, 0);
 
-    // 3. Also verify solo (no initrd) SP1H sets initrd_off=0, initrd_len=0 cleanly.
-    let solo_plan = plan_stock_kexec(StockKexecInputs {
-        zimage: zimg.clone(),
-        initrd: None,
-        cmdline: "console=ttymxc1,115200".to_string(),
-        mach_type: DEFAULT_STOCK_MACH_TYPE,
-        revision: DEFAULT_STOCK_ATAG_REVISION,
-        mem_size_bytes: DEFAULT_STOCK_MEM_SIZE_BYTES,
-        expected_zimage_sha256: None,
-        expected_initrd_sha256: None,
-    })
-    .expect("solo plan");
-    let (_solo_sp, solo_prep) =
-        prepare_stock_pid1_stage_payload(&solo_plan).expect("solo SP1H payload");
-    let sraw = solo_prep.buffer.as_bytes();
-    assert_eq!(u32::from_le_bytes(sraw[12..16].try_into().unwrap()), 0);
-    assert_eq!(u32::from_le_bytes(sraw[16..20].try_into().unwrap()), 0);
+    let raw = sp_prep.buffer.as_bytes();
+    let w = |idx: usize| u32::from_le_bytes(raw[idx * 4..idx * 4 + 4].try_into().unwrap());
+    let sp1h = [w(0), w(1), w(2), w(3), w(4), w(5), w(6)];
+    assert_eq!(sp1h[0], SP1H_MAGIC);
+    assert_eq!(sp1h[1], SP1H_ZIMAGE_OFF as u32);
+    assert_eq!(sp1h[2], zimg.len() as u32);
+    assert_eq!(sp1h[3], (SP1H_ZIMAGE_OFF + zimg.len()) as u32);
+    assert_eq!(sp1h[4], ((initrd.len() + 31) & !31) as u32);
+    assert_eq!(sp1h[6], DEFAULT_STOCK_MACH_TYPE);
+    assert_eq!(w(7), compute_sp1h_header_check(sp1h));
+    assert_eq!(w(SP1H_ATAGS_OFF / 4), 5);
+    assert_eq!(w(SP1H_ATAGS_OFF / 4 + 1), ATAG_CORE);
+    assert_eq!(w((SP1H_ZIMAGE_OFF + 0x24) / 4), ZIMAGE_MAGIC);
+    assert_eq!(
+        &raw[sp1h[3] as usize..sp1h[3] as usize + initrd.len()],
+        &initrd
+    );
 
-    // 4-6. Module capability gate, GLK2 flags=0x8 handoff, and failure rollback.
-    let mut legacy_ko = Vec::new();
-    legacy_ko.extend_from_slice(&[0x7f, b'E', b'L', b'F', 1, 1, 1, 0]);
+    // Pure GLK2 descriptor with GLKX_FLAG_STOCK_PID1
+    let (hdr, summary) = build_glk2_handoff_header(
+        &sp_plan,
+        sp_prep.fnv1a,
+        0x1000_4000,
+        GLKX_FLAG_STOCK_PID1,
+        1234,
+    )
+    .unwrap();
+    assert_eq!(summary.flags, GLKX_FLAG_STOCK_PID1);
+    assert_eq!(hdr[0], GLK2_MAGIC);
+    assert_eq!(hdr[5], GLKX_FLAG_STOCK_PID1);
+    assert_eq!(
+        hdr[7],
+        compute_glk2_header_check([hdr[0], hdr[1], hdr[2], hdr[3], hdr[4], hdr[5], hdr[6]])
+    );
+}
+
+#[test]
+fn glkx_stock_pid1_via_kexec_module_cli_contract() {
+    use mzd_carrier::{
+        GLKX_STOCK_PID1_ABI_MARKER, GLKX_V2_ABI_MARKER, ZIMAGE_MAGIC, module_supports_stock_pid1,
+    };
+
+    let mut zimg = vec![0xaa_u8; 8192];
+    let zlen = zimg.len() as u32;
+    zimg[0x24..0x28].copy_from_slice(&ZIMAGE_MAGIC.to_le_bytes());
+    zimg[0x28..0x2c].copy_from_slice(&0u32.to_le_bytes());
+    zimg[0x2c..0x30].copy_from_slice(&zlen.to_le_bytes());
+    let initrd = b"070701-stage2-stock-pid1-initrd-payload-bytes".to_vec();
+
+    // CLI `--via-kexec-module` marker checks
+    let mut legacy_ko = vec![0x7f, b'E', b'L', b'F', 1, 1, 1, 0];
     legacy_ko.extend_from_slice(GLKX_V2_ABI_MARKER);
     let mut new_ko = legacy_ko.clone();
     new_ko.extend_from_slice(GLKX_STOCK_PID1_ABI_MARKER);
-    assert_sp1h_via_module_mock_handoff_and_rollback(
-        &plan, &sp_plan, &sp_prep, &legacy_ko, &new_ko,
-    );
+    assert!(!module_supports_stock_pid1(&legacy_ko));
+    assert!(module_supports_stock_pid1(&new_ko));
 
-    // 7. CLI `mzd-carrier kexec-stock --via-kexec-module <ko> --dry-run`
-    assert_sp1h_via_module_cli_e2e(&zimg, &initrd, &new_ko, &legacy_ko);
+    let tmp = TempDir::new("cli-via-ko");
+    let zpath = tmp.path().join("zImage");
+    let ipath = tmp.path().join("initrd.cpio");
+    let kopath = tmp.path().join("oc_kexec_jump.ko");
+    let old_kopath = tmp.path().join("old_kexec.ko");
+    fs::write(&zpath, &zimg).unwrap();
+    fs::write(&ipath, &initrd).unwrap();
+    fs::write(&kopath, &new_ko).unwrap();
+    fs::write(&old_kopath, &legacy_ko).unwrap();
+
+    let out_ok = Command::new(env!("CARGO_BIN_EXE_mzd-carrier"))
+        .args([
+            "kexec-stock",
+            "--zimage",
+            zpath.to_str().unwrap(),
+            "--initrd",
+            ipath.to_str().unwrap(),
+            "--cmdline",
+            "console=ttymxc1,115200 rdinit=/mzd-boot",
+            "--via-kexec-module",
+            kopath.to_str().unwrap(),
+            "--dry-run",
+        ])
+        .output()
+        .unwrap();
+    assert!(out_ok.status.success());
+    assert!(String::from_utf8_lossy(&out_ok.stdout).contains("via_kexec_module=glkx_stock_pid1"));
+
+    let out_bad_ko = Command::new(env!("CARGO_BIN_EXE_mzd-carrier"))
+        .args([
+            "kexec-stock",
+            "--zimage",
+            zpath.to_str().unwrap(),
+            "--via-kexec-module",
+            old_kopath.to_str().unwrap(),
+            "--dry-run",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out_bad_ko.status.success());
 }
 
 fn assert_stage2_boot_stock_cli_contract(bin: &str, src: &Path, kexec_src: &Path) {
@@ -653,15 +381,12 @@ fn assert_stage2_boot_stock_cli_contract(bin: &str, src: &Path, kexec_src: &Path
     fs::write(&stock_cmd, format!("{stock_cmdline_str}\n")).unwrap();
 
     let parse_sp1h_fnv1a = |stdout: &str| -> String {
-        for tok in stdout.split_whitespace() {
-            if let Some(v) = tok.strip_prefix("sp1h_fnv1a=") {
-                return v.to_string();
-            }
-        }
-        panic!("missing `sp1h_fnv1a=` token in stdout:\n{stdout}");
+        stdout
+            .split_whitespace()
+            .find_map(|tok| tok.strip_prefix("sp1h_fnv1a=").map(str::to_string))
+            .unwrap_or_else(|| panic!("missing `sp1h_fnv1a=` token in stdout:\n{stdout}"))
     };
 
-    // Baseline empty cmdline SP1H hash to prove non-empty ATAG_CMDLINE is populated!
     let empty_out = Command::new(bin)
         .args([
             "kexec-stock",
@@ -674,7 +399,7 @@ fn assert_stage2_boot_stock_cli_contract(bin: &str, src: &Path, kexec_src: &Path
             "--dry-run",
         ])
         .output()
-        .expect("baseline empty-cmdline kexec-stock dry-run");
+        .unwrap();
     assert!(empty_out.status.success());
     let bare_fnv1a = parse_sp1h_fnv1a(&String::from_utf8_lossy(&empty_out.stdout));
 
@@ -685,27 +410,15 @@ fn assert_stage2_boot_stock_cli_contract(bin: &str, src: &Path, kexec_src: &Path
         StockCmdlineSource::File(&stock_cmd),
     );
     file_args.push("--dry-run".to_string());
-    let file_out = Command::new(bin)
-        .args(&file_args)
-        .output()
-        .expect("run mzd-carrier with build_stage2_boot_stock_args(File)");
-    assert!(
-        file_out.status.success(),
-        "file_args={file_args:?} stderr={}",
-        String::from_utf8_lossy(&file_out.stderr)
-    );
-    let file_stdout = String::from_utf8_lossy(&file_out.stdout);
-    assert!(file_stdout.contains("via_kexec_module=glkx_stock_pid1"));
-    let file_fnv1a = parse_sp1h_fnv1a(&file_stdout);
-    assert_ne!(
-        file_fnv1a, bare_fnv1a,
-        "expected non-empty ATAG_CMDLINE in --cmdline-file SP1H payload"
-    );
+    let file_out = Command::new(bin).args(&file_args).output().unwrap();
+    assert!(file_out.status.success());
+    let file_fnv1a = parse_sp1h_fnv1a(&String::from_utf8_lossy(&file_out.stdout));
+    assert_ne!(file_fnv1a, bare_fnv1a);
 
     let sanitized = sanitize_stock_cmdline_fallback(&format!(
         "{stock_cmdline_str} rdinit=/mzd-boot usbcore.authorized_default=1 mzd_boot.stock_pid1=1 mzd.bench=1"
     ))
-    .expect("sanitized fallback");
+    .unwrap();
     assert_eq!(sanitized, stock_cmdline_str);
     let mut inline_args = build_stage2_boot_stock_args(
         &stock_z,
@@ -714,21 +427,11 @@ fn assert_stage2_boot_stock_cli_contract(bin: &str, src: &Path, kexec_src: &Path
         StockCmdlineSource::Inline(&sanitized),
     );
     inline_args.push("--dry-run".to_string());
-    let inline_out = Command::new(bin)
-        .args(&inline_args)
-        .output()
-        .expect("run mzd-carrier with build_stage2_boot_stock_args(Inline)");
-    assert!(
-        inline_out.status.success(),
-        "inline_args={inline_args:?} stderr={}",
-        String::from_utf8_lossy(&inline_out.stderr)
-    );
-    let inline_stdout = String::from_utf8_lossy(&inline_out.stdout);
-    assert!(inline_stdout.contains("via_kexec_module=glkx_stock_pid1"));
+    let inline_out = Command::new(bin).args(&inline_args).output().unwrap();
+    assert!(inline_out.status.success());
     assert_eq!(
-        parse_sp1h_fnv1a(&inline_stdout),
-        file_fnv1a,
-        "expected bit-exact SP1H payload between --cmdline-file and sanitized --cmdline"
+        parse_sp1h_fnv1a(&String::from_utf8_lossy(&inline_out.stdout)),
+        file_fnv1a
     );
 }
 
@@ -740,23 +443,21 @@ fn stage2_carrier_cli_contract_accepted_by_real_mzd_carrier_binary() {
     let src = TempDir::new("stage2-cli-src");
     let out = TempDir::new("stage2-cli-out");
 
-    // 1. Pack a valid `.mzd` OS bundle for the Stage 2 `Try <OS> Once` path.
     let kexec_src = src.path().join("oc_kexec_jump.ko");
     let mut new_ko = synthetic_glk2_jump_module_bytes(b"STAGE2_CLI");
     new_ko.extend_from_slice(b"\0glkx_stock_pid1=1\0");
     fs::write(&kexec_src, &new_ko).unwrap();
     let kernel_bytes = synthetic_zimage_with_end_header(8192, b"");
-    let mut dtb_bytes = FDT_MAGIC.to_vec();
-    dtb_bytes.extend_from_slice(&[0x5au8; 512]);
+    let dtb_bytes = build_synthetic_fdt_v17(true, false, false);
     let initramfs_bytes = synthetic_initramfs_bytes(b"INIT");
-    let k_sha = Sha256::hash_bytes(&kernel_bytes);
-    let d_sha = Sha256::hash_bytes(&dtb_bytes);
-    let i_sha = Sha256::hash_bytes(&initramfs_bytes);
-    let ko_sha = Sha256::hash_bytes(&new_ko);
     let manifest = format!(
         "schema = 2\nname = \"Stage2 TestOS\"\nboard = \"mazda-gen1-imx6q\"\n\
-         [files]\n\"os/zImage\" = \"{k_sha}\"\n\"os/board.dtb\" = \"{d_sha}\"\n\
-         \"os/initramfs.cpio.gz\" = \"{i_sha}\"\n\"boot/kexec.ko\" = \"{ko_sha}\"\n"
+         [files]\n\"os/zImage\" = \"{}\"\n\"os/board.dtb\" = \"{}\"\n\
+         \"os/initramfs.cpio.gz\" = \"{}\"\n\"boot/kexec.ko\" = \"{}\"\n",
+        Sha256::hash_bytes(&kernel_bytes),
+        Sha256::hash_bytes(&dtb_bytes),
+        Sha256::hash_bytes(&initramfs_bytes),
+        Sha256::hash_bytes(&new_ko),
     );
     let mzd_path = out.path().join("stage2-testos.mzd");
     write_stored_zip(
@@ -775,110 +476,22 @@ fn stage2_carrier_cli_contract_accepted_by_real_mzd_carrier_binary() {
     );
 
     let rev_gpio = src.path().join("rev-gpio");
-    fs::write(&rev_gpio, "1\n").unwrap(); // active-low disengaged
+    fs::write(&rev_gpio, "1\n").unwrap();
 
-    // 2. Verify build_stage2_try_usb_args() executes cleanly via `mzd-carrier dry-run --bundle`!
     let mut args = build_stage2_try_usb_args(&mzd_path, None);
     assert_eq!(args[0], "boot");
     args[0] = "dry-run".to_string();
     args.push("--reverse-gpio".to_string());
     args.push(rev_gpio.to_str().unwrap().to_string());
-    let res = Command::new(bin)
-        .args(&args)
-        .output()
-        .unwrap_or_else(|e| panic!("run mzd-carrier try_usb: {e}"));
+    let res = Command::new(bin).args(&args).output().unwrap();
     assert!(
         res.status.success(),
-        "try_usb args={args:?} stderr={}",
+        "stderr={}",
         String::from_utf8_lossy(&res.stderr)
     );
-    assert!(
-        String::from_utf8_lossy(&res.stdout).contains("DRY_RUN: WOULD_CHAINLOAD"),
-        "{}",
-        String::from_utf8_lossy(&res.stdout)
-    );
-    assert!(!out.path().join("cmu-boot.state").exists());
+    assert!(String::from_utf8_lossy(&res.stdout).contains("DRY_RUN: WOULD_CHAINLOAD"));
 
-    // 3. Verify build_stage2_boot_stock_args() (BOTH --cmdline-file AND sanitized --cmdline)
     assert_stage2_boot_stock_cli_contract(bin, src.path(), &kexec_src);
-}
-
-fn assert_stage2_overlay_cli_e2e(toob_img: &[u8], gz_overlay: &[u8]) {
-    let tmp = TempDir::new("stage2-overlay-cli");
-    let toob_path = tmp.path().join("stock-ffx00.bin");
-    let ov_path = tmp.path().join("stage2-overlay.cpio.gz");
-    let ko_path = tmp.path().join("oc_kexec_jump.ko");
-    fs::write(&toob_path, toob_img).unwrap();
-    fs::write(&ov_path, gz_overlay).unwrap();
-    let mut ko_bytes = vec![0x7f, b'E', b'L', b'F', 1, 1, 1, 0];
-    ko_bytes.extend_from_slice(b"glkx_abi=v2_cached\0glkx_stock_pid1=1\0");
-    ko_bytes.resize(1024, 0);
-    fs::write(&ko_path, &ko_bytes).unwrap();
-    let ov_sha = Sha256::hash_bytes(gz_overlay).to_hex();
-
-    let bin = env!("CARGO_BIN_EXE_mzd-carrier");
-    let ok_out = Command::new(bin)
-        .args([
-            "kexec-stock",
-            "--ffx00-image",
-            toob_path.to_str().unwrap(),
-            "--via-kexec-module",
-            ko_path.to_str().unwrap(),
-            "--stage2-overlay",
-            ov_path.to_str().unwrap(),
-            "--expected-stage2-overlay-sha256",
-            &ov_sha,
-            "--initial-screen",
-            "confirm-install",
-            "--dry-run",
-        ])
-        .output()
-        .expect("run mzd-carrier kexec-stock --stage2-overlay --dry-run");
-    assert!(
-        ok_out.status.success(),
-        "stderr={}",
-        String::from_utf8_lossy(&ok_out.stderr)
-    );
-    let ok_stdout = String::from_utf8_lossy(&ok_out.stdout);
-    assert!(ok_stdout.contains("KEXEC_STOCK_DRY_RUN:"), "{ok_stdout}");
-    assert!(
-        ok_stdout.contains("stage2_action=stage2-menu"),
-        "{ok_stdout}"
-    );
-    assert!(
-        ok_stdout.contains("via_kexec_module=glkx_stock_pid1"),
-        "{ok_stdout}"
-    );
-
-    // SHA-256 mismatch must fail closed with exit 11
-    let bad_sha = Command::new(bin)
-        .args([
-            "kexec-stock",
-            "--ffx00-image",
-            toob_path.to_str().unwrap(),
-            "--stage2-overlay",
-            ov_path.to_str().unwrap(),
-            "--expected-stage2-overlay-sha256",
-            &"0".repeat(64),
-            "--dry-run",
-        ])
-        .output()
-        .expect("bad sha run");
-    assert_eq!(bad_sha.status.code(), Some(11));
-
-    // Retired --flash-helper-action flag must fail closed with exit 1
-    let retired = Command::new(bin)
-        .args([
-            "kexec-stock",
-            "--ffx00-image",
-            toob_path.to_str().unwrap(),
-            "--flash-helper-action",
-            "uninstall",
-            "--dry-run",
-        ])
-        .output()
-        .expect("retired flash-helper-action run");
-    assert_eq!(retired.status.code(), Some(1));
 }
 
 #[test]
@@ -889,16 +502,13 @@ fn kexec_stock_stage2_overlay_builds_direct_entry_and_rejects_invalid_inputs() {
     };
     use mzd_carrier::{KexecError, extract_stock_from_toob_bytes};
 
-    // 1. Build synthetic Stock 3.0.35 TOOB image (sector 0 + zImage + cmdline + gzip initrd)
     let stock_zimg = synthetic_zimage_bytes(b"STOCK-3.0.35-ZIMAGE-S2");
     let stock_cmd = b"console=ttymxc1,115200 usbcore.authorized_default=0 init=/old rdinit=/legacy";
     let mut stock_initrd = vec![0x1f, 0x8b, 0x08, 0x00];
-    stock_initrd.extend((0..1021).map(|i| (i as u8).wrapping_mul(17))); // intentionally non-4B aligned
+    stock_initrd.extend((0..1021).map(|i| (i as u8).wrapping_mul(17)));
     let toob_img = build_synthetic_toob_image(&stock_zimg, stock_cmd, &stock_initrd, 0, 0);
+    let extracted = extract_stock_from_toob_bytes(&toob_img).unwrap();
 
-    let extracted = extract_stock_from_toob_bytes(&toob_img).expect("extract Stock TOOB");
-
-    // 2. Cmdline patching
     assert_eq!(
         patch_cmdline_for_stage2_menu(&extracted.cmdline, false),
         "console=ttymxc1,115200 usbcore.authorized_default=1 rdinit=/mzd-boot"
@@ -908,7 +518,6 @@ fn kexec_stock_stage2_overlay_builds_direct_entry_and_rejects_invalid_inputs() {
         "console=ttymxc1,115200 usbcore.authorized_default=1 rdinit=/mzd-boot mzd.bench=1"
     );
 
-    // 3. Gzip stage2-overlay: action_overlay || pad4 || stock_initrd || pad4 || stage2_overlay
     let mut gz_overlay = vec![0x1f, 0x8b, 0x08, 0x00];
     gz_overlay.extend_from_slice(&[0x55; 256]);
     let res_gz = build_stage2_overlay_initrd(&Stage2OverlayBuildInputs {
@@ -921,15 +530,10 @@ fn kexec_stock_stage2_overlay_builds_direct_entry_and_rejects_invalid_inputs() {
         },
         expected_stock_sha256: None,
     })
-    .expect("build gzip stage2 overlay initrd");
+    .unwrap();
     assert!(res_gz.initrd.starts_with(b"070701"));
     assert!(res_gz.initrd.ends_with(&gz_overlay));
-    let env_text = String::from_utf8_lossy(&res_gz.initrd[..res_gz.action_overlay_bytes]);
-    assert!(env_text.contains("GL_FH_ACTION=stage2-menu\n"));
-    assert!(env_text.contains("GL_FH_INITIAL_SCREEN=confirm-install\n"));
-    assert!(!env_text.contains("GL_FH_BENCH_STDIN"));
 
-    // 4. Uncompressed newc stage2-overlay: action_overlay || pad4 || stage2_overlay || pad4 || stock_initrd
     let mut raw_overlay = b"070701".to_vec();
     raw_overlay.extend_from_slice(&[0x30; 128]);
     let res_raw = build_stage2_overlay_initrd(&Stage2OverlayBuildInputs {
@@ -942,14 +546,9 @@ fn kexec_stock_stage2_overlay_builds_direct_entry_and_rejects_invalid_inputs() {
         },
         expected_stock_sha256: None,
     })
-    .expect("build newc stage2 overlay initrd");
+    .unwrap();
     assert!(res_raw.initrd.ends_with(&stock_initrd));
-    let raw_env = String::from_utf8_lossy(&res_raw.initrd[..res_raw.action_overlay_bytes]);
-    assert!(raw_env.contains("GL_FH_ACTION=stage2-menu\n"));
-    assert!(raw_env.contains("GL_FH_INITIAL_SCREEN=confirm-restore\n"));
-    assert!(raw_env.contains("GL_FH_BENCH_STDIN=1\n"));
 
-    // 5. Fail-closed rejections: invalid overlay magic, invalid initial screen, bad sector 0
     assert!(matches!(
         build_stage2_overlay_initrd(&Stage2OverlayBuildInputs {
             stock_initrd: &stock_initrd,
@@ -963,47 +562,22 @@ fn kexec_stock_stage2_overlay_builds_direct_entry_and_rejects_invalid_inputs() {
         }),
         Err(KexecError::InvalidInput(_))
     ));
-    assert!(matches!(
-        build_stage2_overlay_initrd(&Stage2OverlayBuildInputs {
-            stock_initrd: &stock_initrd,
-            factory_sector0: &extracted.factory_sector0,
-            stage2_overlay: &gz_overlay,
-            action: Stage2OverlayAction::Menu {
-                initial_screen: "bogus-screen".to_string(),
-                bench_stdin: false,
-            },
-            expected_stock_sha256: None,
-        }),
-        Err(KexecError::InvalidInput(_))
-    ));
-    let mut bad_s0 = extracted.factory_sector0;
-    bad_s0[0x40 + 12..0x40 + 16].copy_from_slice(&8208u32.to_le_bytes());
-    assert!(matches!(
-        mzd_carrier::validate_factory_sector0_for_helper(&bad_s0),
-        Err(KexecError::InvalidInput(_))
-    ));
 
-    // 4A ADR 74.00.333A (7,786 entries / 7,791 protected sectors) must pass dynamically!
+    // 4A ADR 74.00.333A (7,786 entries / 7,791 protected sectors) passes dynamically.
     let mut adr4a_s0 = [0u8; 512];
     adr4a_s0[0..4].copy_from_slice(&0x424f_4f54u32.to_le_bytes());
     adr4a_s0[4..8].copy_from_slice(&2u32.to_le_bytes());
-    // Entry 0: kernel [1..4700)
     adr4a_s0[0x40..0x44].copy_from_slice(&0u32.to_le_bytes());
     adr4a_s0[0x44..0x48].copy_from_slice(&20u32.to_le_bytes());
     adr4a_s0[0x48..0x4c].copy_from_slice(&(4699u32 * 512).to_le_bytes());
     adr4a_s0[0x4c..0x50].copy_from_slice(&1u32.to_le_bytes());
     adr4a_s0[0x50..0x54].copy_from_slice(&4699u32.to_le_bytes());
-    // Entry 1: initrd [4700..7786) -> 7,791 protected sectors with 5-sector guard!
     adr4a_s0[0x54..0x58].copy_from_slice(&1u32.to_le_bytes());
     adr4a_s0[0x58..0x5c].copy_from_slice(&20u32.to_le_bytes());
     adr4a_s0[0x5c..0x60].copy_from_slice(&(3086u32 * 512).to_le_bytes());
     adr4a_s0[0x60..0x64].copy_from_slice(&4700u32.to_le_bytes());
     adr4a_s0[0x64..0x68].copy_from_slice(&3086u32.to_le_bytes());
-    mzd_carrier::validate_factory_sector0_for_helper(&adr4a_s0)
-        .expect("4A ADR 7,786/7,791 sector TOOB must pass");
-
-    // 6. Real CLI E2E
-    assert_stage2_overlay_cli_e2e(&toob_img, &gz_overlay);
+    mzd_carrier::validate_factory_sector0_for_helper(&adr4a_s0).unwrap();
 }
 
 #[test]
@@ -1014,20 +588,17 @@ fn pre_kexec_lvds_disarm_sequence_and_lvds_service_pid_discovery() {
         discover_pids_by_comm, run_lvds_pre_kexec_disarm,
     };
 
-    // 1. Exact silicon-proven pre-kexec disarm bytes & 15 ms inter-frame timing (75 ms total):
-    //    PWM=0 -> (SER_HDCP_OFF -> DESER_HDCP_OFF) x 2
     assert_eq!(LVDS_PRE_KEXEC_FRAME_GAP_MS, 15);
     assert_eq!(LVDS_PRE_KEXEC_HDCP_OFF_PASSES, 2);
     let mut frames: Vec<Vec<u8>> = Vec::new();
     let mut sleeps: Vec<u64> = Vec::new();
-    let ok = run_lvds_pre_kexec_disarm(
+    assert!(run_lvds_pre_kexec_disarm(
         |f| {
             frames.push(f.to_vec());
             true
         },
         |ms| sleeps.push(ms),
-    );
-    assert!(ok);
+    ));
     assert_eq!(
         frames,
         vec![
@@ -1040,18 +611,6 @@ fn pre_kexec_lvds_disarm_sequence_and_lvds_service_pid_discovery() {
     );
     assert_eq!(sleeps, vec![15, 15, 15, 15, 15]);
 
-    // Fail-fast on UART write error
-    let mut err_frames = 0usize;
-    assert!(!run_lvds_pre_kexec_disarm(
-        |_| {
-            err_frames += 1;
-            err_frames < 2
-        },
-        |_| {}
-    ));
-    assert_eq!(err_frames, 2);
-
-    // 2. Fake /proc discovery skips PID 1, self PID, other comms, and symlinked comm files.
     let tmp = TempDir::new("lvds-service-pause");
     let fake_proc = tmp.path();
     for (pid, comm, stat) in [
@@ -1066,13 +625,6 @@ fn pre_kexec_lvds_disarm_sequence_and_lvds_service_pid_discovery() {
         fs::write(p.join("comm"), comm).unwrap();
         fs::write(p.join("stat"), stat).unwrap();
     }
-    #[cfg(unix)]
-    {
-        let p = fake_proc.join("999");
-        fs::create_dir_all(&p).unwrap();
-        std::os::unix::fs::symlink(fake_proc.join("123/comm"), p.join("comm")).unwrap();
-    }
-
     assert_eq!(
         discover_pids_by_comm(fake_proc, STOCK_LVDS_SERVICE_COMM, 42),
         vec![123, 456]

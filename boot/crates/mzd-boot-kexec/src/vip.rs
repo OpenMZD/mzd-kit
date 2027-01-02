@@ -5,7 +5,7 @@
 //! Strictly permits ONLY `/dev/spidev1.0` (`ecspi2 @ 0x0200c000`); refuses `spidev0.*` (SPI-NOR).
 
 use std::collections::VecDeque;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Strictly permitted Renesas VIP MCU SPI bus (`ecspi2 @ 0x0200c000`).
 pub const VIP_SPI_DEV: &str = "/dev/spidev1.0";
@@ -17,10 +17,259 @@ pub const VIP_SPI_MODE: u8 = 3;
 pub const VIP_FRAME_LEN: usize = 20;
 /// Periodic `0x0030` heartbeat & `DO_WDI` keepalive interval (ms).
 pub const VIP_HEARTBEAT_INTERVAL_MS: u64 = 400;
+/// Minimum inter-frame delay (ms) between blind-polled VIP SPI transfers (`2 ms` DMA pacing).
+pub const VIP_BLIND_POLL_INTER_FRAME_DELAY_MS: u64 = 2;
 /// Renesas VIP SPI IRQ GPIO (`GPIO2_IO10`, active-LOW / falling-edge).
 pub const VIP_IRQ_GPIO: u32 = 42;
-/// Hardware watchdog interrupt output GPIO (`DO_WDI`, `gpio84`).
+/// Ordered `/sys/class/gpio/<name>` aliases for `VIP_IRQ_GPIO` (`gpio42`).
+pub const VIP_IRQ_ALIASES: [&str; 3] = ["VIP Interrupt", "SPI Interrupt", "gpio42"];
+/// Hardware watchdog interrupt output GPIO (`DO_WDI`, `gpio84`: `1 -> 300 us -> 0`).
 pub const HW_WDI_GPIO: u32 = 84;
+/// Ordered `/sys/class/gpio/<name>` aliases for `HW_WDI_GPIO` (`gpio84`).
+pub const HW_WDI_ALIASES: [&str; 2] = ["Watchdog Interrupt", "gpio84"];
+/// Hardware watchdog disable output GPIO (`DO_WDI_DISABLE`, `gpio87`).
+pub const HW_WDI_DISABLE_GPIO: u32 = 87;
+/// Ordered `/sys/class/gpio/<name>` aliases for `HW_WDI_DISABLE_GPIO` (`gpio87`).
+pub const HW_WDI_DISABLE_ALIASES: [&str; 2] = ["Watchdog Disable", "gpio87"];
+
+/// Find an already-exported sysfs GPIO directory under `sys_gpio_root`, checking each named
+/// alias in order and falling back to numeric `gpio{gpio}`.
+pub fn find_exported_sysfs_gpio_dir(
+    sys_gpio_root: &Path,
+    aliases: &[&str],
+    gpio: u32,
+) -> Option<PathBuf> {
+    for alias in aliases {
+        if alias.is_empty() {
+            continue;
+        }
+        let dir = sys_gpio_root.join(alias);
+        if dir.join("value").exists() {
+            return Some(dir);
+        }
+    }
+    let numeric = sys_gpio_root.join(format!("gpio{gpio}"));
+    if numeric.join("value").exists() {
+        return Some(numeric);
+    }
+    None
+}
+
+/// Write bytes to an existing non-symlink sysfs attribute (`O_WRONLY | O_NOFOLLOW | O_CLOEXEC`).
+pub fn write_existing_sysfs_attr(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::fs::OpenOptions;
+    use std::io::Write;
+    let sym =
+        std::fs::symlink_metadata(path).map_err(|e| format!("lstat {}: {e}", path.display()))?;
+    if sym.file_type().is_symlink() {
+        return Err(format!("refusing symlink {}", path.display()));
+    }
+    let mut opts = OpenOptions::new();
+    opts.write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let mut file = opts
+        .open(path)
+        .map_err(|e| format!("open {} rw: {e}", path.display()))?;
+    file.write_all(bytes)
+        .map_err(|e| format!("write {}: {e}", path.display()))
+}
+
+/// Pulse the external Mazda Gen-1 `DO_WDI` hardware watchdog (`gpio84` / `"Watchdog Interrupt"`):
+/// ensures exported output direction and drives `1 -> 300 us -> 0`, failing loudly on errors.
+pub fn kick_hw_wdi_at(sys_gpio_root: &Path) -> Result<(), String> {
+    let dir = match find_exported_sysfs_gpio_dir(sys_gpio_root, &HW_WDI_ALIASES, HW_WDI_GPIO) {
+        Some(d) => d,
+        None => {
+            let export_path = sys_gpio_root.join("export");
+            let payload = format!("{HW_WDI_GPIO}\n");
+            let _ = write_existing_sysfs_attr(&export_path, payload.as_bytes());
+            find_exported_sysfs_gpio_dir(sys_gpio_root, &HW_WDI_ALIASES, HW_WDI_GPIO).ok_or_else(
+                || {
+                    format!(
+                        "DO_WDI gpio{HW_WDI_GPIO} missing under {}",
+                        sys_gpio_root.display()
+                    )
+                },
+            )?
+        }
+    };
+    let dir_attr = dir.join("direction");
+    if dir_attr.exists() {
+        let _ = write_existing_sysfs_attr(&dir_attr, b"out\n");
+    }
+    let val_path = dir.join("value");
+    write_existing_sysfs_attr(&val_path, b"1\n")?;
+    std::thread::sleep(std::time::Duration::from_micros(300));
+    write_existing_sysfs_attr(&val_path, b"0\n")
+}
+
+/// Pre-opened sysfs GPIO input pin for `VIP_IRQ` (`gpio42`), reading via zero-alloc `pread`
+/// (`FileExt::read_at` at offset 0) with zero `open()`/`close()` syscalls per SPI frame.
+///
+/// Degrades cleanly to `is_asserted() == false` (0 syscalls) when Stock `3.0.35` leaves `gpio42`
+/// unexported, while honoring sibling `active_low` polarity if a named alias or Linux 7 sysfs
+/// node is present.
+#[cfg(unix)]
+pub struct VipIrqPin {
+    file: Option<std::fs::File>,
+    asserted_byte: u8,
+}
+
+#[cfg(unix)]
+impl VipIrqPin {
+    /// Resolve (exporting once if needed), configure `direction = in`, and pre-open `value` under
+    /// `sys_gpio_root`. Logs `MZD_BOOT_GPIO_IN_WARN` once if missing or unreadable.
+    pub fn open_at(sys_gpio_root: &Path, gpio: u32, aliases: &[&str]) -> Self {
+        Self::open_at_with_edge(sys_gpio_root, gpio, aliases, false)
+    }
+
+    /// Resolve `VIP_IRQ`, configure `direction = in` and `edge = falling` (best-effort), and
+    /// pre-open `value` under `sys_gpio_root` for `POLLPRI` edge wakeup.
+    pub fn open_falling_edge_at(sys_gpio_root: &Path, gpio: u32, aliases: &[&str]) -> Self {
+        Self::open_at_with_edge(sys_gpio_root, gpio, aliases, true)
+    }
+
+    fn open_at_with_edge(
+        sys_gpio_root: &Path,
+        gpio: u32,
+        aliases: &[&str],
+        falling_edge: bool,
+    ) -> Self {
+        let dir = match find_exported_sysfs_gpio_dir(sys_gpio_root, aliases, gpio) {
+            Some(d) => d,
+            None => {
+                let payload = format!("{gpio}\n");
+                let _ =
+                    write_existing_sysfs_attr(&sys_gpio_root.join("export"), payload.as_bytes());
+                match find_exported_sysfs_gpio_dir(sys_gpio_root, aliases, gpio) {
+                    Some(d) => d,
+                    None => {
+                        eprintln!("MZD_BOOT_GPIO_IN_WARN: gpio{gpio} missing after export");
+                        return Self {
+                            file: None,
+                            asserted_byte: b'0',
+                        };
+                    }
+                }
+            }
+        };
+        let dir_attr = dir.join("direction");
+        if dir_attr.exists() {
+            if let Err(e) = write_existing_sysfs_attr(&dir_attr, b"in\n") {
+                eprintln!("MZD_BOOT_GPIO_IN_WARN: {}: {e}", dir.display());
+            }
+        }
+        if falling_edge {
+            let edge_attr = dir.join("edge");
+            if edge_attr.exists() {
+                if let Err(e) = write_existing_sysfs_attr(&edge_attr, b"falling\n") {
+                    eprintln!("MZD_BOOT_GPIO_EDGE_WARN: {}: {e}", dir.display());
+                }
+            }
+        }
+        // Raw hardware `GPIO42` (`VIP_IRQ`) is active-LOW (`0` = asserted). If a boardfile alias
+        // sets sysfs `active_low = 1`, the kernel inverts `value` so `1` = asserted.
+        let asserted_byte = if std::fs::read_to_string(dir.join("active_low"))
+            .ok()
+            .is_some_and(|s| s.trim() == "1")
+        {
+            b'1'
+        } else {
+            b'0'
+        };
+        let val_path = dir.join("value");
+        if std::fs::symlink_metadata(&val_path)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            eprintln!(
+                "MZD_BOOT_GPIO_IN_WARN: refusing symlink {}",
+                val_path.display()
+            );
+            return Self {
+                file: None,
+                asserted_byte,
+            };
+        }
+        use std::os::unix::fs::OpenOptionsExt;
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&val_path)
+        {
+            Ok(file) => {
+                if falling_edge {
+                    use std::os::unix::fs::FileExt;
+                    let mut dummy = [0u8; 8];
+                    let _ = file.read_at(&mut dummy, 0);
+                }
+                Self {
+                    file: Some(file),
+                    asserted_byte,
+                }
+            }
+            Err(e) => {
+                eprintln!("MZD_BOOT_GPIO_IN_WARN: open {}: {e}", val_path.display());
+                Self {
+                    file: None,
+                    asserted_byte,
+                }
+            }
+        }
+    }
+
+    /// Block up to `timeout_ms` waiting for a falling edge (`POLLPRI | POLLERR`) on the cached
+    /// sysfs GPIO fd, or sleep `timeout_ms` and return `true` (blind-poll fallback) when `GPIO42`
+    /// sysfs is unavailable.
+    #[cfg(target_os = "linux")]
+    pub fn wait_falling_or_poll(&self, timeout_ms: i32) -> bool {
+        use std::os::unix::fs::FileExt;
+        use std::os::unix::io::AsRawFd;
+        let Some(ref f) = self.file else {
+            std::thread::sleep(std::time::Duration::from_millis(timeout_ms.max(1) as u64));
+            return true;
+        };
+        let mut pfd = libc::pollfd {
+            fd: f.as_raw_fd(),
+            events: libc::POLLPRI | libc::POLLERR,
+            revents: 0,
+        };
+        // SAFETY: Valid `pollfd` pointer for 1 open fd.
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if rc > 0 {
+            let mut buf = [0u8; 8];
+            let _ = f.read_at(&mut buf, 0);
+            return true;
+        }
+        if rc == 0 {
+            return self.is_asserted();
+        }
+        false
+    }
+
+    /// Return `true` iff the cached sysfs `value` file is present and reads as asserted.
+    #[inline]
+    pub fn is_asserted(&self) -> bool {
+        use std::os::unix::fs::FileExt;
+        let Some(ref f) = self.file else {
+            return false;
+        };
+        let mut buf = [0u8; 8];
+        f.read_at(&mut buf, 0)
+            .ok()
+            .is_some_and(|n| n > 0 && buf[0] == self.asserted_byte)
+    }
+
+    /// Return `true` iff a live sysfs `value` fd is cached.
+    #[inline]
+    pub fn is_open(&self) -> bool {
+        self.file.is_some()
+    }
+}
 
 /// Renesas VIP SPI control frames (byte 19 is `0x00`, NOT checksummed).
 pub const VIP_FRAME_IDLE: [u8; VIP_FRAME_LEN] = [0u8; VIP_FRAME_LEN];
@@ -80,7 +329,7 @@ pub enum VipRxFrame {
 
 /// Decode a 20-byte Renesas VIP SPI RX frame.
 pub fn decode_vip_rx(raw: &[u8; VIP_FRAME_LEN]) -> VipRxFrame {
-    if raw[0] == 0x00 && raw[1] == 0x00 {
+    if raw[0] == 0x00 && raw[1] == 0x00 && raw[2] == 0x00 {
         return VipRxFrame::Idle;
     }
     if raw[0] == 0xc1 && raw[1] == 0x03 {
@@ -344,9 +593,9 @@ impl Drop for VipHeartbeatGuard {
 #[cfg(target_os = "linux")]
 mod linux_vip {
     use super::{
-        another_process_owns_device, validate_vip_spi_dev, VipHeartbeatGuard, VipHeartbeatStats,
-        VipSpiLink, HW_WDI_GPIO, VIP_FRAME_LEN, VIP_HEARTBEAT_INTERVAL_MS, VIP_SPI_DEV,
-        VIP_SPI_MODE, VIP_SPI_SPEED_HZ,
+        another_process_owns_device, kick_hw_wdi_at, validate_vip_spi_dev, VipHeartbeatGuard,
+        VipHeartbeatStats, VipSpiLink, VIP_BLIND_POLL_INTER_FRAME_DELAY_MS, VIP_FRAME_LEN,
+        VIP_HEARTBEAT_INTERVAL_MS, VIP_SPI_DEV, VIP_SPI_MODE, VIP_SPI_SPEED_HZ,
     };
     use std::fs::{File, OpenOptions};
     use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
@@ -470,21 +719,43 @@ mod linux_vip {
         }
     }
 
-    fn toggle_wdi_best_effort(state: &mut bool) -> bool {
-        let val_path = Path::new("/sys/class/gpio/gpio84/value");
-        if !val_path.exists() {
-            let _ = std::fs::write("/sys/class/gpio/export", format!("{HW_WDI_GPIO}"));
-            let _ = std::fs::write("/sys/class/gpio/gpio84/direction", "out");
+    fn pump_vip_frames(
+        spi: &VipSpiDevice,
+        link: &mut VipSpiLink,
+        rx: &mut [u8; VIP_FRAME_LEN],
+        max_frames: usize,
+        stop_bg: Option<&AtomicBool>,
+    ) {
+        for _ in 0..max_frames {
+            if stop_bg.is_some_and(|s| s.load(Ordering::Acquire)) {
+                break;
+            }
+            let (tx, sd) = link.next_tx_frame();
+            match spi.xfer(&tx, rx, link.cs_change) {
+                Ok(()) => link.on_rx_frame(rx, sd),
+                Err(e) => {
+                    eprintln!("MZD_VIP_HB_XFER_WARN: {e}");
+                    break;
+                }
+            };
+            if !link.has_pending_tx() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(VIP_BLIND_POLL_INTER_FRAME_DELAY_MS));
         }
-        *state = !*state;
-        std::fs::write(val_path, if *state { "1" } else { "0" }).is_ok()
     }
 
     pub(super) fn start_guard() -> Option<VipHeartbeatGuard> {
         if another_process_owns_device(Path::new("/proc"), std::process::id(), VIP_SPI_DEV) {
             return None;
         }
-        let spi = VipSpiDevice::open().ok()?;
+        let spi = match VipSpiDevice::open() {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("MZD_VIP_HB_OPEN_WARN: {e}");
+                return None;
+            }
+        };
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
 
@@ -493,27 +764,16 @@ mod linux_vip {
         let mut link = VipSpiLink::new();
         link.enqueue_startup_handshake();
         let mut rx = [0u8; VIP_FRAME_LEN];
-        for _ in 0..16 {
-            let (tx, sd) = link.next_tx_frame();
-            if spi.xfer_ok(&tx, &mut rx, link.cs_change) {
-                link.on_rx_frame(&rx, sd);
-            } else {
-                break;
-            }
-            if !link.has_pending_tx() {
-                break;
-            }
-            thread::sleep(Duration::from_millis(1));
-        }
+        pump_vip_frames(&spi, &mut link, &mut rx, 16, None);
 
-        let handle = thread::Builder::new()
+        let handle = match thread::Builder::new()
             .name("mzd-vip-hb".to_string())
             .stack_size(128 * 1024)
             .spawn(move || {
                 let mut rx = [0u8; VIP_FRAME_LEN];
-                let mut wdi_state = false;
+                let sys_gpio = Path::new("/sys/class/gpio");
                 let mut wdi_kicks: u64 = 0;
-                if toggle_wdi_best_effort(&mut wdi_state) {
+                if kick_hw_wdi_at(sys_gpio).is_ok() {
                     wdi_kicks = wdi_kicks.saturating_add(1);
                 }
                 let hb_period = Duration::from_millis(VIP_HEARTBEAT_INTERVAL_MS);
@@ -527,50 +787,24 @@ mod linux_vip {
                         last_hb = now;
                     }
                     if now.saturating_duration_since(last_wdi) >= hb_period {
-                        if toggle_wdi_best_effort(&mut wdi_state) {
+                        if kick_hw_wdi_at(sys_gpio).is_ok() {
                             wdi_kicks = wdi_kicks.saturating_add(1);
                         }
                         last_wdi = now;
                     }
 
                     let burst = if link.has_pending_tx() { 8 } else { 1 };
-                    for _ in 0..burst {
-                        if stop_bg.load(Ordering::Acquire) {
-                            break;
-                        }
-                        let (tx, sd) = link.next_tx_frame();
-                        if spi.xfer_ok(&tx, &mut rx, link.cs_change) {
-                            link.on_rx_frame(&rx, sd);
-                        } else {
-                            break;
-                        }
-                        if !link.has_pending_tx() {
-                            break;
-                        }
-                        thread::sleep(Duration::from_millis(1));
-                    }
-
+                    pump_vip_frames(&spi, &mut link, &mut rx, burst, Some(&stop_bg));
                     thread::sleep(Duration::from_millis(25));
                 }
 
-                // Flush one final `0x0030` heartbeat + DO_WDI toggle right before closing
+                // Flush one final `0x0030` heartbeat + DO_WDI pulse right before closing
                 // `/dev/spidev1.0` so the VIP active-mode ~7 s timer starts fresh across kexec.
                 link.enqueue_heartbeat();
-                if toggle_wdi_best_effort(&mut wdi_state) {
+                if kick_hw_wdi_at(sys_gpio).is_ok() {
                     wdi_kicks = wdi_kicks.saturating_add(1);
                 }
-                for _ in 0..8 {
-                    let (tx, sd) = link.next_tx_frame();
-                    if spi.xfer_ok(&tx, &mut rx, link.cs_change) {
-                        link.on_rx_frame(&rx, sd);
-                    } else {
-                        break;
-                    }
-                    if !link.has_pending_tx() {
-                        break;
-                    }
-                    thread::sleep(Duration::from_millis(1));
-                }
+                pump_vip_frames(&spi, &mut link, &mut rx, 8, None);
 
                 VipHeartbeatStats {
                     transfers: link.transfers,
@@ -581,8 +815,13 @@ mod linux_vip {
                     wdi_kicks,
                     cs_change: link.cs_change,
                 }
-            })
-            .ok()?;
+            }) {
+            Ok(h) => h,
+            Err(e) => {
+                eprintln!("MZD_VIP_HB_SPAWN_WARN: {e}");
+                return None;
+            }
+        };
 
         Some(VipHeartbeatGuard {
             stop,

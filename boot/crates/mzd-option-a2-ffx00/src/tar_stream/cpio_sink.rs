@@ -5,7 +5,6 @@
 #![forbid(unsafe_code)]
 
 use super::cpio_reader::{BoundedCpioReader, ProgressTracker};
-use super::cpio_zst::CpioHeader;
 use super::rootfs_io::{
     ensure_verified_parent_dir, open_extracted_file, validate_extract_relpath,
     validate_os_rootfs_symlink,
@@ -13,6 +12,7 @@ use super::rootfs_io::{
 use super::writeback::WritebackPacer;
 use super::{IO_CHUNK, MAX_LONG_NAME_BYTES};
 use crate::OptionA2Error;
+use mzd_boot_layout::cpio::CpioHeader;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -142,7 +142,7 @@ impl VerifySink {
                 }
             }
         }
-        self.drain_payload(reader, hdr.filesize)?;
+        self.drain_payload(reader, u64::from(hdr.filesize))?;
         self.entries.insert(rel, VirtualKind::File);
         self.extracted_files = self.extracted_files.saturating_add(1);
         Ok(())
@@ -355,7 +355,7 @@ impl<'a> DiskExtractor<'a> {
                 reader,
                 &first_path,
                 &target_path,
-                hdr.filesize,
+                u64::from(hdr.filesize),
                 perm_mode,
                 progress,
             );
@@ -373,7 +373,7 @@ impl<'a> DiskExtractor<'a> {
             out_f,
             FileStreamSpec {
                 target_path: &target_path,
-                filesize: hdr.filesize,
+                filesize: u64::from(hdr.filesize),
                 desired_mode: open_mode,
                 force_chmod: false,
             },
@@ -525,7 +525,7 @@ impl CpioSink<'_> {
                 }
             }
             S_IFLNK => {
-                if hdr.filesize == 0 || hdr.filesize > MAX_LONG_NAME_BYTES as u64 {
+                if hdr.filesize == 0 || (hdr.filesize as usize) > MAX_LONG_NAME_BYTES {
                     return Err(OptionA2Error::InvalidInput(format!(
                         "CPIO symlink `{raw_name}` target length {} out of bounds",
                         hdr.filesize

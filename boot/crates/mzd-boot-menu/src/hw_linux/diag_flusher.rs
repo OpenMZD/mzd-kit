@@ -96,7 +96,7 @@ impl LiveDiagLogFlusher {
 
     pub(super) fn join_with_keepalive<K: FnMut()>(&mut self, keepalive: K) {
         if let Some(job) = self.in_flight.take() {
-            match job.join_with_keepalive(true, Duration::from_millis(20), keepalive) {
+            match job.join_with_keepalive(false, Duration::from_millis(20), keepalive) {
                 Ok((res, updated_ignored)) => {
                     self.ignored_devs = updated_ignored;
                     if let Err(err) = res {
@@ -112,7 +112,7 @@ impl LiveDiagLogFlusher {
 impl Drop for LiveDiagLogFlusher {
     fn drop(&mut self) {
         if let Some(job) = self.in_flight.take() {
-            let _ = job.join_with_keepalive(true, Duration::from_millis(10), || {});
+            let _ = job.join_with_keepalive(false, Duration::from_millis(10), || {});
         }
     }
 }

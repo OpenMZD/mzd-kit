@@ -10,18 +10,21 @@
 //! - Carve native `ext4` Stage 2 (`mmcblk0p3`) and writable OS sandbox (`mmcblk0p4`)
 //!   strictly inside sectors reclaimed from `mmcblk0p1`.
 //! - Verify 100% bit-exact factory MBR revert invariants.
-//! - Expose the verified read-only multi-region SPI-NOR bootloader SHA-256 allowlist
-//!   (never performs any block-device or MTD I/O).
+//! - Expose the verified read-only multi-region SPI-NOR bootloader SHA-256 allowlist,
+//!   pure SVR4 `newc` CPIO & Sector-0 `TOOB` codecs, and strictly allowlisted
+//!   `/dev/mmcblk0boot1` atomic `MZB1` I/O (`mzb1_io`).
 
 #![forbid(unsafe_code)]
 
 pub mod classifier;
+pub mod cpio;
 mod mbr;
 pub mod mzb1;
 pub mod mzb1_io;
 pub mod mzd1;
 pub mod os_meta;
 pub mod sha256;
+pub mod toob;
 pub mod two_stage_mbr;
 
 pub use mbr::{parse_factory_mbr_sector, DiskGeometry, FactoryMbrLayout, MbrPartition};

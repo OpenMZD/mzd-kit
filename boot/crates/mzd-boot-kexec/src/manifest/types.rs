@@ -4,7 +4,6 @@
 #![forbid(unsafe_code)]
 
 use crate::sha256::DigestParseError;
-use serde::de::value::StrDeserializer;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
@@ -72,8 +71,6 @@ pub enum PayloadKind {
 }
 
 impl PayloadKind {
-    pub const ALL: [Self; 4] = [Self::KexecModule, Self::Kernel, Self::Dtb, Self::Initramfs];
-
     pub fn as_key(self) -> &'static str {
         match self {
             Self::KexecModule => "kexec_module",
@@ -111,18 +108,6 @@ impl SafeRelPath {
         &self.0
     }
 
-    pub fn segments(&self) -> impl Iterator<Item = &str> {
-        self.0.split('/')
-    }
-
-    pub fn join_under(&self, root: &Path) -> PathBuf {
-        let mut out = root.to_path_buf();
-        for seg in self.segments() {
-            out.push(seg);
-        }
-        out
-    }
-
     pub fn to_path_buf(&self) -> PathBuf {
         PathBuf::from(&self.0)
     }
@@ -155,15 +140,6 @@ impl KexecMode {
             Self::Staged => "staged",
         }
     }
-
-    pub fn parse(s: &str) -> Result<Self, ManifestError> {
-        Self::deserialize(StrDeserializer::<serde::de::value::Error>::new(s)).map_err(|err| {
-            ManifestError::InvalidValue {
-                field: "kexec_mode".to_string(),
-                reason: err.to_string(),
-            }
-        })
-    }
 }
 
 impl fmt::Display for KexecMode {
@@ -189,15 +165,6 @@ impl EscapeHatch {
             Self::None => "none",
         }
     }
-
-    pub fn parse(s: &str) -> Result<Self, ManifestError> {
-        Self::deserialize(StrDeserializer::<serde::de::value::Error>::new(s)).map_err(|err| {
-            ManifestError::InvalidValue {
-                field: "safety.escape_hatch".to_string(),
-                reason: err.to_string(),
-            }
-        })
-    }
 }
 
 impl fmt::Display for EscapeHatch {
@@ -209,8 +176,6 @@ impl fmt::Display for EscapeHatch {
 /// Errors produced while parsing or validating a `.mzd` bundle `manifest.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ManifestError {
-    #[error("failed to read manifest {}: {detail}", path.display())]
-    Io { path: PathBuf, detail: String },
     #[error("TOML parse error: {0}")]
     Toml(String),
     #[error("missing required manifest field `{0}`")]

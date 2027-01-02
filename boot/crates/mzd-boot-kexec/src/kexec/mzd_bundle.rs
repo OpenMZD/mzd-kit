@@ -3,7 +3,9 @@
 
 #![forbid(unsafe_code)]
 
-use super::bundle::{verify_bundle_from_mzd, RetainedBundlePayloads, VerifiedBundleReport};
+use super::bundle::{
+    verify_bundle_from_mzd, RetainMode, RetainedBundlePayloads, VerifiedBundleReport,
+};
 use super::KexecError;
 use crate::manifest::{
     parse_bundle_manifest, validate_safe_rel_path, BootManifest, BUNDLE_MANIFEST_FILENAME,
@@ -476,7 +478,31 @@ impl MzdBundleReader {
         retain_initramfs: bool,
         cancel: &AtomicBool,
     ) -> Result<(VerifiedBundleReport, RetainedBundlePayloads), KexecError> {
-        verify_bundle_from_mzd(self, retain_strict_extras, retain_initramfs, cancel)
+        verify_bundle_from_mzd(
+            self,
+            RetainMode::Pack {
+                strict_extras: retain_strict_extras,
+                initramfs: retain_initramfs,
+            },
+            cancel,
+        )
+    }
+
+    /// Verify every declared payload in a single pass and retain the exact SHA-256-verified
+    /// boot buffers (`kexec_module`, `kernel`, `dtb`, and optionally `initramfs`) needed for live
+    /// kexec or Stock carrier chainloading.
+    pub fn verify_and_retain_boot_payloads(
+        &mut self,
+        retain_initramfs: bool,
+        cancel: &AtomicBool,
+    ) -> Result<(VerifiedBundleReport, RetainedBundlePayloads), KexecError> {
+        verify_bundle_from_mzd(
+            self,
+            RetainMode::BootPayloads {
+                initramfs: retain_initramfs,
+            },
+            cancel,
+        )
     }
 }
 

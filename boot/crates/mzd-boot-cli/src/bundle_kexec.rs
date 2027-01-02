@@ -5,8 +5,8 @@
 
 use crate::{json_escape, print_usage, require_str, CmdResult, EXIT_DEFERRED_ON_REVERSE};
 use mzd_boot_kexec::kexec::{
-    native_kexec_transport, run_live_usb_override, verify_mzd_bundle, KexecPlan, LiveUsbOptions,
-    LiveUsbOutcome, VerifiedBundleReport,
+    run_live_usb_override, verify_mzd_bundle, KexecPlan, LiveUsbOptions, LiveUsbOutcome,
+    VerifiedBundleReport,
 };
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -399,8 +399,6 @@ pub(crate) fn run_live_usb_boot(args: &[String]) -> Result<CmdResult, String> {
         print_usage();
         return Ok(CmdResult::ok(String::new()));
     }
-    let mut transport = native_kexec_transport();
-    let outcome =
-        run_live_usb_override(&parsed.opts, transport.as_mut()).map_err(|e| e.to_string())?;
+    let outcome = run_live_usb_override(&parsed.opts).map_err(|e| e.to_string())?;
     Ok(format_live_usb_outcome(outcome, &parsed.opts, parsed.json))
 }

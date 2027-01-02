@@ -1,19 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Zero-brick `.mzd` OS bundle chainload orchestrator (`dry_run` and `execute_boot`).
-//!
-//! Enforces the zero-brick safety contract:
-//! 1. Open `.mzd` archive (`O_NOFOLLOW`) and parse embedded `manifest.toml` schema v2 (`< 1 ms`).
-//! 2. Check FMVSS 111 Reverse GPIO interlock (`defer_on_reverse`) and early-boot
-//!    escape hatch (`hold-back`) BEFORE hashing payloads.
-//! 3. Verify SHA-256 of all declared `.mzd` payloads from the exact same open FD (zero reopen
-//!    TOCTOU), then close the archive before storage quiesce.
-//! 4. Re-check Reverse + Escape Hatch after multi-second payload hashing.
-//! 5. Quiesce storage (`sync()` + `MS_REMOUNT | MS_RDONLY` on `/tmp/mnt/data_persist`) and
-//!    stage `GLK2` payload in DDR3.
-//! 6. Final Reverse interlock check, then `SYS_init_module(oc_kexec_jump.ko)`.
 
 use crate::manifest::{BootManifest, EscapeHatch, PayloadKind};
-use crate::platform::{ChainloadPlatform, KexecRequest};
+use crate::platform::{CarrierPlatform, KexecRequest};
 use crate::stager::{
     StagedSummary, module_supports_glk2_cached, module_supports_glk2_dtb_r2,
     prepare_cached_stage_payload_with_initramfs,
@@ -107,19 +96,19 @@ pub enum DryRunOutcome {
 /// Result of `execute_boot`.
 #[derive(Debug)]
 pub enum BootOutcome {
-    /// `SYS_init_module` returned `Ok(())` (in production on ARMv7, jump never returns).
     Chainloaded {
         manifest: Box<BootManifest>,
         report: VerificationReport,
         staged_summary: Option<StagedSummary>,
     },
-    /// Safely declined kexec -> fall through to stock Mazda Connect.
-    FallthroughToStock { reason: FallthroughReason },
+    FallthroughToStock {
+        reason: FallthroughReason,
+    },
 }
 
 /// Evaluate the full chainload policy directly against a single-file `.mzd` OS bundle
 /// with zero writes to disk or hardware.
-pub fn dry_run(mzd_path: &Path, platform: &mut dyn ChainloadPlatform) -> DryRunOutcome {
+pub fn dry_run(mzd_path: &Path, platform: &mut CarrierPlatform) -> DryRunOutcome {
     let mut reader = match MzdBundleReader::open(mzd_path) {
         Ok(r) => r,
         Err(e) => {
@@ -158,9 +147,8 @@ pub fn dry_run(mzd_path: &Path, platform: &mut dyn ChainloadPlatform) -> DryRunO
 pub fn execute_boot(
     mzd_path: &Path,
     module_params: &str,
-    platform: &mut dyn ChainloadPlatform,
+    platform: &mut CarrierPlatform,
 ) -> BootOutcome {
-    // 1. Open `.mzd` ZIP and parse embedded `manifest.toml` (< 1 ms, no payload reads yet).
     let mut reader = match MzdBundleReader::open(mzd_path) {
         Ok(r) => r,
         Err(e) => {
@@ -171,13 +159,10 @@ pub fn execute_boot(
     };
     let manifest = reader.manifest().clone();
 
-    // 2. Check Reverse GPIO (FMVSS 111) & Escape Hatch BEFORE hashing multi-MiB payloads.
     if let Some(reason) = check_safety_interlocks(&manifest, platform) {
         return BootOutcome::FallthroughToStock { reason };
     }
 
-    // 3. Verify & load payloads from the exact same open `.mzd` descriptor (zero reopen TOCTOU),
-    //    then drop `reader` immediately so no open FD pins the USB mount during quiesce.
     let loaded = match verify::verify_and_load_mzd_boot_payloads_from_reader(mzd_path, &mut reader)
     {
         Ok(v) => v,
@@ -196,46 +181,35 @@ fn finish_boot_handoff(
     manifest: BootManifest,
     loaded: VerifiedBootPayloads,
     module_params: &str,
-    platform: &mut dyn ChainloadPlatform,
+    platform: &mut CarrierPlatform,
 ) -> BootOutcome {
     let report = loaded.report;
     let module_bytes = loaded.module_bytes;
     let staged_buffers = loaded.staged_buffers;
-    let initramfs_path = loaded.initramfs_path;
 
-    // 4. Re-check Reverse + Escape Hatch AFTER multi-second payload hashing
-    //    (closes FMVSS 111 Reverse TOCTOU race!).
     if let Some(reason) = check_safety_interlocks(&manifest, platform) {
         return BootOutcome::FallthroughToStock { reason };
     }
 
-    // 5. Clean storage quiesce: sync() + remount /tmp/mnt/data_persist RO.
     if let Err(e) = platform.quiesce_storage() {
         return BootOutcome::FallthroughToStock {
             reason: FallthroughReason::StorageQuiesceFailed(e.to_string()),
         };
     }
 
-    // 5a. GLK2 cached staging for `oc_kexec_jump.ko`.
     let staged_summary = match stage_for_glk2(&module_bytes, staged_buffers, platform) {
         Ok(staged) => staged,
         Err(reason) => return BootOutcome::FallthroughToStock { reason },
     };
 
-    // 5b. Final FMVSS 111 Reverse check immediately BEFORE SYS_init_module!
     if let Some(reason) = check_final_reverse_interlock(&manifest, platform) {
         rollback_staged_boot(platform, true);
         return BootOutcome::FallthroughToStock { reason };
     }
 
-    // 6. Invoke SYS_init_module(oc_kexec*.ko) with exact verified module bytes.
     let req = KexecRequest {
         module_bytes: &module_bytes,
         module_path: payload_path(&report, PayloadKind::KexecModule),
-        kernel_path: payload_path(&report, PayloadKind::Kernel),
-        dtb_path: payload_path(&report, PayloadKind::Dtb),
-        initramfs_path: initramfs_path.as_deref(),
-        cmdline: manifest.cmdline.as_deref(),
         module_params,
     };
 
@@ -256,7 +230,7 @@ fn finish_boot_handoff(
 fn stage_for_glk2(
     module_bytes: &[u8],
     staged_buffers: verify::StagedBootBuffers,
-    platform: &mut dyn ChainloadPlatform,
+    platform: &mut CarrierPlatform,
 ) -> Result<StagedSummary, FallthroughReason> {
     if !module_supports_glk2_cached(module_bytes) {
         eprintln!(
@@ -291,7 +265,7 @@ fn stage_for_glk2(
 
 fn check_final_reverse_interlock(
     manifest: &BootManifest,
-    platform: &mut dyn ChainloadPlatform,
+    platform: &mut CarrierPlatform,
 ) -> Option<FallthroughReason> {
     if !manifest.safety.defer_on_reverse {
         return None;
@@ -303,7 +277,7 @@ fn check_final_reverse_interlock(
     }
 }
 
-fn rollback_staged_boot(platform: &mut dyn ChainloadPlatform, clear_kernel: bool) {
+fn rollback_staged_boot(platform: &mut CarrierPlatform, clear_kernel: bool) {
     if clear_kernel {
         let _ = platform.clear_staged_kernel();
     }
@@ -312,7 +286,7 @@ fn rollback_staged_boot(platform: &mut dyn ChainloadPlatform, clear_kernel: bool
 
 fn check_safety_interlocks(
     manifest: &BootManifest,
-    platform: &mut dyn ChainloadPlatform,
+    platform: &mut CarrierPlatform,
 ) -> Option<FallthroughReason> {
     if manifest.safety.defer_on_reverse {
         match platform.is_reverse_engaged() {

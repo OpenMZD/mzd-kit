@@ -15,12 +15,10 @@
 #[cfg(test)]
 mod tests;
 
-use crate::mbr::decode_mbr_entry;
+use crate::mbr::{decode_mbr_sector_entries, validate_part_bounds};
+use crate::toob::{parse_toob_sector0, TOOB_TYPE_CMDLINE, TOOB_TYPE_INITRD, TOOB_TYPE_KERNEL};
 use crate::two_stage_mbr::STAGE2_P3_SECTORS;
-use crate::{
-    parse_factory_mbr_sector, DiskGeometry, MbrPartition, MBR_ENTRY_SIZE, MBR_SIGNATURE,
-    MBR_SIG_OFFSET, MBR_TABLE_OFFSET, MBR_TYPE_LINUX, SECTOR_SIZE,
-};
+use crate::{parse_factory_mbr_sector, DiskGeometry, MbrPartition, MBR_TYPE_LINUX, SECTOR_SIZE};
 use std::fmt;
 
 /// Minimum plausible eMMC user-area size (`512 MiB` = `1,048,576` 512-byte sectors).
@@ -31,14 +29,6 @@ pub const MIN_PLAUSIBLE_FFX00_SECTORS: u32 = 16_384;
 pub const MAX_PLAUSIBLE_FFX00_SECTORS: u32 = 262_144;
 /// Mandatory IBC `0x00912af8` bulk-read off-by-one tail headroom (`64` sectors).
 const IBC_TAIL_HEADROOM_SECTORS: u32 = 64;
-/// Sector-0 `TOOB` magic (`"TOOB"` LE).
-const TOOB_MAGIC: u32 = 0x424f_4f54;
-const TOOB_ENTRIES_OFFSET: usize = 0x40;
-const TOOB_ENTRY_SIZE: u32 = 20;
-const TOOB_MAX_ENTRIES: usize = (512 - TOOB_ENTRIES_OFFSET) / (TOOB_ENTRY_SIZE as usize);
-const TOOB_TYPE_KERNEL: u32 = 0;
-const TOOB_TYPE_INITRD: u32 = 1;
-const TOOB_TYPE_CMDLINE: u32 = 2;
 /// 256 KiB slot alignment (`512` sectors) for Stage 1 / Option A2 `type=2` cmdline placement.
 const FFX00_SLOT_ALIGN_SECTORS: u32 = 512;
 /// Protective GPT partition type byte inside MBR partition entries.
@@ -105,7 +95,6 @@ pub enum UnsupportedReason {
     Ffx00Geometry { total_sectors: u32 },
     Ffx00InvalidToob { detail: String },
     Ffx00UnknownLayout,
-    LayoutMismatch { detail: String },
 }
 
 impl UnsupportedReason {
@@ -127,7 +116,6 @@ impl UnsupportedReason {
             Self::Ffx00Geometry { .. } => "CMU-FFX-02",
             Self::Ffx00InvalidToob { .. } => "CMU-FFX-03",
             Self::Ffx00UnknownLayout => "CMU-FFX-04",
-            Self::LayoutMismatch { .. } => "CMU-LAY-01",
         }
     }
 }
@@ -172,7 +160,6 @@ impl fmt::Display for UnsupportedReason {
             }
             Self::Ffx00InvalidToob { detail } => write!(f, "invalid /dev/ffx00 TOOB: {detail}"),
             Self::Ffx00UnknownLayout => write!(f, "unrecognized /dev/ffx00 TOOB entry layout"),
-            Self::LayoutMismatch { detail } => write!(f, "CMU storage layout mismatch: {detail}"),
         }
     }
 }
@@ -205,19 +192,6 @@ impl CmuStorageState {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct ParsedToobEntry {
-    kind: u32,
-    start_sector: u32,
-    num_sectors: u32,
-}
-
-impl ParsedToobEntry {
-    fn end_excl(self) -> Option<u32> {
-        self.start_sector.checked_add(self.num_sectors)
-    }
-}
-
 /// Pure, read-only structural classifier for a 512-byte `/dev/ffx00` Sector 0 `TOOB`.
 pub fn classify_ffx00_toob(
     sector0: &[u8; 512],
@@ -226,57 +200,12 @@ pub fn classify_ffx00_toob(
     if !(MIN_PLAUSIBLE_FFX00_SECTORS..=MAX_PLAUSIBLE_FFX00_SECTORS).contains(&total_sectors) {
         return Err(UnsupportedReason::Ffx00Geometry { total_sectors });
     }
-    let magic = u32::from_le_bytes([sector0[0], sector0[1], sector0[2], sector0[3]]);
-    if magic != TOOB_MAGIC {
-        return Err(UnsupportedReason::Ffx00InvalidToob {
-            detail: format!("missing TOOB magic (got 0x{magic:08x})"),
-        });
-    }
-    let count = u32::from_le_bytes([sector0[4], sector0[5], sector0[6], sector0[7]]) as usize;
-    if count == 0 || count > TOOB_MAX_ENTRIES {
-        return Err(UnsupportedReason::Ffx00InvalidToob {
-            detail: format!("invalid TOOB entry count {count}"),
-        });
-    }
-
-    let mut entries = Vec::with_capacity(count);
-    for i in 0..count {
-        let off = TOOB_ENTRIES_OFFSET + i * (TOOB_ENTRY_SIZE as usize);
-        let kind = u32::from_le_bytes(sector0[off..off + 4].try_into().unwrap());
-        let entry_size = u32::from_le_bytes(sector0[off + 4..off + 8].try_into().unwrap());
-        let payload_bytes = u32::from_le_bytes(sector0[off + 8..off + 12].try_into().unwrap());
-        let start_sector = u32::from_le_bytes(sector0[off + 12..off + 16].try_into().unwrap());
-        let num_sectors = u32::from_le_bytes(sector0[off + 16..off + 20].try_into().unwrap());
-
-        if entry_size != TOOB_ENTRY_SIZE {
-            return Err(UnsupportedReason::Ffx00InvalidToob {
-                detail: format!("entry[{i}] entry_size={entry_size} != {TOOB_ENTRY_SIZE}"),
-            });
+    let table = parse_toob_sector0(sector0, total_sectors).map_err(|e| {
+        UnsupportedReason::Ffx00InvalidToob {
+            detail: e.to_string(),
         }
-        let end_excl = start_sector.checked_add(num_sectors).ok_or_else(|| {
-            UnsupportedReason::Ffx00InvalidToob {
-                detail: format!("entry[{i}] sector overflow"),
-            }
-        })?;
-        if start_sector == 0 || num_sectors == 0 || end_excl > total_sectors {
-            return Err(UnsupportedReason::Ffx00InvalidToob {
-                detail: format!(
-                    "entry[{i}] range [{start_sector}..{end_excl}) outside 1..{total_sectors}"
-                ),
-            });
-        }
-        let capacity = u64::from(num_sectors) * SECTOR_SIZE;
-        if payload_bytes == 0 || u64::from(payload_bytes) > capacity {
-            return Err(UnsupportedReason::Ffx00InvalidToob {
-                detail: format!("entry[{i}] payload_bytes={payload_bytes} outside 1..={capacity}"),
-            });
-        }
-        entries.push(ParsedToobEntry {
-            kind,
-            start_sector,
-            num_sectors,
-        });
-    }
+    })?;
+    let entries = &table.entries;
 
     let max_end_excl = total_sectors.saturating_sub(IBC_TAIL_HEADROOM_SECTORS);
     let k = entries.iter().find(|e| e.kind == TOOB_TYPE_KERNEL);
@@ -289,7 +218,7 @@ pub fn classify_ffx00_toob(
             && c.start_sector >= FFX00_SLOT_ALIGN_SECTORS
             && (c.start_sector % FFX00_SLOT_ALIGN_SECTORS) == 0
             && k.start_sector == c.start_sector.saturating_add(16)
-            && k.end_excl().is_some_and(|e| e <= max_end_excl)
+            && k.end_sector_excl().is_some_and(|e| e <= max_end_excl)
         {
             return Ok(Ffx00ToobKind::Stage1TwoEntry);
         }
@@ -301,7 +230,7 @@ pub fn classify_ffx00_toob(
         if k.start_sector < FFX00_SLOT_ALIGN_SECTORS
             && entries
                 .iter()
-                .all(|e| e.end_excl().is_some_and(|end| end <= max_end_excl))
+                .all(|e| e.end_sector_excl().is_some_and(|end| end <= max_end_excl))
         {
             return Ok(Ffx00ToobKind::FactoryStock);
         }
@@ -321,15 +250,8 @@ fn validate_emmc_mbr(
     mbr: &[u8; 512],
     total_sectors: u64,
 ) -> Result<ValidatedMbrParts, UnsupportedReason> {
-    if mbr[MBR_SIG_OFFSET..512] != MBR_SIGNATURE {
-        return Err(UnsupportedReason::MbrSignatureInvalid);
-    }
-
-    let mut parts: [Option<MbrPartition>; 4] = [None; 4];
-    for (idx, slot) in parts.iter_mut().enumerate() {
-        let off = MBR_TABLE_OFFSET + idx * MBR_ENTRY_SIZE;
-        *slot = decode_mbr_entry(&mbr[off..off + MBR_ENTRY_SIZE], (idx + 1) as u8);
-    }
+    let parts =
+        decode_mbr_sector_entries(mbr).map_err(|_| UnsupportedReason::MbrSignatureInvalid)?;
 
     if parts
         .iter()
@@ -341,31 +263,17 @@ fn validate_emmc_mbr(
 
     let populated: Vec<MbrPartition> = parts.iter().flatten().copied().collect();
     for p in &populated {
-        if p.start_sector == 0 || p.sector_count == 0 {
-            return Err(UnsupportedReason::MbrPartitionBounds {
-                detail: format!("p{} has zero start or sector_count", p.index),
-            });
-        }
-        let Ok(end) = p.end_sector() else {
-            return Err(UnsupportedReason::MbrPartitionBounds {
-                detail: format!("p{} sector overflow", p.index),
-            });
-        };
-        if end > total_sectors {
-            return Err(UnsupportedReason::MbrPartitionBounds {
-                detail: format!("p{} end {end} > disk {total_sectors}", p.index),
-            });
-        }
+        validate_part_bounds(p, total_sectors).map_err(|e| {
+            UnsupportedReason::MbrPartitionBounds {
+                detail: format!("p{}: {e}", p.index),
+            }
+        })?;
     }
     for i in 0..populated.len() {
         for j in (i + 1)..populated.len() {
-            let a = populated[i];
-            let b = populated[j];
-            let a_end = a.end_sector().unwrap_or(u64::MAX);
-            let b_end = b.end_sector().unwrap_or(u64::MAX);
-            if a.start_sector < b_end && b.start_sector < a_end {
+            if populated[i].overlaps(&populated[j]).unwrap_or(true) {
                 return Err(UnsupportedReason::MbrPartitionBounds {
-                    detail: format!("p{} overlaps p{}", a.index, b.index),
+                    detail: format!("p{} overlaps p{}", populated[i].index, populated[j].index),
                 });
             }
         }
@@ -382,16 +290,23 @@ fn validate_emmc_mbr(
     })
 }
 
-fn validate_boot1_state(boot1: Boot1ProbeState) -> Result<(), UnsupportedReason> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ValidBoot1State {
+    Blank,
+    HasMzb1,
+    HasFactoryAnchor,
+}
+
+fn validate_boot1_state(boot1: Boot1ProbeState) -> Result<ValidBoot1State, UnsupportedReason> {
     match boot1 {
         Boot1ProbeState::Unavailable => Err(UnsupportedReason::Boot1Unavailable),
         Boot1ProbeState::UnknownNonZero { first4 } => {
             Err(UnsupportedReason::Boot1UnknownData { first4 })
         }
         Boot1ProbeState::TooSmall { bytes } => Err(UnsupportedReason::Boot1TooSmall { bytes }),
-        Boot1ProbeState::Blank | Boot1ProbeState::HasMzb1 | Boot1ProbeState::HasFactoryAnchor => {
-            Ok(())
-        }
+        Boot1ProbeState::Blank => Ok(ValidBoot1State::Blank),
+        Boot1ProbeState::HasMzb1 => Ok(ValidBoot1State::HasMzb1),
+        Boot1ProbeState::HasFactoryAnchor => Ok(ValidBoot1State::HasFactoryAnchor),
     }
 }
 
@@ -401,7 +316,7 @@ fn classify_two_stage_four_part(
     p3: MbrPartition,
     p4: MbrPartition,
     toob_kind: Ffx00ToobKind,
-    boot1: Boot1ProbeState,
+    boot1: ValidBoot1State,
 ) -> CmuStorageState {
     let p2_end = p2.end_sector().unwrap_or(0);
     let p1_end = p1.end_sector().unwrap_or(0);
@@ -432,19 +347,16 @@ fn classify_two_stage_four_part(
         });
     }
     match (toob_kind, boot1) {
-        (Ffx00ToobKind::Stage1TwoEntry, Boot1ProbeState::HasMzb1) => {
+        (Ffx00ToobKind::Stage1TwoEntry, ValidBoot1State::HasMzb1) => {
             CmuStorageState::TwoStageInstalled
         }
         (Ffx00ToobKind::FactoryStock, _)
-        | (Ffx00ToobKind::Stage1TwoEntry, Boot1ProbeState::Blank)
-        | (Ffx00ToobKind::Stage1TwoEntry, Boot1ProbeState::HasFactoryAnchor) => {
+        | (Ffx00ToobKind::Stage1TwoEntry, ValidBoot1State::Blank)
+        | (Ffx00ToobKind::Stage1TwoEntry, ValidBoot1State::HasFactoryAnchor) => {
             CmuStorageState::IncompleteRecovery {
                 detail: "4-partition eMMC without finalized Stage 1 + MZB1 commit".to_string(),
             }
         }
-        _ => CmuStorageState::UnsupportedStorage(UnsupportedReason::LayoutMismatch {
-            detail: "4-partition eMMC paired with unexpected /dev/ffx00 or boot1 state".to_string(),
-        }),
     }
 }
 
@@ -462,9 +374,10 @@ pub fn classify_cmu_storage(snap: &CmuStorageSnapshot) -> CmuStorageState {
         Ok(p) => p,
         Err(reason) => return CmuStorageState::UnsupportedStorage(reason),
     };
-    if let Err(reason) = validate_boot1_state(snap.boot1) {
-        return CmuStorageState::UnsupportedStorage(reason);
-    }
+    let valid_boot1 = match validate_boot1_state(snap.boot1) {
+        Ok(b) => b,
+        Err(reason) => return CmuStorageState::UnsupportedStorage(reason),
+    };
 
     let (Some(ffx_total), Some(ref ffx_s0)) = (snap.ffx00_total_sectors, snap.ffx00_sector0) else {
         return CmuStorageState::UnsupportedStorage(UnsupportedReason::Ffx00Unreadable);
@@ -487,8 +400,8 @@ pub fn classify_cmu_storage(snap: &CmuStorageSnapshot) -> CmuStorageState {
                     },
                 );
             }
-            match (toob_kind, snap.boot1) {
-                (Ffx00ToobKind::FactoryStock, Boot1ProbeState::HasMzb1) => {
+            match (toob_kind, valid_boot1) {
+                (Ffx00ToobKind::FactoryStock, ValidBoot1State::HasMzb1) => {
                     CmuStorageState::IncompleteRecovery {
                         detail: "2-partition MBR with Stock TOOB but residual MZB1 on boot1"
                             .to_string(),
@@ -501,7 +414,7 @@ pub fn classify_cmu_storage(snap: &CmuStorageSnapshot) -> CmuStorageState {
             }
         }
         (Some(p3), Some(p4)) => {
-            classify_two_stage_four_part(parts.p1, parts.p2, p3, p4, toob_kind, snap.boot1)
+            classify_two_stage_four_part(parts.p1, parts.p2, p3, p4, toob_kind, valid_boot1)
         }
         (Some(_), None) => {
             CmuStorageState::UnsupportedStorage(UnsupportedReason::UnexpectedPartitions {

@@ -57,14 +57,17 @@ fn open_ro_nofollow(path: &Path) -> Result<std::fs::File, OptionA2Error> {
     Ok(file)
 }
 
-/// **Layer 2 (`mmcblk0boot1`) Clean-Canvas Check:** Strictly read-only inspection verifying that
-/// `boot1_path` is `>= 512 KiB` and is either 100% `0x00`, 100% `0xff`, or (ONLY when
-/// `allow_existing_mzd_boot == true`) carries a valid `MZF1` factory anchor or `MZB1 v2` control
-/// block. Any other non-blank content fails closed!
-pub fn verify_boot1_clean_canvas(
-    boot1_path: &Path,
-    allow_existing_mzd_boot: bool,
-) -> Result<(u64, Boot1CanvasState), OptionA2Error> {
+pub(crate) struct Boot1ScanSummary {
+    pub(crate) total_bytes: u64,
+    pub(crate) is_block: bool,
+    pub(crate) all_zero: bool,
+    pub(crate) all_ff: bool,
+    pub(crate) first4: [u8; 4],
+}
+
+/// Strictly read-only bounded streaming scan of `boot1_path` with `O_NOFOLLOW | O_CLOEXEC`,
+/// 64 KiB heap buffer (128 KiB stack-safe), and unconditional `EXT_CSD[179] = 0` restore.
+pub(crate) fn scan_boot1_ro(boot1_path: &Path) -> Result<Boot1ScanSummary, OptionA2Error> {
     let file = open_ro_nofollow(boot1_path)?;
     let is_block = file
         .metadata()
@@ -74,11 +77,11 @@ pub fn verify_boot1_clean_canvas(
 
     // Move `file` into the inner closure so it unconditionally closes BEFORE `emmc_guard`
     // restores `EXT_CSD[179] = 0`, even on early read/cap errors.
-    let scan_res: Result<(u64, bool, bool, [u8; 4]), OptionA2Error> = (move || {
+    let scan_res: Result<Boot1ScanSummary, OptionA2Error> = (move || {
         let mut file = file;
         // Heap-allocated to stay well inside Stock Linux 3.0.35's 128 KiB `RLIMIT_STACK`.
         let mut buf = vec![0u8; 65_536];
-        let mut total: u64 = 0;
+        let mut total_bytes: u64 = 0;
         let mut all_zero = true;
         let mut all_ff = true;
         let mut first4 = [0u8; 4];
@@ -102,41 +105,57 @@ pub fn verify_boot1_clean_canvas(
             if all_ff && buf[..n].iter().any(|&b| b != 0xff) {
                 all_ff = false;
             }
-            total = total.saturating_add(n as u64);
-            if total > MAX_BOOT1_BYTES {
+            total_bytes = total_bytes.saturating_add(n as u64);
+            if total_bytes > MAX_BOOT1_BYTES {
                 return Err(OptionA2Error::InvalidInput(format!(
                     "{} exceeds bounded boot1 read cap {MAX_BOOT1_BYTES} bytes",
                     boot1_path.display()
                 )));
             }
         }
-        Ok((total, all_zero, all_ff, first4))
+        Ok(Boot1ScanSummary {
+            total_bytes,
+            is_block,
+            all_zero,
+            all_ff,
+            first4,
+        })
     })();
-    let (total, all_zero, all_ff, first4) =
-        crate::mzf1::finish_with_emmc_restore(scan_res, emmc_guard)?;
+    crate::mzf1::finish_with_emmc_restore(scan_res, emmc_guard)
+}
 
-    if total < MIN_BOOT1_BYTES {
+/// **Layer 2 (`mmcblk0boot1`) Clean-Canvas Check:** Strictly read-only inspection verifying that
+/// `boot1_path` is `>= 512 KiB` and is either 100% `0x00`, 100% `0xff`, or (ONLY when
+/// `allow_existing_mzd_boot == true`) carries a valid `MZF1` factory anchor or `MZB1 v2` control
+/// block. Any other non-blank content fails closed!
+pub fn verify_boot1_clean_canvas(
+    boot1_path: &Path,
+    allow_existing_mzd_boot: bool,
+) -> Result<(u64, Boot1CanvasState), OptionA2Error> {
+    let scan = scan_boot1_ro(boot1_path)?;
+    if scan.total_bytes < MIN_BOOT1_BYTES {
         return Err(OptionA2Error::SafetyInterlock(format!(
-            "Layer 2 REFUSED: {} size {total} bytes < minimum {MIN_BOOT1_BYTES} bytes (512 KiB)",
-            boot1_path.display()
+            "Layer 2 REFUSED: {} size {} bytes < minimum {MIN_BOOT1_BYTES} bytes (512 KiB)",
+            boot1_path.display(),
+            scan.total_bytes
         )));
     }
-    if all_zero {
-        return Ok((total, Boot1CanvasState::BlankZero));
+    if scan.all_zero {
+        return Ok((scan.total_bytes, Boot1CanvasState::BlankZero));
     }
-    if all_ff {
-        return Ok((total, Boot1CanvasState::BlankFf));
+    if scan.all_ff {
+        return Ok((scan.total_bytes, Boot1CanvasState::BlankFf));
     }
     if allow_existing_mzd_boot {
         if let Ok(Some(_mzf1)) = crate::mzf1::read_mzf1_anchor(boot1_path) {
             return Ok((
-                total,
+                scan.total_bytes,
                 Boot1CanvasState::ExistingMzdBoot(crate::mzf1::MZF1_MAGIC),
             ));
         }
-        if let Ok(Some(_mzb1)) = crate::mzf1::read_mzb1_guarded(boot1_path, !is_block) {
+        if let Ok(Some(_mzb1)) = crate::mzf1::read_mzb1_guarded(boot1_path, !scan.is_block) {
             return Ok((
-                total,
+                scan.total_bytes,
                 Boot1CanvasState::ExistingMzdBoot(mzd_boot_layout::mzb1::MZB1_MAGIC),
             ));
         }
@@ -145,10 +164,10 @@ pub fn verify_boot1_clean_canvas(
     Err(OptionA2Error::SafetyInterlock(format!(
         "Layer 2 REFUSED: {} is NOT blank (first 4 bytes {:02x} {:02x} {:02x} {:02x}); refusing to overwrite unknown eMMC boot1 data",
         boot1_path.display(),
-        first4[0],
-        first4[1],
-        first4[2],
-        first4[3]
+        scan.first4[0],
+        scan.first4[1],
+        scan.first4[2],
+        scan.first4[3]
     )))
 }
 

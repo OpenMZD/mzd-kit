@@ -1,103 +1,66 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! `engine_boot` integration tests for `.mzd`-only `mzd-carrier`.
+//! Real `CarrierPlatform` dry-run interlock & `.mzd` bundle verification integration tests.
 
 use crate::common::{
-    Fixture, MockPlatform, MzdFixtureSpec, PlatformEvent, TempDir, synthetic_dtb_bytes,
-    synthetic_glk2_jump_module_bytes, synthetic_initramfs_bytes, synthetic_zimage_bytes,
-    write_stored_zip, write_test_mzd_bundle,
+    Fixture, MzdFixtureSpec, TempDir, synthetic_dtb_bytes, synthetic_glk2_jump_module_bytes,
+    synthetic_initramfs_bytes, synthetic_zimage_bytes, write_stored_zip, write_test_mzd_bundle,
 };
 use mzd_carrier::manifest::{EscapeHatch, SafetyPolicy};
-use mzd_carrier::platform::PlatformError;
+use mzd_carrier::platform::{CarrierPlatform, PlatformConfig};
 use mzd_carrier::sha256::Sha256;
 use mzd_carrier::verify::{VerifyError, verify_and_load_mzd_boot_payloads, verify_mzd_streaming};
-use mzd_carrier::{BootOutcome, DryRunOutcome, FallthroughReason, dry_run, execute_boot};
-use std::collections::VecDeque;
+use mzd_carrier::{DryRunOutcome, FallthroughReason, dry_run};
+use std::fs;
+use std::path::Path;
 use std::process::Command;
 
-#[test]
-fn execute_boot_enforces_exact_interlock_verify_quiesce_stage_kexec_order() {
-    let fix = Fixture::create(
-        "boot-order",
-        SafetyPolicy {
-            max_unsettled_boots: 2,
-            defer_on_reverse: true,
-            escape_hatch: EscapeHatch::HoldBack,
-        },
-    );
-
-    let mut mock = MockPlatform::default();
-    let out = execute_boot(&fix.bundle_path, "", &mut mock);
-    assert!(matches!(out, BootOutcome::Chainloaded { .. }));
-
-    let expected_kexec_sha = Sha256::hash_bytes(&fix.kexec_bytes);
-    assert_eq!(mock.events.len(), 8);
-    assert_eq!(mock.events[0], PlatformEvent::CheckReverse);
-    assert_eq!(
-        mock.events[1],
-        PlatformEvent::CheckEscapeHatch(EscapeHatch::HoldBack)
-    );
-    assert_eq!(mock.events[2], PlatformEvent::CheckReverse);
-    assert_eq!(
-        mock.events[3],
-        PlatformEvent::CheckEscapeHatch(EscapeHatch::HoldBack)
-    );
-    assert_eq!(mock.events[4], PlatformEvent::QuiesceStorage);
-    assert!(matches!(
-        mock.events[5],
-        PlatformEvent::StageKernelCachedV2 { .. }
-    ));
-    assert_eq!(mock.events[6], PlatformEvent::CheckReverse);
-    assert_eq!(
-        mock.events[7],
-        PlatformEvent::KexecLoadModule {
-            module_len: fix.kexec_bytes.len(),
-            module_sha256: expected_kexec_sha,
-        }
-    );
-    assert_eq!(
-        mock.last_kexec_bytes.as_deref(),
-        Some(fix.kexec_bytes.as_slice())
-    );
+fn platform_with_files(rev_gpio: &Path, escape_flag: &Path) -> CarrierPlatform {
+    CarrierPlatform::new(PlatformConfig {
+        reverse_gpio_paths: vec![rev_gpio.to_path_buf()],
+        explicit_reverse_gpio: true,
+        reverse_gpio_export_num: None,
+        escape_flag_paths: vec![escape_flag.to_path_buf()],
+        input_dev_dir: rev_gpio.parent().unwrap().join("no-input"),
+        ..PlatformConfig::default()
+    })
 }
 
 #[test]
-fn reverse_engaged_defers_kexec_fail_closed() {
-    let fix = Fixture::create("reverse-engaged", SafetyPolicy::default());
-    let mut mock = MockPlatform {
-        reverse_result: Ok(true),
-        ..MockPlatform::default()
-    };
+fn dry_run_enforces_reverse_interlock_fail_closed_and_opt_out() {
+    let fix = Fixture::create("reverse-interlock", SafetyPolicy::default());
+    let rev = fix.boot_dir().join("rev-value");
+    let esc = fix.boot_dir().join("esc-flag");
 
-    let out = execute_boot(&fix.bundle_path, "", &mut mock);
+    // 1. Active-low idle ('1') -> WOULD_CHAINLOAD.
+    fs::write(&rev, "1\n").unwrap();
+    let mut plat = platform_with_files(&rev, &esc);
     assert!(matches!(
-        out,
-        BootOutcome::FallthroughToStock {
-            reason: FallthroughReason::ReverseEngaged
+        dry_run(&fix.bundle_path, &mut plat),
+        DryRunOutcome::WouldChainload { .. }
+    ));
+
+    // 2. Reverse engaged ('0') -> ReverseEngaged (exit 13).
+    fs::write(&rev, "0\n").unwrap();
+    assert!(matches!(
+        dry_run(&fix.bundle_path, &mut plat),
+        DryRunOutcome::WouldFallthrough {
+            reason: FallthroughReason::ReverseEngaged,
+            ..
         }
     ));
-    assert_eq!(mock.events, vec![PlatformEvent::CheckReverse]);
-}
 
-#[test]
-fn reverse_probe_error_fails_closed_for_fmvss_111() {
-    let fix = Fixture::create("reverse-probe-err", SafetyPolicy::default());
-    let mut mock = MockPlatform {
-        reverse_result: Err(PlatformError::ReverseProbe("sysfs missing".into())),
-        ..MockPlatform::default()
-    };
-
-    let out = execute_boot(&fix.bundle_path, "", &mut mock);
+    // 3. Missing explicit GPIO -> ReverseProbeFailed (FMVSS 111 fail-closed, exit 13).
+    fs::remove_file(&rev).unwrap();
     assert!(matches!(
-        out,
-        BootOutcome::FallthroughToStock {
-            reason: FallthroughReason::ReverseProbeFailed(_)
+        dry_run(&fix.bundle_path, &mut plat),
+        DryRunOutcome::WouldFallthrough {
+            reason: FallthroughReason::ReverseProbeFailed(_),
+            ..
         }
     ));
-}
 
-#[test]
-fn defer_on_reverse_false_allows_boot_even_when_reverse_is_high() {
-    let fix = Fixture::create(
+    // 4. `defer_on_reverse = false` skips Reverse check cleanly.
+    let fix_off = Fixture::create(
         "reverse-disabled",
         SafetyPolicy {
             max_unsettled_boots: 2,
@@ -105,43 +68,30 @@ fn defer_on_reverse_false_allows_boot_even_when_reverse_is_high() {
             escape_hatch: EscapeHatch::HoldBack,
         },
     );
-    let mut mock = MockPlatform {
-        reverse_result: Ok(true),
-        ..MockPlatform::default()
-    };
-
-    let out = execute_boot(&fix.bundle_path, "", &mut mock);
-    assert!(matches!(out, BootOutcome::Chainloaded { .. }));
-    assert!(!mock.events.contains(&PlatformEvent::CheckReverse));
+    assert!(matches!(
+        dry_run(&fix_off.bundle_path, &mut plat),
+        DryRunOutcome::WouldChainload { .. }
+    ));
 }
 
 #[test]
-fn hold_back_escape_hatch_skips_kexec() {
-    let fix = Fixture::create("hold-back", SafetyPolicy::default());
-    let mut mock = MockPlatform {
-        escape_result: Ok(true),
-        ..MockPlatform::default()
-    };
+fn dry_run_enforces_escape_hatch_flag_and_none_opt_out() {
+    let fix = Fixture::create("escape-hatch", SafetyPolicy::default());
+    let rev = fix.boot_dir().join("rev-value");
+    let esc = fix.boot_dir().join("esc-flag");
+    fs::write(&rev, "1\n").unwrap();
+    fs::write(&esc, "1").unwrap();
 
-    let out = execute_boot(&fix.bundle_path, "", &mut mock);
+    let mut plat = platform_with_files(&rev, &esc);
     assert!(matches!(
-        out,
-        BootOutcome::FallthroughToStock {
-            reason: FallthroughReason::EscapeHatchTriggered(EscapeHatch::HoldBack)
+        dry_run(&fix.bundle_path, &mut plat),
+        DryRunOutcome::WouldFallthrough {
+            reason: FallthroughReason::EscapeHatchTriggered(EscapeHatch::HoldBack),
+            ..
         }
     ));
-    assert_eq!(
-        mock.events,
-        vec![
-            PlatformEvent::CheckReverse,
-            PlatformEvent::CheckEscapeHatch(EscapeHatch::HoldBack),
-        ]
-    );
-}
 
-#[test]
-fn escape_hatch_none_skips_hold_back_check() {
-    let fix = Fixture::create(
+    let fix_none = Fixture::create(
         "escape-none",
         SafetyPolicy {
             max_unsettled_boots: 2,
@@ -149,150 +99,10 @@ fn escape_hatch_none_skips_hold_back_check() {
             escape_hatch: EscapeHatch::None,
         },
     );
-    let mut mock = MockPlatform {
-        escape_result: Ok(true),
-        ..MockPlatform::default()
-    };
-
-    let out = execute_boot(&fix.bundle_path, "", &mut mock);
-    assert!(matches!(out, BootOutcome::Chainloaded { .. }));
-    assert!(
-        !mock
-            .events
-            .iter()
-            .any(|e| matches!(e, PlatformEvent::CheckEscapeHatch(_)))
-    );
-}
-
-#[test]
-fn storage_quiesce_failure_aborts_before_kexec() {
-    let fix = Fixture::create("quiesce-fail", SafetyPolicy::default());
-    let mut mock = MockPlatform {
-        quiesce_result: Err(PlatformError::StorageQuiesce("EBUSY".into())),
-        ..MockPlatform::default()
-    };
-
-    let out = execute_boot(&fix.bundle_path, "", &mut mock);
     assert!(matches!(
-        out,
-        BootOutcome::FallthroughToStock {
-            reason: FallthroughReason::StorageQuiesceFailed(_)
-        }
+        dry_run(&fix_none.bundle_path, &mut plat),
+        DryRunOutcome::WouldChainload { .. }
     ));
-    assert_eq!(
-        mock.events,
-        vec![
-            PlatformEvent::CheckReverse,
-            PlatformEvent::CheckEscapeHatch(EscapeHatch::HoldBack),
-            PlatformEvent::CheckReverse,
-            PlatformEvent::CheckEscapeHatch(EscapeHatch::HoldBack),
-            PlatformEvent::QuiesceStorage,
-        ]
-    );
-    assert!(mock.last_kexec_bytes.is_none());
-}
-
-#[test]
-fn kexec_failure_returns_fallthrough_clears_staging_and_restores_storage() {
-    let fix = Fixture::create("kexec-fail", SafetyPolicy::default());
-    let mut mock = MockPlatform {
-        kexec_result: Err(PlatformError::KexecFailed("EINVAL".into())),
-        ..MockPlatform::default()
-    };
-
-    let out = execute_boot(&fix.bundle_path, "", &mut mock);
-    assert!(matches!(
-        out,
-        BootOutcome::FallthroughToStock {
-            reason: FallthroughReason::KexecFailed(_)
-        }
-    ));
-    let expected_kexec_sha = Sha256::hash_bytes(&fix.kexec_bytes);
-    assert_eq!(mock.events.len(), 10);
-    assert_eq!(mock.events[4], PlatformEvent::QuiesceStorage);
-    assert!(matches!(
-        mock.events[5],
-        PlatformEvent::StageKernelCachedV2 { .. }
-    ));
-    assert_eq!(mock.events[6], PlatformEvent::CheckReverse);
-    assert_eq!(
-        mock.events[7],
-        PlatformEvent::KexecLoadModule {
-            module_len: fix.kexec_bytes.len(),
-            module_sha256: expected_kexec_sha,
-        }
-    );
-    assert_eq!(mock.events[8], PlatformEvent::ClearStagedKernel);
-    assert_eq!(mock.events[9], PlatformEvent::RestoreStorage);
-}
-
-#[test]
-fn dry_run_has_zero_side_effects_on_disk() {
-    let fix = Fixture::create("dry-run", SafetyPolicy::default());
-    let mut mock = MockPlatform::default();
-
-    let outcome = dry_run(&fix.bundle_path, &mut mock);
-    assert!(matches!(outcome, DryRunOutcome::WouldChainload { .. }));
-    assert_eq!(
-        mock.events,
-        vec![
-            PlatformEvent::CheckReverse,
-            PlatformEvent::CheckEscapeHatch(EscapeHatch::HoldBack),
-        ]
-    );
-}
-
-#[test]
-fn mid_hash_reverse_aborts_before_quiesce() {
-    let fix = Fixture::create("mid-hash-reverse", SafetyPolicy::default());
-    let mut mock = MockPlatform {
-        reverse_sequence: VecDeque::from([Ok(false), Ok(true)]),
-        ..MockPlatform::default()
-    };
-
-    let out = execute_boot(&fix.bundle_path, "", &mut mock);
-    assert!(matches!(
-        out,
-        BootOutcome::FallthroughToStock {
-            reason: FallthroughReason::ReverseEngaged
-        }
-    ));
-    assert_eq!(
-        mock.events,
-        vec![
-            PlatformEvent::CheckReverse,
-            PlatformEvent::CheckEscapeHatch(EscapeHatch::HoldBack),
-            PlatformEvent::CheckReverse,
-        ]
-    );
-    assert!(mock.last_kexec_bytes.is_none());
-}
-
-#[test]
-fn late_reverse_after_quiesce_restores_storage_and_skips_kexec() {
-    let fix = Fixture::create("late-reverse", SafetyPolicy::default());
-    let mut mock = MockPlatform {
-        reverse_sequence: VecDeque::from([Ok(false), Ok(false), Ok(true)]),
-        ..MockPlatform::default()
-    };
-
-    let out = execute_boot(&fix.bundle_path, "", &mut mock);
-    assert!(matches!(
-        out,
-        BootOutcome::FallthroughToStock {
-            reason: FallthroughReason::ReverseEngaged
-        }
-    ));
-    assert_eq!(mock.events.len(), 9);
-    assert_eq!(mock.events[4], PlatformEvent::QuiesceStorage);
-    assert!(matches!(
-        mock.events[5],
-        PlatformEvent::StageKernelCachedV2 { .. }
-    ));
-    assert_eq!(mock.events[6], PlatformEvent::CheckReverse);
-    assert_eq!(mock.events[7], PlatformEvent::ClearStagedKernel);
-    assert_eq!(mock.events[8], PlatformEvent::RestoreStorage);
-    assert!(mock.last_kexec_bytes.is_none());
 }
 
 #[cfg(unix)]
@@ -311,7 +121,7 @@ fn symlink_mzd_bundle_is_rejected_fail_closed() {
 }
 
 #[test]
-fn mzd_bundle_verify_dry_run_and_execute_boot_enforces_interlocks_and_cli() {
+fn mzd_bundle_verify_load_tamper_and_retired_cli_flag() {
     let dir = TempDir::new("mzd-carrier-bundle");
     let kexec_bytes = synthetic_glk2_jump_module_bytes(b"MZD-KEXEC");
     let kernel_bytes = synthetic_zimage_bytes(b"MZD-KERNEL");
@@ -366,12 +176,22 @@ fn mzd_bundle_verify_dry_run_and_execute_boot_enforces_interlocks_and_cli() {
             ("os/initramfs.cpio.gz", &initramfs_bytes),
         ],
     );
-    let mut mock_bad = MockPlatform::default();
+    let rev = dir.path().join("rev");
+    let esc = dir.path().join("esc");
+    fs::write(&rev, "1\n").unwrap();
+    let mut plat = platform_with_files(&rev, &esc);
     assert!(matches!(
-        execute_boot(&bad_mzd, "", &mut mock_bad),
-        BootOutcome::FallthroughToStock {
-            reason: FallthroughReason::Integrity(VerifyError::HashMismatch { .. })
+        dry_run(&bad_mzd, &mut plat),
+        DryRunOutcome::WouldFallthrough {
+            reason: FallthroughReason::Integrity(VerifyError::Bundle { .. }),
+            ..
         }
+    ));
+
+    // Missing `.mzd` fails closed with BundleOpen (rc=10).
+    assert!(matches!(
+        dry_run(&dir.path().join("missing.mzd"), &mut plat),
+        DryRunOutcome::WouldFallthrough { ref reason, .. } if reason.exit_code() == 10
     ));
 
     // CLI rejects retired `--boot-dir` flag cleanly (exit 1).

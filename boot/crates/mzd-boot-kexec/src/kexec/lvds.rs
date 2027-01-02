@@ -12,16 +12,34 @@ use std::path::PathBuf;
 pub const LVDS_BACKLIGHT_BLANK_CMD: [u8; 11] = [
     0x79, 0x04, 0x00, 0x06, 0x01, 0x01, 0x02, 0x00, 0x00, 0x00, 0x87,
 ];
+/// Verified 11-byte Stock-matched `LVDS_SendSleepMode()` command (mode 6 sleep, checksum `0x87`).
+pub const LVDS_SLEEP_MODE_CMD: [u8; 11] = [
+    0x79, 0x04, 0x00, 0x06, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x87,
+];
 /// MAX9259 serializer HDCP-off command (`0x79 0x80 0x95 0x01 0x00`).
 pub const LVDS_SER_HDCP_OFF_CMD: [u8; 5] = [0x79, 0x80, 0x95, 0x01, 0x00];
 /// GMSL deserializer HDCP-off command (`0x79 0x90 0x95 0x01 0x00`).
 pub const LVDS_DESER_HDCP_OFF_CMD: [u8; 5] = [0x79, 0x90, 0x95, 0x01, 0x00];
+/// GMSL deserializer auto-reset command (`0x79 0x90 0x06 0x01 0x4f`).
+pub const LVDS_DESER_AUTO_RESET_CMD: [u8; 5] = [0x79, 0x90, 0x06, 0x01, 0x4f];
+/// Verified 11-byte write-only LVDS normal display mode command (`checksum 0x88`).
+pub const LVDS_NORMAL_MODE_CMD: [u8; 11] = [
+    0x79, 0x04, 0x00, 0x06, 0x01, 0x01, 0x01, 0x02, 0x00, 0x00, 0x88,
+];
 /// Inter-frame settle delay (ms) between pre-kexec LVDS blank and HDCP-off frames.
 pub const LVDS_PRE_KEXEC_FRAME_GAP_MS: u64 = 15;
 /// Number of serializer/deserializer HDCP-off passes issued before kexec handover.
 pub const LVDS_PRE_KEXEC_HDCP_OFF_PASSES: usize = 2;
 /// Stock `74.00.324A` LVDS daemon process `comm` name paused across pre-kexec UART1 disarm.
 pub const STOCK_LVDS_SERVICE_COMM: &str = "lvds_service";
+
+/// Encode a Mazda Gen-1 11-byte write-only LVDS backlight PWM frame (`0..=10_000`).
+pub fn encode_lvds_brightness_cmd(level: u16) -> [u8; 11] {
+    let clamped = level.min(10_000);
+    let [lo, hi] = clamped.to_le_bytes();
+    let csum = 0x87u8.wrapping_add(lo).wrapping_add(hi);
+    [0x79, 0x04, 0x00, 0x06, 0x01, 0x01, 0x02, 0x00, lo, hi, csum]
+}
 
 /// Execute the silicon-proven pre-kexec LVDS disarm sequence:
 /// `PWM=0` (`15 ms`) -> `2×` (`SER_HDCP_OFF` `15 ms` -> `DESER_HDCP_OFF` `15 ms`) = `75 ms`.
@@ -219,45 +237,85 @@ impl Drop for LvdsServicePauseGuard {
     }
 }
 
+/// Open `/dev/ttymxc0` strictly write-only (`O_NOCTTY | O_NOFOLLOW | O_CLOEXEC`) and configure
+/// `230400 8E1`, `CREAD=0`, raw TX-only via `libc::termios`.
+#[cfg(target_os = "linux")]
+pub fn open_lvds_tx_only() -> io::Result<std::fs::File> {
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+
+    let file = OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NOCTTY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open("/dev/ttymxc0")?;
+    let fd = file.as_raw_fd();
+    // SAFETY: `libc::termios` is POD and initialized by `tcgetattr` below.
+    let mut tio: libc::termios = unsafe { std::mem::zeroed() };
+    // SAFETY: Valid open write-only TTY fd and initialized `termios` pointer.
+    if unsafe { libc::tcgetattr(fd, &mut tio) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    tio.c_iflag = 0;
+    tio.c_oflag = 0;
+    tio.c_lflag = 0;
+    tio.c_cflag = (tio.c_cflag
+        & !(libc::CSIZE | libc::PARODD | libc::CSTOPB | libc::CRTSCTS | libc::CREAD))
+        | libc::CS8
+        | libc::PARENB
+        | libc::CLOCAL;
+    // SAFETY: Standard POSIX `cfsetispeed`/`cfsetospeed`/`tcsetattr` on valid `termios` & fd.
+    unsafe {
+        if libc::cfsetispeed(&mut tio, libc::B230400) != 0
+            || libc::cfsetospeed(&mut tio, libc::B230400) != 0
+            || libc::tcsetattr(fd, libc::TCSANOW, &tio) != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(file)
+}
+
+/// Write `frame` completely to `fd`, retrying `EINTR` and failing on `0`-byte short writes.
+#[cfg(target_os = "linux")]
+pub fn write_all_tty_retry(fd: libc::c_int, frame: &[u8]) -> io::Result<()> {
+    let mut off = 0usize;
+    while off < frame.len() {
+        // SAFETY: Valid open write-only fd and bounded slice.
+        let n = unsafe {
+            libc::write(
+                fd,
+                frame[off..].as_ptr().cast::<libc::c_void>(),
+                frame.len() - off,
+            )
+        };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "zero-byte write on /dev/ttymxc0",
+            ));
+        }
+        off += n as usize;
+    }
+    Ok(())
+}
+
 /// Best-effort write-only LVDS PWM=0 blanking + 2-pass GMSL HDCP-off disarm
 /// (`230400 8E1`, `CREAD=0`, zero touch RX; `75 ms` total) BEFORE `oc_kexec_jump.ko` /
 /// `SYS_reboot(LINUX_REBOOT_CMD_KEXEC)` resets IPU1/2 and drops `GPIO5_IO20`.
 #[cfg(target_os = "linux")]
 pub fn blank_lvds_backlight_with_stopped_count(stopped_lvds_service: usize) {
-    use std::fs::OpenOptions;
-    use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::io::AsRawFd;
     use std::time::Duration;
 
-    const TCGETS: usize = 0x5401;
-    const TCSETS: usize = 0x5402;
-    const B230400: u32 = 0o010003;
-    const CBAUD: u32 = 0o010017;
-    const CSIZE: u32 = 0o000060;
-    const CS8: u32 = 0o000060;
-    const CREAD: u32 = 0o000200;
-    const PARENB: u32 = 0o000400;
-    const PARODD: u32 = 0o001000;
-    const CSTOPB: u32 = 0o000100;
-    const CLOCAL: u32 = 0o004000;
-    const CRTSCTS: u32 = 0o20000000000;
-
-    #[repr(C)]
-    struct KernelTermios {
-        c_iflag: u32,
-        c_oflag: u32,
-        c_cflag: u32,
-        c_lflag: u32,
-        c_line: u8,
-        c_cc: [u8; 19],
-    }
-    const _: () = assert!(std::mem::size_of::<KernelTermios>() == 36);
-
-    let file = match OpenOptions::new()
-        .write(true)
-        .custom_flags(libc::O_NOCTTY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open("/dev/ttymxc0")
-    {
+    let file = match open_lvds_tx_only() {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             eprintln!(
@@ -267,60 +325,20 @@ pub fn blank_lvds_backlight_with_stopped_count(stopped_lvds_service: usize) {
         }
         Err(e) => {
             eprintln!(
-                "mzd-boot-kexec: lvds pre-kexec blank+hdcp-off failed (stopped_lvds_service={stopped_lvds_service}): open /dev/ttymxc0: {e}"
+                "mzd-boot-kexec: lvds pre-kexec blank+hdcp-off failed (stopped_lvds_service={stopped_lvds_service}): /dev/ttymxc0: {e}"
             );
             return;
         }
     };
     let fd = file.as_raw_fd();
-    // SAFETY: Zeroed 36-byte Linux kernel UAPI `struct termios` matches glibc and musl on ARMv7/x86_64/AArch64.
-    let mut tio: KernelTermios = unsafe { std::mem::zeroed() };
-    // SAFETY: Valid open write-only TTY fd and initialized KernelTermios pointer.
-    if unsafe { libc::ioctl(fd, TCGETS as _, &mut tio) } == 0 {
-        tio.c_iflag = 0;
-        tio.c_oflag = 0;
-        tio.c_lflag = 0;
-        tio.c_cflag = (tio.c_cflag & !(CSIZE | PARODD | CSTOPB | CRTSCTS | CBAUD | CREAD))
-            | CS8
-            | PARENB
-            | CLOCAL
-            | B230400;
-        // SAFETY: Valid open write-only TTY fd and updated KernelTermios pointer.
-        if unsafe { libc::ioctl(fd, TCSETS as _, &tio) } != 0 {
-            eprintln!(
-                "mzd-boot-kexec: lvds pre-kexec TCSETS /dev/ttymxc0 warn (stopped_lvds_service={stopped_lvds_service}): {}",
-                io::Error::last_os_error()
-            );
-        }
-    }
     let mut write_err: Option<String> = None;
     let ok = run_lvds_pre_kexec_disarm(
-        |frame| {
-            let mut off = 0usize;
-            while off < frame.len() {
-                // SAFETY: Valid open write-only TTY fd and bounded slice.
-                let n = unsafe {
-                    libc::write(
-                        fd,
-                        frame[off..].as_ptr().cast::<libc::c_void>(),
-                        frame.len() - off,
-                    )
-                };
-                if n < 0 {
-                    let err = io::Error::last_os_error();
-                    if err.kind() == io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                    write_err = Some(format!("write /dev/ttymxc0: {err}"));
-                    return false;
-                }
-                if n == 0 {
-                    write_err = Some("zero-byte write on /dev/ttymxc0".to_string());
-                    return false;
-                }
-                off += n as usize;
+        |frame| match write_all_tty_retry(fd, frame) {
+            Ok(()) => true,
+            Err(err) => {
+                write_err = Some(format!("write /dev/ttymxc0: {err}"));
+                false
             }
-            true
         },
         |ms| std::thread::sleep(Duration::from_millis(ms)),
     );

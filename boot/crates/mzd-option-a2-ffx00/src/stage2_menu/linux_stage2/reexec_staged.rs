@@ -19,7 +19,7 @@ use crate::stage2_menu::error_report::{
     MAX_LAST_BOOT_ERROR_RING_LINES, format_last_boot_error, persist_last_boot_error_atomic,
 };
 use crate::stage2_menu::{
-    BootControlStore, STAGED_UPDATE_REL_PATH, SelfReexecError, SelfReexecRequest,
+    Mzb1BootControlStore, STAGED_UPDATE_REL_PATH, SelfReexecError, SelfReexecRequest,
     bundle_ro_mount_root,
 };
 use mzd_boot_menu::diag_log::{PRE_REEXEC_LOG_PATH, is_removable_sd_dev_path};
@@ -67,7 +67,7 @@ pub(super) fn on_stage2_error(
     hw: &LinuxStage2Hardware,
     code: &'static str,
     detail: &str,
-    store: &dyn BootControlStore,
+    store: &Mzb1BootControlStore,
 ) {
     let vip = VipKeepaliveGuard::start().ok();
     let tail = mzd_boot_menu::diag_log::tail_lines(MAX_LAST_BOOT_ERROR_RING_LINES);

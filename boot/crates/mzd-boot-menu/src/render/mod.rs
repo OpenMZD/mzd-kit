@@ -19,7 +19,7 @@ pub use canvas::{Canvas, Rect};
 pub use menu_screens::render_menu;
 pub use progress::{
     render_standalone_complete, render_standalone_error, render_standalone_progress,
-    render_standalone_status, StandaloneErrorFrame, StandaloneProgressFrame,
+    StandaloneErrorFrame, StandaloneProgressFrame,
 };
 
 pub const SCREEN_W: usize = 800;

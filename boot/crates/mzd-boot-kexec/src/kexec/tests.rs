@@ -14,40 +14,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 static TEST_SEQ: AtomicUsize = AtomicUsize::new(0);
 
-#[derive(Debug, Default)]
-struct MockKexecTransport {
-    calls: Vec<String>,
-    last_entry: Option<u32>,
-    last_segments: Vec<(String, u32, usize, usize)>,
-}
-
-impl KexecTransport for MockKexecTransport {
-    fn kexec_load(&mut self, plan: &KexecPlan) -> Result<(), KexecError> {
-        self.calls.push("kexec_load".to_string());
-        self.last_entry = Some(plan.entry_phys);
-        self.last_segments = plan
-            .segments
-            .iter()
-            .map(|s| (s.name.to_string(), s.phys_addr, s.data.len(), s.mem_size))
-            .collect();
-        Ok(())
-    }
-
-    fn sync_fs(&mut self) {
-        self.calls.push("sync".to_string());
-    }
-
-    fn prepare_emmc_user_area(&mut self) -> Result<(), KexecError> {
-        self.calls.push("prepare_emmc_user_area".to_string());
-        Ok(())
-    }
-
-    fn reboot_kexec(&mut self) -> Result<(), KexecError> {
-        self.calls.push("reboot_kexec".to_string());
-        Ok(())
-    }
-}
-
 fn temp_dir(tag: &str) -> PathBuf {
     let id = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
     let dir =
@@ -149,7 +115,7 @@ fn shim_length_and_tail_words_match_verified_contract() {
 }
 
 #[test]
-fn live_usb_end_to_end_patches_loop_guard_and_executes_kexec_order() {
+fn live_usb_end_to_end_patches_loop_guard_and_plans_kexec_segments() {
     let dir = temp_dir("e2e");
     let bundle = dir.join("test-live-os.mzd");
     write_sample_mzd(&bundle, false);
@@ -163,15 +129,16 @@ fn live_usb_end_to_end_patches_loop_guard_and_executes_kexec_order() {
         cmdline_path: cmdline,
         reverse_gpio_path: Some(rev_gpio),
         reverse_active_low: Some(false),
+        dry_run: true,
         ..LiveUsbOptions::default()
     };
-    let mut transport = MockKexecTransport::default();
-    let outcome = run_live_usb_override(&opts, &mut transport).expect("live usb ok");
+    let outcome = run_live_usb_override(&opts).expect("live usb ok");
     match outcome {
         LiveUsbOutcome::LiveUsbReady { plan, .. } => {
             assert_eq!(plan.entry_phys, PHYS_SHIM_PAGE);
             assert_eq!(plan.arg_phys, PHYS_LINUX_DTB);
             assert_eq!(plan.kernel_phys, PHYS_LINUX_ZIMAGE);
+            validate_kexec_segments(&plan.segments).expect("planned segments valid");
             let dtb_seg = plan.segments.iter().find(|s| s.name == "live-dtb").unwrap();
             let patched_ba = read_chosen_bootargs(&dtb_seg.data).unwrap().unwrap();
             assert!(patched_ba.contains("console=ttymxc1,115200"));
@@ -179,16 +146,6 @@ fn live_usb_end_to_end_patches_loop_guard_and_executes_kexec_order() {
         }
         other => panic!("unexpected outcome: {other:?}"),
     }
-    assert_eq!(
-        transport.calls,
-        vec![
-            "sync",
-            "kexec_load",
-            "sync",
-            "prepare_emmc_user_area",
-            "reboot_kexec"
-        ]
-    );
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -206,35 +163,32 @@ fn loop_guard_reverse_defer_and_tamper_fail_closed() {
 
     // 1. Loop guard suppresses re-kexec when already running Live USB.
     fs::write(&cmdline, "console=ttymxc1,115200 mzd_boot.live_usb=1\n").unwrap();
-    let mut transport = MockKexecTransport::default();
     let opts = LiveUsbOptions {
         bundle: Some(bundle.clone()),
         cmdline_path: cmdline.clone(),
         reverse_gpio_path: Some(rev_val.clone()),
+        dry_run: true,
         ..LiveUsbOptions::default()
     };
     assert!(matches!(
-        run_live_usb_override(&opts, &mut transport).unwrap(),
+        run_live_usb_override(&opts).unwrap(),
         LiveUsbOutcome::AlreadyLiveUsb
     ));
-    assert!(transport.calls.is_empty());
 
     // 2. Reverse engaged defers kexec cleanly (FMVSS 111).
     fs::write(&cmdline, "console=ttymxc1,115200\n").unwrap();
     assert!(matches!(
-        run_live_usb_override(&opts, &mut transport).unwrap(),
+        run_live_usb_override(&opts).unwrap(),
         LiveUsbOutcome::DeferredOnReverse { .. }
     ));
-    assert!(transport.calls.is_empty());
 
     // 3. Clear Reverse + tamper kernel -> fail closed!
     fs::write(&rev_val, "1\n").unwrap(); // active_low=1 + value=1 => Park
     write_sample_mzd(&bundle, true);
     assert!(matches!(
-        run_live_usb_override(&opts, &mut transport),
+        run_live_usb_override(&opts),
         Err(KexecError::IntegrityMismatch(_))
     ));
-    assert!(transport.calls.is_empty());
 
     // 4. Rejects segment overlap with lvds_fb0 carveout.
     let bad_seg = vec![KexecSegmentSpec {

@@ -1,7 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Unit tests for SVR4 newc CPIO builder & parser.
+//! Unit tests for SVR4 newc CPIO overlay extraction and bounded gzip decompression.
+
+#![forbid(unsafe_code)]
 
 use super::*;
+use flate2::Compression;
+use flate2::write::GzEncoder;
+use std::io::Write;
+
+fn gzip_bytes(raw: &[u8]) -> Vec<u8> {
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(raw).unwrap();
+    enc.finish().unwrap()
+}
 
 #[test]
 fn extracts_mzd_boot_from_uncompressed_and_gzipped_stage2_overlay_and_rejects_symlinks() {
@@ -42,26 +53,66 @@ fn extracts_mzd_boot_from_uncompressed_and_gzipped_stage2_overlay_and_rejects_sy
     .unwrap();
     assert!(extract_stage2_overlay_member(&sym_cpio, "mzd-boot", 1024 * 1024).is_err());
 
-    // Gzipped overlay (via system gzip when present) extracts bit-exact payload.
-    if let Ok(mut child) = std::process::Command::new("gzip")
-        .args(["-6", "-c"])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-    {
-        use std::io::Write;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(&raw_cpio).unwrap();
-        }
-        let out = child.wait_with_output().unwrap();
-        assert!(out.status.success());
-        assert_eq!(
-            extract_stage2_overlay_member(&out.stdout, "mzd-boot", 1024 * 1024).unwrap(),
-            payload
-        );
-        // Bound enforcement fails closed.
-        assert!(extract_stage2_overlay_member(&out.stdout, "mzd-boot", 32).is_err());
+    // Multi-member gzipped overlay extracts bit-exact payload and enforces zip-bomb cap + CRC/ISIZE.
+    let gz = gzip_bytes(&raw_cpio);
+    assert_eq!(
+        extract_stage2_overlay_member(&gz, "mzd-boot", 1024 * 1024).unwrap(),
+        payload
+    );
+    assert!(extract_stage2_overlay_member(&gz, "mzd-boot", 32).is_err());
+
+    let mut bad_crc = gz.clone();
+    let n = bad_crc.len();
+    bad_crc[n - 6] ^= 0x01;
+    assert!(matches!(
+        extract_stage2_overlay_member(&bad_crc, "mzd-boot", 1024 * 1024),
+        Err(OptionA2Error::IntegrityMismatch(_))
+    ));
+
+    let mut bad_isize = gz;
+    bad_isize[n - 1] ^= 0x01;
+    assert!(matches!(
+        extract_stage2_overlay_member(&bad_isize, "mzd-boot", 1024 * 1024),
+        Err(OptionA2Error::IntegrityMismatch(_))
+    ));
+}
+
+#[test]
+fn gzip_overlay_decompress_fits_under_128kib_stack_and_supports_multi_member() {
+    let mut big_payload = Vec::with_capacity(140_000);
+    big_payload.extend_from_slice(&[b'A'; 4096]);
+    for i in 0..4096u32 {
+        big_payload.extend_from_slice(format!("entry-{i:04}-mzd-stage2\n").as_bytes());
     }
+    let cpio_a = build_newc_archive(&[CpioEntry {
+        name: "bin/a",
+        mode: CPIO_MODE_REG_EXEC,
+        data: b"alpha",
+    }])
+    .unwrap();
+    let cpio_b = build_newc_archive(&[CpioEntry {
+        name: "mzd-boot",
+        mode: CPIO_MODE_REG_EXEC,
+        data: &big_payload,
+    }])
+    .unwrap();
+
+    let mut multi_gz = gzip_bytes(&cpio_a);
+    multi_gz.extend_from_slice(&gzip_bytes(&cpio_b));
+
+    let expected = big_payload.clone();
+    let handle = std::thread::Builder::new()
+        .name("cpio-gzip-128k-stack".to_string())
+        .stack_size(128 * 1024)
+        .spawn(move || {
+            let extracted =
+                extract_stage2_overlay_member(&multi_gz, "mzd-boot", expected.len() + 4096)
+                    .unwrap();
+            assert_eq!(extracted, expected);
+            assert!(extract_stage2_overlay_member(&multi_gz, "mzd-boot", 1024).is_err());
+        })
+        .expect("spawn 128 KiB stack thread");
+    handle.join().expect("128 KiB stack thread panicked");
 }
 
 /// Raw SVR4 `newc` entry writer bypassing `validate_cpio_rel_path` so tests can synthesize
@@ -95,10 +146,10 @@ fn append_raw_newc_entry_unchecked(
     out.extend_from_slice(name_bytes);
     out.push(0);
     let hdr_pad = align4(CPIO_NEWC_HDR_LEN + namesize) - (CPIO_NEWC_HDR_LEN + namesize);
-    push_zeros(out, hdr_pad);
+    out.resize(out.len() + hdr_pad, 0u8);
     out.extend_from_slice(data);
     let data_pad = align4(data.len()) - data.len();
-    push_zeros(out, data_pad);
+    out.resize(out.len() + data_pad, 0u8);
 }
 
 #[test]

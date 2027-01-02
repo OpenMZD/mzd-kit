@@ -2,9 +2,7 @@
 //! Structured Stage 2 error codes and atomic durable `last-boot-error.txt` persistence on `p4`.
 
 use crate::OptionA2Error;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Relative path under `p4` where Stage 2 persists its latest diagnostic failure summary.
@@ -156,18 +154,8 @@ fn ensure_real_dir_nofollow(path: &Path, create_if_missing: bool) -> Result<(), 
     }
 }
 
-fn fsync_dir_nofollow(dir: &Path) -> Result<(), String> {
-    let f = OpenOptions::new()
-        .read(true)
-        .custom_flags(crate::os_o_nofollow() | crate::os_o_cloexec())
-        .open(dir)
-        .map_err(|e| format!("open dir {} for fsync: {e}", dir.display()))?;
-    f.sync_all()
-        .map_err(|e| format!("fsync dir {}: {e}", dir.display()))
-}
-
 /// Atomically persist `payload` (`<= 4 KiB`) to `<data_root>/mzd-boot/persist/mzd/last-boot-error.txt`
-/// using `O_NOFOLLOW`, `fsync`, atomic rename, and parent-dir `fsync`.
+/// using `O_NOFOLLOW`, `fsync`, atomic rename, parent-dir `fsync`, and SHA-256 readback.
 ///
 /// Requires `<data_root>/mzd-boot` to already exist as a real non-symlink directory so Stage 2
 /// never writes into an unmounted `/tmp/mzd-data` directory on a Bone-Stock car.
@@ -187,40 +175,7 @@ pub fn persist_last_boot_error_atomic(data_root: &Path, payload: &[u8]) -> Resul
     ensure_real_dir_nofollow(&mzd_dir, true)?;
 
     let dst = mzd_dir.join("last-boot-error.txt");
-    if let Ok(m) = fs::symlink_metadata(&dst)
-        && (m.file_type().is_symlink() || !m.file_type().is_file())
-    {
-        return Err(format!("refusing symlink or non-regular {}", dst.display()));
-    }
-    let tmp = mzd_dir.join(format!(".last-boot-error.tmp.{}", std::process::id()));
-    if let Ok(m) = fs::symlink_metadata(&tmp)
-        && (m.file_type().is_symlink() || m.file_type().is_dir())
-    {
-        return Err(format!("refusing symlink or directory {}", tmp.display()));
-    }
-    let _ = fs::remove_file(&tmp);
-
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .custom_flags(crate::os_o_nofollow() | crate::os_o_cloexec())
-        .open(&tmp)
-        .map_err(|e| format!("create {}: {e}", tmp.display()))?;
-    if let Err(e) = f.write_all(payload).and_then(|()| f.sync_all()) {
-        drop(f);
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("write/sync {}: {e}", tmp.display()));
-    }
-    drop(f);
-    if let Err(e) = fs::rename(&tmp, &dst) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!(
-            "rename {} -> {}: {e}",
-            tmp.display(),
-            dst.display()
-        ));
-    }
-    fsync_dir_nofollow(&mzd_dir)?;
+    crate::sys_io::write_atomic_regular_backup(&dst, payload).map_err(|e| e.to_string())?;
     Ok(dst)
 }
 

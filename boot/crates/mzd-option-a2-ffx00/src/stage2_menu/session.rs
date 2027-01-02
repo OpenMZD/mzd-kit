@@ -1,131 +1,34 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Interactive Stage 2 `mzd-boot` state-machine runner and hardware abstraction trait.
+//! Interactive Stage 2 `mzd-boot` state hydration and live Linux `/dev/fb0` session orchestrator.
 
-use super::error_report::{ERR_BOOT_STOCK, ERR_TRY_USB, ERR_UPD_RESUME, ERR_UPD_STAGED_MISSING};
+use super::{Mzb1BootControlStore, Stage2InitialScreen, Stage2SessionConfig, default_os_to_choice};
+use crate::fb_progress::FbProgressKind;
+use crate::path_a::PathAProgressPhase;
+use mzd_boot_layout::classifier::CmuStorageState;
+use mzd_boot_layout::os_meta::OsMeta;
+use mzd_boot_menu::state::{DefaultOsChoice, MenuState, UsbBundleInfo};
+
+#[cfg(target_os = "linux")]
+use super::error_report::{ERR_BOOT_STOCK, ERR_TRY_USB};
+#[cfg(target_os = "linux")]
+use super::linux_stage2::LinuxStage2Hardware;
+#[cfg(target_os = "linux")]
 use super::session_actions::{
     enter_stage2_error, handle_apply_staged_update, handle_boot_installed, handle_install_usb,
     handle_reexec_resume, handle_uninstall_stock,
 };
-use super::{
-    BootControlStore, OsUpdateSource, SelfReexecError, SelfReexecRequest, Stage2ActionOutcome,
-    Stage2BootIntent, Stage2ExitReason, Stage2InitialScreen, Stage2MenuRunResult,
-    Stage2SessionConfig, default_os_to_choice,
-};
-use crate::fb_progress::FbProgressKind;
-use crate::path_a::PathAProgressPhase;
-use crate::pid1_helper::ReexecResumePlan;
-use mzd_boot_layout::classifier::CmuStorageState;
-use mzd_boot_layout::os_meta::OsMeta;
-use mzd_boot_menu::state::{
-    DefaultOsChoice, ErrorScreenKind, InitialScreen, MenuAction, MenuState, Screen, UsbBundleInfo,
-};
-use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use super::{Stage2BootIntent, Stage2ExitReason};
+#[cfg(target_os = "linux")]
+use mzd_boot_menu::state::{ErrorScreenKind, InitialScreen, MenuAction, Screen};
+#[cfg(target_os = "linux")]
+use std::path::PathBuf;
 
-/// Hardware / execution backend for [`run_stage2_session`], enabling 100% deterministic
-/// cross-platform tests of every Stage 2 screen transition and live Stock `3.0.35` `/dev/fb0`
-/// execution with zero duplicated state-machine logic.
-pub trait Stage2HardwareOps {
-    /// Strictly read-only upfront classification of Mazda CMU internal storage (`Guard #3`).
-    fn classify_storage(&mut self) -> CmuStorageState;
-
-    fn run_menu_step(
-        &mut self,
-        state: &mut MenuState,
-        initial_screen: InitialScreen,
-        skip_initial_screen_override: bool,
-        watch_removed_dev: Option<&Path>,
-        store: &mut dyn BootControlStore,
-    ) -> Result<Stage2MenuRunResult, String>;
-
-    fn execute_first_time_install(
-        &mut self,
-        bundle: &UsbBundleInfo,
-        usb_dev: Option<&Path>,
-    ) -> Stage2ActionOutcome;
-
-    fn execute_os_update(
-        &mut self,
-        bundle: &UsbBundleInfo,
-        usb_dev: Option<&Path>,
-        source: OsUpdateSource,
-        store: &mut dyn BootControlStore,
-    ) -> Stage2ActionOutcome;
-
-    fn execute_restore_factory(
-        &mut self,
-        os_name: &str,
-        usb_dev: Option<&Path>,
-    ) -> Stage2ActionOutcome;
-
-    fn boot_installed_os(
-        &mut self,
-        meta: &OsMeta,
-        store: &mut dyn BootControlStore,
-    ) -> Result<(), String>;
-
-    fn boot_stock_mazda_connect(&mut self, store: &mut dyn BootControlStore) -> Result<(), String>;
-
-    fn try_usb_bundle(
-        &mut self,
-        bundle: &UsbBundleInfo,
-        usb_dev: Option<&Path>,
-    ) -> Result<(), String>;
-
-    fn is_media_removed(&self, dev: &Path) -> bool;
-
-    fn reboot_system(&mut self) -> Result<(), String>;
-
-    /// Persist durable `last-boot-error.txt` (when `p4` is mounted RW) and perform an immediate
-    /// blocking diagnostic log flush BEFORE Stage 2 paints `Screen::Error`.
-    fn on_stage2_error(
-        &mut self,
-        _code: &'static str,
-        _detail: &str,
-        _store: &dyn BootControlStore,
-    ) {
-    }
-
-    /// Take any one-shot [`ReexecResumePlan`] consumed from `/run/mzd-boot-resume.toml` on
-    /// startup after an event-driven Stage 2 PID-1 self-reexec.
-    fn take_reexec_resume(&mut self) -> Option<ReexecResumePlan> {
-        None
-    }
-
-    /// Event-driven self-reexec hook invoked when the user confirms a verified USB Install/Upgrade
-    /// or when `next-action = apply-staged-update` prepares a verified staged bundle.
-    fn maybe_reexec_from_bundle(
-        &mut self,
-        _req: &SelfReexecRequest<'_>,
-    ) -> Result<(), SelfReexecError> {
-        Ok(())
-    }
-
-    /// Locate and SHA-256-verify `p4:/mzd-boot/staged-update/` (or `.../boot`) for
-    /// `next-action = apply-staged-update`.
-    fn prepare_staged_update_bundle(&mut self) -> Result<UsbBundleInfo, (&'static str, String)> {
-        Err((
-            ERR_UPD_STAGED_MISSING,
-            "staged-update bundle loader not supported by this backend".to_string(),
-        ))
-    }
-
-    /// Mount strictly RO and SHA-256-verify the USB bundle described in `plan` immediately after
-    /// an event-driven USB self-reexec.
-    fn prepare_resumed_usb_bundle(
-        &mut self,
-        _plan: &ReexecResumePlan,
-    ) -> Result<(UsbBundleInfo, PathBuf), (&'static str, String)> {
-        Err((
-            ERR_UPD_RESUME,
-            "USB reexec resume loader not supported by this backend".to_string(),
-        ))
-    }
-}
-
-/// Construct the initial [`MenuState`] from persisted [`BootControlStore`] metadata and session
-/// configuration (entering Recovery automatically when `trial_pending && boot_attempts >= max_attempts`).
+/// Construct the initial [`MenuState`] from persisted [`Mzb1BootControlStore`] metadata and
+/// session configuration (entering Recovery automatically when
+/// `trial_pending && boot_attempts >= max_attempts`).
 pub fn build_initial_menu_state(
-    store: &dyn BootControlStore,
+    store: &Mzb1BootControlStore,
     cfg: &Stage2SessionConfig,
 ) -> MenuState {
     build_initial_menu_state_for_storage(store, cfg, &CmuStorageState::BoneStockClean)
@@ -136,7 +39,7 @@ pub fn build_initial_menu_state(
 /// interrupted Restore Factory) always keep `Restore Factory` reachable via
 /// `ConfirmInstall -> Back -> MainWithUsb`.
 pub fn build_initial_menu_state_for_storage(
-    store: &dyn BootControlStore,
+    store: &Mzb1BootControlStore,
     cfg: &Stage2SessionConfig,
     storage_state: &CmuStorageState,
 ) -> MenuState {
@@ -250,7 +153,8 @@ pub const fn update_phase_label(kind: FbProgressKind, phase: PathAProgressPhase)
     }
 }
 
-pub(super) fn refresh_menu_state_from_store(state: &mut MenuState, store: &dyn BootControlStore) {
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn refresh_menu_state_from_store(state: &mut MenuState, store: &Mzb1BootControlStore) {
     if let Ok(Some(snap)) = store.load()
         && let Some(meta) = snap.os_meta
     {
@@ -271,12 +175,13 @@ pub(super) fn refresh_menu_state_from_store(state: &mut MenuState, store: &dyn B
     }
 }
 
-fn run_storage_refusal_screen<S: BootControlStore, H: Stage2HardwareOps>(
+#[cfg(target_os = "linux")]
+fn run_storage_refusal_screen(
     version: &str,
     code: &'static str,
     reason: &str,
-    store: &mut S,
-    hw: &mut H,
+    store: &mut Mzb1BootControlStore,
+    hw: &mut LinuxStage2Hardware,
 ) -> Result<Stage2ExitReason, String> {
     hw.on_stage2_error(code, reason, store);
     let mut refusal_state =
@@ -292,6 +197,7 @@ fn run_storage_refusal_screen<S: BootControlStore, H: Stage2HardwareOps>(
     }
 }
 
+#[cfg(target_os = "linux")]
 enum UpfrontStorageGuard {
     Proceed(CmuStorageState),
     Refused(Stage2ExitReason),
@@ -300,10 +206,11 @@ enum UpfrontStorageGuard {
 /// Guard #3: Strictly read-only upfront CMU storage classification BEFORE consuming any
 /// boot-control intent or allowing Install / Restore / Update actions. Any unrecognized,
 /// incompatible, or unsafe storage layout renders a calm refusal screen with zero writes!
-fn check_upfront_storage_guard<S: BootControlStore, H: Stage2HardwareOps>(
+#[cfg(target_os = "linux")]
+fn check_upfront_storage_guard(
     cfg: &Stage2SessionConfig,
-    store: &mut S,
-    hw: &mut H,
+    store: &mut Mzb1BootControlStore,
+    hw: &mut LinuxStage2Hardware,
 ) -> Result<UpfrontStorageGuard, String> {
     let storage = hw.classify_storage();
     match storage {
@@ -332,6 +239,7 @@ fn check_upfront_storage_guard<S: BootControlStore, H: Stage2HardwareOps>(
     }
 }
 
+#[cfg(target_os = "linux")]
 enum BootPreambleOutcome {
     Exited(Stage2ExitReason),
     EnterLoop {
@@ -341,11 +249,12 @@ enum BootPreambleOutcome {
     },
 }
 
-fn run_stage2_boot_preamble<S: BootControlStore, H: Stage2HardwareOps>(
+#[cfg(target_os = "linux")]
+fn run_stage2_boot_preamble(
     cfg: &Stage2SessionConfig,
     storage_state: &CmuStorageState,
-    store: &mut S,
-    hw: &mut H,
+    store: &mut Mzb1BootControlStore,
+    hw: &mut LinuxStage2Hardware,
 ) -> BootPreambleOutcome {
     let mut effective_initial = cfg.initial_screen;
     let mut watch_removed_dev: Option<PathBuf> = None;
@@ -414,10 +323,11 @@ fn run_stage2_boot_preamble<S: BootControlStore, H: Stage2HardwareOps>(
 /// Drive the full interactive Pure-Stock-`3.0.35` Stage 2 `mzd-boot` session across all screens
 /// (`ConfirmInstall`, `MainMenu`, `MainWithUsb`, `ConfirmUninstall`, `Progress`, `ActionComplete`,
 /// `Recovery`, `Error`) in ONE continuous `/dev/fb0` session.
-pub fn run_stage2_session<S: BootControlStore, H: Stage2HardwareOps>(
+#[cfg(target_os = "linux")]
+pub fn run_stage2_session(
     cfg: &Stage2SessionConfig,
-    store: &mut S,
-    hw: &mut H,
+    store: &mut Mzb1BootControlStore,
+    hw: &mut LinuxStage2Hardware,
 ) -> Result<Stage2ExitReason, String> {
     let storage_state = match check_upfront_storage_guard(cfg, store, hw)? {
         UpfrontStorageGuard::Proceed(st) => st,

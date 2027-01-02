@@ -39,7 +39,7 @@ option-a2-ffx00 — Two-Stage /dev/ffx00 Inspect, Revert & Stage 2 PID-1 Tool (#
 
 USAGE:
   option-a2-ffx00 inspect --target <PATH>
-  option-a2-ffx00 revert  --target <PATH> [--factory-sector0 <FILE>] [--boot1 <PATH>] [--stock-toob-fallback <FILE>]
+  option-a2-ffx00 revert  --target <PATH> [--factory-sector0 <FILE>] [--boot1 <PATH>]
                           [--expected-stock-sha256 <HEX>] [--restore-erased-fill] [--scrub-boot1] [--dry-run]
                           [--allow-regular-file | --i-have-human-signoff-and-backup --confirm-device-size {FFX00_TOTAL_BYTES}]"
     );

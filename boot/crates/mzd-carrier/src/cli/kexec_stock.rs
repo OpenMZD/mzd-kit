@@ -10,9 +10,9 @@ use mzd_carrier::flash_helper::{
 use mzd_carrier::kexec_stock::{
     KexecPlan, MAX_STOCK_CMDLINE_BYTES, MAX_STOCK_INITRD_BYTES, MAX_STOCK_ZIMAGE_SOLO,
     StockKexecInputs, execute_stock_kexec, execute_stock_pid1_via_module,
-    extract_stock_from_toob_image, native_kexec_transport, plan_stock_kexec, read_regular_bounded,
+    extract_stock_from_toob_image, plan_stock_kexec, read_regular_bounded,
 };
-use mzd_carrier::platform::{PlatformConfig, native_platform};
+use mzd_carrier::platform::{CarrierPlatform, PlatformConfig};
 use mzd_carrier::sha256::{Digest, Sha256};
 use mzd_carrier::stager::{
     MAX_STAGED_JUMP_MODULE_BYTES, module_supports_glk2_cached, module_supports_stock_pid1,
@@ -141,7 +141,7 @@ fn check_reverse_interlock(parsed: &KexecStockArgs) -> Result<(), i32> {
         reverse_polarity: parsed.reverse_polarity,
         ..PlatformConfig::default()
     };
-    let mut plat = native_platform(cfg);
+    let mut plat = CarrierPlatform::new(cfg);
     match plat.is_reverse_engaged() {
         Ok(true) => {
             eprintln!("KEXEC_STOCK_DEFERRED [REVERSE_ENGAGED]: FMVSS 111 Reverse GPIO asserted");
@@ -356,8 +356,8 @@ fn execute_via_module(
     if let Some(ref qm) = parsed.quiesce_mount {
         cfg.quiesce_mount_path = qm.clone();
     }
-    let mut plat = native_platform(cfg);
-    match execute_stock_pid1_via_module(plan, ko_path, ko_bytes, plat.as_mut()) {
+    let mut plat = CarrierPlatform::new(cfg);
+    match execute_stock_pid1_via_module(plan, ko_path, ko_bytes, &mut plat) {
         Ok(summary) => {
             let overlay_note = match overlay {
                 OverlaySummary::None => String::new(),
@@ -382,8 +382,7 @@ fn execute_via_module(
 
 fn execute_via_native(parsed: &KexecStockArgs, plan: &KexecPlan, overlay: &OverlaySummary) -> i32 {
     let load_only = parsed.exec_mode == KexecExecMode::LoadOnly;
-    let mut transport = native_kexec_transport();
-    match execute_stock_kexec(plan, transport.as_mut(), load_only) {
+    match execute_stock_kexec(plan, load_only) {
         Ok(()) => {
             let stage2_note = match overlay {
                 OverlaySummary::Stage2(s) => format!(" stage2_action={}", s.action_label),

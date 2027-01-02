@@ -6,14 +6,12 @@
 use super::mzd_bundle::MzdBundleReader;
 use super::planner::plan_linux_kexec;
 use super::{
-    execute_kexec_plan, KexecError, KexecTransport, LiveUsbOptions, LiveUsbOutcome,
-    LIVE_USB_CMDLINE_GUARD, MAX_LINUX_DTB_BYTES, MAX_LINUX_INITRD_BYTES, PHYS_LINUX_INITRD,
+    execute_kexec_plan, KexecError, LiveUsbOptions, LiveUsbOutcome, LIVE_USB_CMDLINE_GUARD,
+    PHYS_LINUX_INITRD,
 };
 use crate::fdt::patch_fdt_chosen;
-use crate::manifest::BootManifest;
-use crate::sha256::Sha256;
 use crate::toob::read_virtual_file_bounded;
-use crate::zimage::{splice_zimage_with_dtb, MAX_ZIMAGE_BYTES};
+use crate::zimage::splice_zimage_with_dtb;
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -31,6 +29,79 @@ pub fn parse_gpio_value(raw: &str, active_low: bool) -> Result<bool, KexecError>
         other => Err(KexecError::InvalidInput(format!(
             "unexpected GPIO value {other:?} (expected '0' or '1')"
         ))),
+    }
+}
+
+/// Return `true` if the parent directory of `value_path` is a raw numeric sysfs GPIO
+/// node (e.g. `/sys/class/gpio/gpio43/value`), whose hardware polarity is active-HIGH.
+fn is_raw_numbered_gpio_node(value_path: &Path) -> bool {
+    let Some(name) = value_path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+    else {
+        return false;
+    };
+    name.strip_prefix("gpio")
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Resolve the effective active-low polarity for a Mazda Gen-1 `DI_VIP_SHIFTR` (GPIO 43)
+/// sysfs `value` path (FMVSS 111 fail-closed).
+///
+/// Raw `GPIO43` is active-HIGH (`0` = Park, `1` = Reverse):
+/// - If `explicit_override` is `Some(flag)`, returns `Ok(flag)` unconditionally.
+/// - Otherwise inspects sibling `active_low`:
+///   - `"1"` -> `Ok(true)` (Stock 3.0.35 `/sys/class/gpio/Reverse`: `0` = Reverse, `1` = Park)
+///   - `"0"` -> `Ok(false)` (raw `/sys/class/gpio/gpio43`: `1` = Reverse, `0` = Park)
+///   - `NotFound` -> `Ok(false)` if parent dir is raw `gpio<digits>`, else `Ok(default_active_low)`
+///   - Any other I/O error or unexpected content -> `Err(...)` (fail-closed!)
+pub fn resolve_gpio_active_low(
+    value_path: &Path,
+    default_active_low: bool,
+    explicit_override: Option<bool>,
+) -> Result<bool, KexecError> {
+    if let Some(flag) = explicit_override {
+        return Ok(flag);
+    }
+    let Some(parent) = value_path.parent() else {
+        return Ok(default_active_low);
+    };
+    let al_path = parent.join("active_low");
+    match fs::symlink_metadata(&al_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if is_raw_numbered_gpio_node(value_path) {
+                Ok(false)
+            } else {
+                Ok(default_active_low)
+            }
+        }
+        Err(e) => Err(KexecError::Io(format!(
+            "lstat sibling active_low {}: {e}",
+            al_path.display()
+        ))),
+        Ok(_) => {
+            let b = read_virtual_file_bounded(&al_path, 32).map_err(|e| {
+                KexecError::Io(format!(
+                    "read sibling active_low {}: {e}",
+                    al_path.display()
+                ))
+            })?;
+            let s = std::str::from_utf8(&b).map_err(|e| {
+                KexecError::InvalidInput(format!(
+                    "non-UTF-8 sibling active_low {}: {e}",
+                    al_path.display()
+                ))
+            })?;
+            match s.trim() {
+                "1" => Ok(true),
+                "0" => Ok(false),
+                other => Err(KexecError::InvalidInput(format!(
+                    "unexpected sibling active_low {other:?} in {} (expected '0' or '1')",
+                    al_path.display()
+                ))),
+            }
+        }
     }
 }
 
@@ -87,110 +158,12 @@ fn read_gpio_with_polarity(
             value_path.display()
         ))
     })?;
-
-    let active_low = match explicit_active_low {
-        Some(v) => v,
-        None => match value_path.parent().map(|d| d.join("active_low")) {
-            Some(al_path) => match fs::symlink_metadata(&al_path) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => default_active_low,
-                Err(e) => {
-                    return Err(KexecError::Io(format!(
-                        "lstat sibling active_low {}: {e}",
-                        al_path.display()
-                    )));
-                }
-                Ok(_) => {
-                    let b = read_virtual_file_bounded(&al_path, 32).map_err(|e| {
-                        KexecError::Io(format!(
-                            "read sibling active_low {}: {e}",
-                            al_path.display()
-                        ))
-                    })?;
-                    let s = std::str::from_utf8(&b).map_err(|e| {
-                        KexecError::InvalidInput(format!(
-                            "non-UTF-8 sibling active_low {}: {e}",
-                            al_path.display()
-                        ))
-                    })?;
-                    match s.trim() {
-                        "1" => true,
-                        "0" => false,
-                        other => {
-                            return Err(KexecError::InvalidInput(format!(
-                                "unexpected sibling active_low {other:?} in {} (expected '0' or '1')",
-                                al_path.display()
-                            )));
-                        }
-                    }
-                }
-            },
-            None => default_active_low,
-        },
-    };
+    let active_low = resolve_gpio_active_low(value_path, default_active_low, explicit_active_low)?;
     parse_gpio_value(raw, active_low)
 }
 
-struct VerifiedUsbPayload {
-    manifest: BootManifest,
-    kernel: Vec<u8>,
-    dtb: Vec<u8>,
-    initramfs: Option<Vec<u8>>,
-}
-
-/// Verify and load kernel/DTB/optional initramfs directly from a single `.mzd` OS bundle file.
-fn inspect_and_verify_mzd_file(mzd_path: &Path) -> Result<VerifiedUsbPayload, KexecError> {
-    let cancel = AtomicBool::new(false);
-    let mut reader = MzdBundleReader::open(mzd_path)?;
-    let manifest = reader.manifest().clone();
-
-    let kernel =
-        reader.read_entry_bounded(manifest.kernel.as_str(), MAX_ZIMAGE_BYTES as u64, &cancel)?;
-    let actual_k = Sha256::hash_bytes(&kernel);
-    if actual_k != manifest.sha256.kernel {
-        return Err(KexecError::IntegrityMismatch(format!(
-            "Live-USB kernel SHA-256 mismatch: got {actual_k}, expected {}",
-            manifest.sha256.kernel
-        )));
-    }
-
-    let dtb =
-        reader.read_entry_bounded(manifest.dtb.as_str(), MAX_LINUX_DTB_BYTES as u64, &cancel)?;
-    let actual_d = Sha256::hash_bytes(&dtb);
-    if actual_d != manifest.sha256.dtb {
-        return Err(KexecError::IntegrityMismatch(format!(
-            "Live-USB dtb SHA-256 mismatch: got {actual_d}, expected {}",
-            manifest.sha256.dtb
-        )));
-    }
-
-    let initramfs = match (&manifest.initramfs, &manifest.sha256.initramfs) {
-        (Some(rel), Some(expected)) => {
-            let buf =
-                reader.read_entry_bounded(rel.as_str(), MAX_LINUX_INITRD_BYTES as u64, &cancel)?;
-            let actual_i = Sha256::hash_bytes(&buf);
-            if actual_i != *expected {
-                return Err(KexecError::IntegrityMismatch(format!(
-                    "Live-USB initramfs SHA-256 mismatch: got {actual_i}, expected {expected}"
-                )));
-            }
-            Some(buf)
-        }
-        _ => None,
-    };
-
-    Ok(VerifiedUsbPayload {
-        manifest,
-        kernel,
-        dtb,
-        initramfs,
-    })
-}
-
 /// Complete Fast USB Live-CD Dev Boot override workflow (fail-closed, zero flash writes).
-pub fn run_live_usb_override(
-    opts: &LiveUsbOptions,
-    transport: &mut dyn KexecTransport,
-) -> Result<LiveUsbOutcome, KexecError> {
+pub fn run_live_usb_override(opts: &LiveUsbOptions) -> Result<LiveUsbOutcome, KexecError> {
     // 1. Loop guard: if already running a Live-USB kernel, exit cleanly with zero I/O.
     if let Ok(raw) = read_virtual_file_bounded(&opts.cmdline_path, 4096) {
         if let Ok(cmdline) = std::str::from_utf8(&raw) {
@@ -200,17 +173,22 @@ pub fn run_live_usb_override(
         }
     }
 
-    // 2. Verify and load Live-USB `.mzd` bundle into RAM.
+    // 2. Verify and load Live-USB `.mzd` bundle via the single canonical verifier.
     let bundle_path = opts.bundle.as_deref().ok_or_else(|| {
         KexecError::InvalidInput("live-usb-boot requires --bundle <FILE.mzd>".to_string())
     })?;
     let source = bundle_path.display().to_string();
-    let VerifiedUsbPayload {
-        manifest,
-        kernel,
-        dtb,
-        initramfs,
-    } = inspect_and_verify_mzd_file(bundle_path)?;
+    let cancel = AtomicBool::new(false);
+    let mut reader = MzdBundleReader::open(bundle_path)?;
+    let manifest = reader.manifest().clone();
+    let (_report, payloads) = reader.verify_and_retain_boot_payloads(true, &cancel)?;
+    let kernel = payloads
+        .kernel
+        .ok_or_else(|| KexecError::InvalidInput("bundle verifier omitted kernel".to_string()))?;
+    let dtb = payloads
+        .dtb
+        .ok_or_else(|| KexecError::InvalidInput("bundle verifier omitted dtb".to_string()))?;
+    let initramfs = payloads.initramfs;
 
     // 3. Late FMVSS 111 Reverse check right before patching & kexec!
     if manifest.safety.defer_on_reverse
@@ -246,7 +224,7 @@ pub fn run_live_usb_override(
 
     let plan = plan_linux_kexec(spliced.bytes, patched_dtb, initramfs)?;
     if !opts.dry_run {
-        execute_kexec_plan(&plan, transport, opts.load_only)?;
+        execute_kexec_plan(&plan, opts.load_only)?;
     }
 
     Ok(LiveUsbOutcome::LiveUsbReady {

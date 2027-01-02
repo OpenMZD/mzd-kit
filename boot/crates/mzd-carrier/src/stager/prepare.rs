@@ -13,7 +13,8 @@ use crate::kexec_stock::{
     ATAG_CORE, KexecPlan, KexecSegmentSpec, MAX_STOCK_INITRD_BYTES, MAX_STOCK_ZIMAGE_WITH_INITRD,
     PHYS_ATAGS_PAGE, PHYS_STOCK_INITRD, PHYS_STOCK_ZIMAGE,
 };
-use crate::verify::{ARM_ZIMAGE_MAGIC_LE, ARM_ZIMAGE_MAGIC_OFFSET, FDT_MAGIC};
+use mzd_boot_kexec::fdt::FDT_MAGIC;
+use mzd_boot_kexec::zimage::{ARM_ZIMAGE_MAGIC_LE, ARM_ZIMAGE_MAGIC_OFFSET};
 
 fn into_aligned_payload(buf: Vec<u8>) -> Result<AlignedStagePayload, StageError> {
     if (buf.as_ptr() as usize).is_multiple_of(4) {

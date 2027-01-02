@@ -26,7 +26,7 @@ use mzd_carrier::kexec_stock::{
     DEFAULT_STOCK_MEM_SIZE_BYTES, StockKexecInputs, execute_stock_pid1_via_module,
     plan_stock_kexec, switch_emmc_to_user_area,
 };
-use mzd_carrier::platform::{PlatformConfig, native_platform};
+use mzd_carrier::platform::{CarrierPlatform, PlatformConfig};
 use mzd_carrier::stager::{
     MAX_STAGED_JUMP_MODULE_BYTES, module_supports_glk2_cached, module_supports_stock_pid1,
 };
@@ -159,9 +159,9 @@ fn execute_try(
     log.flush();
 
     let cfg = build_bootstrap_platform_config(&args.usb_dir, Some("mzd_boot.live_usb=1"));
-    let mut plat = native_platform(cfg);
+    let mut plat = CarrierPlatform::new(cfg);
 
-    match execute_boot(mzd_path, "", plat.as_mut()) {
+    match execute_boot(mzd_path, "", &mut plat) {
         BootOutcome::Chainloaded { .. } => Ok(()),
         BootOutcome::FallthroughToStock { reason } => {
             let rc = reason.exit_code();
@@ -367,13 +367,13 @@ fn launch_recovery_in_process(
     }
 
     let cfg = build_bootstrap_platform_config(&args.usb_dir, None);
-    let mut plat = native_platform(cfg);
+    let mut plat = CarrierPlatform::new(cfg);
 
     execute_stock_pid1_via_module(
         &plan,
         Path::new(rec.kexec_module_rel.as_str()),
         &ko_bytes,
-        plat.as_mut(),
+        &mut plat,
     )
     .map_err(|err| anyhow::anyhow!("in-process kexec-stock failed: {err}"))?;
     Ok(())

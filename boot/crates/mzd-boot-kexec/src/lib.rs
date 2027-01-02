@@ -3,10 +3,12 @@
 //! (`manifest.toml` schema v2) verification, FDT `/chosen` patching, Stock `"TOOB"` extraction,
 //! and ARMv7 Linux `SYS_kexec_load` orchestration for Live-USB Try Once and Stock escape.
 
+pub use mzd_boot_layout::{cpio, sha256, toob as toob_table};
+
 pub mod fdt;
 pub mod kexec;
 pub mod manifest;
-pub use mzd_boot_layout::sha256;
+pub mod proc_mounts;
 pub mod toob;
 pub mod vip;
 pub mod zimage;

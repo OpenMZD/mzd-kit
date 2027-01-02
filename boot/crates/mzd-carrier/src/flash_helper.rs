@@ -10,6 +10,9 @@
 
 use crate::kexec_stock::{KexecError, MAX_STOCK_INITRD_BYTES};
 use crate::sha256::{Digest, Sha256};
+use mzd_boot_kexec::cpio::{
+    CPIO_MODE_DIR, CPIO_MODE_REG_RO, CpioEntry, build_newc_archive, concat_pad_len,
+};
 
 /// Stage 2 interactive PID-1 executable path inside `stage2-overlay.cpio[.gz]`.
 pub const STAGE2_INIT_PATH: &str = "/mzd-boot";
@@ -18,51 +21,11 @@ pub const FLASH_HELPER_DATA_DIR: &str = "/gl-fh";
 /// Maximum bounded size for `stage2-overlay.cpio[.gz]` (`12 MiB`).
 pub const MAX_STAGE2_OVERLAY_BYTES: u64 = 12 * 1024 * 1024;
 
-const CPIO_NEWC_HDR_LEN: usize = 110;
-const CPIO_MODE_DIR: u32 = 0o040_755;
-const CPIO_MODE_REG_RO: u32 = 0o100_444;
-
-const fn align4(n: usize) -> usize {
-    (n + 3) & !3
-}
-
 /// Validate a 512-byte factory Stock 3.0.35 sector-0 `TOOB` dynamically via the canonical
-/// `mzd-boot-layout` classifier (accepting `74.00.324A` `7,784` sectors, 4A ADR `74.00.333A`
-/// `7,786` / `7,791` sectors, and rejecting Stage 1 / Option A2 tables).
+/// `mzd-boot-layout` classifier.
 pub fn validate_factory_sector0_for_helper(sector0: &[u8; 512]) -> Result<(), KexecError> {
     mzd_boot_kexec::toob::validate_factory_stock_toob_sector0(sector0)
         .map_err(|e| KexecError::InvalidInput(e.to_string()))
-}
-
-fn append_newc_entry(out: &mut Vec<u8>, ino: u32, mode: u32, nlink: u32, name: &str, data: &[u8]) {
-    let name_bytes = name.as_bytes();
-    let namesize = name_bytes.len() + 1;
-    let filesize = data.len();
-    let hdr = format!(
-        "070701{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}",
-        ino,
-        mode,
-        0u32,
-        0u32,
-        nlink,
-        0u32,
-        filesize as u32,
-        0u32,
-        0u32,
-        0u32,
-        0u32,
-        namesize as u32,
-        0u32,
-    );
-    debug_assert_eq!(hdr.len(), CPIO_NEWC_HDR_LEN);
-    out.extend_from_slice(hdr.as_bytes());
-    out.extend_from_slice(name_bytes);
-    out.push(0);
-    let hdr_pad = align4(CPIO_NEWC_HDR_LEN + namesize) - (CPIO_NEWC_HDR_LEN + namesize);
-    out.resize(out.len() + hdr_pad, 0);
-    out.extend_from_slice(data);
-    let data_pad = align4(filesize) - filesize;
-    out.resize(out.len() + data_pad, 0);
 }
 
 /// Requested direct Pure-Stock-`3.0.35` Stage 2 overlay action (`#37 + #38`).
@@ -93,8 +56,6 @@ pub struct Stage2OverlayBuildResult {
     pub stage2_overlay_bytes: usize,
     pub total_bytes: usize,
     pub initrd_sha256: Digest,
-    pub stage2_overlay_sha256: Digest,
-    pub factory_sector0_sha256: Digest,
 }
 
 /// Patch Stock `3.0.35`'s `ATAG_CMDLINE` to launch `/mzd-boot` directly as PID 1, stripping any
@@ -154,39 +115,31 @@ fn build_stage2_action_env(inputs: &Stage2OverlayBuildInputs<'_>) -> Result<Stri
     Ok(format!("{}\n", env_lines.join("\n")))
 }
 
-fn build_stage2_action_overlay(factory_sector0: &[u8; 512], action_env: &str) -> Vec<u8> {
-    let mut overlay = Vec::with_capacity(2048);
-    let mut ino = 1u32;
-    let mut add = |mode: u32, nlink: u32, name: &str, data: &[u8]| {
-        append_newc_entry(&mut overlay, ino, mode, nlink, name, data);
-        ino = ino.wrapping_add(1);
-    };
-    add(CPIO_MODE_DIR, 2, "gl-fh", &[]);
-    add(
-        CPIO_MODE_REG_RO,
-        1,
-        "gl-fh/factory-sector0.bin",
-        factory_sector0,
-    );
-    add(
-        CPIO_MODE_REG_RO,
-        1,
-        "gl-fh/action.env",
-        action_env.as_bytes(),
-    );
-    append_newc_entry(&mut overlay, 0, 0, 1, "TRAILER!!!", &[]);
-    overlay
+fn build_stage2_action_overlay(
+    factory_sector0: &[u8; 512],
+    action_env: &str,
+) -> Result<Vec<u8>, KexecError> {
+    build_newc_archive(&[
+        CpioEntry {
+            name: "gl-fh",
+            mode: CPIO_MODE_DIR,
+            data: &[],
+        },
+        CpioEntry {
+            name: "gl-fh/factory-sector0.bin",
+            mode: CPIO_MODE_REG_RO,
+            data: factory_sector0,
+        },
+        CpioEntry {
+            name: "gl-fh/action.env",
+            mode: CPIO_MODE_REG_RO,
+            data: action_env.as_bytes(),
+        },
+    ])
+    .map_err(|e| KexecError::InvalidInput(e.to_string()))
 }
 
-/// Build the direct Bone-Stock `74.00.324A` -> Pure-Stock-`3.0.35` Stage 2 initrd combining:
-/// 1. Tiny uncompressed `newc` action overlay (`/gl-fh/factory-sector0.bin` + `/gl-fh/action.env`)
-/// 2. Verified Stock `3.0.35` `stock_initrd` (carrying the vehicle's own FlashFX modules)
-/// 3. Verified `stage2-overlay.cpio[.gz]` (carrying `/mzd-boot`, `/bin/mzd-carrier`, and
-///    `/lib/mzd-boot/oc_kexec_jump.ko`)
-///
-/// Ordering honors Linux `3.0.35` `init/initramfs.c::unpack_to_rootfs`: uncompressed `newc`
-/// segments precede gzip streams whenever possible, and gzipped `stage2-overlay.cpio.gz` follows
-/// `stock_initrd` with 4-byte zero padding (matching `#38` Stage 1's exact concatenation order).
+/// Build the direct Bone-Stock `74.00.324A` -> Pure-Stock-`3.0.35` Stage 2 initrd.
 pub fn build_stage2_overlay_initrd(
     inputs: &Stage2OverlayBuildInputs<'_>,
 ) -> Result<Stage2OverlayBuildResult, KexecError> {
@@ -214,18 +167,16 @@ pub fn build_stage2_overlay_initrd(
         ));
     }
 
-    let factory_sector0_sha256 = Sha256::hash_bytes(inputs.factory_sector0);
-    let stage2_overlay_sha256 = Sha256::hash_bytes(inputs.stage2_overlay);
     let action_env = build_stage2_action_env(inputs)?;
-    let action_overlay = build_stage2_action_overlay(inputs.factory_sector0, &action_env);
+    let action_overlay = build_stage2_action_overlay(inputs.factory_sector0, &action_env)?;
 
-    let pad1 = align4(action_overlay.len()) - action_overlay.len();
+    let pad1 = concat_pad_len(action_overlay.len());
     let (second, third) = if overlay_is_newc {
         (inputs.stage2_overlay, inputs.stock_initrd)
     } else {
         (inputs.stock_initrd, inputs.stage2_overlay)
     };
-    let pad2 = align4(second.len()) - second.len();
+    let pad2 = concat_pad_len(second.len());
     let total_bytes = action_overlay
         .len()
         .checked_add(pad1)
@@ -255,7 +206,5 @@ pub fn build_stage2_overlay_initrd(
         stage2_overlay_bytes: inputs.stage2_overlay.len(),
         total_bytes,
         initrd_sha256,
-        stage2_overlay_sha256,
-        factory_sector0_sha256,
     })
 }

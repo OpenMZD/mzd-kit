@@ -587,22 +587,11 @@ fn phase2b_vip_link_handshake_reactive_hb_and_cs_change_fallback() {
 }
 
 #[test]
-fn phase2b_vip_keepalive_policy_and_relfs_spidev_resolvers() {
+fn phase2b_relfs_spidev_resolvers() {
     use option_a2_ffx00::pid1_helper::{
-        FlashHelperConfig, RELFS_MODULE_REL_PATHS, SPIDEV_MODULE_REL_PATH, requires_vip_keepalive,
-        resolve_relfs_module_paths, resolve_spidev_module_path,
+        RELFS_MODULE_REL_PATHS, SPIDEV_MODULE_REL_PATH, resolve_relfs_module_paths,
+        resolve_spidev_module_path,
     };
-
-    assert!(requires_vip_keepalive(&FlashHelperConfig::Stage2Menu {
-        initial_screen: option_a2_ffx00::stage2_menu::Stage2InitialScreen::Menu,
-        factory_sector0_path: None,
-        boot1_path: None,
-        expected_stock_sha256: None,
-        carrier_bin_path: None,
-        kexec_module_path: None,
-        bench_stdin: false,
-        cancel_exits_to_stock: false,
-    }));
 
     // relfs & spidev.ko module resolvers (including -localversion fallback & symlink refusal!)
     let dir = TempDir::new("pid1-vip-resolvers");
@@ -925,8 +914,7 @@ fn phase1_mzf1_anchor_roundtrip_os_overwrite_and_zero_byte_diff_scrub() {
 #[test]
 fn pid1_path_a_action_env_ext4_mmc_and_elf_interp_parser() {
     use option_a2_ffx00::pid1_helper::{
-        FlashHelperConfig, parse_action_env, parse_elf_pt_interp, requires_vip_keepalive,
-        resolve_ext4_module_paths,
+        FlashHelperConfig, parse_action_env, parse_elf_pt_interp, resolve_ext4_module_paths,
     };
 
     // Retired legacy `path-a-install`, `path-a-uninstall`, and `update` actions MUST fail closed!
@@ -936,7 +924,6 @@ fn pid1_path_a_action_env_ext4_mmc_and_elf_interp_parser() {
 
     let raw_stage2 = "GL_FH_ACTION=stage2-menu\nGL_FH_INITIAL_SCREEN=confirm-restore\n";
     let cfg_s2 = parse_action_env(raw_stage2).expect("parse stage2-menu");
-    assert!(requires_vip_keepalive(&cfg_s2));
     assert!(matches!(
         cfg_s2,
         FlashHelperConfig::Stage2Menu {
@@ -977,7 +964,6 @@ fn pid1_path_a_action_env_ext4_mmc_and_elf_interp_parser() {
     assert!(mmc_mods[1].ends_with("kernel/drivers/mmc/host/sdhci.ko"));
     assert!(mmc_mods[2].ends_with("kernel/drivers/mmc/host/sdhci-platform.ko"));
     assert!(mmc_mods[3].ends_with("kernel/drivers/mmc/card/mmc_block.ko"));
-    assert!(option_a2_ffx00::pid1_helper::needs_mmc_modules(&cfg_s2));
 
     // Verify 32-bit LE ELF PT_INTERP parser (dynamic vs static ELF)
     let mut elf = vec![0u8; 256];

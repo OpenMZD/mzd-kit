@@ -6,7 +6,7 @@ use super::bundle_staging::build_usb_bundle_info_from_report;
 use super::jobs::{spawn_blocking_io_job, KeepaliveWorkerToken, NonBlockingJob};
 use super::linux_ffi::{mount, MS_NODEV, MS_NOEXEC, MS_NOSUID, MS_RDONLY};
 use super::rcu_umount::umount2_detach_best_effort;
-use super::sysfs::{ensure_dev_node_from_sysfs, SysfsDevKind};
+use super::sysfs::list_removable_usb_parts;
 use crate::state::UsbBundleInfo;
 use mzd_boot_kexec::kexec::{
     discover_mzd_bundles_in_dir, verify_mzd_bundle_cancellable, KexecError,
@@ -18,7 +18,6 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-/// Maximum verified `*.mzd` OS bundles surfaced in the Boot Menu picker per USB partition.
 const MAX_USB_MZD_BUNDLES: usize = 8;
 
 enum MountUsbOutcome {
@@ -43,10 +42,35 @@ struct UsbInFlight {
     job: NonBlockingJob<UsbProbeOutcome>,
 }
 
+/// RAII unmount guard for a probed USB mountpoint; call `defuse()` only when handing off
+/// a verified bundle mount to `LiveUsbScanner`.
+struct MountedUsbGuard<'a> {
+    mount_dir: &'a Path,
+    armed: bool,
+}
+
+impl<'a> MountedUsbGuard<'a> {
+    fn new(mount_dir: &'a Path) -> Self {
+        Self {
+            mount_dir,
+            armed: true,
+        }
+    }
+
+    fn defuse(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for MountedUsbGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            umount2_detach_best_effort(self.mount_dir);
+        }
+    }
+}
+
 /// Live removable USB `/dev/sd*` scanner (read-only mount, ignores music/charging USBs).
-/// Runs slow USB 2.0 `mount()` + SHA-256 `verify_mzd_bundle_cancellable()` + optional stock
-/// TOOB staging asynchronously on a cancellable background worker so the Commander UI loop
-/// experiences **0 ms** scroll/input stall.
 pub(super) struct LiveUsbScanner {
     mount_dir: PathBuf,
     mounted_dev: Option<String>,
@@ -57,8 +81,6 @@ pub(super) struct LiveUsbScanner {
 
 impl LiveUsbScanner {
     pub(super) fn new() -> Self {
-        // Prefer root-owned `/run/mzd-boot/usb` (fall back to `/tmp/mzd-boot-usb` only if
-        // `/run` is absent/non-writable); `prepare_mount_dir()` verifies symlink-free before mount.
         let mount_dir = if Path::new("/run").is_dir() {
             PathBuf::from("/run/mzd-boot/usb")
         } else {
@@ -76,88 +98,18 @@ impl LiveUsbScanner {
     fn prepare_mount_dir(&self) -> bool {
         if let Some(parent) = self.mount_dir.parent() {
             if let Ok(meta) = fs::symlink_metadata(parent) {
-                if meta.file_type().is_symlink() || !meta.is_dir() {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
                     return false;
                 }
             }
         }
         if let Ok(meta) = fs::symlink_metadata(&self.mount_dir) {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return false;
-            }
-            return true;
+            return !meta.file_type().is_symlink() && meta.file_type().is_dir();
         }
-        if fs::create_dir_all(&self.mount_dir).is_err() {
-            return false;
-        }
-        fs::symlink_metadata(&self.mount_dir)
-            .map(|m| !m.file_type().is_symlink() && m.is_dir())
-            .unwrap_or(false)
-    }
-
-    fn list_removable_usb_parts() -> Vec<String> {
-        let mut parts = Vec::new();
-        let Ok(rd) = fs::read_dir("/sys/block") else {
-            return parts;
-        };
-        let mut disks: Vec<String> = rd
-            .filter_map(|e| e.ok())
-            .filter_map(|e| e.file_name().into_string().ok())
-            .filter(|n| n.starts_with("sd") && n.len() <= 4)
-            .collect();
-        disks.sort();
-        for disk in disks {
-            let rem_path = format!("/sys/block/{disk}/removable");
-            if !fs::read_to_string(&rem_path)
-                .map(|s| s.trim() == "1")
+        fs::create_dir_all(&self.mount_dir).is_ok()
+            && fs::symlink_metadata(&self.mount_dir)
+                .map(|m| !m.file_type().is_symlink() && m.is_dir())
                 .unwrap_or(false)
-            {
-                continue;
-            }
-            // Skip empty card-reader slots (e.g., `Generic Ultra HS-COMBO` with size == 0)
-            // so we never materialize or cache-ignore empty slots on CONFIG_DEVTMPFS=n.
-            let size_sectors = fs::read_to_string(format!("/sys/block/{disk}/size"))
-                .ok()
-                .and_then(|s| s.trim().parse::<u64>().ok());
-            if size_sectors == Some(0) {
-                continue;
-            }
-            let mut found_part = false;
-            for p in 1..=4u8 {
-                let cand = format!("/dev/{disk}{p}");
-                let sysfs_dev = format!("/sys/block/{disk}/{disk}{p}/dev");
-                match ensure_dev_node_from_sysfs(
-                    Path::new(&cand),
-                    Path::new(&sysfs_dev),
-                    SysfsDevKind::Block,
-                ) {
-                    Ok(true) => {
-                        parts.push(cand);
-                        found_part = true;
-                    }
-                    Ok(false) => {}
-                    Err(e) => {
-                        eprintln!("MZD_BOOT_USB_DEV_ERR: {cand}: {e}");
-                    }
-                }
-            }
-            if !found_part {
-                let whole = format!("/dev/{disk}");
-                let sysfs_dev = format!("/sys/block/{disk}/dev");
-                match ensure_dev_node_from_sysfs(
-                    Path::new(&whole),
-                    Path::new(&sysfs_dev),
-                    SysfsDevKind::Block,
-                ) {
-                    Ok(true) => parts.push(whole),
-                    Ok(false) => {}
-                    Err(e) => {
-                        eprintln!("MZD_BOOT_USB_DEV_ERR: {whole}: {e}");
-                    }
-                }
-            }
-        }
-        parts
     }
 
     pub(super) fn unmount_current(&mut self) {
@@ -167,23 +119,10 @@ impl LiveUsbScanner {
         self.current_bundles.clear();
     }
 
-    /// Transfer ownership of the active USB mountpoint and block device out of this scanner
-    /// so `Drop` does not unmount it before the caller executes `TryUsb` / `InstallUsb`.
     pub(super) fn take_mount_dir_and_dev(&mut self) -> Option<(PathBuf, String)> {
         self.mounted_dev
             .take()
             .map(|dev| (self.mount_dir.clone(), dev))
-    }
-
-    #[cfg(test)]
-    pub(super) fn for_test_with_mounted(mount_dir: PathBuf, dev: &str) -> Self {
-        Self {
-            mount_dir,
-            mounted_dev: Some(dev.to_string()),
-            ignored_devs: Vec::new(),
-            current_bundles: Vec::new(),
-            in_flight: None,
-        }
     }
 
     pub(super) fn is_busy(&self) -> bool {
@@ -255,27 +194,24 @@ impl LiveUsbScanner {
             MountUsbOutcome::NotBundle => return UsbProbeOutcome::NotBundle,
             MountUsbOutcome::Cancelled => return UsbProbeOutcome::Cancelled,
         }
+        let mut guard = MountedUsbGuard::new(mount_dir);
         if cancel.load(Ordering::Relaxed) {
-            umount2_detach_best_effort(mount_dir);
             return UsbProbeOutcome::Cancelled;
         }
         let candidates = match discover_mzd_bundles_in_dir(mount_dir) {
             Ok(list) => list,
             Err(err) => {
                 crate::diag_log::log_stderr(&format!("MZD_BOOT_USB_SCAN_ERR: dev={dev} err={err}"));
-                umount2_detach_best_effort(mount_dir);
                 return UsbProbeOutcome::NotBundle;
             }
         };
         if candidates.is_empty() {
-            umount2_detach_best_effort(mount_dir);
             return UsbProbeOutcome::NotBundle;
         }
 
         let mut verified_bundles = Vec::new();
         for mzd_path in candidates.into_iter().take(MAX_USB_MZD_BUNDLES) {
             if cancel.load(Ordering::Relaxed) {
-                umount2_detach_best_effort(mount_dir);
                 return UsbProbeOutcome::Cancelled;
             }
             let t0 = Instant::now();
@@ -301,7 +237,6 @@ impl LiveUsbScanner {
                         fname,
                         t0.elapsed().as_millis()
                     ));
-                    umount2_detach_best_effort(mount_dir);
                     return UsbProbeOutcome::Cancelled;
                 }
                 Err(err) => {
@@ -316,13 +251,12 @@ impl LiveUsbScanner {
             }
         }
         if verified_bundles.is_empty() {
-            umount2_detach_best_effort(mount_dir);
             return UsbProbeOutcome::NotBundle;
         }
         if cancel.load(Ordering::Relaxed) {
-            umount2_detach_best_effort(mount_dir);
             return UsbProbeOutcome::Cancelled;
         }
+        guard.defuse();
         UsbProbeOutcome::Verified(verified_bundles)
     }
 
@@ -344,7 +278,6 @@ impl LiveUsbScanner {
             Ok(UsbProbeOutcome::Cancelled) => (None, false),
             Err(worker_err) => {
                 eprintln!("MZD_BOOT_USB_VERIFY_WORKER_ERR: dev={dev} err={worker_err}");
-                // Clean up RCU-safely if worker panicked post-mount.
                 umount2_detach_best_effort(&self.mount_dir);
                 self.ignored_devs.push(dev);
                 (None, true)
@@ -352,8 +285,26 @@ impl LiveUsbScanner {
         }
     }
 
-    /// Strictly non-blocking check on an in-flight USB worker (`0` blocking waits, `0` sysfs
-    /// reads). Returns `(event, probe_next_immediately)`.
+    fn refresh_parts_and_check_unplug(&mut self) -> Result<Vec<String>, UsbScanEvent> {
+        let parts = list_removable_usb_parts(true);
+        self.ignored_devs.retain(|d| parts.contains(d));
+        if let Some(ref active) = self.mounted_dev {
+            if !parts.contains(active) {
+                self.unmount_current();
+                return Err(UsbScanEvent::Removed);
+            }
+        }
+        Ok(parts)
+    }
+
+    fn spawn_probe_job(&self, dev: &str) -> Result<NonBlockingJob<UsbProbeOutcome>, String> {
+        let dev_owned = dev.to_string();
+        let mount_dir_owned = self.mount_dir.clone();
+        spawn_blocking_io_job("mzd-usb-io", move |worker, cancel| {
+            Self::probe_usb_partition_blocking(worker, &dev_owned, &mount_dir_owned, &cancel)
+        })
+    }
+
     pub(super) fn try_collect_in_flight(&mut self) -> (Option<UsbScanEvent>, bool) {
         let Some(mut active) = self.in_flight.take() else {
             return (None, false);
@@ -367,84 +318,47 @@ impl LiveUsbScanner {
         }
     }
 
-    /// Non-blocking scan step: collects any completed job, detects unplug of an active USB
-    /// mount, and (when `allow_spawn` is true and idle) spawns at most ONE background probe
-    /// job before returning immediately with **0 ms** UI stall.
-    pub(super) fn poll_nonblocking(&mut self, allow_spawn: bool) -> (Option<UsbScanEvent>, bool) {
+    pub(super) fn poll_nonblocking(&mut self) -> (Option<UsbScanEvent>, bool) {
         let (ev, probe_next) = self.try_collect_in_flight();
         if ev.is_some() || self.in_flight.is_some() {
             return (ev, probe_next);
         }
-
-        let parts = Self::list_removable_usb_parts();
-        self.ignored_devs.retain(|d| parts.contains(d));
-
-        if let Some(ref active) = self.mounted_dev {
-            if !parts.contains(active) {
-                self.unmount_current();
-                return (Some(UsbScanEvent::Removed), false);
-            }
-        }
-        if !self.current_bundles.is_empty() || !allow_spawn {
+        let parts = match self.refresh_parts_and_check_unplug() {
+            Ok(p) => p,
+            Err(removed) => return (Some(removed), false),
+        };
+        if !self.current_bundles.is_empty() || !self.prepare_mount_dir() {
             return (None, false);
         }
-        if !self.prepare_mount_dir() {
-            return (None, false);
-        }
-
-        for dev in parts {
-            if self.ignored_devs.contains(&dev) {
-                continue;
-            }
-            let dev_owned = dev.clone();
-            let mount_dir_owned = self.mount_dir.clone();
-            match spawn_blocking_io_job("mzd-usb-io", move |worker, cancel| {
-                Self::probe_usb_partition_blocking(worker, &dev_owned, &mount_dir_owned, &cancel)
-            }) {
-                Ok(job) => {
-                    self.in_flight = Some(UsbInFlight { dev, job });
-                }
+        if let Some(dev) = parts.into_iter().find(|d| !self.ignored_devs.contains(d)) {
+            match self.spawn_probe_job(&dev) {
+                Ok(job) => self.in_flight = Some(UsbInFlight { dev, job }),
                 Err(e) => {
                     eprintln!("MZD_BOOT_USB_VERIFY_WORKER_ERR: dev={dev} err={e}");
                     self.ignored_devs.push(dev);
                 }
             }
-            break;
         }
         (None, false)
     }
 
-    /// Synchronous keepalive-fed USB scan (used strictly pre-paint on `ConfirmInstall`
-    /// direct-entry settle, never inside the live UI event loop).
+    /// Synchronous keepalive-fed USB scan (used strictly pre-paint on `ConfirmInstall` settle).
     pub(super) fn poll_with_keepalive<K: FnMut()>(
         &mut self,
         mut keepalive: K,
     ) -> Option<UsbScanEvent> {
-        let parts = Self::list_removable_usb_parts();
-        self.ignored_devs.retain(|d| parts.contains(d));
-
-        if let Some(ref active) = self.mounted_dev {
-            if !parts.contains(active) {
-                self.unmount_current();
-                return Some(UsbScanEvent::Removed);
-            }
-        }
-        if !self.current_bundles.is_empty() {
+        let parts = match self.refresh_parts_and_check_unplug() {
+            Ok(p) => p,
+            Err(removed) => return Some(removed),
+        };
+        if !self.current_bundles.is_empty() || !self.prepare_mount_dir() {
             return None;
         }
-        if !self.prepare_mount_dir() {
-            return None;
-        }
-
         for dev in parts {
             if self.ignored_devs.contains(&dev) {
                 continue;
             }
-            let dev_owned = dev.clone();
-            let mount_dir_owned = self.mount_dir.clone();
-            let job = match spawn_blocking_io_job("mzd-usb-io", move |worker, cancel| {
-                Self::probe_usb_partition_blocking(worker, &dev_owned, &mount_dir_owned, &cancel)
-            }) {
+            let job = match self.spawn_probe_job(&dev) {
                 Ok(job) => job,
                 Err(worker_err) => {
                     eprintln!("MZD_BOOT_USB_VERIFY_WORKER_ERR: dev={dev} err={worker_err}");
@@ -461,8 +375,6 @@ impl LiveUsbScanner {
         None
     }
 
-    /// Cooperatively cancel any in-flight USB probe worker, feed keepalive while joining, and
-    /// unmount cleanly if the cancelled worker completed just before noticing cancellation.
     pub(super) fn cancel_and_join_with_keepalive<K: FnMut()>(&mut self, keepalive: K) {
         if let Some(active) = self.in_flight.take() {
             let res = active
