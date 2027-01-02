@@ -459,15 +459,16 @@ fn stream_copy_file(src: &Path, dst: &Path, buf: &mut [u8]) -> Result<()> {
             writer.write_all(&buf[..n])?;
         }
         writer.flush()?;
+        drop(writer);
+        set_mode(&tmp, 0o644)?;
+        fs::rename(&tmp, dst)
+            .with_context(|| format!("rename {} -> {}", tmp.display(), dst.display()))?;
         Ok(())
     })();
     if copy_res.is_err() {
         let _ = fs::remove_file(&tmp);
         copy_res?;
     }
-    set_mode(&tmp, 0o644)?;
-    fs::rename(&tmp, dst)
-        .with_context(|| format!("rename {} -> {}", tmp.display(), dst.display()))?;
     Ok(())
 }
 
@@ -546,14 +547,15 @@ fn write_deterministic_zip(entries: &[StagedEntry<'_>], zip_out: &Path) -> Resul
             }
         }
         zw.finish()?;
+        set_mode(&tmp, 0o644)?;
+        fs::rename(&tmp, zip_out)
+            .with_context(|| format!("rename {} -> {}", tmp.display(), zip_out.display()))?;
         Ok(())
     })();
     if write_res.is_err() {
         let _ = fs::remove_file(&tmp);
         write_res?;
     }
-    set_mode(&tmp, 0o644)?;
-    fs::rename(&tmp, zip_out)?;
     Ok(())
 }
 

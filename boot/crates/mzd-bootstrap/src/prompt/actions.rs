@@ -348,7 +348,7 @@ pub(crate) fn read_dynamic_stock_toob_snapshot(
     let (layout, spliced_s0) = match validate_factory_sector0_for_total(&live_s0, total_sectors) {
         Ok((_, layout)) => (layout, None),
         Err(_) => {
-            let s0 = recover_factory_sector0(usb_dir, boot1_dev, emmc_user_dev, total_sectors)
+            let s0 = recover_factory_sector0(usb_dir, boot1_dev, emmc_user_dev, total_sectors)?
                 .context("missing_factory_sector0_for_non_stock_ffx00")?;
             let (_, layout) = validate_factory_sector0_for_total(&s0, total_sectors)
                 .map_err(|e| anyhow::anyhow!("invalid recovered factory sector 0: {e}"))?;
@@ -366,13 +366,45 @@ pub(crate) fn read_dynamic_stock_toob_snapshot(
         .map_err(|e| anyhow::anyhow!("extract Stock TOOB snapshot: {e}"))
 }
 
-/// RAII guard restoring eMMC `EXT_CSD[179] PARTITION_ACCESS = 0` (user area) immediately after
-/// any `/dev/mmcblk0boot1` read — even on `None` or error return paths (Zero-Brick Invariant #6).
+/// RAII unwind fallback restoring eMMC `EXT_CSD[179] PARTITION_ACCESS = 0` (user area) after
+/// any `/dev/mmcblk0boot1` read (Zero-Brick Invariant #6). Call [`Self::restore_now`] on the
+/// normal return path to propagate restore failures loudly; `Drop` handles unwinds only.
 struct EmmcUserAreaGuard<'a>(Option<&'a Path>);
+
+impl EmmcUserAreaGuard<'_> {
+    fn restore_now(mut self) -> Result<()> {
+        if let Some(dev) = self.0.take() {
+            let switched = switch_emmc_to_user_area(dev).map_err(|e| {
+                anyhow::anyhow!(
+                    "restore eMMC user area ({}) after boot1 read: {e}",
+                    dev.display()
+                )
+            })?;
+            if !switched {
+                bail!(
+                    "restore eMMC user area ({}) after boot1 read: device missing",
+                    dev.display()
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Drop for EmmcUserAreaGuard<'_> {
     fn drop(&mut self) {
-        if let Some(dev) = self.0 {
-            let _ = switch_emmc_to_user_area(dev);
+        if let Some(dev) = self.0.take() {
+            match switch_emmc_to_user_area(dev) {
+                Ok(true) => {}
+                Ok(false) => eprintln!(
+                    "mzd-bootstrap: WARN: restore eMMC user area ({}) on unwind: device missing",
+                    dev.display()
+                ),
+                Err(e) => eprintln!(
+                    "mzd-bootstrap: WARN: restore eMMC user area ({}) on unwind failed: {e}",
+                    dev.display()
+                ),
+            }
         }
     }
 }
@@ -384,7 +416,7 @@ pub(crate) fn recover_factory_sector0(
     boot1_dev: &Path,
     emmc_user_dev: Option<&Path>,
     total_sectors: u32,
-) -> Option<[u8; TOOB_SECTOR_SIZE]> {
+) -> Result<Option<[u8; TOOB_SECTOR_SIZE]>> {
     for cand in [
         usb_dir.join(RECOVERY_DIR_NAME).join(RECOVERY_SECTOR0_FILE),
         usb_dir.join("factory-sector0.bin"),
@@ -394,15 +426,17 @@ pub(crate) fn recover_factory_sector0(
             && let Ok(arr) = <[u8; TOOB_SECTOR_SIZE]>::try_from(bytes.as_slice())
             && validate_factory_sector0_for_total(&arr, total_sectors).is_ok()
         {
-            return Some(arr);
+            return Ok(Some(arr));
         }
     }
-    let _emmc_restore = EmmcUserAreaGuard(emmc_user_dev);
-    read_mzf1_anchor(boot1_dev)
+    let emmc_restore = EmmcUserAreaGuard(emmc_user_dev);
+    let recovered = read_mzf1_anchor(boot1_dev)
         .ok()
         .flatten()
         .map(|load| load.anchor.factory_sector0)
-        .filter(|s0| validate_factory_sector0_for_total(s0, total_sectors).is_ok())
+        .filter(|s0| validate_factory_sector0_for_total(s0, total_sectors).is_ok());
+    emmc_restore.restore_now()?;
+    Ok(recovered)
 }
 
 fn fallthrough_user_msg(reason: &FallthroughReason) -> &'static str {
@@ -535,8 +569,23 @@ mod tests {
                 &boot1_path,
                 Some(&emmc_user_path),
                 FFX00_TOTAL_SECTORS
-            ),
+            )?,
             Some(s0)
+        );
+
+        // Missing or short eMMC user-area device must fail loudly after touching boot1.
+        let missing_emmc = dir.join("missing-mmcblk0.img");
+        assert!(
+            recover_factory_sector0(&dir, &boot1_path, Some(&missing_emmc), FFX00_TOTAL_SECTORS)
+                .is_err(),
+            "missing emmc_user_dev must fail loudly"
+        );
+        let short_emmc = dir.join("short-mmcblk0.img");
+        fs::write(&short_emmc, [0u8; 16])?;
+        assert!(
+            recover_factory_sector0(&dir, &boot1_path, Some(&short_emmc), FFX00_TOTAL_SECTORS)
+                .is_err(),
+            "short/unreadable emmc_user_dev must fail loudly"
         );
 
         // Torn Slot A (bad version=0) must fall back cleanly to valid Slot B.
@@ -548,7 +597,7 @@ mod tests {
                 &boot1_path,
                 Some(&emmc_user_path),
                 FFX00_TOTAL_SECTORS
-            ),
+            )?,
             Some(s0)
         );
 
@@ -562,7 +611,7 @@ mod tests {
                 &boot1_path,
                 Some(&emmc_user_path),
                 FFX00_TOTAL_SECTORS
-            ),
+            )?,
             None
         );
 
@@ -576,7 +625,7 @@ mod tests {
                 &boot1_path,
                 Some(&emmc_user_path),
                 FFX00_TOTAL_SECTORS
-            ),
+            )?,
             None
         );
 
@@ -587,7 +636,7 @@ mod tests {
                 &boot1_path,
                 Some(&emmc_user_path),
                 FFX00_TOTAL_SECTORS
-            ),
+            )?,
             Some(s0)
         );
 
