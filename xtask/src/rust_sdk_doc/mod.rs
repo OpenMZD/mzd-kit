@@ -96,9 +96,9 @@ fn render_crate_md(repo_root: &Path, spec: &CrateSpec) -> Result<String, String>
 
     let src_root = repo_root.join(spec.src_root);
     let lib_path = src_root.join("lib.rs");
-    let mod_cfgs = fs::read_to_string(&lib_path)
-        .map(|s| extract_mod_cfgs(&s))
-        .unwrap_or_default();
+    let lib_src = fs::read_to_string(&lib_path)
+        .map_err(|e| format!("failed to read {}: {e}", lib_path.display()))?;
+    let mod_cfgs = extract_mod_cfgs(&lib_path.display().to_string(), &lib_src)?;
 
     for m in spec.modules {
         let files = m.read_files(&src_root)?;

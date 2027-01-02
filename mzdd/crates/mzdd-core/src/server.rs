@@ -412,27 +412,25 @@ impl MzdRuntimeServer {
     /// trace-replay test harnesses asserting exact `/run/mzd/*` timing without sleeping.
     pub fn poll_sockets_at(&mut self, now_ms: u64) -> EngineStepOutput {
         #[cfg(feature = "sim")]
-        {
-            let mut noop = sim_hook::NoopSimHook;
-            self.poll_sockets_with_sim_hook_at(now_ms, || {}, &mut noop)
-        }
-        #[cfg(not(feature = "sim"))]
-        {
-            self.poll_sockets_inner(now_ms, || {})
-        }
+        let mut noop = sim_hook::NoopSimHook;
+        self.poll_sockets_inner(
+            now_ms,
+            || {},
+            #[cfg(feature = "sim")]
+            &mut noop,
+        )
     }
 
     pub fn poll_sockets_with(&mut self, on_yield_drm: impl FnMut()) -> EngineStepOutput {
         let now_ms = self.monotonic_ms();
         #[cfg(feature = "sim")]
-        {
-            let mut noop = sim_hook::NoopSimHook;
-            self.poll_sockets_with_sim_hook_at(now_ms, on_yield_drm, &mut noop)
-        }
-        #[cfg(not(feature = "sim"))]
-        {
-            self.poll_sockets_inner(now_ms, on_yield_drm)
-        }
+        let mut noop = sim_hook::NoopSimHook;
+        self.poll_sockets_inner(
+            now_ms,
+            on_yield_drm,
+            #[cfg(feature = "sim")]
+            &mut noop,
+        )
     }
 
     /// Poll sockets with a [`SimCommandHook`] controlling virtual-CMU `SimInject` validation,
@@ -444,43 +442,14 @@ impl MzdRuntimeServer {
         sim_hook: &mut impl SimCommandHook,
     ) -> EngineStepOutput {
         let now_ms = self.monotonic_ms();
-        self.poll_sockets_with_sim_hook_at(now_ms, on_yield_drm, sim_hook)
+        self.poll_sockets_inner(now_ms, on_yield_drm, sim_hook)
     }
 
-    #[cfg(not(feature = "sim"))]
     fn poll_sockets_inner(
         &mut self,
         now_ms: u64,
         mut on_yield_drm: impl FnMut(),
-    ) -> EngineStepOutput {
-        let mut agg = EngineStepOutput::default();
-        let clients_before = self.clients.len();
-        let next_cid_before = self.next_client_id;
-        let input_before = self.input_server.client_count();
-
-        self.flush_pending_writes_at(now_ms, Some(&mut agg));
-        self.drain_and_reap_clients(0, now_ms, &mut agg, &mut on_yield_drm);
-        let first_new_idx = self.accept_new_clients(now_ms, &mut agg);
-        if self.clients.len() > first_new_idx {
-            self.drain_and_reap_clients(first_new_idx, now_ms, &mut agg, &mut on_yield_drm);
-        }
-
-        if agg.has_ipc_outputs()
-            || self.clients.len() != clients_before
-            || self.next_client_id != next_cid_before
-            || self.input_server.client_count() != input_before
-        {
-            self.dispatch_outputs_at(&mut agg, now_ms);
-        }
-        agg
-    }
-
-    #[cfg(feature = "sim")]
-    fn poll_sockets_with_sim_hook_at(
-        &mut self,
-        now_ms: u64,
-        mut on_yield_drm: impl FnMut(),
-        sim_hook: &mut impl SimCommandHook,
+        #[cfg(feature = "sim")] sim_hook: &mut impl SimCommandHook,
     ) -> EngineStepOutput {
         let mut agg = EngineStepOutput::default();
         let clients_before = self.clients.len();
@@ -493,7 +462,14 @@ impl MzdRuntimeServer {
 
         // 1. Poll & reap disconnected existing clients FIRST so freed slots at `max_clients`
         //    are immediately available to newcomers connecting in the same wakeup tick!
-        self.drain_and_reap_clients(0, now_ms, &mut agg, &mut on_yield_drm, sim_hook);
+        self.drain_and_reap_clients(
+            0,
+            now_ms,
+            &mut agg,
+            &mut on_yield_drm,
+            #[cfg(feature = "sim")]
+            sim_hook,
+        );
 
         // 2. Accept newly arriving input & HAL connections (queuing initial burst on WouldBlock).
         let first_new_idx = self.accept_new_clients(now_ms, &mut agg);
@@ -505,6 +481,7 @@ impl MzdRuntimeServer {
                 now_ms,
                 &mut agg,
                 &mut on_yield_drm,
+                #[cfg(feature = "sim")]
                 sim_hook,
             );
         }

@@ -225,7 +225,7 @@ fn read_regular_file_tail_safe(path: &Path, max_bytes: usize) -> Option<Vec<u8>>
     }
     let mut file = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
         .open(path)
         .ok()?;
     let meta = file.metadata().ok()?;
@@ -396,6 +396,11 @@ fn format_shutdown_reason(reason: Option<mzd_protocol::ShutdownReason>) -> &'sta
 }
 
 #[cfg(any(target_os = "linux", test))]
+const MAX_SIDECAR_MANIFESTS: usize = 32;
+#[cfg(any(target_os = "linux", test))]
+const MAX_SIDECAR_LOGS: usize = 16;
+
+#[cfg(any(target_os = "linux", test))]
 fn parse_service_tmp_log_name(toml_text: &str) -> Option<String> {
     const RESERVED: &[&str] = &[
         "meta.txt",
@@ -404,15 +409,20 @@ fn parse_service_tmp_log_name(toml_text: &str) -> Option<String> {
         "mzd-guest.log",
         "dmesg.txt",
     ];
+    let text = toml_text.strip_prefix('\u{feff}').unwrap_or(toml_text);
     let mut in_service = false;
-    for raw_line in toml_text.lines() {
+    for raw_line in text.lines() {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
         if line.starts_with('[') {
             let header = line.split('#').next().unwrap_or("").trim();
-            in_service = header == "[service]";
+            in_service = !header.starts_with("[[")
+                && header
+                    .strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .is_some_and(|inner| inner.trim() == "service");
             continue;
         }
         if !in_service {
@@ -425,6 +435,9 @@ fn parse_service_tmp_log_name(toml_text: &str) -> Option<String> {
             continue;
         }
         let val_raw = rest.trim();
+        if val_raw.starts_with("\"\"\"") || val_raw.starts_with("'''") {
+            continue;
+        }
         let quote = match val_raw.as_bytes().first() {
             Some(b'"') => '"',
             Some(b'\'') => '\'',
@@ -433,16 +446,21 @@ fn parse_service_tmp_log_name(toml_text: &str) -> Option<String> {
         let Some(end_idx) = val_raw[1..].find(quote) else {
             continue;
         };
+        let trailing = val_raw[2 + end_idx..].trim();
+        if !trailing.is_empty() && !trailing.starts_with('#') {
+            continue;
+        }
         let log_path = &val_raw[1..1 + end_idx];
         let Some(name) = log_path.strip_prefix("/tmp/") else {
             continue;
         };
         if name.is_empty()
+            || name.len() > 64
             || name.starts_with('.')
-            || name.contains('/')
-            || name.contains('\\')
-            || name.contains('\0')
             || name.contains("..")
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
             || RESERVED.contains(&name)
         {
             continue;
@@ -453,9 +471,9 @@ fn parse_service_tmp_log_name(toml_text: &str) -> Option<String> {
 }
 
 /// Discover safe sidecar log filenames (`/tmp/<name>`) declaratively from
-/// `<services_dir>/*.toml` (`O_NOFOLLOW`, bounded to 64 KiB, strictly `libc`-only) so Layer 1
-/// captures sidecar shutdown tails (`cprxd.log`, `aarxd.log`, etc.) with zero hardcoded service
-/// names.
+/// `<services_dir>/*.toml` (`O_NOFOLLOW | O_NONBLOCK`, bounded to 64 KiB, strictly `libc`-only)
+/// so Layer 1 captures sidecar shutdown tails (`cprxd.log`, `aarxd.log`, etc.) with zero
+/// hardcoded service names and zero FIFO block risk inside the 410 ms ACC-OFF window.
 #[cfg(any(target_os = "linux", test))]
 fn discover_sidecar_log_names(services_dir: &Path) -> Vec<String> {
     if !is_non_symlink_dir(services_dir) {
@@ -471,10 +489,13 @@ fn discover_sidecar_log_names(services_dir: &Path) -> Vec<String> {
         .collect();
     files.sort();
     let mut out = Vec::new();
-    for p in files {
+    for p in files.into_iter().take(MAX_SIDECAR_MANIFESTS) {
+        if out.len() >= MAX_SIDECAR_LOGS {
+            break;
+        }
         let Ok(f) = OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
             .open(&p)
         else {
             continue;
@@ -563,7 +584,14 @@ pub(crate) fn stage_shutdown_diag_tail_into(
             }
         }
 
-        let sidecar_logs = discover_sidecar_log_names(services_dir);
+        let sidecar_logs: Vec<String> = discover_sidecar_log_names(services_dir)
+            .into_iter()
+            .filter(|name| {
+                std::fs::symlink_metadata(log_dir.join(name)).is_ok_and(|m| {
+                    !m.file_type().is_symlink() && m.file_type().is_file() && m.len() > 0
+                })
+            })
+            .collect();
         let mut sidecar_budget = SHUTDOWN_TAIL_SIDECAR_LOG_CAP.min(remaining);
         for (idx, name) in sidecar_logs.iter().enumerate() {
             let left = sidecar_logs.len() - idx;
@@ -598,7 +626,11 @@ pub(crate) fn stage_shutdown_diag_tail_into(
             "schema=1\nepoch_s={epoch_s}\nmono_ms={now_ms}\nreason={reason_str}\nguest_acked={guest_acked}\npayload_bytes={payload_bytes}\n{summary}"
         );
         if meta_txt.len() > SHUTDOWN_TAIL_META_CAP {
-            meta_txt.truncate(SHUTDOWN_TAIL_META_CAP);
+            let mut cut = SHUTDOWN_TAIL_META_CAP;
+            while cut > 0 && !meta_txt.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            meta_txt.truncate(cut);
         }
         write_file_strict_0600(&tmp_dir, "meta.txt", meta_txt.as_bytes())
             .map_err(|e| format!("write meta.txt: {e}"))?;
@@ -919,6 +951,91 @@ mod tests {
         )
         .is_err());
         assert!(std::fs::read_dir(&decoy).unwrap().next().is_none());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sidecar_log_parser_and_discovery_handle_toml_edges_fifos_and_missing_log_budget() {
+        // Trimmed `[ service ]`, UTF-8 BOM, inline comment, and single-quoted TOML literal.
+        assert_eq!(
+            parse_service_tmp_log_name(
+                "\u{feff}[ service ] # hdr\nlog_file = '/tmp/aarxd_01.log' # trailing\n"
+            ),
+            Some("aarxd_01.log".to_owned())
+        );
+        // Reject array-of-tables, triple-quoted strings, trailing garbage, non-ASCII, and > 64 B.
+        for bad in [
+            "[[service]]\nlog_file = \"/tmp/a.log\"\n",
+            "[service]\nlog_file = \"\"\"/tmp/a.log\"\"\"\n",
+            "[service]\nlog_file = '''/tmp/a.log'''\n",
+            "[service]\nlog_file = \"/tmp/a.log\" trailing\n",
+            "[service]\nlog_file = \"/tmp/café.log\"\n",
+            "[service]\nlog_file = \"/tmp/space name.log\"\n",
+            &format!("[service]\nlog_file = \"/tmp/{}.log\"\n", "a".repeat(62)),
+            "[service]\nlog_file = \"/tmp/mzdd.log\"\n",
+            "[service]\nlog_file = \"/tmp/.hidden.log\"\n",
+        ] {
+            assert_eq!(
+                parse_service_tmp_log_name(bad),
+                None,
+                "expected rejection for:\n{bad}"
+            );
+        }
+
+        // FIFOs in services.d or log_dir must NEVER hang O_NONBLOCK reads, and an absent later
+        // sidecar log must NOT shrink an earlier present sidecar log's 44 KiB budget!
+        let base = mk_temp_dir("fifo-budget");
+        let persist = base.join("p3-persist");
+        let logs = base.join("logs");
+        let services = base.join("services.d");
+        std::fs::create_dir_all(&persist).unwrap();
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::create_dir_all(&services).unwrap();
+
+        let mkfifo = |path: &Path| {
+            let cpath = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+            let rc = unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) };
+            assert_eq!(rc, 0, "mkfifo failed for {}", path.display());
+        };
+        mkfifo(&services.join("00-fifo.toml"));
+        mkfifo(&logs.join("fifo.log"));
+        std::fs::write(
+            services.join("01-fifo-log.toml"),
+            "[service]\nname = \"fifo\"\nexec = \"/usr/bin/fifo\"\nlog_file = \"/tmp/fifo.log\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            services.join("02-present.toml"),
+            "[service]\nname = \"present\"\nexec = \"/usr/bin/p\"\nlog_file = \"/tmp/present.log\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            services.join("03-missing.toml"),
+            "[service]\nname = \"missing\"\nexec = \"/usr/bin/m\"\nlog_file = \"/tmp/missing.log\"\n",
+        )
+        .unwrap();
+        let big_present = "P".repeat(SHUTDOWN_TAIL_SIDECAR_LOG_CAP + 4096);
+        std::fs::write(logs.join("present.log"), &big_present).unwrap();
+
+        let flight = mzdd_core::flight::FlightRecorder::default();
+        stage_shutdown_diag_tail_into(
+            &persist,
+            &logs,
+            &services,
+            &flight,
+            500,
+            Some(mzd_protocol::ShutdownReason::AccOff),
+            true,
+            None,
+        )
+        .unwrap();
+        let out = persist.join(P4_LAST_SHUTDOWN_DIR_REL);
+        assert!(!out.join("fifo.log").exists());
+        assert!(!out.join("missing.log").exists());
+        assert_eq!(
+            std::fs::metadata(out.join("present.log")).unwrap().len() as usize,
+            SHUTDOWN_TAIL_SIDECAR_LOG_CAP
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 }

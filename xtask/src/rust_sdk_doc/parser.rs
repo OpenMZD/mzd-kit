@@ -266,10 +266,11 @@ pub(super) fn parse_module_api(src: &str) -> ModuleApi {
     collector.finish()
 }
 
-pub(super) fn extract_mod_cfgs(lib_src: &str) -> BTreeMap<String, Vec<String>> {
-    let Ok(parsed) = syn::parse_file(lib_src) else {
-        return BTreeMap::new();
-    };
+pub(super) fn extract_mod_cfgs(
+    label: &str,
+    lib_src: &str,
+) -> Result<BTreeMap<String, Vec<String>>, String> {
+    let parsed = syn::parse_file(lib_src).map_err(|e| format!("failed to parse {label}: {e}"))?;
     let mut map = BTreeMap::new();
     for item in parsed.items {
         if let Item::Mod(m) = item {
@@ -281,7 +282,7 @@ pub(super) fn extract_mod_cfgs(lib_src: &str) -> BTreeMap<String, Vec<String>> {
             }
         }
     }
-    map
+    Ok(map)
 }
 
 fn is_pub_root(vis: &Visibility) -> bool {

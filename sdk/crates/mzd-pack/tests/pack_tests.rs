@@ -1786,7 +1786,7 @@ fn packs_and_verifies_single_file_mzd_bundle_with_required_files_and_tips() {
     fs::write(guest_dir.join("demo"), make_arm32_elf(1024)).unwrap();
     fs::write(
         guest_dir.join("rootfs/etc/mzd/services.d/demo.toml"),
-        b"[service]\nname = \"demo\"\nexec = \"/usr/bin/demo\"\n",
+        b"[service]\nname = \"demo\"\nexec = \"/bin/mzd-guest\"\n",
     )
     .unwrap();
     let guest_toml = guest_dir.join("mzd-guest.toml");

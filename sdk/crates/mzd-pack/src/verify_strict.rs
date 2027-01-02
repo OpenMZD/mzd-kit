@@ -18,7 +18,7 @@ use crate::bsp::{
     resolve_confined_link, verify_required_firmware, verify_static_arm32_elf,
 };
 use goblin::elf::Elf;
-use goblin::elf::header::{EM_ARM, ET_REL};
+use goblin::elf::header::{EM_ARM, ET_DYN, ET_EXEC, ET_REL};
 use option_a2_ffx00::cpio::{CPIO_CRC_MAGIC, CPIO_NEWC_MAGIC};
 use std::collections::BTreeSet;
 
@@ -134,18 +134,40 @@ pub fn verify_slot_initramfs_strict(si_bytes: &[u8]) -> Result<(), PackError> {
 fn verify_arm32_elf_bytes(bytes: &[u8], label: &str) -> Result<(), PackError> {
     let elf = Elf::parse(bytes)
         .map_err(|e| PackError::Integrity(format!("{label}: invalid ELF: {e}")))?;
-    if elf.is_64 || !elf.little_endian || elf.header.e_machine != EM_ARM {
+    if elf.is_64
+        || !elf.little_endian
+        || elf.header.e_machine != EM_ARM
+        || !matches!(elf.header.e_type, ET_EXEC | ET_DYN)
+    {
         return Err(PackError::Safety(format!(
-            "{label}: expected 32-bit little-endian ARM ELF"
+            "{label}: expected 32-bit little-endian ARM executable ELF (ET_EXEC/ET_DYN)"
         )));
     }
     Ok(())
 }
 
-fn validate_service_abs_path(path: &str, manifest: &str, field: &str) -> Result<(), PackError> {
+fn validate_service_abs_path(path: &str, manifest: &str, field: &str) -> Result<String, PackError> {
     if !path.starts_with('/') || path.contains('\0') || path.split('/').any(|s| s == "..") {
         return Err(PackError::Safety(format!(
             "initramfs:/{manifest} {field} has unsafe path `{path}`"
+        )));
+    }
+    norm_rel_posix(path).ok_or_else(|| {
+        PackError::Safety(format!(
+            "initramfs:/{manifest} {field} has unsafe path `{path}`"
+        ))
+    })
+}
+
+fn reject_run_mzd_quarantine(
+    rel: &str,
+    raw: &str,
+    manifest: &str,
+    field: &str,
+) -> Result<(), PackError> {
+    if rel == "run/mzd" || rel.starts_with("run/mzd/") {
+        return Err(PackError::Safety(format!(
+            "initramfs:/{manifest} {field} `{raw}` violates /run/mzd quarantine"
         )));
     }
     Ok(())
@@ -155,6 +177,13 @@ fn verify_services_d_manifests(
     files: &CpioFileMap,
     symlinks: &CpioLinkMap,
 ) -> Result<(), PackError> {
+    for dir in ["etc", "etc/mzd", "etc/mzd/services.d"] {
+        if symlinks.contains_key(dir) {
+            return Err(PackError::Safety(format!(
+                "initramfs:/{dir} must be a directory, not a symlink"
+            )));
+        }
+    }
     for path in files.keys().chain(symlinks.keys()) {
         if path.starts_with(SERVICES_D_PREFIX) && path.ends_with(".sh") {
             return Err(PackError::Safety(format!(
@@ -198,23 +227,23 @@ fn verify_service_dirs(doc: &toml::Value, path: &str) -> Result<(), PackError> {
                     "initramfs:/{path} [[dirs]] entry missing string `path`"
                 ))
             })?;
-        validate_service_abs_path(dpath, path, "[[dirs]].path")?;
-        if dpath == "/run/mzd" || dpath.starts_with("/run/mzd/") {
-            return Err(PackError::Safety(format!(
-                "initramfs:/{path} [[dirs]].path `{dpath}` violates /run/mzd quarantine"
-            )));
-        }
+        let drel = validate_service_abs_path(dpath, path, "[[dirs]].path")?;
+        reject_run_mzd_quarantine(&drel, dpath, path, "[[dirs]].path")?;
         if let Some(mode_val) = tbl.get("mode") {
             let mode_s = mode_val.as_str().ok_or_else(|| {
                 PackError::Safety(format!(
                     "initramfs:/{path} [[dirs]].mode must be an octal string"
                 ))
             })?;
-            u32::from_str_radix(mode_s.trim(), 8).map_err(|_| {
-                PackError::Safety(format!(
-                    "initramfs:/{path} [[dirs]].mode `{mode_s}` is not valid octal"
-                ))
-            })?;
+            let trimmed = mode_s.trim();
+            let valid_octal = !trimmed.is_empty()
+                && trimmed.bytes().all(|b| (b'0'..=b'7').contains(&b))
+                && u32::from_str_radix(trimmed, 8).is_ok_and(|m| m <= 0o7777);
+            if !valid_octal {
+                return Err(PackError::Safety(format!(
+                    "initramfs:/{path} [[dirs]].mode `{mode_s}` is not a valid 0000..=7777 octal mode"
+                )));
+            }
         }
     }
     Ok(())
@@ -240,6 +269,7 @@ fn verify_one_service_manifest(
         .and_then(toml::Value::as_str)
         .unwrap_or("");
     if svc_name.is_empty()
+        || matches!(svc_name, "." | "..")
         || !svc_name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
@@ -257,9 +287,7 @@ fn verify_one_service_manifest(
             "initramfs:/{path} [service] requires non-empty exec"
         )));
     }
-    validate_service_abs_path(svc_exec, path, "[service].exec")?;
-
-    let mut exec_candidates = vec![svc_exec];
+    let mut exec_rels = vec![validate_service_abs_path(svc_exec, path, "[service].exec")?];
     if let Some(val) = service.get("fallback_exec") {
         let arr = val.as_array().ok_or_else(|| {
             PackError::Safety(format!(
@@ -272,8 +300,11 @@ fn verify_one_service_manifest(
                     "initramfs:/{path} [service].fallback_exec entries must be strings"
                 ))
             })?;
-            validate_service_abs_path(fb, path, "[service].fallback_exec")?;
-            exec_candidates.push(fb);
+            exec_rels.push(validate_service_abs_path(
+                fb,
+                path,
+                "[service].fallback_exec",
+            )?);
         }
     }
     if let Some(val) = service.get("log_file") {
@@ -282,7 +313,8 @@ fn verify_one_service_manifest(
                 "initramfs:/{path} [service].log_file must be a string"
             ))
         })?;
-        validate_service_abs_path(lf, path, "[service].log_file")?;
+        let lrel = validate_service_abs_path(lf, path, "[service].log_file")?;
+        reject_run_mzd_quarantine(&lrel, lf, path, "[service].log_file")?;
     }
     verify_service_dirs(&doc, path)?;
     if let Some(val) = doc.get("env") {
@@ -298,10 +330,8 @@ fn verify_one_service_manifest(
         }
     }
 
-    for cand in exec_candidates {
-        let Some(rel) = norm_rel_posix(cand) else {
-            continue;
-        };
+    let mut found_exec = false;
+    for rel in exec_rels {
         if files.contains_key(&rel) || symlinks.contains_key(&rel) {
             let (tgt, blob) = resolve_confined_link(&rel, "", files, symlinks).map_err(|e| {
                 PackError::Safety(format!(
@@ -311,7 +341,13 @@ fn verify_one_service_manifest(
             if checked_bins.insert(tgt) {
                 verify_arm32_elf_bytes(blob, &format!("initramfs:/{rel}"))?;
             }
+            found_exec = true;
         }
+    }
+    if !found_exec {
+        return Err(PackError::Safety(format!(
+            "initramfs:/{path} declares executable `{svc_exec}` (or fallback_exec) not present in initramfs"
+        )));
     }
     Ok(())
 }
@@ -540,7 +576,86 @@ mod tests {
         ])
         .unwrap();
         let arch_err = verify_guest_initramfs_strict(&wrong_arch).unwrap_err();
-        assert!(arch_err.to_string().contains("ARM ELF"), "got: {arch_err}");
+        assert!(arch_err.to_string().contains("ARM"), "got: {arch_err}");
+    }
+
+    #[test]
+    fn rejects_orphan_non_exec_quarantine_bypass_and_invalid_service_modes() {
+        let arm_elf = make_minimal_arm32_elf();
+        let aarxd_toml = "[service]\nname = \"aarxd\"\nexec = \"/usr/bin/aarxd\"\n";
+        let pack_svc = |toml: &str, bin: &[u8]| {
+            build_newc_archive(&[
+                CpioEntry {
+                    name: "etc/mzd/services.d/aarxd.toml",
+                    mode: 0o100_644,
+                    data: toml.as_bytes(),
+                },
+                CpioEntry {
+                    name: "usr/bin/aarxd",
+                    mode: 0o100_755,
+                    data: bin,
+                },
+            ])
+            .unwrap()
+        };
+
+        // Orphan manifest with no matching exec/fallback_exec in initramfs MUST fail closed.
+        let orphan_cpio = build_newc_archive(&[CpioEntry {
+            name: "etc/mzd/services.d/aarxd.toml",
+            mode: 0o100_644,
+            data: aarxd_toml.as_bytes(),
+        }])
+        .unwrap();
+        let orphan_err = verify_guest_initramfs_strict(&orphan_cpio).unwrap_err();
+        assert!(
+            orphan_err.to_string().contains("not present in initramfs"),
+            "got: {orphan_err}"
+        );
+
+        // Relocatable ARM32 ET_REL object as sidecar exec MUST fail closed.
+        let mut et_rel = make_minimal_arm32_elf();
+        et_rel[16..18].copy_from_slice(&1u16.to_le_bytes()); // ET_REL
+        let rel_err = verify_guest_initramfs_strict(&pack_svc(aarxd_toml, &et_rel)).unwrap_err();
+        assert!(
+            rel_err.to_string().contains("ET_EXEC/ET_DYN"),
+            "got: {rel_err}"
+        );
+
+        // Non-canonical /run/mzd quarantine bypasses in [[dirs]].path or [service].log_file MUST fail closed.
+        for bad_path in ["//run/mzd", "/run//mzd/x", "/run/./mzd", "/"] {
+            let bad_dir_toml =
+                format!("{aarxd_toml}[[dirs]]\npath = \"{bad_path}\"\nmode = \"0750\"\n");
+            assert!(
+                verify_guest_initramfs_strict(&pack_svc(&bad_dir_toml, &arm_elf)).is_err(),
+                "expected rejection for [[dirs]].path `{bad_path}`"
+            );
+            let bad_log_toml = format!("{aarxd_toml}log_file = \"{bad_path}\"\n");
+            assert!(
+                verify_guest_initramfs_strict(&pack_svc(&bad_log_toml, &arm_elf)).is_err(),
+                "expected rejection for [service].log_file `{bad_path}`"
+            );
+        }
+
+        // Invalid service names ("." / ".."), invalid octal modes, and symlinked services.d dir MUST fail closed.
+        for bad_name in [".", ".."] {
+            let toml = format!("[service]\nname = \"{bad_name}\"\nexec = \"/usr/bin/aarxd\"\n");
+            assert!(verify_guest_initramfs_strict(&pack_svc(&toml, &arm_elf)).is_err());
+        }
+        for bad_mode in ["", "+0750", "0888", "010000"] {
+            let toml =
+                format!("{aarxd_toml}[[dirs]]\npath = \"/run/aarxd\"\nmode = \"{bad_mode}\"\n");
+            assert!(
+                verify_guest_initramfs_strict(&pack_svc(&toml, &arm_elf)).is_err(),
+                "expected octal mode rejection for `{bad_mode}`"
+            );
+        }
+        let sym_dir = build_newc_archive(&[CpioEntry {
+            name: "etc/mzd/services.d",
+            mode: 0o120_777,
+            data: b"/tmp/services.d",
+        }])
+        .unwrap();
+        assert!(verify_guest_initramfs_strict(&sym_dir).is_err());
     }
 
     #[test]
