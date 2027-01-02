@@ -597,18 +597,15 @@ fn defer_hw_prefs_suppresses_socket_and_bus_writes_until_p4_rw_ready_then_flushe
     let run = base.join("run");
     let guest = base.join("guest");
     let prefs_path = base.join("system").join("hw-prefs.cfg");
-    fs::create_dir_all(&guest).unwrap();
     fs::create_dir_all(prefs_path.parent().unwrap()).unwrap();
 
     let cfg = EngineConfig {
-        guest_storage_backing: mzd_protocol::GuestStorageBacking::Boot1,
-        guest_storage_path: guest.to_string_lossy().into_owned(),
         hw_prefs_path: Some(prefs_path.clone()),
         ..Default::default()
     };
     let mut srv = MzdRuntimeServer::bind(
         &run,
-        guest.clone(),
+        guest,
         MzdCoreEngine::new(cfg, Arc::new(DualSourceReverse::new())),
     )
     .unwrap();
@@ -656,27 +653,6 @@ fn defer_hw_prefs_suppresses_socket_and_bus_writes_until_p4_rw_ready_then_flushe
         }
     }
 
-    srv.flush_hw_prefs_blocking();
-    assert!(srv.has_deferred_hw_prefs());
-    assert!(!prefs_path.exists());
-
-    // `CmdSyncGuestStorage` while `defer_hw_prefs == true` (e.g. RO p3 during boot or powerdown)
-    // MUST preserve `pending_deferred_hw_prefs` without issuing an `-EROFS` write!
-    cli.send_cmd(203, true, HalCommand::SyncGuestStorage)
-        .unwrap();
-    let _ = srv.poll_sockets();
-    let mut saw_203 = false;
-    while !saw_203 {
-        match cli.recv().expect("sync ack frame") {
-            HalFrame::Ack { id: 203, ack } => {
-                assert_eq!(ack.status, AckStatus::Ok);
-                assert!(ack.persisted);
-                saw_203 = true;
-            }
-            HalFrame::Event(_) => {}
-            other => panic!("unexpected frame: {other:?}"),
-        }
-    }
     srv.flush_hw_prefs_blocking();
     assert!(srv.has_deferred_hw_prefs());
     assert!(!prefs_path.exists());
@@ -1938,92 +1914,6 @@ fn deferred_apply_staged_ack_delivers_honest_failure_and_success_and_rejects_dup
         f,
         HalFrame::Ack { id: 73, ack } if ack.status == AckStatus::Ok && ack.persisted
     )));
-
-    drop(srv);
-    let _ = fs::remove_dir_all(&base);
-}
-
-#[test]
-fn socket_powerdown_ready_reanchors_before_same_step_tick_after_slow_syncfs() {
-    use crate::bus::{HwBusCommand, HwBusEvent, VipPowerDiagEvent};
-    use crate::power::{
-        ACC_OFF_DEBOUNCE_MS, POWERDOWN_HOLD_RELEASE_DELAY_MS, PUBLIC_CAN_STATE_SLEEP,
-    };
-    use std::sync::atomic::Ordering;
-
-    let base = unique_tmp_dir("pd-reanchor");
-    let run = base.join("run");
-    let guest = base.join("guest");
-    fs::create_dir_all(&guest).unwrap();
-
-    let cfg = EngineConfig {
-        guest_storage_backing: mzd_protocol::GuestStorageBacking::Boot1,
-        guest_storage_path: guest.to_string_lossy().into_owned(),
-        ..Default::default()
-    };
-    let mut srv = MzdRuntimeServer::bind(
-        &run,
-        guest.clone(),
-        MzdCoreEngine::new(cfg, Arc::new(DualSourceReverse::new())),
-    )
-    .unwrap();
-    let clock = srv.clock_offset_handle();
-    let mut cli = HalClient::connect(&run.join(HAL_SOCK_FILE)).unwrap();
-    let _ = srv.poll_sockets();
-    assert!(matches!(cli.recv().expect("hello"), HalFrame::Hello(_)));
-    for _ in 0..9 {
-        assert!(matches!(cli.recv().expect("init evt"), HalFrame::Event(_)));
-    }
-
-    // Enter Quiescing(AccOff) with PublicCanStatus == Sleep(2) using strictly monotonic clock.
-    let t0 = srv.monotonic_ms();
-    let _ = srv.engine.on_gpio106_acc(false, t0);
-    clock.fetch_add(ACC_OFF_DEBOUNCE_MS, Ordering::AcqRel);
-    let q0 = srv.monotonic_ms();
-    let _ = srv.engine.tick(q0);
-    clock.fetch_add(10, Ordering::AcqRel);
-    let t_can = srv.monotonic_ms();
-    let _ = srv.engine.on_bus_events(
-        &[HwBusEvent::VipPowerDiag(
-            VipPowerDiagEvent::PublicCanStatus {
-                state: PUBLIC_CAN_STATE_SLEEP,
-                aux: 0,
-            },
-        )],
-        t_can,
-    );
-
-    // Guest sends CmdPowerdownReady over socket; simulate a >= 100 ms synchronous syncfs stall
-    // inside `poll_sockets_with_hooks` and verify production code re-anchors before returning.
-    cli.send_cmd(301, true, HalCommand::PowerdownReady).unwrap();
-    let stall_ms = POWERDOWN_HOLD_RELEASE_DELAY_MS + 50;
-    let t_before_poll = srv.monotonic_ms();
-    let agg = srv.poll_sockets_with_hooks(
-        || {},
-        |_, _| {
-            clock.fetch_add(stall_ms, Ordering::AcqRel);
-        },
-    );
-    assert_eq!(agg.bus_tx, vec![HwBusCommand::PowerdownReady]);
-    assert!(!agg.bus_tx.contains(&HwBusCommand::PowerHold(false)));
-
-    let deadline = srv
-        .engine
-        .power
-        .quiesce_deadline_ms()
-        .expect("awaiting 100 ms hold release");
-    assert!(
-        deadline - POWERDOWN_HOLD_RELEASE_DELAY_MS >= t_before_poll + stall_ms,
-        "poll_sockets_with_sim_hook must re-anchor post-syncfs (deadline={deadline}, before={t_before_poll}, stall={stall_ms})"
-    );
-    let same_step = srv.engine.tick(t_before_poll + stall_ms);
-    assert!(
-        !same_step.bus_tx.contains(&HwBusCommand::PowerHold(false)),
-        "PowerHold(false) must not collapse into the same step as PowerdownReady"
-    );
-    assert!(srv.engine.tick(deadline - 1).bus_tx.is_empty());
-    let release = srv.engine.tick(deadline);
-    assert_eq!(release.bus_tx, vec![HwBusCommand::PowerHold(false)]);
 
     drop(srv);
     let _ = fs::remove_dir_all(&base);

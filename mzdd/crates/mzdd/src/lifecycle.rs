@@ -73,25 +73,19 @@ impl ReactorCtx {
             .iter()
             .any(|e| matches!(e, mzd_protocol::HalEvent::ShutdownRequested { .. }));
         let mut powerdown_pending = agg.bus_tx.iter().any(is_power_release);
-        let power_hold_resumed = agg.bus_tx.iter().any(|c| {
-            matches!(
-                c,
-                HwBusCommand::PowerHold(true) | HwBusCommand::ClearPowerdownReady
-            )
-        });
-        let not_quiescing = !self.server.engine.power.is_quiescing();
-        let acc_active = not_quiescing && self.server.engine.power.acc_on();
+        let power_hold_resumed = agg
+            .bus_tx
+            .iter()
+            .any(|c| matches!(c, HwBusCommand::PowerHold(true)));
+        let acc_active =
+            !self.server.engine.power.is_quiescing() && self.server.engine.power.acc_on();
         if !powerdown_pending {
-            if not_quiescing {
-                self.power_teardown.reset_shutdown_tail_staged();
-            }
             self.power_teardown.recover_on_acc_on(
                 acc_active,
-                not_quiescing || power_hold_resumed,
+                power_hold_resumed || agg.persistence.any(),
                 &mut self.server.engine.flight,
                 now_ms,
             );
-            self.sync_p3_hw_prefs_deferral();
         }
         if shutdown_requested {
             self.server.engine.power.begin_quiesce_flush();
@@ -106,31 +100,13 @@ impl ReactorCtx {
             powerdown_pending = false;
         }
 
-        if powerdown_pending
-            && (agg.bus_tx.contains(&HwBusCommand::PowerdownReady)
-                || (!self.mode.live_usb && !self.power_teardown.is_p3_quiesced_ro()))
-        {
+        if powerdown_pending {
             self.run_powerdown_storage_barrier(agg, now_ms);
-        } else if self.power_teardown.is_p3_quiesced_ro() {
-            // `p3` is mounted RO (between `0x0051='1'` and `0x0043='0'` or while `PoweringDown`).
-            // Consume `agg.persistence` here so `server.dispatch_outputs()` cannot write `-EROFS`:
-            // `submit_hw_prefs_async` latches `hw_prefs` in RAM (since `defer_hw_prefs == true`),
-            // and `guest_storage_sync` was already satisfied by the `PowerdownReady` barrier.
-            agg.persistence.guest_storage_sync = false;
-            self.server.submit_hw_prefs_async(agg);
-        } else if powerdown_pending || agg.persistence.guest_storage_sync {
-            // Live-USB `PowerHold(false)` (where `PowerdownReady` already ran the storage barrier)
-            // or explicit `guest_storage_sync`: flush synchronously so `dispatch_outputs()` cannot
-            // queue an unawaited async `hw-prefs.cfg` write behind `PowerHold(false)`.
+        } else if agg.persistence.guest_storage_sync {
             self.server.flush_persistence(agg);
         } else if agg.persistence.hw_prefs {
             self.server.submit_hw_prefs_async(agg);
         }
-    }
-
-    fn sync_p3_hw_prefs_deferral(&mut self) {
-        self.server
-            .set_defer_hw_prefs(self.power_teardown.is_p3_quiesced_ro() || !self.p3_rw_ready);
     }
 
     fn hw_wake_or_reverse_pending(&self) -> bool {
@@ -175,7 +151,6 @@ impl ReactorCtx {
         );
         self.power_teardown
             .quiesce_p3_for_powerdown(self.mode.live_usb);
-        self.sync_p3_hw_prefs_deferral();
         let finished = self.server.monotonic_ms();
         self.server.engine.flight.record(
             finished,
@@ -189,47 +164,21 @@ impl ReactorCtx {
         // so a mid-remount GPIO wake or Reverse edge never races behind `PowerdownReady` / `PowerHold(0)`.
         if self.hw_wake_or_reverse_pending() {
             self.retract_pending_powerdown(agg, "release_deferred gpio_edge_during_storage=true");
-        } else if agg.bus_tx.contains(&HwBusCommand::PowerdownReady) {
-            self.server
-                .engine
-                .power
-                .mark_powerdown_signaled_at(self.server.monotonic_ms());
         }
     }
 
     fn retract_pending_powerdown(&mut self, agg: &mut EngineStepOutput, log_msg: &str) {
-        let retracted_powerdown_ready = agg.bus_tx.contains(&HwBusCommand::PowerdownReady);
+        self.power_teardown.reset_shutdown_tail_staged();
         let held = self.server.engine.power.is_power_hold_active()
             || agg.bus_tx.contains(&HwBusCommand::PowerHold(false));
-        let now = self.server.monotonic_ms();
-        self.server
-            .engine
-            .power
-            .retract_unqueued_powerdown(retracted_powerdown_ready, held, now);
+        self.server.engine.power.retract_unqueued_powerdown(held);
         agg.bus_tx.retain(|c| !is_power_release(c));
+        let now = self.server.monotonic_ms();
         if self.server.engine.dual_rev.is_effective_reverse() && !self.hw_inbox.reverse_pending() {
             for act in self.server.engine.power.on_reverse_changed(true, now) {
-                match act {
-                    PowerAction::SetPowerHold(h) => agg.bus_tx.push(HwBusCommand::PowerHold(h)),
-                    PowerAction::ClearPowerdownReady => {
-                        agg.bus_tx.push(HwBusCommand::ClearPowerdownReady);
-                    }
-                    _ => {}
+                if let PowerAction::SetPowerHold(h) = act {
+                    agg.bus_tx.push(HwBusCommand::PowerHold(h));
                 }
-            }
-        }
-        let not_quiescing = !self.server.engine.power.is_quiescing();
-        if retracted_powerdown_ready || not_quiescing {
-            self.power_teardown.reset_shutdown_tail_staged();
-            if self.power_teardown.is_p3_quiesced_ro() {
-                let acc_active = not_quiescing && self.server.engine.power.acc_on();
-                self.power_teardown.recover_on_acc_on(
-                    acc_active,
-                    true,
-                    &mut self.server.engine.flight,
-                    now,
-                );
-                self.sync_p3_hw_prefs_deferral();
             }
         }
         agg.hal_events
@@ -240,7 +189,7 @@ impl ReactorCtx {
     }
 
     fn poll_p3_rw_ready(&mut self, agg: &EngineStepOutput, powerdown_pending: bool, now_ms: u64) {
-        if self.p3_rw_ready || self.power_teardown.is_p3_quiesced_ro() {
+        if self.p3_rw_ready {
             return;
         }
         // On steady-state Path A RO-boot, `MzdRuntimeServer` defers early `hw-prefs.cfg` writes in
@@ -336,10 +285,7 @@ impl ReactorCtx {
             });
         }
 
-        if !self.power_teardown.is_p3_quiesced_ro()
-            && self.server.has_deferred_hw_prefs()
-            && is_p3_persist_rw_ready()
-        {
+        if self.server.has_deferred_hw_prefs() && is_p3_persist_rw_ready() {
             self.p3_rw_ready = true;
             self.server.set_defer_hw_prefs(false);
         }
@@ -573,10 +519,7 @@ impl ReactorCtx {
             return;
         }
 
-        if !self.power_teardown.is_p3_quiesced_ro()
-            && self.server.has_deferred_hw_prefs()
-            && is_p3_persist_rw_ready()
-        {
+        if self.server.has_deferred_hw_prefs() && is_p3_persist_rw_ready() {
             self.p3_rw_ready = true;
             self.server.set_defer_hw_prefs(false);
         }

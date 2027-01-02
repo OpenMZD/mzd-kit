@@ -59,9 +59,6 @@ pub const CAN_SLEEP_WAIT_TIMEOUT_MS: u64 = 60_000;
 /// or Sleep (e.g. bench CMU or car whose CAN never reports Sleep), further clamped strictly
 /// inside `VIP_POWER_CUT_CEILING_MS` so `p3` RO remount always completes before PMIC power cut.
 pub const CAN_SLEEP_UNKNOWN_TIMEOUT_MS: u64 = 10_000;
-/// Stock `PoweringDown -> MAP_Sleep` spacing (`100 ms` `CLOCK_MONOTONIC`) between VIP
-/// `0x0051 = '1'` (`MAP_Powerdown_Ready`) and `0x0043 = '0'` (`PowerHold` release).
-pub const POWERDOWN_HOLD_RELEASE_DELAY_MS: u64 = 100;
 pub const VIP_ALIVE_MAX_AGE_MS: u64 = 5_000;
 pub const BATTERY_MAX_AGE_MS: u64 = BATTERY_FRESH_TTL_MS as u64;
 
@@ -133,14 +130,13 @@ pub enum PowerLifecycle {
     },
     /// Guest quiesce & LVDS fade complete; holding `0x0043='1'` and `0x0030` heartbeats until
     /// Public HS-CAN reports Sleep (`0x0041 == 2`) or the `CLOCK_MONOTONIC` safety timeout fires,
-    /// then spacing `0x0051='1'` (`powerdown_signaled_at_ms`) -> `100 ms` -> `0x0043='0'`.
+    /// then transitioning atomically to `PoweringDown` (`0x0051='1'` + `0x0043='0'`).
     AwaitingCanSleep {
         reason: ShutdownReason,
         started_ms: u64,
         entered_ms: u64,
         guest_acked: bool,
         stealth_dark: bool,
-        powerdown_signaled_at_ms: Option<u64>,
     },
     /// `PowerdownReady` already sent to VIP and hardware power hold released.
     /// Retains the originating quiesce metadata so a mid-storage-barrier GPIO wake or Reverse

@@ -5,7 +5,7 @@ use super::battery::BatteryMonitor;
 use super::{
     DisplayPowerMode, PowerAction, PowerConfig, PowerLifecycle, PowerPhase, SafeShutdownLatch,
     CAN_SLEEP_UNKNOWN_TIMEOUT_MS, CAN_SLEEP_WAIT_TIMEOUT_MS, CRITICAL_BATTERY_MV,
-    POWERDOWN_HOLD_RELEASE_DELAY_MS, PUBLIC_CAN_STATE_ACTIVE,
+    PUBLIC_CAN_STATE_ACTIVE,
 };
 use mzd_protocol::{
     HalEvent, IgnitionState, ShutdownReason, GUEST_QUIESCE_BUDGET_MS, VIP_POWER_CUT_CEILING_MS,
@@ -15,8 +15,8 @@ use mzd_protocol::{
 pub(super) struct CanSleepGate {
     /// When `true` (default for real hardware), graceful `AccOff`/`User` shutdowns wait for
     /// VIP `0x0041 == 2` (`PublicCanStatus == Sleep`, bounded by a `CLOCK_MONOTONIC` safety
-    /// timeout) before spacing `0x0051='1'` -> `100 ms` -> `0x0043='0'`. Disabled strictly for
-    /// virtual-CMU (`mzd-vm`) simulation where no physical CAN bus exists.
+    /// timeout) before transitioning to `PoweringDown`. Disabled strictly for virtual-CMU
+    /// (`mzd-vm`) simulation where no physical CAN bus exists.
     pub(super) enabled: bool,
     /// Last observed VIP `0x0041` (`PublicCanStatus`) state byte (`0=Idle, 1=Active, 2=Sleep, 3=Error`).
     /// Cleared on rising `ACC OFF -> ON` edges so stale Sleep from a prior park never leaks forward.
@@ -273,14 +273,9 @@ impl PowerSupervisor {
             PowerLifecycle::Quiescing { started_ms, .. } => {
                 Some(started_ms.saturating_add(GUEST_QUIESCE_BUDGET_MS as u64))
             }
-            PowerLifecycle::AwaitingCanSleep {
-                entered_ms,
-                powerdown_signaled_at_ms,
-                ..
-            } => Some(match powerdown_signaled_at_ms {
-                Some(t_sig) => t_sig.saturating_add(POWERDOWN_HOLD_RELEASE_DELAY_MS),
-                None => self.can_sleep_deadline_ms(entered_ms),
-            }),
+            PowerLifecycle::AwaitingCanSleep { entered_ms, .. } => {
+                Some(self.can_sleep_deadline_ms(entered_ms))
+            }
             PowerLifecycle::PreWake { .. }
             | PowerLifecycle::Running
             | PowerLifecycle::AccOffDebounce { .. }
@@ -488,14 +483,7 @@ impl PowerSupervisor {
         self.acc_on = on;
         let mut actions = Vec::new();
         if on {
-            let was_powerdown_signaled = matches!(
-                self.lifecycle,
-                PowerLifecycle::PoweringDown { .. }
-                    | PowerLifecycle::AwaitingCanSleep {
-                        powerdown_signaled_at_ms: Some(_),
-                        ..
-                    }
-            );
+            let was_powering_down = self.lifecycle.is_powering_down();
             if !was_acc_on {
                 // Rising ACC-ON edge wakes Public HS-CAN; clear any prior Sleep(2) latch so
                 // the next park must observe a fresh Public CAN Sleep edge.
@@ -512,7 +500,7 @@ impl PowerSupervisor {
                     stealth_muted: false,
                 });
             }
-            if was_powerdown_signaled {
+            if was_powering_down {
                 actions.push(PowerAction::ClearPowerdownReady);
             }
             if !self.hw_power_hold || !was_acc_on || was_quiescing {

@@ -1511,11 +1511,5 @@ fn assert_flight_recorder_gnss_and_park_powerdown(eng: &mut MzdCoreEngine) {
     assert!(pd
         .power_logs
         .iter()
-        .any(|l| l.contains("powerdown_ready vip_tx=0x0051:1 power_hold=1")));
-    let rel = eng
-        .tick(10_000 + ACC_OFF_DEBOUNCE_MS + 350 + crate::power::POWERDOWN_HOLD_RELEASE_DELAY_MS);
-    assert!(rel
-        .power_logs
-        .iter()
-        .any(|l| l.contains("power_hold_release vip_tx=0x0043:0 stop_hb=true")));
+        .any(|l| l.contains("powerdown_ready vip_tx=0x0051:1,0x0043:0 stop_hb=true")));
 }

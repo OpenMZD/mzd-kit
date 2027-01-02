@@ -614,10 +614,7 @@ fn complete_can_sleep_powerdown_over_api(b: &mut FakeHwBench, t_pd: u64) {
         t_pd + 10,
     );
     assert!(can_sleep.bus_tx.contains(&HwBusCommand::PowerdownReady));
-    assert!(!can_sleep.bus_tx.contains(&HwBusCommand::PowerHold(false)));
-
-    let hold_rel = b.tick(t_pd + 10 + mzdd_core::power::POWERDOWN_HOLD_RELEASE_DELAY_MS);
-    assert!(hold_rel.bus_tx.contains(&HwBusCommand::PowerHold(false)));
+    assert!(can_sleep.bus_tx.contains(&HwBusCommand::PowerHold(false)));
     assert_eq!(
         b.server.engine.power.power_phase(),
         PowerPhase::PoweringDown

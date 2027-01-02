@@ -272,7 +272,8 @@ fn run_vip_worker(
         if !got_irq {
             continue;
         }
-        let (wire, sent_data) = framer.next_tx_frame();
+        let tx_ms = vip_started.elapsed().as_millis() as u64;
+        let (wire, sent_data) = framer.next_tx_frame_at(tx_ms);
         match spi.transfer(&wire) {
             Ok(rx) => {
                 let ts_ms = vip_started.elapsed().as_millis() as u64;

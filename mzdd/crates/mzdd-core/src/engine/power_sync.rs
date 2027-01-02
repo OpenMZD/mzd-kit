@@ -101,20 +101,7 @@ impl MzdCoreEngine {
     ) {
         for a in actions {
             match a {
-                PowerAction::SetPowerHold(h) => {
-                    out.bus_tx.push(HwBusCommand::PowerHold(h));
-                    if !h {
-                        self.record_power_diag(
-                            now_ms,
-                            format!(
-                                "power_hold_release vip_tx=0x0043:0 stop_hb=true guest_ack={} batt_mv={:?}",
-                                self.power.guest_powerdown_acked(),
-                                self.power.battery_mv()
-                            ),
-                            out,
-                        );
-                    }
-                }
+                PowerAction::SetPowerHold(h) => out.bus_tx.push(HwBusCommand::PowerHold(h)),
                 PowerAction::EmitShutdown {
                     reason,
                     deadline_ms,
@@ -127,8 +114,7 @@ impl MzdCoreEngine {
                     self.record_power_diag(
                         now_ms,
                         format!(
-                            "powerdown_ready vip_tx=0x0051:1 power_hold={} public_can={:?} guest_ack={} batt_mv={:?}",
-                            u8::from(self.power.is_power_hold_active()),
+                            "powerdown_ready vip_tx=0x0051:1,0x0043:0 stop_hb=true public_can={:?} guest_ack={} batt_mv={:?}",
                             self.power.public_can_state(),
                             self.power.guest_powerdown_acked(),
                             self.power.battery_mv()
@@ -466,7 +452,7 @@ impl MzdCoreEngine {
         out: &mut EngineStepOutput,
     ) {
         let rev = self.dual_rev.is_effective_reverse();
-        let acts = self.power.on_public_can_status(state, now_ms, rev);
+        let acts = self.power.on_public_can_status(state, rev);
         if !acts.is_empty() {
             self.apply_power_actions(acts, now_ms, out);
             out.hal_events.push(self.power.to_hal_event(now_ms));
@@ -558,16 +544,10 @@ impl MzdCoreEngine {
     pub(super) fn record_awaiting_can_sleep_if_entered(
         &mut self,
         was_awaiting_can: bool,
-        acts: &[PowerAction],
         now_ms: u64,
         out: &mut EngineStepOutput,
     ) {
-        if !was_awaiting_can
-            && self.power.is_awaiting_can_sleep()
-            && !acts
-                .iter()
-                .any(|a| matches!(a, PowerAction::SignalPowerdownReady))
-        {
+        if !was_awaiting_can && self.power.is_awaiting_can_sleep() {
             self.record_power_diag(
                 now_ms,
                 format!(
@@ -591,7 +571,7 @@ impl MzdCoreEngine {
         let was_deferred = self.power.has_deferred_shutdown();
         let p_acts = self.power.tick(now_ms, rev);
         let new_phase = self.power.power_phase();
-        self.record_awaiting_can_sleep_if_entered(was_awaiting_can, &p_acts, now_ms, out);
+        self.record_awaiting_can_sleep_if_entered(was_awaiting_can, now_ms, out);
         let emit_shutdown_reason = p_acts.iter().find_map(|a| match a {
             PowerAction::EmitShutdown { reason, .. } => Some(*reason),
             _ => None,

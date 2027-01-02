@@ -354,11 +354,6 @@ impl<O: PowerTeardownOps> PowerTeardownController<O> {
             self.p3_quiesced_ro = true;
         }
     }
-
-    #[inline]
-    pub(crate) const fn is_p3_quiesced_ro(&self) -> bool {
-        self.p3_quiesced_ro
-    }
 }
 
 #[cfg(test)]

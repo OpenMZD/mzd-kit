@@ -1513,3 +1513,71 @@ fn vip_spi_framer_suppresses_heartbeats_after_power_hold_release_and_encodes_v06
         VipFrame::Data(VipMessage::empty(MSG_HB_RESP))
     );
 }
+
+#[test]
+fn vip_spi_framer_spaces_0051_to_0043_100ms_on_wire_and_cancels_on_acc_or_reverse() {
+    let drain_at = |framer: &mut VipSpiFramer, now_ms: u64| -> VipFrame {
+        let (tx, sent_data) = framer.next_tx_frame_at(now_ms);
+        let _ = framer.on_rx_frame(&FRAME_IDLE, sent_data);
+        if sent_data {
+            let (tx2, sent2) = framer.next_tx_frame_at(now_ms + 5);
+            assert!(!sent2);
+            assert_eq!(tx2, FRAME_IDLE);
+            let _ = framer.on_rx_frame(&FRAME_ACK, false);
+        }
+        VipFrame::decode(&tx)
+    };
+
+    // 1. Atomic [PowerdownReady, PowerHold(false)] transmits 0x0051='1' at t=1_000, holds
+    //    0x0043='0' across t=1_050..1_099 (FRAME_IDLE), and transmits 0x0043='0' at t=1_100
+    //    with zero 0x0030 heartbeats / 0x0080 ATOD polls emitted after request.
+    let mut framer = VipSpiFramer::new();
+    framer.enqueue(encode_hw_command(HwBusCommand::PowerdownReady));
+    framer.enqueue(encode_hw_command(HwBusCommand::PowerHold(false)));
+    assert!(framer.heartbeats_suppressed());
+    assert!(framer.has_pending_power_hold_release());
+    assert_eq!(
+        drain_at(&mut framer, 1_000),
+        VipFrame::Data(VipMessage::new(MSG_MAP_POWERDOWN_READY, b"1"))
+    );
+    assert_eq!(drain_at(&mut framer, 1_050), VipFrame::Idle);
+    assert_eq!(
+        drain_at(&mut framer, 1_000 + VIP_POWERDOWN_HOLD_RELEASE_DELAY_MS - 1),
+        VipFrame::Idle
+    );
+    assert_eq!(
+        drain_at(&mut framer, 1_000 + VIP_POWERDOWN_HOLD_RELEASE_DELAY_MS),
+        VipFrame::Data(VipMessage::new(MSG_POWER_HOLD, b"0"))
+    );
+    assert!(!framer.has_pending_power_hold_release());
+    assert!(framer.heartbeats_suppressed());
+
+    // 2. ACC-ON / Reverse cancelling during the 100 ms wire gap (0x0051='0' + 0x0043='1')
+    //    aborts the held 0x0043='0' so VIP never sees PowerHold=0, and resumes heartbeats!
+    let mut cancel = VipSpiFramer::new();
+    cancel.enqueue(encode_hw_command(HwBusCommand::PowerdownReady));
+    cancel.enqueue(encode_hw_command(HwBusCommand::PowerHold(false)));
+    assert_eq!(
+        drain_at(&mut cancel, 2_000),
+        VipFrame::Data(VipMessage::new(MSG_MAP_POWERDOWN_READY, b"1"))
+    );
+    assert_eq!(drain_at(&mut cancel, 2_040), VipFrame::Idle);
+    cancel.enqueue(encode_hw_command(HwBusCommand::ClearPowerdownReady));
+    cancel.enqueue(encode_hw_command(HwBusCommand::PowerHold(true)));
+    cancel.enqueue(VipMessage::empty(MSG_HB_RESP));
+    assert!(!cancel.has_pending_power_hold_release());
+    assert!(!cancel.heartbeats_suppressed());
+    assert_eq!(
+        drain_at(&mut cancel, 2_050),
+        VipFrame::Data(VipMessage::new(MSG_MAP_POWERDOWN_READY, b"0"))
+    );
+    assert_eq!(
+        drain_at(&mut cancel, 2_120),
+        VipFrame::Data(VipMessage::new(MSG_POWER_HOLD, b"1"))
+    );
+    assert_eq!(
+        drain_at(&mut cancel, 2_140),
+        VipFrame::Data(VipMessage::empty(MSG_HB_RESP))
+    );
+    assert_eq!(drain_at(&mut cancel, 2_200), VipFrame::Idle);
+}

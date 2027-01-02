@@ -1340,9 +1340,7 @@ fn acc_off_graceful_fade_out_bounds_powerdown_under_250ms_and_blocks_guest_scale
         q_t0 + total_fade_ms + 10,
     );
     assert!(can_sleep.bus_tx.contains(&HwBusCommand::PowerdownReady));
-    assert!(!can_sleep.bus_tx.contains(&HwBusCommand::PowerHold(false)));
-    let rel = eng.tick(q_t0 + total_fade_ms + 10 + crate::power::POWERDOWN_HOLD_RELEASE_DELAY_MS);
-    assert!(rel.bus_tx.contains(&HwBusCommand::PowerHold(false)));
+    assert!(can_sleep.bus_tx.contains(&HwBusCommand::PowerHold(false)));
 }
 
 #[test]
@@ -1530,7 +1528,6 @@ fn reverse_preempting_acc_off_quiesce_resumes_graceful_fade_on_reverse_exit() {
         )],
         t_sleep,
     );
-    let _ = eng.tick(t_sleep + crate::power::POWERDOWN_HOLD_RELEASE_DELAY_MS);
     assert_eq!(
         eng.power.power_phase(),
         crate::power::PowerPhase::PoweringDown
@@ -1812,45 +1809,52 @@ fn maintenance_action_engine_arms_monotonic_release_pulses_and_flushes_on_shutdo
 }
 
 #[test]
-fn emergency_preemption_during_post_0051_window_logs_fired_and_low_voltage_trip() {
+fn emergency_preemption_during_awaiting_can_sleep_logs_fired_and_low_voltage_trip() {
     use crate::bus::VipPowerDiagEvent;
-    use crate::power::{ACC_OFF_DEBOUNCE_MS, CRITICAL_BATTERY_MV, PUBLIC_CAN_STATE_SLEEP};
+    use crate::power::{ACC_OFF_DEBOUNCE_MS, CRITICAL_BATTERY_MV, PUBLIC_CAN_STATE_ACTIVE};
 
-    let enter_post_0051 = || {
+    let enter_awaiting_can_sleep = || {
         let mut eng =
             MzdCoreEngine::new(EngineConfig::default(), Arc::new(DualSourceReverse::new()));
-        let _ = eng.on_gpio106_acc(false, 1_000);
-        let q0 = 1_000 + ACC_OFF_DEBOUNCE_MS;
-        let _ = eng.tick(q0);
         let _ = eng.on_bus_events(
             &[HwBusEvent::VipPowerDiag(
                 VipPowerDiagEvent::PublicCanStatus {
-                    state: PUBLIC_CAN_STATE_SLEEP,
+                    state: PUBLIC_CAN_STATE_ACTIVE,
                     aux: 0,
                 },
             )],
-            q0 + 10,
+            500,
         );
+        let _ = eng.on_gpio106_acc(false, 1_000);
+        let q0 = 1_000 + ACC_OFF_DEBOUNCE_MS;
+        let _ = eng.tick(q0);
         let (_, pd) = eng.handle_command(HalCommand::PowerdownReady, q0 + 20);
-        assert_eq!(pd.bus_tx, vec![HwBusCommand::PowerdownReady]);
+        assert!(pd.bus_tx.is_empty());
+        assert!(eng.power.is_awaiting_can_sleep());
         (eng, q0 + 50)
     };
 
-    // 1. SafeShutdown (0x00E1) during the 100 ms post-0x0051 window emits PowerHold(false)
+    // 1. SafeShutdown (0x00E1) during AwaitingCanSleep emits atomic [PowerdownReady, PowerHold(false)]
     //    and records safe_shutdown_fired.
-    let (mut ss_eng, t_preempt) = enter_post_0051();
+    let (mut ss_eng, t_preempt) = enter_awaiting_can_sleep();
     let ss_out = ss_eng.on_bus_events(&[HwBusEvent::SafeShutdown], t_preempt);
-    assert_eq!(ss_out.bus_tx, vec![HwBusCommand::PowerHold(false)]);
+    assert_eq!(
+        ss_out.bus_tx,
+        vec![HwBusCommand::PowerdownReady, HwBusCommand::PowerHold(false)]
+    );
     assert!(ss_out
         .power_logs
         .iter()
         .any(|l| l.contains("safe_shutdown_fired")));
 
-    // 2. CRITICAL_BATTERY_MV during the 100 ms post-0x0051 window emits PowerHold(false)
+    // 2. CRITICAL_BATTERY_MV during AwaitingCanSleep emits atomic [PowerdownReady, PowerHold(false)]
     //    and records low_voltage_trip.
-    let (mut lv_eng, t_preempt_lv) = enter_post_0051();
+    let (mut lv_eng, t_preempt_lv) = enter_awaiting_can_sleep();
     let lv_out = lv_eng.on_bus_events(&[HwBusEvent::BatteryMv(CRITICAL_BATTERY_MV)], t_preempt_lv);
-    assert_eq!(lv_out.bus_tx, vec![HwBusCommand::PowerHold(false)]);
+    assert_eq!(
+        lv_out.bus_tx,
+        vec![HwBusCommand::PowerdownReady, HwBusCommand::PowerHold(false)]
+    );
     assert!(lv_out
         .power_logs
         .iter()
