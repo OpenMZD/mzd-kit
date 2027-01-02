@@ -109,6 +109,49 @@ pub fn recv_event_matching<T>(
     panic!("timed out waiting for matching HalEvent");
 }
 
+pub fn recv_connect_or_live_event<T>(
+    initial: &[HalEvent],
+    cli: &mut HalClient,
+    timeout: Duration,
+    mut pred: impl FnMut(&HalEvent) -> Option<T>,
+) -> T {
+    if let Some(found) = initial.iter().find_map(&mut pred) {
+        return found;
+    }
+    recv_event_matching(cli, timeout, pred)
+}
+
+pub fn drain_events_for(cli: &mut HalClient, window: Duration) -> Vec<HalEvent> {
+    let deadline = Instant::now() + window;
+    let mut out = Vec::new();
+    while Instant::now() < deadline {
+        match cli.try_recv() {
+            Ok(Some(HalFrame::Event(ev))) => out.push(ev),
+            Ok(Some(_)) => {}
+            Ok(None) => thread::sleep(Duration::from_millis(2)),
+            Err(e) => panic!("drain_events_for failed: {e}"),
+        }
+    }
+    out
+}
+
+pub fn recv_hello_matching(
+    cli: &mut HalClient,
+    timeout: Duration,
+    mut pred: impl FnMut(&HalHello) -> bool,
+) -> HalHello {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        match cli.try_recv() {
+            Ok(Some(HalFrame::Hello(h))) if pred(&h) => return *h,
+            Ok(Some(_)) => {}
+            Ok(None) => thread::sleep(Duration::from_millis(2)),
+            Err(e) => panic!("recv_hello_matching failed: {e}"),
+        }
+    }
+    panic!("timed out waiting for matching HalHello");
+}
+
 pub fn drain_input_until<F>(
     inp: &mut InputClient,
     timeout: Duration,
@@ -159,15 +202,18 @@ pub fn is_healthy_present(run_dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
+pub fn send_raw_header(cli: &HalClient, opcode: u16, id: u32) {
+    let hdr = MzdHalHdr::new(opcode, HalFlags::CMD | HalFlags::WANT_ACK, 0, id, 0).to_le_bytes();
+    // SAFETY: `cli.raw_fd()` is an open connected Unix socket and `hdr` is a valid stack buffer.
+    let n = unsafe { libc::send(cli.raw_fd(), hdr.as_ptr().cast(), hdr.len(), 0) };
+    assert_eq!(n as usize, hdr.len());
+}
+
 pub fn send_raw_unknown_opcode(hal_path: &Path) -> AckStatus {
     let mut cli = HalClient::connect(hal_path).expect("connect probe");
     cli.set_nonblocking(true).expect("nb");
     let _ = drain_connect_burst(&mut cli);
-
-    let bad = MzdHalHdr::new(0x01FE, HalFlags::CMD | HalFlags::WANT_ACK, 0, 999, 0).to_le_bytes();
-    // SAFETY: `cli.raw_fd()` is an open connected Unix socket and `bad` is a valid stack buffer.
-    let n = unsafe { libc::send(cli.raw_fd(), bad.as_ptr().cast(), bad.len(), 0) };
-    assert_eq!(n as usize, bad.len());
+    send_raw_header(&cli, 0x01FE, 999);
 
     let deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < deadline {
@@ -182,6 +228,20 @@ pub fn send_raw_unknown_opcode(hal_path: &Path) -> AckStatus {
         }
     }
     panic!("timed out waiting for UnknownOpcode rejection");
+}
+
+pub fn connect_opt_in_pre_ack_events(run_dir: &Path, id: u32, ctx: &str) -> Vec<HalEvent> {
+    let (mut late, _, _) = connect_hal(run_dir);
+    let (_ack, pre_ack) = send_cmd_expect(
+        &mut late,
+        id,
+        HalCommand::GuestReady {
+            caps: GUEST_CAP_EXTENDED_TELEMETRY,
+        },
+        AckStatus::Ok,
+        ctx,
+    );
+    pre_ack
 }
 
 /// Connects a legacy client (without `GUEST_CAP_EXTENDED_TELEMETRY`) and an opted-in client,

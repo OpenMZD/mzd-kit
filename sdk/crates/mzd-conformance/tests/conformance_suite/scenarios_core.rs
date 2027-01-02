@@ -59,9 +59,9 @@ pub fn scenario_connect_burst_hello_capabilities_and_unknown_opcode(
         .iter()
         .any(|e| matches!(e, HalEvent::Vehicle { .. })));
     assert!(initial.iter().any(|e| matches!(e, HalEvent::Tuner { .. })));
-    // Hardware-mode `mzdd` (`real_mzdd_trace_driven`, no live `bluetoothd`) MUST boot with
-    // `bt_ready = false` until BlueZ bootstraps; simulator `mzd-vm` is immediately `bt_ready = true`.
-    let expected_bt_ready = ctx != "real_mzdd_trace_driven";
+    // Hardware-mode `mzdd` (no live `bluetoothd`) MUST boot with `bt_ready = false` until BlueZ
+    // bootstraps; simulator `mzd-vm` is immediately `bt_ready = true`.
+    let expected_bt_ready = b.bt_ready_on_boot();
     assert!(initial.iter().any(|e| matches!(
         e,
         HalEvent::Bluetooth {

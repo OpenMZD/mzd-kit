@@ -3,20 +3,20 @@
 
 use super::client_helpers::{
     assert_legacy_received_none, connect_hal, connect_legacy_and_opt_in_clients,
-    recv_event_matching, send_cmd_expect,
+    connect_opt_in_pre_ack_events, recv_connect_or_live_event, recv_event_matching,
+    send_cmd_expect,
 };
 use super::{CarStimulus, ConformanceBackend};
 use mzd_protocol::{
     endpoint_path, AckStatus, GnssFixObservation, GnssFixQuality, HalClient, HalCommand, HalEvent,
-    HalFrame, HudGuidanceSource, StateShmReader, TimeSource, GUEST_CAP_EXTENDED_TELEMETRY,
-    HUD_OWNER_NONE, HUD_TYPE_COLOR_COMBINER, STATE_SHM_FILE, VEH_CAP_FEAT_AUTO_LIGHT_OFF, WARN_BMS,
-    WARN_EPB_MALFUNCTION, WARN_LOW_FUEL, WARN_MIL, WARN_OVER_REV, WARN_SRC_0102, WARN_SRC_0106,
-    WARN_SRC_0143, WARN_SRC_0157, WARN_SRC_0158, WARN_TPMS,
+    HudGuidanceSource, StateShmReader, TimeSource, HUD_OWNER_NONE, HUD_TYPE_COLOR_COMBINER,
+    STATE_SHM_FILE, VEH_CAP_FEAT_AUTO_LIGHT_OFF, WARN_BMS, WARN_EPB_MALFUNCTION, WARN_LOW_FUEL,
+    WARN_MIL, WARN_OVER_REV, WARN_SRC_0102, WARN_SRC_0106, WARN_SRC_0143, WARN_SRC_0157,
+    WARN_SRC_0158, WARN_TPMS,
 };
 use mzdd_core::time::civil_to_utc_ms;
 use std::path::Path;
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Scenario 11: Additive `EvtPowertrain` (`0x0016`) incremental merge across all 5 Tier-1 sources,
 /// `steering_deg_x10` propagation to `state.shm` + `EvtVehicle`, and initial-connect replay.
@@ -98,23 +98,11 @@ pub fn scenario_powertrain_telemetry_merge_replay_and_steering_angle(
 
     // 5. Newly connecting client receives full merged EvtPowertrain snapshot in connect burst.
     let (mut cli2, _, init2) = connect_hal(b.run_dir());
-    let replayed = init2
-        .iter()
-        .find_map(|ev| match ev {
+    let replayed =
+        recv_connect_or_live_event(&init2, &mut cli2, Duration::from_secs(1), |ev| match ev {
             HalEvent::Powertrain(pt) => Some(*pt),
             _ => None,
-        })
-        .or_else(|| {
-            let deadline = Instant::now() + Duration::from_secs(1);
-            while Instant::now() < deadline {
-                if let Ok(Some(HalFrame::Event(HalEvent::Powertrain(pt)))) = cli2.try_recv() {
-                    return Some(pt);
-                }
-                thread::sleep(Duration::from_millis(2));
-            }
-            None
-        })
-        .unwrap_or_else(|| panic!("[{ctx}] late-connecting client missed EvtPowertrain replay"));
+        });
     assert_eq!(replayed, pt4);
 }
 
@@ -191,16 +179,7 @@ fn verify_live_keyless_body_safety_clock(
 }
 
 fn verify_late_keyless_body_safety_replay(run_dir: &Path, ctx: &str) {
-    let (mut late, _, _) = connect_hal(run_dir);
-    let (_ack, pre_ack) = send_cmd_expect(
-        &mut late,
-        103,
-        HalCommand::GuestReady {
-            caps: GUEST_CAP_EXTENDED_TELEMETRY,
-        },
-        AckStatus::Ok,
-        ctx,
-    );
+    let pre_ack = connect_opt_in_pre_ack_events(run_dir, 103, ctx);
     let (mut saw_k, mut saw_b, mut saw_s, mut saw_vc) = (false, false, false, false);
     for ev in pre_ack {
         match ev {
@@ -321,16 +300,7 @@ fn verify_live_caps_parking_dynamics(
 }
 
 fn verify_late_caps_parking_dynamics_replay(run_dir: &Path, ctx: &str) {
-    let (mut late, _, _) = connect_hal(run_dir);
-    let (_ack, pre_ack) = send_cmd_expect(
-        &mut late,
-        203,
-        HalCommand::GuestReady {
-            caps: GUEST_CAP_EXTENDED_TELEMETRY,
-        },
-        AckStatus::Ok,
-        ctx,
-    );
+    let pre_ack = connect_opt_in_pre_ack_events(run_dir, 203, ctx);
     let (mut saw_cap, mut saw_park, mut saw_dyn) = (false, false, false);
     for ev in pre_ack {
         match ev {
@@ -455,16 +425,7 @@ fn verify_live_hud_and_warnings(
 }
 
 fn verify_late_hud_and_warnings_replay(run_dir: &Path, expected_bits: u64, ctx: &str) {
-    let (mut late, _, _) = connect_hal(run_dir);
-    let (_ack, pre_ack) = send_cmd_expect(
-        &mut late,
-        215,
-        HalCommand::GuestReady {
-            caps: GUEST_CAP_EXTENDED_TELEMETRY,
-        },
-        AckStatus::Ok,
-        ctx,
-    );
+    let pre_ack = connect_opt_in_pre_ack_events(run_dir, 215, ctx);
     let (mut saw_hud, mut saw_warn) = (false, false);
     for ev in pre_ack {
         match ev {
@@ -564,23 +525,11 @@ pub fn scenario_gnss_fix_event_nmea_tlvs_and_connect_replay(b: &mut dyn Conforma
 
     // Newly connecting client receives the cached EvtGnssFix snapshot in its connect burst.
     let (mut cli2, _, init2) = connect_hal(b.run_dir());
-    let replayed = init2
-        .iter()
-        .find_map(|ev| match ev {
+    let replayed =
+        recv_connect_or_live_event(&init2, &mut cli2, Duration::from_secs(1), |ev| match ev {
             HalEvent::GnssFix(fix) => Some(fix.clone()),
             _ => None,
-        })
-        .or_else(|| {
-            let deadline = Instant::now() + Duration::from_secs(1);
-            while Instant::now() < deadline {
-                if let Ok(Some(HalFrame::Event(HalEvent::GnssFix(fix)))) = cli2.try_recv() {
-                    return Some(fix);
-                }
-                thread::sleep(Duration::from_millis(2));
-            }
-            None
-        })
-        .unwrap_or_else(|| panic!("[{ctx}] late-connecting client missed EvtGnssFix replay"));
+        });
     assert_eq!(replayed.fix_quality, GnssFixQuality::Gps, "[{ctx}]");
     assert_eq!(replayed.lat_e7, sample.lat_e7, "[{ctx}]");
     assert_eq!(replayed.nmea_sentences, vec![gga, rmc], "[{ctx}]");
