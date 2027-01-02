@@ -41,7 +41,8 @@ impl FontStrike {
     }
 
     #[inline]
-    pub const fn glyph_at(&self, idx: usize) -> GlyphMetric {
+    const fn glyph_at(&self, idx: usize) -> GlyphMetric {
+        assert!(idx < GLYPHS_PER_STRIKE, "glyph index out of bounds");
         let pos = HEADER_BYTES
             + ((self.strike_idx as usize) * GLYPHS_PER_STRIKE + idx) * GLYPH_RECORD_BYTES;
         GlyphMetric {
