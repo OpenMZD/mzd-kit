@@ -284,7 +284,7 @@ fn check_cargo_sdk_versions(
 ///
 /// Known-good `PROTOCOL_V1` pairings (for example `mzd-kit-base 0.2.0` with `mzd-protocol 0.2.x`/
 /// `0.3.x`, `mzd-kit-base 0.4.0` with `mzd-protocol 0.4.x` and tool `0.4.0`, or `mzd-kit-base
-/// 0.5.2` with `mzd-protocol 0.4.x`/`0.5.x` and tool `0.5.2`) produce zero warnings.
+/// 0.6.0` with `mzd-protocol 0.4.x`/`0.5.x`/`0.6.x` and tool `0.6.0`) produce zero warnings.
 pub fn check_compatibility(input: &CompatCheckInput<'_>) -> Vec<CompatWarning> {
     let mut warnings = Vec::new();
     let tool = input.tool_version;

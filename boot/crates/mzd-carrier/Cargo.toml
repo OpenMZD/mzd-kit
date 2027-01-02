@@ -21,12 +21,12 @@ path = "src/main.rs"
 
 [dependencies]
 libc.workspace = true
-mzd-boot-kexec = { path = "../mzd-boot-kexec", version = "0.5.2" }
+mzd-boot-kexec = { path = "../mzd-boot-kexec", version = "0.6.0" }
 thiserror.workspace = true
 
 [dev-dependencies]
 crc32fast.workspace = true
-mzd-option-a2-ffx00 = { path = "../mzd-option-a2-ffx00", version = "0.5.2" }
+mzd-option-a2-ffx00 = { path = "../mzd-option-a2-ffx00", version = "0.6.0" }
 
 [lints]
 workspace = true

@@ -1831,7 +1831,7 @@ checksum = "13d2233c9842d08cfe13f9eac96e207ca6a2ea10b80259ebe8ad0268be27d2af"
 
 [[package]]
 name = "mzd-boot-cli"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "mzd-boot-kexec",
  "mzd-boot-layout",
@@ -1840,7 +1840,7 @@ dependencies = [
 
 [[package]]
 name = "mzd-boot-kexec"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "flate2",
  "libc",
@@ -1853,7 +1853,7 @@ dependencies = [
 
 [[package]]
 name = "mzd-boot-layout"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "crc32fast",
  "serde",
@@ -1864,7 +1864,7 @@ dependencies = [
 
 [[package]]
 name = "mzd-boot-menu"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "crc32fast",
  "mzd-boot-kexec",
@@ -1872,7 +1872,7 @@ dependencies = [
 
 [[package]]
 name = "mzd-bootstrap"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1891,7 +1891,7 @@ dependencies = [
 
 [[package]]
 name = "mzd-cam"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "libc",
  "mzd-media-sys",
@@ -1900,7 +1900,7 @@ dependencies = [
 
 [[package]]
 name = "mzd-carrier"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "crc32fast",
  "libc",
@@ -1911,7 +1911,7 @@ dependencies = [
 
 [[package]]
 name = "mzd-check"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "clap",
  "goblin",
@@ -1922,7 +1922,7 @@ dependencies = [
 
 [[package]]
 name = "mzd-conformance"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "libc",
  "mzd-hal-mazda-gen1",
@@ -1933,7 +1933,7 @@ dependencies = [
 
 [[package]]
 name = "mzd-diag"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "libc",
  "serde",
@@ -1944,7 +1944,7 @@ dependencies = [
 
 [[package]]
 name = "mzd-display"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "libc",
  "mzd-protocol",
@@ -1953,7 +1953,7 @@ dependencies = [
 
 [[package]]
 name = "mzd-dmabuf-egl"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "libc",
  "mzd-protocol",
@@ -1962,7 +1962,7 @@ dependencies = [
 
 [[package]]
 name = "mzd-hal-mazda-gen1"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "libc",
  "mzd-protocol",
@@ -1971,7 +1971,7 @@ dependencies = [
 
 [[package]]
 name = "mzd-init"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "libc",
  "serde",
@@ -1980,14 +1980,14 @@ dependencies = [
 
 [[package]]
 name = "mzd-media-sys"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "mzd-net"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "libc",
  "serde",
@@ -1997,7 +1997,7 @@ dependencies = [
 
 [[package]]
 name = "mzd-option-a2-ffx00"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "crc32fast",
  "flate2",
@@ -2011,7 +2011,7 @@ dependencies = [
 
 [[package]]
 name = "mzd-pack"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "clap",
  "crc32fast",
@@ -2034,7 +2034,7 @@ dependencies = [
 
 [[package]]
 name = "mzd-protocol"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "libc",
  "thiserror 2.0.21",
@@ -2042,7 +2042,7 @@ dependencies = [
 
 [[package]]
 name = "mzd-vm"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "ab_glyph",
  "crc32fast",
@@ -2056,7 +2056,7 @@ dependencies = [
 
 [[package]]
 name = "mzd-vpu"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "libc",
  "mzd-media-sys",
@@ -2065,7 +2065,7 @@ dependencies = [
 
 [[package]]
 name = "mzdctl"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "libc",
  "mzd-protocol",
@@ -2074,7 +2074,7 @@ dependencies = [
 
 [[package]]
 name = "mzdd"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "libc",
  "mzd-hal-mazda-gen1",
@@ -2084,7 +2084,7 @@ dependencies = [
 
 [[package]]
 name = "mzdd-core"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "libc",
  "mzd-protocol",
