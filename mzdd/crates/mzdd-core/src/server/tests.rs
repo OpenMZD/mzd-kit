@@ -657,6 +657,26 @@ fn defer_hw_prefs_suppresses_socket_and_bus_writes_until_p4_rw_ready_then_flushe
     assert!(srv.has_deferred_hw_prefs());
     assert!(!prefs_path.exists());
 
+    // `CmdSyncGuestStorage` while `defer_hw_prefs == true` (e.g. RO p3 during boot or powerdown)
+    // MUST preserve `pending_deferred_hw_prefs` without issuing an `-EROFS` write!
+    cli.send_cmd(203, true, HalCommand::SyncGuestStorage)
+        .unwrap();
+    let _ = srv.poll_sockets();
+    let mut saw_203 = false;
+    while !saw_203 {
+        match cli.recv().expect("sync ack frame") {
+            HalFrame::Ack { id: 203, ack } => {
+                assert_eq!(ack.status, AckStatus::Ok);
+                saw_203 = true;
+            }
+            HalFrame::Event(_) => {}
+            other => panic!("unexpected frame: {other:?}"),
+        }
+    }
+    srv.flush_hw_prefs_blocking();
+    assert!(srv.has_deferred_hw_prefs());
+    assert!(!prefs_path.exists());
+
     srv.set_defer_hw_prefs(false);
     assert!(!srv.has_deferred_hw_prefs());
     srv.flush_hw_prefs_blocking();

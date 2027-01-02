@@ -420,13 +420,20 @@ impl MzdRuntimeServer {
         ack: &mut HalAck,
     ) {
         step.persistence.guest_storage_sync = false;
-        let had_pending = step.persistence.hw_prefs || self.pending_deferred_hw_prefs;
-        step.persistence.hw_prefs = false;
-        self.pending_deferred_hw_prefs = false;
-        if had_pending {
-            self.submit_hw_prefs_now();
+        if self.defer_hw_prefs {
+            if step.persistence.hw_prefs {
+                step.persistence.hw_prefs = false;
+                self.pending_deferred_hw_prefs = true;
+            }
+        } else {
+            let had_pending = step.persistence.hw_prefs || self.pending_deferred_hw_prefs;
+            step.persistence.hw_prefs = false;
+            self.pending_deferred_hw_prefs = false;
+            if had_pending {
+                self.submit_hw_prefs_now();
+            }
+            self.prefs_writer.flush_blocking();
         }
-        self.prefs_writer.flush_blocking();
         if let Err(e) = sync_guest_directory(&self.guest_dir) {
             let detail = format!("guest storage sync failed: {e}");
             eprintln!("mzdd: {detail} ({})", self.guest_dir.display());
