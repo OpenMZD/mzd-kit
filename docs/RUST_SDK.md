@@ -3676,7 +3676,7 @@ pub enum DisplayError {
     MasterDropped,
     /// A previous non-blocking VSync page flip is still pending; drain it via `poll_flip()`.
     FlipPending,
-    /// Runtime dynamic library or symbol resolution failure (`libgbm`, `libEGL`,
+    /// Runtime dynamic library or symbol resolution failure (`libgbm`, `libEGL`, `libGLESv2`, or `OpenGL.framework`).
     LibraryLoad(String),
     /// DRM/KMS discovery, modesetting, dumb-buffer, or page-flip failure.
     Drm(String),

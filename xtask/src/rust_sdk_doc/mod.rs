@@ -1,25 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Zero-dependency, deterministic Rust public-API extractor for `docs/RUST_SDK.md`.
+//! `syn`-backed deterministic Rust public-API extractor for `docs/RUST_SDK.md`.
 //!
-//! Parses `sdk/crates/{mzd-protocol,mzd-display,mzd-dmabuf-egl}/src/*.rs` directly and emits
-//! compiler-synced Markdown API reference blocks covering every public `const`, `type`, `struct`
-//! (with `#[derive(...)]` and public fields & types), `enum` (with `#[derive(...)]` and all
-//! variants & fields), `trait`, free `pub fn`, inherent `impl` methods/consts, and key trait impls
-//! (`AsRawFd`, `DrmMasterControl`, `TryFrom<...>`, manual `Default`), while preserving
+//! Parses `sdk/crates/{mzd-protocol,mzd-display,mzd-dmabuf-egl}/src/*.rs` directly with `syn` and
+//! emits compiler-synced Markdown API reference blocks covering every public `const`, `type`,
+//! `struct` (with `#[derive(...)]` and public fields & types), `enum` (with `#[derive(...)]` and
+//! all variants & fields), `trait`, free `pub fn`, inherent `impl` methods/consts, and key trait
+//! impls (`AsRawFd`, `DrmMasterControl`, `TryFrom<...>`, manual `Default`), while preserving
 //! `#[cfg(...)]` attributes and first-line `///` doc comments and skipping `#[cfg(test)]`.
 
 #![forbid(unsafe_code)]
 
-mod lexer;
 mod parser;
 mod specs;
 #[cfg(test)]
 mod tests;
 
-use lexer::parse_ident;
-use parser::parse_module_api;
+use parser::{extract_mod_cfgs, parse_module_files};
 use specs::{CrateSpec, DISPLAY_SPEC, DMABUF_SPEC, PROTOCOL_SPEC};
-use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
@@ -89,33 +86,6 @@ pub fn render_rust_sdk_dmabuf_md(repo_root: &Path) -> Result<String, String> {
     render_crate_md(repo_root, &DMABUF_SPEC)
 }
 
-fn extract_mod_cfgs(lib_src: &str) -> BTreeMap<String, Vec<String>> {
-    let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut pending_cfgs: Vec<String> = Vec::new();
-    for raw in lib_src.lines() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with("//") {
-            continue;
-        }
-        if line.starts_with("#[cfg(") {
-            pending_cfgs.push(line.to_string());
-            continue;
-        }
-        if line.starts_with("#[") {
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("pub mod ") {
-            let name = parse_ident(rest.trim_start());
-            if !name.is_empty() && !pending_cfgs.is_empty() {
-                map.insert(name.to_string(), std::mem::take(&mut pending_cfgs));
-                continue;
-            }
-        }
-        pending_cfgs.clear();
-    }
-    map
-}
-
 fn render_crate_md(repo_root: &Path, spec: &CrateSpec) -> Result<String, String> {
     let mut out = String::new();
     let _ = writeln!(
@@ -131,8 +101,8 @@ fn render_crate_md(repo_root: &Path, spec: &CrateSpec) -> Result<String, String>
         .unwrap_or_default();
 
     for m in spec.modules {
-        let src = m.read_sources(&src_root)?;
-        let api = parse_module_api(&src);
+        let files = m.read_files(&src_root)?;
+        let api = parse_module_files(&files)?;
         if api.is_empty() {
             continue;
         }

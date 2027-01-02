@@ -21,8 +21,7 @@ pub enum DisplayError {
     /// A previous non-blocking VSync page flip is still pending; drain it via `poll_flip()`.
     #[error("previous DRM page flip is still pending (drain via poll_flip() first)")]
     FlipPending,
-    /// Runtime dynamic library or symbol resolution failure (`libgbm`, `libEGL`,
-    /// `libGLESv2`, or `OpenGL.framework`).
+    /// Runtime dynamic library or symbol resolution failure (`libgbm`, `libEGL`, `libGLESv2`, or `OpenGL.framework`).
     #[error("graphics library load failed: {0}")]
     LibraryLoad(String),
     /// DRM/KMS discovery, modesetting, dumb-buffer, or page-flip failure.

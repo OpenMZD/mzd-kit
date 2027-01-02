@@ -17,7 +17,10 @@ mzd-hal-mazda-gen1 = { path = "../mzdd/crates/mzd-hal-mazda-gen1" }
 mzd-pack = { path = "../sdk/crates/mzd-pack" }
 mzd-protocol = { path = "../sdk/crates/mzd-protocol" }
 mzd-vm = { path = "../sdk/crates/mzd-vm", default-features = false }
+proc-macro2 = { version = "1", features = ["span-locations"] }
+quote = "1"
 sha2.workspace = true
+syn = { version = "2", features = ["full"] }
 walkdir.workspace = true
 
 [dev-dependencies]

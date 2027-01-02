@@ -1381,7 +1381,7 @@ fn boot_prompt_back_dismissal_is_linearizable_before_ack_and_avoids_double_shm_b
     );
 
     // Drain the EvtDisplay(drm_failover=false) broadcast emitted at the end of
-    // `poll_sockets_with_hooks`, then verify idle poll ticks neither re-dispatch the failover
+    // `poll_sockets_with_sim_hook`, then verify idle poll ticks neither re-dispatch the failover
     // transition nor churn state.shm.
     let mut saw_failover_off = false;
     for _ in 0..64 {
