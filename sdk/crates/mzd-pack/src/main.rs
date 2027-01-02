@@ -10,7 +10,8 @@ use mzd_pack::{
     BaseBundleOptions, OutputFormat, PackExtras, PackOptions, SlotInitramfsOptions,
     Stage1PackOptions, check_lock_bundle_compatibility, pack_base_bundle, pack_guest_with_extras,
     pack_layer_tarball, pack_slot_initramfs, pack_stage1_bin, pack_stage2_overlay,
-    verify_live_usb_dir_with_required_files, verify_stage1_bin, write_lock_for_bundle_and_layers,
+    verify_live_usb_dir_with_required_files, verify_mzd_bundle_file_with_required_files,
+    verify_stage1_bin, write_lock_for_bundle_and_layers,
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -135,9 +136,17 @@ struct LockInfoArgs {
 }
 
 #[derive(Args)]
+#[command(group(
+    clap::ArgGroup::new("verify_target")
+        .required(true)
+        .args(["dir", "bundle"])
+))]
 struct VerifyArgs {
     #[arg(long)]
-    dir: PathBuf,
+    dir: Option<PathBuf>,
+    /// Verify a single-file .mzd OS bundle archive instead of a loose USB directory
+    #[arg(long)]
+    bundle: Option<PathBuf>,
     #[arg(long)]
     allow_no_rootfs: bool,
     #[arg(long)]
@@ -265,15 +274,16 @@ fn run_pack(a: PackArgs) -> i32 {
     }
     let format = match a.format.as_str() {
         "live-usb" => OutputFormat::LiveUsb,
+        "mzd" => OutputFormat::Mzd,
         "split-toob" | "both" => {
             eprintln!(
-                "error: --format `{}` was retired; use `--format live-usb`",
+                "error: --format `{}` was retired; use `--format mzd` or `--format live-usb`",
                 a.format
             );
             return 2;
         }
         other => {
-            eprintln!("error: invalid --format `{other}` (expected `live-usb`)");
+            eprintln!("error: invalid --format `{other}` (expected `mzd` or `live-usb`)");
             return 2;
         }
     };
@@ -503,12 +513,24 @@ fn run_lock(a: LockArgs) -> i32 {
 }
 
 fn run_verify(a: VerifyArgs) -> i32 {
-    match verify_live_usb_dir_with_required_files(
-        &a.dir,
-        a.allow_no_rootfs,
-        a.strict_consumer,
-        &a.require_initramfs_files,
-    ) {
+    let res = if let Some(ref bundle) = a.bundle {
+        verify_mzd_bundle_file_with_required_files(
+            bundle,
+            a.allow_no_rootfs,
+            a.strict_consumer,
+            &a.require_initramfs_files,
+        )
+    } else if let Some(ref dir) = a.dir {
+        verify_live_usb_dir_with_required_files(
+            dir,
+            a.allow_no_rootfs,
+            a.strict_consumer,
+            &a.require_initramfs_files,
+        )
+    } else {
+        unreachable!("clap ArgGroup enforces --dir or --bundle");
+    };
+    match res {
         Ok(m) => {
             println!(
                 "MZD_VERIFY_OK: name={} board={} kernel={} dtb={} initramfs={}",

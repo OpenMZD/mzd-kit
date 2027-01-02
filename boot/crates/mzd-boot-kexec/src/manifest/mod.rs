@@ -12,7 +12,7 @@ mod parser;
 mod tests;
 mod types;
 
-pub use parser::parse_manifest;
+pub use parser::{parse_bundle_manifest, parse_manifest, validate_install_tip};
 pub use types::{
     validate_safe_rel_path, EscapeHatch, KexecMode, ManifestError, PayloadKind, SafeRelPath,
 };
@@ -22,12 +22,22 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-/// Supported `cmu-boot.toml` schema version.
+/// Supported legacy loose-file `cmu-boot.toml` schema version.
 pub const MANIFEST_SCHEMA_V1: u32 = 1;
+/// Supported `.mzd` OS bundle `manifest.toml` schema version.
+pub const MANIFEST_SCHEMA_V2: u32 = 2;
 /// Alias for [`MANIFEST_SCHEMA_V1`].
 pub const SUPPORTED_SCHEMA: u32 = MANIFEST_SCHEMA_V1;
 /// Default descriptor filename at the root of the FAT32 `CMUBOOT` partition.
 pub const DEFAULT_MANIFEST_FILENAME: &str = "cmu-boot.toml";
+/// Canonical manifest filename inside a `.mzd` OS bundle archive.
+pub const BUNDLE_MANIFEST_FILENAME: &str = "manifest.toml";
+/// Canonical human-facing README filename inside a `.mzd` OS bundle archive.
+pub const BUNDLE_README_FILENAME: &str = "README.txt";
+/// Maximum number of OS-sourced first-time install tips in `manifest.toml` (`install_tips`).
+pub const MAX_INSTALL_TIPS: usize = 8;
+/// Maximum byte length of each printable-ASCII install tip (`INTER_REG_22` 736 px footer).
+pub const MAX_INSTALL_TIP_BYTES: usize = 72;
 /// Default anti-bootloop attempt budget if `[safety]` or `max_unsettled_boots` is omitted.
 pub const DEFAULT_MAX_UNSETTLED_BOOTS: u32 = 2;
 /// Upper bound on `max_unsettled_boots` for carrier chainloads.
@@ -137,6 +147,7 @@ pub struct BootManifest {
     pub stage2_overlay: Option<SafeRelPath>,
     pub slot_initramfs: Option<SafeRelPath>,
     pub cmdline: Option<String>,
+    pub install_tips: Vec<String>,
     pub sha256: Sha256Manifest,
     pub safety: SafetyPolicy,
 }
@@ -213,6 +224,11 @@ impl BootManifest {
         parser::parse_live_usb_manifest(input)
     }
 
+    /// Parse and strictly validate a `.mzd` bundle `manifest.toml` document (`schema = 2`).
+    pub fn parse_bundle(input: &str) -> Result<Self, ManifestError> {
+        parser::parse_bundle_manifest(input)
+    }
+
     /// Display label formatted as `<Name> <Version>` when `version` is present, else `<Name>`.
     pub fn display_name(&self) -> String {
         format_os_display_name(&self.name, self.version.as_deref())
@@ -266,6 +282,11 @@ impl BootManifest {
     pub fn to_toml_string(&self) -> String {
         parser::serialize_boot_manifest(self)
     }
+
+    /// Serialize into canonical `.mzd` bundle `manifest.toml` (schema v2, plain-English keys).
+    pub fn to_bundle_toml_string(&self) -> String {
+        parser::serialize_bundle_manifest(self)
+    }
 }
 
 fn hash_len_prefixed(h: &mut Sha256, bytes: &[u8]) {
@@ -314,6 +335,7 @@ pub struct LiveUsbManifest {
     pub stage2_overlay: Option<PathBuf>,
     pub slot_initramfs: Option<PathBuf>,
     pub cmdline: Option<String>,
+    pub install_tips: Vec<String>,
     pub kexec_module_sha256: Option<Digest>,
     pub kernel_sha256: Digest,
     pub dtb_sha256: Digest,
@@ -349,6 +371,7 @@ impl From<BootManifest> for LiveUsbManifest {
             stage2_overlay: m.stage2_overlay.map(|p| p.to_path_buf()),
             slot_initramfs: m.slot_initramfs.map(|p| p.to_path_buf()),
             cmdline: m.cmdline,
+            install_tips: m.install_tips,
             kexec_module_sha256: m.sha256.kexec_module,
             kernel_sha256: m.sha256.kernel,
             dtb_sha256: m.sha256.dtb,

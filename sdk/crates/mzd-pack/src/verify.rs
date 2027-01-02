@@ -10,13 +10,15 @@ use crate::{
     MAX_STAGE2_OVERLAY_BYTES, PackError, lookup_sha256sums_digest, manifest,
     read_regular_no_symlink, sha256_bytes, stream_sha256_file,
 };
-use mzd_boot_kexec::manifest::{LiveUsbManifest, parse_manifest};
+use mzd_boot_kexec::kexec::MzdBundleReader;
+use mzd_boot_kexec::manifest::{LiveUsbManifest, parse_manifest, validate_install_tip};
 use mzd_boot_kexec::sha256::Digest as KexecDigest;
 use mzd_boot_layout::mzd1::{MZD1_MAX_BYTES, parse_and_verify_mzd1};
 use option_a2_ffx00::sha256::Digest as A2Digest;
-use option_a2_ffx00::tar_stream::{validate_tar_file_header, verify_cpio_zst_file};
+use option_a2_ffx00::tar_stream::{validate_tar_file_header, verify_cpio_zst_bytes};
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 /// Verify an already-packed FAT32 Live-USB directory against `cmu-boot.toml` via `mzd-boot-kexec`.
 ///
@@ -30,11 +32,13 @@ pub fn verify_live_usb_dir(dir: &Path) -> Result<LiveUsbManifest, PackError> {
     verify_live_usb_dir_with_options(dir, false)
 }
 
+/// Verify any legacy `rootfs.tar` in a Live-USB directory, returning `true` iff unified
+/// `initramfs` rootfs extraction validation is required (Two-Stage without `rootfs.tar`).
 fn verify_rootfs_tar_in_live_usb(
     dir: &Path,
     manifest: &LiveUsbManifest,
     allow_no_rootfs: bool,
-) -> Result<(), PackError> {
+) -> Result<bool, PackError> {
     let is_two_stage = manifest.stage1_bin.is_some() || manifest.stage2_overlay.is_some();
     let require_rootfs = is_two_stage && !allow_no_rootfs;
 
@@ -85,38 +89,29 @@ fn verify_rootfs_tar_in_live_usb(
                     .to_string(),
             ));
         }
-        return Ok(());
+        return Ok(false);
     }
     if !require_rootfs {
-        return Ok(());
+        return Ok(false);
     }
 
-    let (Some(ir_rel), Some(ir_expected)) = (&manifest.initramfs, manifest.initramfs_sha256) else {
-        return Err(PackError::Integrity(
-            "Two-Stage bundle is missing both rootfs.tar ([sha256].rootfs_tar) and unified initramfs (pass --allow-no-rootfs for legacy live-only bundles)"
-                .to_string(),
-        ));
-    };
-    let ir_rel_str = ir_rel.to_string_lossy();
-    match lookup_sha256sums_digest(dir, &ir_rel_str)? {
-        Some(sum_digest) if sum_digest != ir_expected => {
-            return Err(PackError::Integrity(format!(
-                "{ir_rel_str} SHA-256 mismatch against SHA256SUMS"
-            )));
-        }
-        Some(_) => {}
-        None => {
-            return Err(PackError::Integrity(format!(
-                "{ir_rel_str} is missing from SHA256SUMS (required for unified Two-Stage bundles)"
-            )));
+    if let (Some(ir_rel), Some(ir_expected)) = (&manifest.initramfs, manifest.initramfs_sha256) {
+        let ir_rel_str = ir_rel.to_string_lossy();
+        match lookup_sha256sums_digest(dir, &ir_rel_str)? {
+            Some(sum_digest) if sum_digest != ir_expected => {
+                return Err(PackError::Integrity(format!(
+                    "{ir_rel_str} SHA-256 mismatch against SHA256SUMS"
+                )));
+            }
+            Some(_) => {}
+            None => {
+                return Err(PackError::Integrity(format!(
+                    "{ir_rel_str} is missing from SHA256SUMS (required for unified Two-Stage bundles)"
+                )));
+            }
         }
     }
-    verify_cpio_zst_file(&dir.join(ir_rel), Some(A2Digest(ir_expected.0))).map_err(|e| {
-        PackError::Integrity(format!(
-            "Two-Stage unified initramfs {ir_rel_str} failed rootfs extraction validation ({e}); supply --rootfs-dir/--rootfs-tar or pass --allow-no-rootfs for live-only bundles"
-        ))
-    })?;
-    Ok(())
+    Ok(true)
 }
 
 fn verify_install_tips_in_live_usb(dir: &Path) -> Result<(), PackError> {
@@ -128,8 +123,7 @@ fn verify_install_tips_in_live_usb(dir: &Path) -> Result<(), PackError> {
                 .map_err(|_| PackError::Integrity(format!("{rel} is not valid UTF-8")))?;
             let mut count = 0usize;
             for (idx, line) in text.lines().enumerate() {
-                let t = line.trim();
-                if t.is_empty() {
+                if line.bytes().all(|b| b == b' ') {
                     continue;
                 }
                 count += 1;
@@ -139,14 +133,8 @@ fn verify_install_tips_in_live_usb(dir: &Path) -> Result<(), PackError> {
                         manifest::MAX_INSTALL_TIPS
                     )));
                 }
-                if t.len() > manifest::MAX_INSTALL_TIP_BYTES
-                    || !t.bytes().all(|b| (0x20..=0x7e).contains(&b))
-                {
-                    return Err(PackError::Integrity(format!(
-                        "{rel}:{} invalid printable ASCII tip",
-                        idx + 1
-                    )));
-                }
+                validate_install_tip(line)
+                    .map_err(|e| PackError::Integrity(format!("{rel}:{}: {e}", idx + 1)))?;
             }
             if let Some(expected) = lookup_sha256sums_digest(dir, rel)?
                 && sha256_bytes(&bytes) != expected
@@ -221,11 +209,16 @@ fn verify_verified_payload(
     Ok(bytes)
 }
 
+struct VerifiedTwoStageBlobs {
+    stage2_overlay: Option<Vec<u8>>,
+    slot_initramfs: Option<Vec<u8>>,
+}
+
 fn verify_two_stage_payloads(
     dir: &Path,
     manifest: &LiveUsbManifest,
     strict_consumer: bool,
-) -> Result<(), PackError> {
+) -> Result<VerifiedTwoStageBlobs, PackError> {
     if manifest.stage1_bin.is_some() != manifest.stage2_overlay.is_some() {
         return Err(PackError::Integrity(
             "cmu-boot.toml must pair stage1_bin and stage2_overlay together".to_string(),
@@ -244,22 +237,21 @@ fn verify_two_stage_payloads(
             PackError::Integrity(format!("stage1_bin failed MZD1 verification: {e}"))
         })?;
     }
-    if let (Some(ov_path), Some(expected)) =
+    let stage2_bytes = if let (Some(ov_path), Some(expected)) =
         (&manifest.stage2_overlay, manifest.stage2_overlay_sha256)
     {
-        let ov_bytes = verify_verified_payload(
+        Some(verify_verified_payload(
             dir,
             ov_path,
             expected,
             MAX_STAGE2_OVERLAY_BYTES,
             "stage2_overlay",
             strict_consumer,
-        )?;
-        if strict_consumer {
-            verify_stage2_overlay_strict(&ov_bytes)?;
-        }
-    }
-    if let (Some(si_path), Some(expected)) =
+        )?)
+    } else {
+        None
+    };
+    let slot_bytes = if let (Some(si_path), Some(expected)) =
         (&manifest.slot_initramfs, manifest.slot_initramfs_sha256)
     {
         let si_bytes = verify_verified_payload(
@@ -276,9 +268,85 @@ fn verify_two_stage_payloads(
                     .to_string(),
             ));
         }
-        if strict_consumer {
-            verify_slot_initramfs_strict(&si_bytes)?;
+        Some(si_bytes)
+    } else {
+        None
+    };
+    Ok(VerifiedTwoStageBlobs {
+        stage2_overlay: stage2_bytes,
+        slot_initramfs: slot_bytes,
+    })
+}
+
+fn verify_strict_consumer_payloads(
+    manifest: &LiveUsbManifest,
+    manifest_label: &str,
+    kernel_bytes: usize,
+    dtb_bytes: &[u8],
+    stage2_overlay: Option<&[u8]>,
+    slot_initramfs: Option<&[u8]>,
+) -> Result<(), PackError> {
+    if let Some(ref cmdline) = manifest.cmdline {
+        check_no_bench_tokens(&format!("{manifest_label} cmdline"), cmdline.as_bytes())?;
+    }
+    check_no_bench_tokens("DTB", dtb_bytes)?;
+    if kernel_bytes.saturating_add(dtb_bytes.len()) > 16 * 1024 * 1024 {
+        return Err(PackError::Safety(format!(
+            "zImage+DTB ({} B) exceeds 16 MiB cap",
+            kernel_bytes + dtb_bytes.len()
+        )));
+    }
+    if let Some(ov_bytes) = stage2_overlay {
+        verify_stage2_overlay_strict(ov_bytes)?;
+    }
+    if let Some(si_bytes) = slot_initramfs {
+        verify_slot_initramfs_strict(si_bytes)?;
+    }
+    Ok(())
+}
+
+fn verify_initramfs_requirements<F>(
+    manifest: &LiveUsbManifest,
+    manifest_label: &str,
+    strict_consumer: bool,
+    require_unified_rootfs: bool,
+    required_initramfs_files: &[impl AsRef<str>],
+    load_initramfs: F,
+) -> Result<(), PackError>
+where
+    F: FnOnce(&Path) -> Result<Vec<u8>, PackError>,
+{
+    if let (Some(ir_rel), Some(ir_expected)) = (&manifest.initramfs, manifest.initramfs_sha256) {
+        if strict_consumer || !required_initramfs_files.is_empty() || require_unified_rootfs {
+            let ir_bytes = load_initramfs(ir_rel)?;
+            if strict_consumer || !required_initramfs_files.is_empty() {
+                verify_guest_initramfs_with_required(
+                    &ir_bytes,
+                    strict_consumer,
+                    required_initramfs_files,
+                )?;
+            }
+            if require_unified_rootfs {
+                verify_cpio_zst_bytes(&ir_bytes, Some(A2Digest(ir_expected.0))).map_err(|e| {
+                    PackError::Integrity(format!(
+                        "Two-Stage unified initramfs {} failed rootfs extraction validation ({e}); supply --rootfs-dir/--rootfs-tar or pass --allow-no-rootfs for live-only bundles",
+                        ir_rel.display()
+                    ))
+                })?;
+            }
         }
+        return Ok(());
+    }
+    if !required_initramfs_files.is_empty() {
+        return Err(PackError::Safety(format!(
+            "{manifest_label} has no initramfs entry to satisfy --require-initramfs-file"
+        )));
+    }
+    if require_unified_rootfs {
+        return Err(PackError::Integrity(
+            "Two-Stage bundle is missing both rootfs.tar ([sha256].rootfs_tar) and unified initramfs (pass --allow-no-rootfs for legacy live-only bundles)"
+                .to_string(),
+        ));
     }
     Ok(())
 }
@@ -310,9 +378,6 @@ pub fn verify_live_usb_dir_with_required_files(
 
     if strict_consumer {
         require_sha256sums_match(dir, "cmu-boot.toml", sha256_bytes(&raw))?;
-        if let Some(ref cmdline) = manifest.cmdline {
-            check_no_bench_tokens("cmu-boot.toml cmdline", cmdline.as_bytes())?;
-        }
         if let Ok(rd) = fs::read_dir(dir) {
             for ent in rd.flatten() {
                 let name = ent.file_name().to_string_lossy().into_owned();
@@ -341,36 +406,19 @@ pub fn verify_live_usb_dir_with_required_files(
         "dtb",
         strict_consumer,
     )?;
-    if strict_consumer {
-        check_no_bench_tokens("DTB", &d_bytes)?;
-        if k_bytes.len().saturating_add(d_bytes.len()) > 16 * 1024 * 1024 {
-            return Err(PackError::Safety(format!(
-                "zImage+DTB ({} B) exceeds 16 MiB Live-USB cap",
-                k_bytes.len() + d_bytes.len()
-            )));
-        }
-    }
-    if let (Some(ir_path), Some(expected)) = (&manifest.initramfs, manifest.initramfs_sha256) {
-        let ir_bytes = verify_verified_payload(
-            dir,
-            ir_path,
-            expected,
-            64 * 1024 * 1024,
-            "initramfs",
-            strict_consumer,
-        )?;
-        if strict_consumer || !required_initramfs_files.is_empty() {
-            verify_guest_initramfs_with_required(
-                &ir_bytes,
+    let ir_bytes =
+        if let (Some(ir_path), Some(expected)) = (&manifest.initramfs, manifest.initramfs_sha256) {
+            Some(verify_verified_payload(
+                dir,
+                ir_path,
+                expected,
+                64 * 1024 * 1024,
+                "initramfs",
                 strict_consumer,
-                required_initramfs_files,
-            )?;
-        }
-    } else if !required_initramfs_files.is_empty() {
-        return Err(PackError::Safety(
-            "cmu-boot.toml has no initramfs entry to satisfy --require-initramfs-file".to_string(),
-        ));
-    }
+            )?)
+        } else {
+            None
+        };
     if let (Some(ko_path), Some(expected)) = (&manifest.kexec_module, manifest.kexec_module_sha256)
     {
         let _ = verify_verified_payload(
@@ -382,8 +430,98 @@ pub fn verify_live_usb_dir_with_required_files(
             strict_consumer,
         )?;
     }
-    verify_two_stage_payloads(dir, &manifest, strict_consumer)?;
-    verify_rootfs_tar_in_live_usb(dir, &manifest, allow_no_rootfs)?;
+    let two_stage = verify_two_stage_payloads(dir, &manifest, strict_consumer)?;
+    if strict_consumer {
+        verify_strict_consumer_payloads(
+            &manifest,
+            "cmu-boot.toml",
+            k_bytes.len(),
+            &d_bytes,
+            two_stage.stage2_overlay.as_deref(),
+            two_stage.slot_initramfs.as_deref(),
+        )?;
+    }
+    let require_unified_rootfs = verify_rootfs_tar_in_live_usb(dir, &manifest, allow_no_rootfs)?;
+    verify_initramfs_requirements(
+        &manifest,
+        "cmu-boot.toml",
+        strict_consumer,
+        require_unified_rootfs,
+        required_initramfs_files,
+        |_| Ok(ir_bytes.expect("manifest.initramfs checked")),
+    )?;
     verify_install_tips_in_live_usb(dir)?;
+    Ok(manifest)
+}
+
+/// Verify a single-file `.mzd` OS bundle archive (`manifest.toml` schema v2).
+pub fn verify_mzd_bundle_file(bundle_path: &Path) -> Result<LiveUsbManifest, PackError> {
+    verify_mzd_bundle_file_with_required_files(bundle_path, false, false, &[] as &[&str])
+}
+
+/// Verify a single-file `.mzd` OS bundle archive with optional strict consumer checks.
+pub fn verify_mzd_bundle_file_strict(
+    bundle_path: &Path,
+    allow_no_rootfs: bool,
+    strict_consumer: bool,
+) -> Result<LiveUsbManifest, PackError> {
+    verify_mzd_bundle_file_with_required_files(
+        bundle_path,
+        allow_no_rootfs,
+        strict_consumer,
+        &[] as &[&str],
+    )
+}
+
+/// Verify a single-file `.mzd` OS bundle archive via `mzd_boot_kexec::kexec::MzdBundleReader`
+/// plus optional strict consumer checks and required non-empty regular files inside `initramfs`.
+///
+/// Reads and hashes every inspected payload in a single pass via `verify_and_retain` (zero TOCTOU
+/// double-reads).
+pub fn verify_mzd_bundle_file_with_required_files(
+    bundle_path: &Path,
+    allow_no_rootfs: bool,
+    strict_consumer: bool,
+    required_initramfs_files: &[impl AsRef<str>],
+) -> Result<LiveUsbManifest, PackError> {
+    let never_cancel = AtomicBool::new(false);
+    let mut reader = MzdBundleReader::open(bundle_path)
+        .map_err(|e| PackError::Integrity(format!(".mzd bundle open failed: {e}")))?;
+    let manifest = LiveUsbManifest::from(reader.manifest().clone());
+    let require_unified_rootfs =
+        (manifest.stage1_bin.is_some() || manifest.stage2_overlay.is_some()) && !allow_no_rootfs;
+    let need_initramfs =
+        strict_consumer || !required_initramfs_files.is_empty() || require_unified_rootfs;
+    let (report, retained) = reader
+        .verify_and_retain(strict_consumer, need_initramfs, &never_cancel)
+        .map_err(|e| PackError::Integrity(format!(".mzd bundle verification failed: {e}")))?;
+
+    if strict_consumer {
+        let dtb_bytes = retained.dtb.as_deref().ok_or_else(|| {
+            PackError::Integrity("verified .mzd bundle missing retained DTB".to_string())
+        })?;
+        verify_strict_consumer_payloads(
+            &manifest,
+            "manifest.toml",
+            report.kernel_bytes,
+            dtb_bytes,
+            retained.stage2_overlay.as_deref(),
+            retained.slot_initramfs.as_deref(),
+        )?;
+    }
+
+    verify_initramfs_requirements(
+        &manifest,
+        "manifest.toml",
+        strict_consumer,
+        require_unified_rootfs,
+        required_initramfs_files,
+        |_| {
+            retained.initramfs.ok_or_else(|| {
+                PackError::Integrity("verified .mzd bundle missing retained initramfs".to_string())
+            })
+        },
+    )?;
+
     Ok(manifest)
 }

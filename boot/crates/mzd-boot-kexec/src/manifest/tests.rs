@@ -247,3 +247,96 @@ fn rejects_duplicate_table_unknown_table_and_control_chars_while_accepting_bom_c
     let roundtrip = BootManifest::parse(&boot.to_toml_string()).expect("reparse to_toml_string");
     assert_eq!(roundtrip, boot);
 }
+
+#[test]
+fn parses_and_roundtrips_schema_v2_bundle_manifest_with_install_tips() {
+    let h_k = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let h_d = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+    let h_ir = "1111111111111111111111111111111111111111111111111111111111111111";
+    let h_ldr = "2222222222222222222222222222222222222222222222222222222222222222";
+    let h_rec = "3333333333333333333333333333333333333333333333333333333333333333";
+    let h_ei = "4444444444444444444444444444444444444444444444444444444444444444";
+    let h_ko = "5555555555555555555555555555555555555555555555555555555555555555";
+    let v2 = format!(
+        "schema = 2\n\
+         id = \"greenlight\"\n\
+         name = \"Greenlight OS\"\n\
+         version = \"2.0.0\"\n\
+         mzd_boot_version = \"2.0.0\"\n\
+         board = \"mazda-gen1-imx6q\"\n\
+         install_tips = [\"Hold Back on startup for Boot Menu\", \"Reverse camera stays active\"]\n\
+         \n\
+         [files]\n\
+         \"os/zImage\" = \"{h_k}\"\n\
+         \"os/board.dtb\" = \"{h_d}\"\n\
+         \"os/initramfs.cpio.zst\" = \"{h_ir}\"\n\
+         \"boot/loader.bin\" = \"{h_ldr}\"\n\
+         \"boot/recovery.cpio.gz\" = \"{h_rec}\"\n\
+         \"boot/early-init.cpio.lz4\" = \"{h_ei}\"\n\
+         \"boot/kexec.ko\" = \"{h_ko}\"\n\
+         \n\
+         [safety]\n\
+         max_unsettled_boots = 2\n\
+         defer_on_reverse = true\n\
+         escape_hatch = \"hold-back\"\n"
+    );
+
+    let parsed = parse_bundle_manifest(&v2).expect("parse schema v2 [files] manifest");
+    assert_eq!(parsed.schema, MANIFEST_SCHEMA_V2);
+    assert_eq!(parsed.kernel.as_str(), "os/zImage");
+    assert_eq!(
+        parsed.stage1_bin.as_ref().map(SafeRelPath::as_str),
+        Some("boot/loader.bin")
+    );
+    assert_eq!(
+        parsed.stage2_overlay.as_ref().map(SafeRelPath::as_str),
+        Some("boot/recovery.cpio.gz")
+    );
+    assert_eq!(
+        parsed.install_tips,
+        vec![
+            "Hold Back on startup for Boot Menu",
+            "Reverse camera stays active"
+        ]
+    );
+
+    let serialized = parsed.to_bundle_toml_string();
+    assert!(serialized.contains("[files]"));
+    assert!(serialized.contains("\"boot/loader.bin\""));
+    assert!(!serialized.contains("stage1_bin"));
+    assert_eq!(parse_bundle_manifest(&serialized).unwrap(), parsed);
+
+    // Unknown file path, duplicate slot, unpaired loader, and invalid tips fail closed.
+    let unknown_path = format!("{v2}\n\"os/mystery.bin\" = \"{h_k}\"\n");
+    assert!(parse_bundle_manifest(&unknown_path).is_err());
+
+    let dup_slot = v2.replace(
+        &format!("\"os/initramfs.cpio.zst\" = \"{h_ir}\"\n"),
+        &format!("\"os/initramfs.cpio.zst\" = \"{h_ir}\"\n\"os/initramfs.cpio\" = \"{h_ir}\"\n"),
+    );
+    assert!(parse_bundle_manifest(&dup_slot).is_err());
+
+    let unpaired = v2.replace(&format!("\"boot/recovery.cpio.gz\" = \"{h_rec}\"\n"), "");
+    assert!(parse_bundle_manifest(&unpaired).is_err());
+
+    let long_tip = "x".repeat(MAX_INSTALL_TIP_BYTES + 1);
+    let bad_tip = format!(
+        "schema = 2\nname = \"Demo\"\nboard = \"mazda-gen1-imx6q\"\ninstall_tips = [\"{long_tip}\"]\n[files]\n\"os/zImage\" = \"{h_k}\"\n\"os/board.dtb\" = \"{h_d}\"\n"
+    );
+    assert!(parse_bundle_manifest(&bad_tip).is_err());
+
+    // Control chars and non-ASCII Unicode whitespace must fail closed BEFORE trimming.
+    assert_eq!(validate_install_tip("  Valid Tip  ").unwrap(), "Valid Tip");
+    for bad in [
+        "\tLeading tab",
+        "Trailing newline\n",
+        "Trailing cr\r",
+        "\u{00a0}Leading NBSP",
+        "Trailing NBSP\u{00a0}",
+    ] {
+        assert!(
+            validate_install_tip(bad).is_err(),
+            "expected `{bad:?}` rejected before trim"
+        );
+    }
+}

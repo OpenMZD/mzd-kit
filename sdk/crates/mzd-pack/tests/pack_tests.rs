@@ -2677,3 +2677,364 @@ fn verify_cli_and_dir_enforce_require_initramfs_file() {
         "expected missing-initramfs error, got: {err}"
     );
 }
+
+fn assert_mzd_zip_layout(mzd_path: &Path) {
+    use zip::{CompressionMethod, ZipArchive};
+
+    let mut za = ZipArchive::new(fs::File::open(mzd_path).unwrap()).unwrap();
+    let names: Vec<(String, CompressionMethod)> = (0..za.len())
+        .map(|i| {
+            let e = za.by_index(i).unwrap();
+            (e.name().to_string(), e.compression())
+        })
+        .collect();
+    assert!(
+        names
+            .iter()
+            .any(|(n, c)| n == "README.txt" && *c == CompressionMethod::Deflated)
+    );
+    assert!(
+        names
+            .iter()
+            .any(|(n, c)| n == "manifest.toml" && *c == CompressionMethod::Deflated)
+    );
+    assert!(
+        names
+            .iter()
+            .any(|(n, c)| n == "os/zImage" && *c == CompressionMethod::Stored)
+    );
+    assert!(names.iter().any(|(n, _)| n == "os/board.dtb"));
+    assert!(
+        names
+            .iter()
+            .any(|(n, _)| n.starts_with("os/initramfs.cpio"))
+    );
+    assert!(
+        !names
+            .iter()
+            .any(|(n, _)| n == "SHA256SUMS" || n == "cmu-boot.toml")
+    );
+    assert!(!names.iter().any(|(n, _)| n.contains("install-tips.txt")));
+}
+
+#[test]
+fn packs_and_verifies_single_file_mzd_bundle() {
+    use mzd_boot_kexec::kexec::verify_mzd_bundle;
+    use mzd_pack::{
+        PackExtras, pack_guest_with_extras, verify_mzd_bundle_file_with_required_files,
+    };
+
+    let tmp = TempDir::new("mzd-bundle-e2e");
+    let base_tar = make_mock_base_tar(tmp.path(), 4096);
+    let guest_dir = tmp.path().join("guest");
+    fs::create_dir_all(guest_dir.join("rootfs/etc/mzd/services.d")).unwrap();
+    fs::write(guest_dir.join("demo"), make_arm32_elf(1024)).unwrap();
+    fs::write(
+        guest_dir.join("rootfs/etc/mzd/services.d/demo.toml"),
+        b"[service]\nname = \"demo\"\nexec = \"/usr/bin/demo\"\n",
+    )
+    .unwrap();
+    let guest_toml = guest_dir.join("mzd-guest.toml");
+    fs::write(
+        &guest_toml,
+        "[guest]\nid = \"demo\"\nname = \"Demo OS\"\nversion = \"2.0.0\"\nentrypoint = \"/usr/bin/demo\"\nrootfs = \"rootfs\"\ninstall_tips = [\"Hold Back on startup for Boot Menu\", \"Keep ignition ON during install\"]\n\n[runtime]\nprotocol_version = 1\n",
+    )
+    .unwrap();
+    let lock = tmp.path().join("mzd-kit.lock");
+    write_lock_for_bundle(&base_tar, "0.5.2", "fastboot-emmc-boot1", &lock).unwrap();
+
+    // Direct `--format mzd` emits a single `.mzd` archive with zero loose directory.
+    let mzd_path = tmp.path().join("demo-2.0.0.mzd");
+    let mut mzd_opts = default_pack_opts(
+        guest_dir.clone(),
+        guest_toml.clone(),
+        lock.clone(),
+        base_tar.clone(),
+        mzd_path.clone(),
+    );
+    mzd_opts.format = OutputFormat::Mzd;
+    let rep = pack_guest(&mzd_opts).expect("pack --format mzd");
+    assert!(rep.live_usb_dir.is_none());
+    assert_eq!(rep.mzd_bundle.as_deref(), Some(mzd_path.as_path()));
+    assert_mzd_zip_layout(&mzd_path);
+
+    let kexec_rep = verify_mzd_bundle(&mzd_path).expect("mzd-boot-kexec verify_mzd_bundle");
+    assert_eq!(kexec_rep.schema, 2);
+    assert_eq!(kexec_rep.display_name, "Demo OS 2.0.0");
+    assert_eq!(
+        kexec_rep.install_tips,
+        vec![
+            "Hold Back on startup for Boot Menu",
+            "Keep ignition ON during install"
+        ]
+    );
+    assert_eq!(
+        verify_mzd_bundle_file_with_required_files(
+            &mzd_path,
+            false,
+            true,
+            &["bin/mzd-guest", "/etc/mzd/services.d/demo.toml"],
+        )
+        .expect("strict-consumer verify_mzd_bundle_file")
+        .schema,
+        2
+    );
+
+    let bin = env!("CARGO_BIN_EXE_mzd-pack");
+    let cli_ok = std::process::Command::new(bin)
+        .args(["verify", "--strict-consumer", "--bundle"])
+        .arg(&mzd_path)
+        .args(["--require-initramfs-file", "etc/mzd/services.d/demo.toml"])
+        .output()
+        .expect("run mzd-pack verify --bundle");
+    assert!(
+        cli_ok.status.success(),
+        "expected CLI verify --bundle pass: {}",
+        String::from_utf8_lossy(&cli_ok.stderr)
+    );
+    assert!(
+        !std::process::Command::new(bin)
+            .args(["verify", "--bundle"])
+            .arg(&mzd_path)
+            .args(["--require-initramfs-file", "etc/mzd/services.d/nope.toml"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    let diag_err = pack_guest_with_extras(
+        &mzd_opts,
+        &PackExtras {
+            diag: true,
+            ..PackExtras::default()
+        },
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(diag_err.contains("--diag"), "got: {diag_err}");
+}
+
+#[test]
+fn packs_and_verifies_two_stage_mzd_bundle() {
+    use mzd_boot_kexec::kexec::verify_mzd_bundle;
+
+    let tmp = TempDir::new("mzd-bundle-twostage");
+    let base_tar = make_mock_base_tar(tmp.path(), 4096);
+    let guest_dir = tmp.path().join("guest");
+    fs::create_dir_all(&guest_dir).unwrap();
+    fs::write(guest_dir.join("demo"), make_arm32_elf(1024)).unwrap();
+    let guest_toml = guest_dir.join("mzd-guest.toml");
+    fs::write(
+        &guest_toml,
+        "[guest]\nid = \"demo\"\nname = \"Demo OS\"\nversion = \"2.0.0\"\nentrypoint = \"demo\"\n\n[runtime]\nprotocol_version = 1\n",
+    )
+    .unwrap();
+    let lock = tmp.path().join("mzd-kit.lock");
+    write_lock_for_bundle(&base_tar, "0.5.2", "fastboot-emmc-boot1", &lock).unwrap();
+
+    let s1_path = tmp.path().join("mzd-stage1.bin");
+    let ov_path = tmp.path().join("stage2-overlay.cpio.gz");
+    let si_path = tmp.path().join("slot-initramfs.cpio.lz4");
+    fs::write(
+        &s1_path,
+        mzd_boot_layout::mzd1::build_synthetic_mzd1_image(2, 0, 1, 2, &[0xEA; 64]),
+    )
+    .unwrap();
+    fs::write(
+        &ov_path,
+        [
+            0x1fu8, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x03, 0x00, 0x00, 0x00,
+            0x00, 0x00,
+        ],
+    )
+    .unwrap();
+    fs::write(
+        &si_path,
+        [
+            0x02u8, 0x21, 0x4c, 0x18, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00,
+        ],
+    )
+    .unwrap();
+    let ts_mzd = tmp.path().join("demo-twostage.mzd");
+    let mut ts_opts = default_pack_opts(guest_dir, guest_toml, lock, base_tar, ts_mzd.clone());
+    ts_opts.format = OutputFormat::Mzd;
+    ts_opts.stage1_bin = Some(s1_path);
+    ts_opts.stage2_overlay = Some(ov_path);
+    ts_opts.slot_initramfs = Some(si_path);
+    pack_guest(&ts_opts).expect("pack Two-Stage --format mzd");
+    let ts_rep = verify_mzd_bundle(&ts_mzd).expect("verify Two-Stage .mzd");
+    assert_eq!(ts_rep.stage1_version.as_deref(), Some("2.0.1"));
+    assert_eq!(
+        ts_rep.stage1_bin_path.as_deref(),
+        Some(Path::new("boot/loader.bin"))
+    );
+    assert_eq!(
+        ts_rep.stage2_overlay_path.as_deref(),
+        Some(Path::new("boot/recovery.cpio.gz"))
+    );
+    assert_eq!(
+        ts_rep.slot_initramfs_path.as_deref(),
+        Some(Path::new("boot/early-init.cpio.lz4"))
+    );
+    mzd_pack::verify_mzd_bundle_file(&ts_mzd).expect("mzd-pack verify Two-Stage .mzd");
+}
+
+#[test]
+fn mzd_bundle_pack_and_verify_fail_closed_regressions() {
+    use mzd_pack::archive::write_entries_to_zip;
+
+    let tmp = TempDir::new("mzd-bundle-regressions");
+
+    // P2-3: write_entries_to_zip rejects duplicate entry paths fail-closed.
+    let dup_zip = tmp.path().join("dup.mzd");
+    let dup_err = write_entries_to_zip(&[("os/zImage", b"a"), ("os/zImage", b"b")], &dup_zip)
+        .unwrap_err()
+        .to_string();
+    assert!(dup_err.contains("duplicate"), "got: {dup_err}");
+
+    // P2-2: parse_guest_manifest rejects control chars and Unicode whitespace before trim.
+    for bad_tip in ["\\tTabTip", "\\u00a0NbspTip", "Tip\\nLine"] {
+        let toml = format!(
+            "[guest]\nid = \"demo\"\nname = \"Demo\"\nentrypoint = \"demo\"\ninstall_tips = [\"{bad_tip}\"]\n[runtime]\nprotocol_version = 1\n"
+        );
+        assert!(
+            parse_guest_manifest(&toml).is_err(),
+            "expected `{bad_tip}` rejected"
+        );
+    }
+
+    // P2-1: write_mzd_bundle fails loud on invalid guest.version and unknown initramfs magic.
+    let base_tar = make_mock_base_tar(tmp.path(), 4096);
+    let guest_dir = tmp.path().join("guest");
+    fs::create_dir_all(&guest_dir).unwrap();
+    fs::write(guest_dir.join("demo"), make_arm32_elf(512)).unwrap();
+    let lock = tmp.path().join("mzd-kit.lock");
+    write_lock_for_bundle(&base_tar, "0.5.2", "fastboot-emmc-boot1", &lock).unwrap();
+
+    for (bad_ver, expected_substr) in [
+        ("0123456789012345678901234", "invalid guest version"),
+        ("1.0-β", "invalid guest version"),
+        ("1.0 rc1", "version"),
+    ] {
+        let gtoml = guest_dir.join("bad-ver.toml");
+        fs::write(
+            &gtoml,
+            format!(
+                "[guest]\nid = \"demo\"\nname = \"Demo\"\nversion = \"{bad_ver}\"\nentrypoint = \"demo\"\n[runtime]\nprotocol_version = 1\n"
+            ),
+        )
+        .unwrap();
+        let mut opts = default_pack_opts(
+            guest_dir.clone(),
+            gtoml,
+            lock.clone(),
+            base_tar.clone(),
+            tmp.path().join("bad-ver.mzd"),
+        );
+        opts.format = OutputFormat::Mzd;
+        let err = pack_guest(&opts)
+            .expect_err("invalid version must fail loud")
+            .to_string();
+        assert!(err.contains(expected_substr), "got: {err}");
+    }
+}
+
+#[test]
+fn mzd_bundle_rejects_unknown_initramfs_magic_and_bench_dtb_token() {
+    use mzd_pack::verify_mzd_bundle_file_strict;
+
+    let tmp = TempDir::new("mzd-bundle-magic-dtb");
+    let base_tar = make_mock_base_tar(tmp.path(), 4096);
+    let guest_dir = tmp.path().join("guest");
+    fs::create_dir_all(&guest_dir).unwrap();
+    fs::write(guest_dir.join("demo"), make_arm32_elf(512)).unwrap();
+    let lock = tmp.path().join("mzd-kit.lock");
+    write_lock_for_bundle(&base_tar, "0.5.2", "fastboot-emmc-boot1", &lock).unwrap();
+
+    // Unknown initramfs magic must fail closed instead of defaulting to `os/initramfs.cpio`.
+    let bad_ir = b"NOT_A_VALID_INITRAMFS_MAGIC_PAYLOAD";
+    let mut zimage = vec![0xA5u8; 4096];
+    zimage[36..40].copy_from_slice(&0x016F_2818u32.to_le_bytes());
+    let dtb = {
+        let mut d = vec![0u8; 64];
+        d[0..4].copy_from_slice(&0xD00D_FEEDu32.to_be_bytes());
+        d[4..8].copy_from_slice(&64u32.to_be_bytes());
+        d[8..12].copy_from_slice(&40u32.to_be_bytes());
+        d[12..16].copy_from_slice(&56u32.to_be_bytes());
+        d[16..20].copy_from_slice(&40u32.to_be_bytes());
+        d[20..24].copy_from_slice(&17u32.to_be_bytes());
+        d[24..28].copy_from_slice(&16u32.to_be_bytes());
+        d[36..40].copy_from_slice(&16u32.to_be_bytes());
+        d[40..44].copy_from_slice(&1u32.to_be_bytes());
+        d[48..52].copy_from_slice(&2u32.to_be_bytes());
+        d[52..56].copy_from_slice(&9u32.to_be_bytes());
+        d
+    };
+    let sums = format!(
+        "{}  dtb/board.dtb\n{}  initramfs/base.bin\n{}  zImage\n",
+        Sha256::hash_bytes(&dtb).to_hex(),
+        Sha256::hash_bytes(bad_ir).to_hex(),
+        Sha256::hash_bytes(&zimage).to_hex(),
+    );
+    let bad_base = tmp.path().join("bad-magic-base.tar");
+    fs::write(
+        &bad_base,
+        build_ustar_tar(&[
+            ("base/SHA256SUMS", sums.as_bytes()),
+            ("base/dtb/board.dtb", &dtb),
+            ("base/initramfs/base.bin", bad_ir),
+            ("base/zImage", &zimage),
+        ]),
+    )
+    .unwrap();
+    let bad_lock = tmp.path().join("bad-magic.lock");
+    write_lock_for_bundle(&bad_base, "0.5.2", "fastboot-emmc-boot1", &bad_lock).unwrap();
+    let ok_gtoml = guest_dir.join("ok.toml");
+    fs::write(
+        &ok_gtoml,
+        "[guest]\nid = \"demo\"\nname = \"Demo\"\nentrypoint = \"demo\"\n[runtime]\nprotocol_version = 1\n",
+    )
+    .unwrap();
+    let mut bad_ir_opts = default_pack_opts(
+        guest_dir.clone(),
+        ok_gtoml.clone(),
+        bad_lock,
+        bad_base,
+        tmp.path().join("bad-magic.mzd"),
+    );
+    bad_ir_opts.format = OutputFormat::Mzd;
+    let err = pack_guest(&bad_ir_opts)
+        .expect_err("unrecognized initramfs magic must fail closed")
+        .to_string();
+    assert!(err.contains("unrecognized initramfs magic"), "got: {err}");
+
+    // P1-3: Single-pass strict verify rejects forbidden bench token inside verified DTB.
+    let bench_dtb_path = tmp.path().join("bench.dtb");
+    let mut bench_dtb = dtb;
+    // Inject `mzd.bench=1` in FDT strings section (valid FDT v17 structure + bench token).
+    let tok = b"mzd.bench=1\0";
+    let new_total = (bench_dtb.len() + tok.len() + 3) & !3;
+    bench_dtb.extend_from_slice(tok);
+    bench_dtb.resize(new_total, 0);
+    bench_dtb[4..8].copy_from_slice(&(new_total as u32).to_be_bytes());
+    bench_dtb[32..36].copy_from_slice(&(tok.len() as u32).to_be_bytes());
+    fs::write(&bench_dtb_path, &bench_dtb).unwrap();
+
+    let bench_mzd = tmp.path().join("bench-dtb.mzd");
+    let mut bench_opts = default_pack_opts(guest_dir, ok_gtoml, lock, base_tar, bench_mzd.clone());
+    bench_opts.format = OutputFormat::Mzd;
+    mzd_pack::pack_guest_with_extras(
+        &bench_opts,
+        &mzd_pack::PackExtras {
+            override_dtb: Some(bench_dtb_path),
+            ..mzd_pack::PackExtras::default()
+        },
+    )
+    .expect("pack bench-dtb .mzd");
+    let err = verify_mzd_bundle_file_strict(&bench_mzd, false, true)
+        .expect_err("strict verify must reject mzd.bench=1 in retained DTB")
+        .to_string();
+    assert!(err.contains("mzd.bench=1"), "got: {err}");
+}

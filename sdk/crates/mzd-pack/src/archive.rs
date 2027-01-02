@@ -413,33 +413,28 @@ fn prepare_atomic_output(dest: &Path) -> Result<std::path::PathBuf, PackError> {
     Ok(tmp)
 }
 
-/// Write all regular files in `src_dir` into a deterministic flat `.zip` archive using `zip`.
-/// Pre-compressed payloads (`zImage*`, `.zst`, `.gz`, `.lz4`, `.xz`, etc.) are stored without
-/// double-compression; the output file is written atomically and never follows symlinks.
-pub fn write_dir_to_zip(src_dir: &Path, out_zip: &Path) -> Result<(), PackError> {
+fn zip_entry_options(rel: &str, mode: u32) -> SimpleFileOptions {
+    let method = if is_precompressed_path(rel) {
+        CompressionMethod::Stored
+    } else {
+        CompressionMethod::Deflated
+    };
+    SimpleFileOptions::default()
+        .compression_method(method)
+        .last_modified_time(DateTime::default())
+        .unix_permissions(mode)
+}
+
+fn write_zip_atomic(
+    out_zip: &Path,
+    write_entries: impl FnOnce(&mut ZipWriter<File>) -> Result<(), PackError>,
+) -> Result<(), PackError> {
     let tmp = prepare_atomic_output(out_zip)?;
-    let files = collect_regular_files_sorted(src_dir)?;
     let res = (|| -> Result<(), PackError> {
         let f = File::create(&tmp)
             .map_err(|e| PackError::Io(format!("create {}: {e}", tmp.display())))?;
         let mut zw = ZipWriter::new(f);
-        for (rel, full, mode) in files {
-            let method = if is_precompressed_path(&rel) {
-                CompressionMethod::Stored
-            } else {
-                CompressionMethod::Deflated
-            };
-            let opts = SimpleFileOptions::default()
-                .compression_method(method)
-                .last_modified_time(DateTime::default())
-                .unix_permissions(mode);
-            zw.start_file(&rel, opts)
-                .map_err(|e| PackError::Io(format!("zip start `{rel}`: {e}")))?;
-            let mut src = File::open(&full)
-                .map_err(|e| PackError::Io(format!("open {}: {e}", full.display())))?;
-            std::io::copy(&mut src, &mut zw)
-                .map_err(|e| PackError::Io(format!("zip copy `{rel}`: {e}")))?;
-        }
+        write_entries(&mut zw)?;
         zw.finish()
             .map_err(|e| PackError::Io(format!("zip finish {}: {e}", out_zip.display())))?;
         fs::rename(&tmp, out_zip).map_err(|e| {
@@ -454,6 +449,48 @@ pub fn write_dir_to_zip(src_dir: &Path, out_zip: &Path) -> Result<(), PackError>
         let _ = fs::remove_file(&tmp);
     }
     res
+}
+
+/// Write in-memory `(rel_path, bytes)` entries into a deterministic `.zip` / `.mzd` archive
+/// using `zip`. Pre-compressed payloads (`zImage*`, `.zst`, `.gz`, `.lz4`, `.xz`, etc.) are
+/// stored without double-compression; the output file is written atomically without following
+/// symlinks.
+pub fn write_entries_to_zip(entries: &[(&str, &[u8])], out_zip: &Path) -> Result<(), PackError> {
+    let mut sorted: Vec<(&str, &[u8])> = entries.to_vec();
+    sorted.sort_by(|a, b| a.0.cmp(b.0));
+    if let Some(dup) = sorted.windows(2).find(|w| w[0].0 == w[1].0) {
+        return Err(PackError::Safety(format!(
+            "duplicate ZIP entry path `{}` rejected",
+            dup[0].0
+        )));
+    }
+    write_zip_atomic(out_zip, |zw| {
+        for (rel, data) in sorted {
+            zw.start_file(rel, zip_entry_options(rel, 0o644))
+                .map_err(|e| PackError::Io(format!("zip start `{rel}`: {e}")))?;
+            zw.write_all(data)
+                .map_err(|e| PackError::Io(format!("zip write `{rel}`: {e}")))?;
+        }
+        Ok(())
+    })
+}
+
+/// Write all regular files in `src_dir` into a deterministic flat `.zip` archive using `zip`.
+/// Pre-compressed payloads (`zImage*`, `.zst`, `.gz`, `.lz4`, `.xz`, etc.) are stored without
+/// double-compression; the output file is written atomically and never follows symlinks.
+pub fn write_dir_to_zip(src_dir: &Path, out_zip: &Path) -> Result<(), PackError> {
+    let files = collect_regular_files_sorted(src_dir)?;
+    write_zip_atomic(out_zip, |zw| {
+        for (rel, full, mode) in files {
+            zw.start_file(&rel, zip_entry_options(&rel, mode))
+                .map_err(|e| PackError::Io(format!("zip start `{rel}`: {e}")))?;
+            let mut src = File::open(&full)
+                .map_err(|e| PackError::Io(format!("open {}: {e}", full.display())))?;
+            std::io::copy(&mut src, zw)
+                .map_err(|e| PackError::Io(format!("zip copy `{rel}`: {e}")))?;
+        }
+        Ok(())
+    })
 }
 
 /// Write all regular files in `src_dir` into a deterministic `.tar.zst` archive using `tar` + `zstd`.

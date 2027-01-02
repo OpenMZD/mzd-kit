@@ -7,11 +7,12 @@ use super::types::has_control_chars;
 use super::{
     is_valid_manifest_id, BootManifest, EscapeHatch, KexecMode, LiveUsbManifest, ManifestError,
     SafeRelPath, SafetyPolicy, Sha256Manifest, DEFAULT_UNNAMED_OS, MANIFEST_SCHEMA_V1,
-    MAX_ID_BYTES, MAX_LIVE_USB_UNSETTLED_BOOTS, MAX_MANIFEST_BYTES, MAX_UNSETTLED_BOOTS_LIMIT,
-    MAX_VERSION_BYTES,
+    MANIFEST_SCHEMA_V2, MAX_ID_BYTES, MAX_INSTALL_TIPS, MAX_INSTALL_TIP_BYTES,
+    MAX_LIVE_USB_UNSETTLED_BOOTS, MAX_MANIFEST_BYTES, MAX_UNSETTLED_BOOTS_LIMIT, MAX_VERSION_BYTES,
 };
 use crate::sha256::Digest;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum ParseProfile {
@@ -74,9 +75,153 @@ struct ParsedOptionalSlots {
     slot_initramfs: Option<SafeRelPath>,
 }
 
-/// Parse and strictly validate a Live-USB `cmu-boot.toml` document.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawBundleManifestV2 {
+    schema: Option<u32>,
+    id: Option<String>,
+    name: Option<String>,
+    version: Option<String>,
+    mzd_boot_version: Option<String>,
+    board: Option<String>,
+    cmdline: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    install_tips: Vec<String>,
+    #[serde(default)]
+    files: BTreeMap<String, String>,
+    #[serde(default)]
+    safety: RawSafetySection,
+}
+
+/// Validate one printable-ASCII install tip (`1..=MAX_INSTALL_TIP_BYTES` bytes after space trim).
+/// Rejects control chars and non-ASCII bytes (including `\t`, `\n`, `\r`, `\u{00a0}`) before trim.
+pub fn validate_install_tip(raw: &str) -> Result<String, ManifestError> {
+    if !raw.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+        return Err(ManifestError::InvalidValue {
+            field: "install_tips".to_string(),
+            reason: format!("install tip must be printable ASCII (0x20..=0x7E): {raw:?}"),
+        });
+    }
+    let tip = raw.trim();
+    if tip.is_empty() || tip.len() > MAX_INSTALL_TIP_BYTES {
+        return Err(ManifestError::InvalidValue {
+            field: "install_tips".to_string(),
+            reason: format!("install tip must be 1..={MAX_INSTALL_TIP_BYTES} bytes: {tip:?}"),
+        });
+    }
+    Ok(tip.to_string())
+}
+
+fn parse_install_tips(raw: Vec<String>) -> Result<Vec<String>, ManifestError> {
+    if raw.len() > MAX_INSTALL_TIPS {
+        return Err(ManifestError::InvalidValue {
+            field: "install_tips".to_string(),
+            reason: format!(
+                "exceeds maximum {MAX_INSTALL_TIPS} entries (got {})",
+                raw.len()
+            ),
+        });
+    }
+    raw.into_iter().map(|t| validate_install_tip(&t)).collect()
+}
+
+/// Parse and strictly validate a Live-USB `cmu-boot.toml` document (schema v1).
 pub fn parse_manifest(text: &str) -> Result<LiveUsbManifest, ManifestError> {
     parse_live_usb_manifest(text).map(LiveUsbManifest::from)
+}
+
+/// Parse and strictly validate a `.mzd` OS bundle `manifest.toml` document (schema v2, `[files]`).
+pub fn parse_bundle_manifest(input: &str) -> Result<BootManifest, ManifestError> {
+    if input.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err(ManifestError::InvalidValue {
+            field: "manifest".to_string(),
+            reason: format!("manifest exceeds {MAX_MANIFEST_BYTES} bytes"),
+        });
+    }
+    let clean = input.strip_prefix('\u{feff}').unwrap_or(input);
+    let raw: RawBundleManifestV2 =
+        toml::from_str(clean).map_err(|err| ManifestError::Toml(err.to_string()))?;
+    let schema = raw.schema.ok_or(ManifestError::MissingField("schema"))?;
+    if schema != MANIFEST_SCHEMA_V2 {
+        return Err(ManifestError::UnsupportedSchema {
+            got: schema,
+            expected: MANIFEST_SCHEMA_V2,
+        });
+    }
+    let install_tips = parse_install_tips(raw.install_tips)?;
+    let mut v1 = RawCmuBootManifest {
+        schema: Some(MANIFEST_SCHEMA_V1),
+        id: raw.id,
+        name: raw.name,
+        version: raw.version,
+        mzd_boot_version: raw.mzd_boot_version,
+        board: raw.board,
+        cmdline: raw.cmdline,
+        safety: raw.safety,
+        ..RawCmuBootManifest::default()
+    };
+    for (path, hex) in raw.files {
+        let (path_slot, sha_slot) = match path.as_str() {
+            "os/zImage" => (&mut v1.kernel, &mut v1.sha256.kernel),
+            "os/board.dtb" => (&mut v1.dtb, &mut v1.sha256.dtb),
+            "os/initramfs.cpio.zst"
+            | "os/initramfs.cpio.gz"
+            | "os/initramfs.cpio.lz4"
+            | "os/initramfs.cpio" => (&mut v1.initramfs, &mut v1.sha256.initramfs),
+            "boot/loader.bin" => (&mut v1.stage1_bin, &mut v1.sha256.stage1_bin),
+            "boot/recovery.cpio.gz" | "boot/recovery.cpio" => {
+                (&mut v1.stage2_overlay, &mut v1.sha256.stage2_overlay)
+            }
+            "boot/early-init.cpio.lz4"
+            | "boot/early-init.cpio.zst"
+            | "boot/early-init.cpio.gz"
+            | "boot/early-init.cpio" => (&mut v1.slot_initramfs, &mut v1.sha256.slot_initramfs),
+            "boot/kexec.ko" => (&mut v1.kexec_module, &mut v1.sha256.kexec_module),
+            _ => {
+                return Err(ManifestError::InvalidPath {
+                    path,
+                    reason: "unsupported .mzd bundle file path".to_string(),
+                });
+            }
+        };
+        if path_slot.replace(path.clone()).is_some() {
+            return Err(ManifestError::InvalidPath {
+                path,
+                reason: "duplicate .mzd bundle payload slot".to_string(),
+            });
+        }
+        *sha_slot = Some(hex);
+    }
+    let mut manifest = parse_raw_manifest(v1, ParseProfile::LiveUsb)?;
+    manifest.schema = MANIFEST_SCHEMA_V2;
+    manifest.install_tips = install_tips;
+    Ok(manifest)
+}
+
+pub(super) fn serialize_bundle_manifest(manifest: &BootManifest) -> String {
+    let files: BTreeMap<String, String> = manifest
+        .payloads()
+        .into_iter()
+        .map(|(_, rel, digest)| (rel.as_str().to_string(), digest.to_hex()))
+        .collect();
+    let raw = RawBundleManifestV2 {
+        schema: Some(MANIFEST_SCHEMA_V2),
+        id: manifest.id.clone(),
+        name: Some(manifest.name.clone()),
+        version: manifest.version.clone(),
+        mzd_boot_version: manifest.mzd_boot_version.clone(),
+        board: Some(manifest.board.clone()),
+        cmdline: manifest.cmdline.clone(),
+        install_tips: manifest.install_tips.clone(),
+        files,
+        safety: RawSafetySection {
+            max_unsettled_boots: Some(manifest.safety.max_unsettled_boots),
+            defer_on_reverse: Some(manifest.safety.defer_on_reverse),
+            escape_hatch: Some(manifest.safety.escape_hatch),
+        },
+    };
+    let body = toml::to_string(&raw).expect("BootManifest serializes to valid schema v2 TOML");
+    format!("# OpenMZD OS Bundle Manifest (schema v2)\n{body}")
 }
 
 pub(super) fn parse_carrier_manifest(input: &str) -> Result<BootManifest, ManifestError> {
@@ -150,7 +295,13 @@ fn decode_raw_toml(input: &str) -> Result<RawCmuBootManifest, ManifestError> {
 }
 
 fn parse_with_profile(input: &str, profile: ParseProfile) -> Result<BootManifest, ManifestError> {
-    let mut raw = decode_raw_toml(input)?;
+    parse_raw_manifest(decode_raw_toml(input)?, profile)
+}
+
+fn parse_raw_manifest(
+    mut raw: RawCmuBootManifest,
+    profile: ParseProfile,
+) -> Result<BootManifest, ManifestError> {
     if profile == ParseProfile::Carrier && raw.rootfs_tar_sha256.is_some() {
         return Err(ManifestError::InvalidValue {
             field: "rootfs_tar_sha256".to_string(),
@@ -204,6 +355,7 @@ fn parse_with_profile(input: &str, profile: ParseProfile) -> Result<BootManifest
         stage2_overlay: slots.stage2_overlay,
         slot_initramfs: slots.slot_initramfs,
         cmdline,
+        install_tips: Vec::new(),
         sha256,
         safety,
     })

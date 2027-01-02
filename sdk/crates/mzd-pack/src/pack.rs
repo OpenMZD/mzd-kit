@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Live-USB & Two-Stage guest packing pipeline (`pack_guest`).
 
-use crate::archive::{write_dir_to_tar_zst, write_dir_to_zip};
+use crate::archive::{write_dir_to_tar_zst, write_dir_to_zip, write_entries_to_zip};
 use crate::base::{ExtractedBase, extract_and_verify_base};
 use crate::compat::{CompatCheckInput, check_compatibility, discover_cargo_sdk_deps, tool_semver};
 use crate::manifest::{GuestManifest, KitLock, parse_guest_manifest_with_options, parse_kit_lock};
@@ -11,12 +11,18 @@ use crate::overlay::{
 };
 use crate::{
     INSTALL_TIPS_REL_PATH, MAX_GUEST_OVERLAY_BYTES, MAX_SLOT_INITRAMFS_BYTES,
-    MAX_STAGE2_OVERLAY_BYTES, PackError, PackOptions, PackReport, is_valid_arm32_elf,
+    MAX_STAGE2_OVERLAY_BYTES, OutputFormat, PackError, PackOptions, PackReport, is_valid_arm32_elf,
     read_regular_no_symlink, sha256_bytes, stream_copy_regular_hashed, write_file_strict,
     write_sha256sums,
 };
-use mzd_boot_kexec::manifest::{MAX_VERSION_BYTES, parse_manifest};
+use mzd_boot_kexec::kexec::BUNDLE_README_TEXT;
+use mzd_boot_kexec::manifest::{
+    BUNDLE_MANIFEST_FILENAME, BUNDLE_README_FILENAME, BootManifest, EscapeHatch, KexecMode,
+    LiveUsbManifest, MANIFEST_SCHEMA_V2, MAX_VERSION_BYTES, SafeRelPath, SafetyPolicy,
+    Sha256Manifest, parse_bundle_manifest, parse_manifest,
+};
 use mzd_boot_kexec::sha256::Digest;
+use mzd_boot_layout::SlotInitramfsFormat;
 use mzd_boot_layout::mzd1::{MZD1_MAX_BYTES, parse_and_verify_mzd1};
 use option_a2_ffx00::cpio::{CPIO_MODE_REG_EXEC, CpioEntry, build_newc_archive};
 use option_a2_ffx00::tar_stream::{
@@ -134,16 +140,6 @@ struct ResolvedTwoStageRaw {
     stage2_overlay: Option<(String, Vec<u8>)>,
 }
 
-struct StagedTwoStage {
-    stage1: Option<(String, Digest)>,
-    stage1_bin_bytes: Option<usize>,
-    stage1_version: Option<String>,
-    stage2_overlay: Option<(String, Digest)>,
-    stage2_overlay_bytes: Option<usize>,
-    slot_initramfs: Option<(String, Digest)>,
-    slot_initramfs_bytes: Option<usize>,
-}
-
 fn is_unified_installable_initramfs(bytes: &[u8]) -> bool {
     bytes.starts_with(&[0x28, 0xB5, 0x2F, 0xFD])
         || bytes.starts_with(b"070701")
@@ -204,28 +200,27 @@ fn resolve_two_stage_raw(
     })
 }
 
-fn stage_two_stage_and_slot_files(
-    usb_dir: &Path,
+struct ValidatedTwoStage {
+    stage1: Option<(String, Vec<u8>, Digest, String)>,
+    stage2_overlay: Option<(String, Vec<u8>, Digest)>,
+    slot_initramfs: Option<(String, Vec<u8>, Digest)>,
+}
+
+fn validate_two_stage_and_slot_payloads(
     opts: &PackOptions,
     base: &ExtractedBase,
     raw: ResolvedTwoStageRaw,
-) -> Result<StagedTwoStage, PackError> {
-    let mut stage1_bin_bytes = None;
-    let mut stage1_version = None;
+) -> Result<ValidatedTwoStage, PackError> {
     let stage1 = if let Some((name, bytes)) = raw.stage1 {
         let hdr = parse_and_verify_mzd1(&bytes).map_err(|e| {
             PackError::Integrity(format!("stage1_bin failed MZD1 verification: {e}"))
         })?;
         let digest = sha256_bytes(&bytes);
-        write_file_strict(&usb_dir.join(&name), &bytes)?;
-        stage1_bin_bytes = Some(bytes.len());
-        stage1_version = Some(hdr.semver_string());
-        Some((name, digest))
+        Some((name, bytes, digest, hdr.semver_string()))
     } else {
         None
     };
 
-    let mut stage2_overlay_bytes = None;
     let stage2_overlay = if let Some((name, bytes)) = raw.stage2_overlay {
         if bytes.len() < 16 || bytes.len() > MAX_STAGE2_OVERLAY_BYTES {
             return Err(PackError::Safety(format!(
@@ -243,17 +238,15 @@ fn stage_two_stage_and_slot_files(
             ));
         }
         let digest = sha256_bytes(&bytes);
-        write_file_strict(&usb_dir.join(&name), &bytes)?;
-        stage2_overlay_bytes = Some(bytes.len());
-        Some((name, digest))
+        Some((name, bytes, digest))
     } else {
         None
     };
 
     let slot_ir_raw: Option<(String, Vec<u8>)> = if let Some(ref si_path) = opts.slot_initramfs {
         let bytes = read_regular_no_symlink(si_path, MAX_SLOT_INITRAMFS_BYTES)?;
-        let out_name = mzd_boot_layout::SlotInitramfsFormat::classify_magic(&bytes)
-            .map(mzd_boot_layout::SlotInitramfsFormat::usb_stick_filename)
+        let out_name = SlotInitramfsFormat::classify_magic(&bytes)
+            .map(SlotInitramfsFormat::usb_stick_filename)
             .unwrap_or("slot-initramfs.cpio")
             .to_string();
         Some((out_name, bytes))
@@ -261,7 +254,6 @@ fn stage_two_stage_and_slot_files(
         base.slot_initramfs.clone()
     };
 
-    let mut slot_initramfs_bytes = None;
     let slot_initramfs = if let Some((name, bytes)) = slot_ir_raw {
         if bytes.len() < 16 || bytes.len() > MAX_SLOT_INITRAMFS_BYTES {
             return Err(PackError::Safety(format!(
@@ -269,29 +261,190 @@ fn stage_two_stage_and_slot_files(
                 bytes.len()
             )));
         }
-        if mzd_boot_layout::SlotInitramfsFormat::classify_magic(&bytes).is_none() {
+        if SlotInitramfsFormat::classify_magic(&bytes).is_none() {
             return Err(PackError::Safety(
                 "slot_initramfs must be an lz4-legacy/zstd/gzip compressed or uncompressed SVR4 newc CPIO archive (xz is unsupported by Stage 1)"
                     .to_string(),
             ));
         }
         let digest = sha256_bytes(&bytes);
-        write_file_strict(&usb_dir.join(&name), &bytes)?;
-        slot_initramfs_bytes = Some(bytes.len());
-        Some((name, digest))
+        Some((name, bytes, digest))
     } else {
         None
     };
 
-    Ok(StagedTwoStage {
+    Ok(ValidatedTwoStage {
         stage1,
-        stage1_bin_bytes,
-        stage1_version,
         stage2_overlay,
-        stage2_overlay_bytes,
         slot_initramfs,
-        slot_initramfs_bytes,
     })
+}
+
+fn stage_two_stage_and_slot_files(
+    usb_dir: &Path,
+    validated: &ValidatedTwoStage,
+) -> Result<(), PackError> {
+    if let Some((name, bytes, _, _)) = &validated.stage1 {
+        write_file_strict(&usb_dir.join(name), bytes)?;
+    }
+    if let Some((name, bytes, _)) = &validated.stage2_overlay {
+        write_file_strict(&usb_dir.join(name), bytes)?;
+    }
+    if let Some((name, bytes, _)) = &validated.slot_initramfs {
+        write_file_strict(&usb_dir.join(name), bytes)?;
+    }
+    Ok(())
+}
+
+fn bundle_cpio_ext(bytes: &[u8], label: &str) -> Result<&'static str, PackError> {
+    match SlotInitramfsFormat::classify_magic(bytes) {
+        Some(SlotInitramfsFormat::Zstd) => Ok("cpio.zst"),
+        Some(SlotInitramfsFormat::Lz4Legacy) => Ok("cpio.lz4"),
+        Some(SlotInitramfsFormat::Gzip) => Ok("cpio.gz"),
+        Some(SlotInitramfsFormat::NewcCpio) => Ok("cpio"),
+        None => Err(PackError::Safety(format!(
+            "{label} has unrecognized initramfs magic (expected zstd, lz4-legacy, gzip, or SVR4 newc CPIO)"
+        ))),
+    }
+}
+
+fn validate_bundle_version(raw: Option<&str>) -> Result<Option<String>, PackError> {
+    let Some(v) = raw else {
+        return Ok(None);
+    };
+    if v.is_empty() {
+        return Ok(None);
+    }
+    if v.len() > MAX_VERSION_BYTES
+        || !v.is_ascii()
+        || v.bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(PackError::Safety(format!(
+            "invalid guest version `{v}` (expected 1..={MAX_VERSION_BYTES} printable non-whitespace ASCII)"
+        )));
+    }
+    Ok(Some(v.to_string()))
+}
+
+fn write_mzd_bundle(
+    out_mzd: &Path,
+    guest: &GuestManifest,
+    base: &ExtractedBase,
+    final_initramfs: &[u8],
+    validated: &ValidatedTwoStage,
+) -> Result<LiveUsbManifest, PackError> {
+    let cmu_board = if guest.board == "mazda-gen1" {
+        "mazda-gen1-imx6q"
+    } else {
+        guest.board.as_str()
+    };
+    let zimage_sha = sha256_bytes(&base.zimage);
+    let dtb_sha = sha256_bytes(&base.dtb);
+    let initramfs_sha = sha256_bytes(final_initramfs);
+    let ir_path = format!(
+        "os/initramfs.{}",
+        bundle_cpio_ext(final_initramfs, "initramfs")?
+    );
+    let kexec_entry = base
+        .kexec_ko
+        .as_ref()
+        .map(|(_, bytes)| ("boot/kexec.ko", bytes.as_slice(), sha256_bytes(bytes)));
+    let loader_entry = validated
+        .stage1
+        .as_ref()
+        .map(|(_, bytes, dig, ver)| ("boot/loader.bin", bytes.as_slice(), *dig, ver.clone()));
+    let recovery_entry = validated.stage2_overlay.as_ref().map(|(_, bytes, dig)| {
+        let rel = if bytes.starts_with(&[0x1f, 0x8b]) {
+            "boot/recovery.cpio.gz"
+        } else {
+            "boot/recovery.cpio"
+        };
+        (rel, bytes.as_slice(), *dig)
+    });
+    let early_init_entry = validated
+        .slot_initramfs
+        .as_ref()
+        .map(|(_, bytes, dig)| {
+            let rel = format!(
+                "boot/early-init.{}",
+                bundle_cpio_ext(bytes, "slot_initramfs")?
+            );
+            Ok::<_, PackError>((rel, bytes.as_slice(), *dig))
+        })
+        .transpose()?;
+
+    let version = validate_bundle_version(guest.version.as_deref())?;
+    let manifest = BootManifest {
+        schema: MANIFEST_SCHEMA_V2,
+        id: Some(guest.id.clone()),
+        name: guest.name.clone(),
+        version,
+        mzd_boot_version: loader_entry.as_ref().map(|(_, _, _, v)| v.clone()),
+        board: cmu_board.to_string(),
+        kexec_mode: KexecMode::Staged,
+        kexec_module: kexec_entry
+            .as_ref()
+            .map(|(p, _, _)| SafeRelPath::parse(p).expect("static path")),
+        kernel: SafeRelPath::parse("os/zImage").expect("static path"),
+        dtb: SafeRelPath::parse("os/board.dtb").expect("static path"),
+        initramfs: Some(SafeRelPath::parse(&ir_path).expect("static path")),
+        stage1_bin: loader_entry
+            .as_ref()
+            .map(|(p, _, _, _)| SafeRelPath::parse(p).expect("static path")),
+        stage2_overlay: recovery_entry
+            .as_ref()
+            .map(|(p, _, _)| SafeRelPath::parse(p).expect("static path")),
+        slot_initramfs: early_init_entry
+            .as_ref()
+            .map(|(p, _, _)| SafeRelPath::parse(p).expect("static path")),
+        cmdline: guest.cmdline_extra.clone(),
+        install_tips: guest.install_tips.clone(),
+        sha256: Sha256Manifest {
+            kexec_module: kexec_entry.as_ref().map(|(_, _, d)| *d),
+            kernel: zimage_sha,
+            dtb: dtb_sha,
+            initramfs: Some(initramfs_sha),
+            stage1_bin: loader_entry.as_ref().map(|(_, _, d, _)| *d),
+            stage2_overlay: recovery_entry.as_ref().map(|(_, _, d)| *d),
+            slot_initramfs: early_init_entry.as_ref().map(|(_, _, d)| *d),
+            rootfs_tar: None,
+        },
+        safety: SafetyPolicy {
+            max_unsettled_boots: 2,
+            defer_on_reverse: true,
+            escape_hatch: EscapeHatch::HoldBack,
+        },
+    };
+
+    let toml_text = manifest.to_bundle_toml_string();
+    let parsed = parse_bundle_manifest(&toml_text).map_err(|e| {
+        PackError::Integrity(format!(
+            "generated manifest.toml failed mzd-boot-kexec schema v2 verification: {e}"
+        ))
+    })?;
+
+    let mut entries: Vec<(&str, &[u8])> = vec![
+        (BUNDLE_README_FILENAME, BUNDLE_README_TEXT.as_bytes()),
+        (BUNDLE_MANIFEST_FILENAME, toml_text.as_bytes()),
+        ("os/zImage", base.zimage.as_slice()),
+        ("os/board.dtb", base.dtb.as_slice()),
+        (ir_path.as_str(), final_initramfs),
+    ];
+    if let Some((rel, bytes, _)) = kexec_entry {
+        entries.push((rel, bytes));
+    }
+    if let Some((rel, bytes, _, _)) = &loader_entry {
+        entries.push((rel, bytes));
+    }
+    if let Some((rel, bytes, _)) = recovery_entry {
+        entries.push((rel, bytes));
+    }
+    if let Some((rel, bytes, _)) = &early_init_entry {
+        entries.push((rel.as_str(), bytes));
+    }
+    write_entries_to_zip(&entries, out_mzd)?;
+    Ok(LiveUsbManifest::from(parsed))
 }
 
 fn stage_rootfs_tar(
@@ -338,7 +491,7 @@ struct CmuBootTomlInputs<'a> {
     dtb_sha: Digest,
     initramfs_sha: Digest,
     kexec_staged: Option<(&'a str, Digest)>,
-    two_stage: &'a StagedTwoStage,
+    two_stage: &'a ValidatedTwoStage,
     rootfs_tar_sha256: Option<Digest>,
     diag: bool,
 }
@@ -355,7 +508,7 @@ fn render_cmu_boot_toml(inp: &CmuBootTomlInputs<'_>) -> String {
     );
     if let Some(ref ver) = inp.guest.version {
         let v = ver.trim();
-        if !v.is_empty() && v.is_ascii() && v.len() <= 24 {
+        if !v.is_empty() && v.is_ascii() && v.len() <= MAX_VERSION_BYTES {
             toml.push_str(&format!("version = \"{v}\"\n"));
         }
     }
@@ -367,16 +520,16 @@ fn render_cmu_boot_toml(inp: &CmuBootTomlInputs<'_>) -> String {
         "kernel = \"zImage\"\ndtb = \"{}\"\ninitramfs = \"{}\"\n",
         inp.dtb_name, inp.initramfs_out_name
     ));
-    if let Some((ref s1_name, _)) = inp.two_stage.stage1 {
+    if let Some((ref s1_name, _, _, _)) = inp.two_stage.stage1 {
         toml.push_str(&format!("stage1_bin = \"{s1_name}\"\n"));
     }
-    if let Some((ref ov_name, _)) = inp.two_stage.stage2_overlay {
+    if let Some((ref ov_name, _, _)) = inp.two_stage.stage2_overlay {
         toml.push_str(&format!("stage2_overlay = \"{ov_name}\"\n"));
     }
-    if let Some((ref si_name, _)) = inp.two_stage.slot_initramfs {
+    if let Some((ref si_name, _, _)) = inp.two_stage.slot_initramfs {
         toml.push_str(&format!("slot_initramfs = \"{si_name}\"\n"));
     }
-    if let Some(ref s1_ver) = inp.two_stage.stage1_version {
+    if let Some((_, _, _, ref s1_ver)) = inp.two_stage.stage1 {
         toml.push_str(&format!("mzd_boot_version = \"{s1_ver}\"\n"));
     }
     if let Some(ref extra) = inp.guest.cmdline_extra {
@@ -392,13 +545,13 @@ fn render_cmu_boot_toml(inp: &CmuBootTomlInputs<'_>) -> String {
         inp.dtb_sha.to_hex(),
         inp.initramfs_sha.to_hex()
     ));
-    if let Some((_, s1_sha)) = inp.two_stage.stage1 {
+    if let Some((_, _, s1_sha, _)) = inp.two_stage.stage1 {
         toml.push_str(&format!("stage1_bin = \"{}\"\n", s1_sha.to_hex()));
     }
-    if let Some((_, ov_sha)) = inp.two_stage.stage2_overlay {
+    if let Some((_, _, ov_sha)) = inp.two_stage.stage2_overlay {
         toml.push_str(&format!("stage2_overlay = \"{}\"\n", ov_sha.to_hex()));
     }
-    if let Some((_, si_sha)) = inp.two_stage.slot_initramfs {
+    if let Some((_, _, si_sha)) = inp.two_stage.slot_initramfs {
         toml.push_str(&format!("slot_initramfs = \"{}\"\n", si_sha.to_hex()));
     }
     if let Some(rf_sha) = inp.rootfs_tar_sha256 {
@@ -456,13 +609,13 @@ fn write_manifest_and_sums(
         (inp.initramfs_out_name, inp.initramfs_sha),
         ("cmu-boot.toml", toml_sha),
     ];
-    if let Some((ref s1_name, s1_sha)) = inp.two_stage.stage1 {
+    if let Some((ref s1_name, _, s1_sha, _)) = inp.two_stage.stage1 {
         sum_entries.push((s1_name.as_str(), s1_sha));
     }
-    if let Some((ref ov_name, ov_sha)) = inp.two_stage.stage2_overlay {
+    if let Some((ref ov_name, _, ov_sha)) = inp.two_stage.stage2_overlay {
         sum_entries.push((ov_name.as_str(), ov_sha));
     }
-    if let Some((ref si_name, si_sha)) = inp.two_stage.slot_initramfs {
+    if let Some((ref si_name, _, si_sha)) = inp.two_stage.slot_initramfs {
         sum_entries.push((si_name.as_str(), si_sha));
     }
     if let Some((ko_name, ko_sha)) = inp.kexec_staged {
@@ -538,12 +691,88 @@ fn load_guest_lock_and_base(
     Ok((guest_raw, guest, lock, base))
 }
 
+fn validate_mzd_pack_flags(opts: &PackOptions, extras: &PackExtras) -> Result<(), PackError> {
+    if opts.rootfs_dir.is_some() || opts.rootfs_tar.is_some() {
+        return Err(PackError::Safety(
+            "--format mzd uses unified os/initramfs.cpio.zst and does not accept legacy --rootfs-dir/--rootfs-tar"
+                .to_string(),
+        ));
+    }
+    if extras.diag {
+        return Err(PackError::Safety(
+            "--diag writes USB-root MZD_DRIVE_DIAG and is only supported with --format live-usb"
+                .to_string(),
+        ));
+    }
+    if extras.out_zip.is_some() || extras.out_tar_zst.is_some() {
+        return Err(PackError::Safety(
+            "--format mzd already writes the single .mzd bundle to --out (omit --out-zip/--out-tar-zst)"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn write_live_usb_outputs(
+    opts: &PackOptions,
+    extras: &PackExtras,
+    guest: &GuestManifest,
+    base: &ExtractedBase,
+    final_initramfs: &[u8],
+    validated: &ValidatedTwoStage,
+) -> Result<(Option<u64>, Option<Digest>, LiveUsbManifest), PackError> {
+    let usb_dir = &opts.out_dir;
+    fs::create_dir_all(usb_dir)
+        .map_err(|e| PackError::Io(format!("mkdir {}: {e}", usb_dir.display())))?;
+    let zimage_sha = sha256_bytes(&base.zimage);
+    let dtb_sha = sha256_bytes(&base.dtb);
+    let initramfs_sha = sha256_bytes(final_initramfs);
+    let initramfs_out_name = format!("guest-{}", base.initramfs_name);
+    write_file_strict(&usb_dir.join("zImage"), &base.zimage)?;
+    write_file_strict(&usb_dir.join(&base.dtb_name), &base.dtb)?;
+    write_file_strict(&usb_dir.join(&initramfs_out_name), final_initramfs)?;
+    let kexec_staged = if let Some((ref ko_name, ref ko_bytes)) = base.kexec_ko {
+        write_file_strict(&usb_dir.join(ko_name), ko_bytes)?;
+        Some((ko_name.as_str(), sha256_bytes(ko_bytes)))
+    } else {
+        None
+    };
+    stage_two_stage_and_slot_files(usb_dir, validated)?;
+    let (rf_bytes, rf_sha) = stage_rootfs_tar(usb_dir, opts)?;
+    let parsed = write_manifest_and_sums(
+        usb_dir,
+        &CmuBootTomlInputs {
+            guest,
+            dtb_name: &base.dtb_name,
+            initramfs_out_name: &initramfs_out_name,
+            zimage_sha,
+            dtb_sha,
+            initramfs_sha,
+            kexec_staged,
+            two_stage: validated,
+            rootfs_tar_sha256: rf_sha,
+            diag: extras.diag,
+        },
+    )?;
+    if let Some(ref zip_path) = extras.out_zip {
+        write_dir_to_zip(usb_dir, zip_path)?;
+    }
+    if let Some(ref tar_path) = extras.out_tar_zst {
+        let level = if extras.fast { 3 } else { 19 };
+        write_dir_to_tar_zst(usb_dir, tar_path, level)?;
+    }
+    Ok((rf_bytes, rf_sha, parsed))
+}
+
 /// Execute the single-pass guest pack pipeline with optional archive outputs and dev overrides.
 pub fn pack_guest_with_extras(
     opts: &PackOptions,
     extras: &PackExtras,
 ) -> Result<PackReport, PackError> {
     let t0 = Instant::now();
+    if opts.format == OutputFormat::Mzd {
+        validate_mzd_pack_flags(opts, extras)?;
+    }
     let (guest_raw, guest, lock, base) = load_guest_lock_and_base(opts, extras)?;
 
     let cargo_deps = discover_cargo_sdk_deps(&opts.guest_dir);
@@ -573,53 +802,20 @@ pub fn pack_guest_with_extras(
         combined_overlay = append_overlay_to_initramfs(&combined_overlay, &dev_cpio);
     }
     let two_stage_raw = resolve_two_stage_raw(opts, &base)?;
+    let validated = validate_two_stage_and_slot_payloads(opts, &base, two_stage_raw)?;
     let final_initramfs =
         append_compressed_overlay_with_speed(&base.initramfs, &combined_overlay, extras.fast)?;
 
-    let usb_dir = opts.out_dir.clone();
-    fs::create_dir_all(&usb_dir)
-        .map_err(|e| PackError::Io(format!("mkdir {}: {e}", usb_dir.display())))?;
-
-    let zimage_sha = sha256_bytes(&base.zimage);
-    let dtb_sha = sha256_bytes(&base.dtb);
-    let initramfs_sha = sha256_bytes(&final_initramfs);
-    let initramfs_out_name = format!("guest-{}", base.initramfs_name);
-    write_file_strict(&usb_dir.join("zImage"), &base.zimage)?;
-    write_file_strict(&usb_dir.join(&base.dtb_name), &base.dtb)?;
-    write_file_strict(&usb_dir.join(&initramfs_out_name), &final_initramfs)?;
-
-    let kexec_staged = if let Some((ref ko_name, ref ko_bytes)) = base.kexec_ko {
-        write_file_strict(&usb_dir.join(ko_name), ko_bytes)?;
-        Some((ko_name.as_str(), sha256_bytes(ko_bytes)))
+    let (live_usb_dir, mzd_bundle, rootfs_tar_bytes, rootfs_tar_sha256, parsed) = if opts.format
+        == OutputFormat::Mzd
+    {
+        let parsed = write_mzd_bundle(&opts.out_dir, &guest, &base, &final_initramfs, &validated)?;
+        (None, Some(opts.out_dir.clone()), None, None, parsed)
     } else {
-        None
+        let (rf_bytes, rf_sha, parsed) =
+            write_live_usb_outputs(opts, extras, &guest, &base, &final_initramfs, &validated)?;
+        (Some(opts.out_dir.clone()), None, rf_bytes, rf_sha, parsed)
     };
-
-    let two_stage = stage_two_stage_and_slot_files(&usb_dir, opts, &base, two_stage_raw)?;
-    let (rootfs_tar_bytes, rootfs_tar_sha256) = stage_rootfs_tar(&usb_dir, opts)?;
-    let parsed = write_manifest_and_sums(
-        &usb_dir,
-        &CmuBootTomlInputs {
-            guest: &guest,
-            dtb_name: &base.dtb_name,
-            initramfs_out_name: &initramfs_out_name,
-            zimage_sha,
-            dtb_sha,
-            initramfs_sha,
-            kexec_staged,
-            two_stage: &two_stage,
-            rootfs_tar_sha256,
-            diag: extras.diag,
-        },
-    )?;
-
-    if let Some(ref zip_path) = extras.out_zip {
-        write_dir_to_zip(&usb_dir, zip_path)?;
-    }
-    if let Some(ref tar_path) = extras.out_tar_zst {
-        let level = if extras.fast { 3 } else { 19 };
-        write_dir_to_tar_zst(&usb_dir, tar_path, level)?;
-    }
 
     Ok(PackReport {
         guest_id: guest.id,
@@ -630,16 +826,17 @@ pub fn pack_guest_with_extras(
         layer_overlay_cpio_bytes: layers_cpio.len(),
         guest_overlay_cpio_bytes,
         final_initramfs_bytes: final_initramfs.len(),
-        stage1_bin_bytes: two_stage.stage1_bin_bytes,
-        stage1_version: two_stage.stage1_version,
-        stage2_overlay_bytes: two_stage.stage2_overlay_bytes,
-        slot_initramfs_bytes: two_stage.slot_initramfs_bytes,
+        stage1_bin_bytes: validated.stage1.as_ref().map(|(_, b, _, _)| b.len()),
+        stage1_version: validated.stage1.as_ref().map(|(_, _, _, v)| v.clone()),
+        stage2_overlay_bytes: validated.stage2_overlay.as_ref().map(|(_, b, _)| b.len()),
+        slot_initramfs_bytes: validated.slot_initramfs.as_ref().map(|(_, b, _)| b.len()),
         zimage_bytes: base.zimage.len(),
         dtb_bytes: base.dtb.len(),
         rootfs_tar_bytes,
         rootfs_tar_sha256,
         elapsed: t0.elapsed(),
-        live_usb_dir: Some(usb_dir),
+        live_usb_dir,
+        mzd_bundle,
         verified_manifest: Some(parsed),
         compat_warnings,
     })

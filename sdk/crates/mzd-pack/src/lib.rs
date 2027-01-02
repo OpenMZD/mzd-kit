@@ -38,7 +38,8 @@ pub use overlay::{
 pub use pack::{PackExtras, pack_guest, pack_guest_with_extras};
 pub use verify::{
     verify_live_usb_dir, verify_live_usb_dir_strict, verify_live_usb_dir_with_options,
-    verify_live_usb_dir_with_required_files,
+    verify_live_usb_dir_with_required_files, verify_mzd_bundle_file, verify_mzd_bundle_file_strict,
+    verify_mzd_bundle_file_with_required_files,
 };
 
 use crate::archive::TarError;
@@ -70,7 +71,10 @@ pub const MAX_SLOT_INITRAMFS_BYTES: usize = 64 * 1024 * 1024;
 /// Output artifact format emitted by `mzd-pack`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputFormat {
+    /// Legacy loose-file FAT32 USB directory (`cmu-boot.toml` schema v1 + `SHA256SUMS`).
     LiveUsb,
+    /// Single-file `.mzd` OS bundle archive (`manifest.toml` schema v2 + `os/*` + `boot/*`).
+    Mzd,
 }
 
 /// Packing options.
@@ -128,6 +132,7 @@ pub struct PackReport {
     pub rootfs_tar_sha256: Option<Digest>,
     pub elapsed: Duration,
     pub live_usb_dir: Option<PathBuf>,
+    pub mzd_bundle: Option<PathBuf>,
     pub verified_manifest: Option<LiveUsbManifest>,
     pub compat_warnings: Vec<CompatWarning>,
 }

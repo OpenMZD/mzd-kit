@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Fail-closed field validators for `mzd-guest.toml` and `mzd-kit.lock`.
 
-use super::{MAX_GUEST_ID_LEN, MAX_INSTALL_TIP_BYTES, PackManifestError};
+use super::{MAX_GUEST_ID_LEN, PackManifestError};
 use std::path::{Component, Path, PathBuf};
 
 fn is_fat32_reserved_name(name: &str) -> bool {
@@ -95,24 +95,8 @@ pub fn validate_rel_path(raw: &str, key: &str) -> Result<PathBuf, PackManifestEr
 }
 
 pub(super) fn validate_install_tip(raw: &str) -> Result<String, PackManifestError> {
-    let tip = raw.trim();
-    if tip.is_empty() {
-        return Err(PackManifestError(
-            "`install_tips` entries must be non-empty".to_string(),
-        ));
-    }
-    if tip.len() > MAX_INSTALL_TIP_BYTES {
-        return Err(PackManifestError(format!(
-            "`install_tips` entry exceeds {MAX_INSTALL_TIP_BYTES} bytes ({} bytes): `{tip}`",
-            tip.len()
-        )));
-    }
-    if !tip.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
-        return Err(PackManifestError(format!(
-            "`install_tips` entry must be printable ASCII (0x20..=0x7E): `{tip}`"
-        )));
-    }
-    Ok(tip.to_string())
+    mzd_boot_kexec::manifest::validate_install_tip(raw)
+        .map_err(|e| PackManifestError(e.to_string()))
 }
 
 pub(super) fn validate_arg_token(arg: &str) -> Result<(), PackManifestError> {

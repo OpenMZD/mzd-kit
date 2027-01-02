@@ -93,7 +93,7 @@ impl BootloaderPreflightReport {
     }
 }
 
-fn open_regular_bounded_ro(path: &Path, max_bytes: u64) -> Result<(File, u64), ToobError> {
+pub(crate) fn open_regular_file_ro(path: &Path) -> Result<(File, u64), ToobError> {
     #[cfg(unix)]
     let file = {
         use std::os::unix::fs::OpenOptionsExt;
@@ -118,7 +118,11 @@ fn open_regular_bounded_ro(path: &Path, max_bytes: u64) -> Result<(File, u64), T
             path.display()
         )));
     }
-    let len = meta.len();
+    Ok((file, meta.len()))
+}
+
+fn open_regular_bounded_ro(path: &Path, max_bytes: u64) -> Result<(File, u64), ToobError> {
+    let (file, len) = open_regular_file_ro(path)?;
     if len > max_bytes {
         return Err(ToobError(format!(
             "{} is {len} bytes (exceeds limit {max_bytes})",
@@ -130,7 +134,7 @@ fn open_regular_bounded_ro(path: &Path, max_bytes: u64) -> Result<(File, u64), T
 
 /// Read one chunk from `reader`, retrying on `ErrorKind::Interrupted` (`EINTR`) while checking
 /// `cancel` between retries. Returns `Ok(None)` iff cancelled before a chunk completes.
-fn read_chunk_retry_eintr<R: Read>(
+pub(crate) fn read_chunk_retry_eintr<R: Read>(
     reader: &mut R,
     buf: &mut [u8],
     cancel: &AtomicBool,
@@ -255,30 +259,7 @@ pub fn read_regular_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, Toob
 /// 2-byte GPIO values (`"0\n"`/`"1\n"`). Instead, it enforces the exact byte cap on the
 /// actual bytes read via `.take(max_bytes + 1)`.
 pub fn read_virtual_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, ToobError> {
-    #[cfg(unix)]
-    let file = {
-        use std::os::unix::fs::OpenOptionsExt;
-        OpenOptions::new()
-            .read(true)
-            .custom_flags(O_NOFOLLOW_FLAG | O_CLOEXEC_FLAG)
-            .open(path)
-            .map_err(|e| ToobError(format!("open {} RO: {e}", path.display())))?
-    };
-    #[cfg(not(unix))]
-    let file = OpenOptions::new()
-        .read(true)
-        .open(path)
-        .map_err(|e| ToobError(format!("open {} RO: {e}", path.display())))?;
-
-    let meta = file
-        .metadata()
-        .map_err(|e| ToobError(format!("fstat {}: {e}", path.display())))?;
-    if !meta.file_type().is_file() {
-        return Err(ToobError(format!(
-            "{} is not a regular file",
-            path.display()
-        )));
-    }
+    let (file, _) = open_regular_file_ro(path)?;
 
     let mut out = Vec::with_capacity((max_bytes as usize).min(4096));
     let cap = max_bytes
