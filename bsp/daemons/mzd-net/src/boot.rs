@@ -2,7 +2,7 @@
 //! Boot-time network bring-up, 2.4 GHz quiet-channel scoring, `hostapd.conf` rendering,
 //! deterministic WL1285Q BD_ADDR programming, and opt-in bench `eth0`.
 
-use crate::ap::{HOSTAPD_CONF, WifiApPaths, resume_ap, run_quiet, write_sysctl};
+use crate::ap::{HOSTAPD_CONF, resume_ap, run_quiet, write_sysctl};
 use crate::dhcp::{
     DEFAULT_DHCP_LEASES_PERSIST, DEFAULT_UDHCPD_NOTIFY_BIN, UDHCPD_CONF_PATH, generate_udhcpd_conf,
     write_atomic,
@@ -136,22 +136,17 @@ pub fn boot_network() -> Result<(), String> {
         format!("{ssid}\n").as_bytes(),
         0o644,
     );
-    let _ = write_atomic(
-        Path::new("/tmp/mzd-wifi-ssid"),
-        format!("{ssid}\n").as_bytes(),
-        0o644,
-    );
     if let Some(ref m) = bt_mac {
         let _ = write_atomic(
             &run_init.join("bt-adapter-mac"),
             format!("{m}\n").as_bytes(),
             0o644,
         );
-        if Path::new("/bin/mzd-carrier").exists() {
-            let _ = run_quiet(
-                Path::new("/bin/mzd-carrier"),
-                &["bt-addr", "--index", "0", "--timeout-ms", "8000", m],
-            );
+        match crate::bt_addr::BdAddr::parse(m).and_then(|addr| {
+            crate::bt_addr::ensure_public_address(0, addr, Duration::from_millis(8000))
+        }) {
+            Ok(_) => {}
+            Err(e) => eprintln!("mzd-net: bt-addr {m} failed: {e}"),
         }
     }
     let _ = write_atomic(&run_init.join("bt-addr-ready"), b"1\n", 0o644);
@@ -179,7 +174,7 @@ pub fn boot_network() -> Result<(), String> {
     )
     .map_err(|e| e.to_string())?;
     if Path::new("/sys/class/net/wlan0").is_dir() {
-        resume_ap(&WifiApPaths::default(), "wlan0", "wlan0")?;
+        resume_ap("wlan0", "wlan0")?;
     }
     apply_wireless_tcp_sysctls();
     let _ = write_atomic(&run_init.join("wifi-ap-ready"), b"1\n", 0o644);
@@ -189,7 +184,6 @@ pub fn boot_network() -> Result<(), String> {
 
 fn apply_wireless_tcp_sysctls() {
     for (p, v) in [
-        ("/proc/sys/net/ipv4/tcp_low_latency", "1"),
         ("/proc/sys/net/ipv4/tcp_ecn", "0"),
         ("/proc/sys/net/ipv4/tcp_slow_start_after_idle", "0"),
         ("/proc/sys/net/ipv4/tcp_autocorking", "0"),

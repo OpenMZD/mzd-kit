@@ -4,6 +4,7 @@
 
 pub mod ap;
 pub mod boot;
+pub mod bt_addr;
 pub mod dhcp;
 pub mod identity;
 pub mod udhcpc;

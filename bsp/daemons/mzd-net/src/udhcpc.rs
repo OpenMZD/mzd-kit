@@ -27,6 +27,15 @@ pub struct UdhcpcEnv<'a> {
     pub resolv_conf_path: &'a Path,
 }
 
+/// Pure, validated DHCPv4 `bound` / `renew` network plan derived from `udhcpc` environment vars.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UdhcpcBoundPlan {
+    pub interface: String,
+    pub cidr: String,
+    pub broadcast: Option<Ipv4Addr>,
+    pub routers: Vec<Ipv4Addr>,
+}
+
 /// Convert a dotted-quad IPv4 netmask (e.g. `255.255.255.0`) to a CIDR prefix (`0..=32`).
 /// Rejects non-contiguous masks (e.g. `255.0.255.0`).
 pub fn parse_subnet_prefix(subnet: &str) -> Option<u8> {
@@ -108,46 +117,11 @@ fn resolve_prefix_len(mask: Option<&str>, subnet: Option<&str>) -> Result<u8, St
     Ok(24)
 }
 
-fn clear_default_routes<F: FnMut(&[&str]) -> bool>(iface: &str, run_ip: &mut F) {
-    for _ in 0..MAX_DEFAULT_ROUTE_DELETES {
-        if !run_ip(&["-4", "route", "del", "default", "dev", iface]) {
-            break;
-        }
-    }
-}
-
-/// Apply a BusyBox `udhcpc` event (`deconfig`, `bound`, `renew`) via the injected `ip` runner.
-pub fn run_udhcpc_hook_with<F>(
-    action: &str,
-    env: &UdhcpcEnv<'_>,
-    mut run_ip: F,
-) -> Result<(), String>
-where
-    F: FnMut(&[&str]) -> bool,
-{
-    if action.is_empty() || env.interface.is_empty() {
-        return Ok(());
-    }
+/// Validate `udhcpc` `bound`/`renew` environment variables into a structured [`UdhcpcBoundPlan`].
+pub fn plan_udhcpc_bound(env: &UdhcpcEnv<'_>) -> Result<UdhcpcBoundPlan, String> {
     if !validate_iface_name(env.interface) {
         return Err(format!("invalid interface name `{}`", env.interface));
     }
-    match action {
-        "deconfig" => {
-            clear_default_routes(env.interface, &mut run_ip);
-            let _ = run_ip(&["-4", "addr", "flush", "dev", env.interface]);
-            let _ = run_ip(&["link", "set", "dev", env.interface, "up"]);
-            clear_resolv_conf(env.resolv_conf_path);
-            Ok(())
-        }
-        "bound" | "renew" => apply_bound_or_renew(env, &mut run_ip),
-        _ => Ok(()),
-    }
-}
-
-fn apply_bound_or_renew<F: FnMut(&[&str]) -> bool>(
-    env: &UdhcpcEnv<'_>,
-    run_ip: &mut F,
-) -> Result<(), String> {
     let ip_raw = env
         .ip
         .map(str::trim)
@@ -157,57 +131,111 @@ fn apply_bound_or_renew<F: FnMut(&[&str]) -> bool>(
         .parse()
         .map_err(|_| format!("invalid udhcpc ip `{ip_raw}`"))?;
     let prefix = resolve_prefix_len(env.mask, env.subnet)?;
-    let bcast = env
+    let broadcast = env
         .broadcast
         .map(str::trim)
         .and_then(|b| b.parse::<Ipv4Addr>().ok());
+    let routers = env
+        .router
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            s.split_ascii_whitespace()
+                .filter_map(|tok| tok.parse::<Ipv4Addr>().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(UdhcpcBoundPlan {
+        interface: env.interface.to_owned(),
+        cidr: format!("{ip_addr}/{prefix}"),
+        broadcast,
+        routers,
+    })
+}
 
-    let _ = run_ip(&["-4", "addr", "flush", "dev", env.interface]);
-    let cidr = format!("{ip_addr}/{prefix}");
-    let addr_ok = if let Some(bc) = bcast {
-        let bc_s = bc.to_string();
-        run_ip(&[
-            "-4",
-            "addr",
-            "add",
-            &cidr,
-            "broadcast",
-            &bc_s,
-            "dev",
-            env.interface,
-        ])
-    } else {
-        run_ip(&["-4", "addr", "add", &cidr, "dev", env.interface])
-    };
-    if !addr_ok {
-        return Err(format!(
-            "ip -4 addr add {cidr} dev {} failed",
-            env.interface
-        ));
-    }
-    let _ = run_ip(&["link", "set", "dev", env.interface, "up"]);
-
-    if let Some(routers) = env.router.map(str::trim).filter(|s| !s.is_empty()) {
-        clear_default_routes(env.interface, run_ip);
-        for tok in routers.split_ascii_whitespace() {
-            if let Ok(gw) = tok.parse::<Ipv4Addr>() {
-                let gw_s = gw.to_string();
-                if run_ip(&[
-                    "-4",
-                    "route",
-                    "add",
-                    "default",
-                    "via",
-                    &gw_s,
-                    "dev",
-                    env.interface,
-                ]) {
-                    break;
-                }
-            }
+fn clear_default_routes(iface: &str) {
+    let ip_bin = Path::new("ip");
+    for _ in 0..MAX_DEFAULT_ROUTE_DELETES {
+        if !run_quiet(ip_bin, &["-4", "route", "del", "default", "dev", iface]) {
+            break;
         }
     }
-    write_resolv_conf(env.resolv_conf_path, env.dns)
+}
+
+/// Apply a BusyBox `udhcpc` event (`deconfig`, `bound`, `renew`) directly via `ip`.
+pub fn run_udhcpc_hook(action: &str, env: &UdhcpcEnv<'_>) -> Result<(), String> {
+    if action.is_empty() || env.interface.is_empty() {
+        return Ok(());
+    }
+    if !validate_iface_name(env.interface) {
+        return Err(format!("invalid interface name `{}`", env.interface));
+    }
+    let ip_bin = Path::new("ip");
+    match action {
+        "deconfig" => {
+            clear_default_routes(env.interface);
+            let _ = run_quiet(ip_bin, &["-4", "addr", "flush", "dev", env.interface]);
+            let _ = run_quiet(ip_bin, &["link", "set", "dev", env.interface, "up"]);
+            clear_resolv_conf(env.resolv_conf_path);
+            Ok(())
+        }
+        "bound" | "renew" => {
+            let plan = plan_udhcpc_bound(env)?;
+            let _ = run_quiet(ip_bin, &["-4", "addr", "flush", "dev", &plan.interface]);
+            let addr_ok = if let Some(bc) = plan.broadcast {
+                let bc_s = bc.to_string();
+                run_quiet(
+                    ip_bin,
+                    &[
+                        "-4",
+                        "addr",
+                        "add",
+                        &plan.cidr,
+                        "broadcast",
+                        &bc_s,
+                        "dev",
+                        &plan.interface,
+                    ],
+                )
+            } else {
+                run_quiet(
+                    ip_bin,
+                    &["-4", "addr", "add", &plan.cidr, "dev", &plan.interface],
+                )
+            };
+            if !addr_ok {
+                return Err(format!(
+                    "ip -4 addr add {} dev {} failed",
+                    plan.cidr, plan.interface
+                ));
+            }
+            let _ = run_quiet(ip_bin, &["link", "set", "dev", &plan.interface, "up"]);
+
+            if !plan.routers.is_empty() {
+                clear_default_routes(&plan.interface);
+                for gw in &plan.routers {
+                    let gw_s = gw.to_string();
+                    if run_quiet(
+                        ip_bin,
+                        &[
+                            "-4",
+                            "route",
+                            "add",
+                            "default",
+                            "via",
+                            &gw_s,
+                            "dev",
+                            &plan.interface,
+                        ],
+                    ) {
+                        break;
+                    }
+                }
+            }
+            write_resolv_conf(env.resolv_conf_path, env.dns)
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Entrypoint reading BusyBox `udhcpc` environment variables and invoking `ip`.
@@ -234,5 +262,5 @@ pub fn run_udhcpc_hook_from_env(action: Option<&str>) -> Result<(), String> {
         dns: dns.as_deref(),
         resolv_conf_path: Path::new(&rc_path),
     };
-    run_udhcpc_hook_with(action, &env, |args| run_quiet(Path::new("ip"), args))
+    run_udhcpc_hook(action, &env)
 }
