@@ -3229,7 +3229,7 @@ cargo run --release --bin mzd-bootstrap -- stage-usb \
                 <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" data-from-cap="power-and-storage" title="Open PROTOCOL_V1 §6.9 &amp; §6.3 (0x0165..69) in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
-            <article class="cap-card" data-status="bench" data-search="power &amp; storage drive flight recorder verified on bench verified on bench capture compact drive diagnostics and hardware logs onto a plain fat32 usb stick so you can debug issues after a drive without cables or laptops in the car. streams bounded `64 kib` layer-1 ring via chunked `evtflightrecorder` (`cmddumpflightrecorder` `0x0168` / `mzdctl diag`) and sweeps `$mzd_guest_log_dir` when `mzd_drive_diag` is present. car ↔ os">
+            <article class="cap-card" data-status="bench" data-search="power &amp; storage drive flight recorder verified on bench verified on bench capture compact drive diagnostics and hardware logs onto a plain fat32 usb stick so you can debug issues after a drive without cables or laptops in the car. streams bounded `64 kib` layer-1 ring via chunked `evtflightrecorder` (`cmddumpflightrecorder` `0x0168` / `mzdctl diag`) and flushes allowlisted/sidecar logs &amp; snapshots flat into `mzd-drive-logs/` when `mzd_drive_diag` is present. car ↔ os">
               <div class="cap-card-meta">
                 <span class="cap-badge dot-bench" title="Verified on bench"><span class="cap-dot" aria-hidden="true"></span>Verified on bench</span>
                 <span class="cap-dir-chip" title="Two-way: read state and send controls">Car ↔ OS</span>
@@ -3239,7 +3239,7 @@ cargo run --release --bin mzd-bootstrap -- stage-usb \
               <div class="cap-card-foot">
                 <details class="cap-tech">
                   <summary>Technical details</summary>
-                  <p class="cap-tech-body">Streams bounded <code>64 KiB</code> Layer-1 ring via chunked <code>EvtFlightRecorder</code> (<code>CmdDumpFlightRecorder</code> <code>0x0168</code> / <code>mzdctl diag</code>) and sweeps <code>$MZD_GUEST_LOG_DIR</code> when <code>MZD_DRIVE_DIAG</code> is present.</p>
+                  <p class="cap-tech-body">Streams bounded <code>64 KiB</code> Layer-1 ring via chunked <code>EvtFlightRecorder</code> (<code>CmdDumpFlightRecorder</code> <code>0x0168</code> / <code>mzdctl diag</code>) and flushes allowlisted/sidecar logs &amp; snapshots flat into <code>mzd-drive-logs/</code> when <code>MZD_DRIVE_DIAG</code> is present.</p>
                 </details>
                 <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" data-from-cap="power-and-storage" title="Open PROTOCOL_V1 §6.2 (0x0013) &amp; §6.3 (0x0168) in API Reference">Wire spec &rarr;</a>
               </div>
@@ -3648,7 +3648,7 @@ cargo run --release --bin mzd-bootstrap -- stage-usb \
           <div class="card">
             <h4><span class="badge b-cyan">STAGE 1 U-BOOT v2</span> Compile-Time, <code>goblin</code> &amp; Runtime Locks</h4>
             <p>
-              Mainline U-Boot <code>v2025.01</code> (<code>STAGE1_SEMVER=2.0.0</code>, <code>ABI=2</code>, <code>ARCH_DMA_MINALIGN</code> guarded) enforces a 4-gate build audit (<code>.config</code> locks, ELF <code>goblin</code> forbidden-symbol regex, C11 <code>mzb1_v2_test.c</code> 12-case truth table &amp; CRC <code>0xDCDC286A</code>, <code>R_ARM_RELATIVE</code>-only PIC, <code>&le; 96 KiB</code> cap + dual-address QEMU smoke) plus a <strong>double-fenced runtime write barrier</strong>: <code>mzb1_write_sector()</code> AND patch <code>0003</code> disable <code>mmc_berase</code> and reject every <code>mmc_bwrite</code> unless <code>hwpart == 2 &amp;&amp; blkcnt == 1 &amp;&amp; lba &isin; {1, 5}</code>.
+              Mainline U-Boot <code>v2025.01</code> (<code>STAGE1_SEMVER=2.0.0</code>, <code>ABI=2</code>, <code>ARCH_DMA_MINALIGN</code> guarded) enforces a 4-gate build audit (<code>.config</code> locks, ELF <code>goblin</code> forbidden-symbol check, C11 <code>mzb1_v2_test.c</code> 12-case truth table &amp; CRC <code>0xDCDC286A</code>, <code>R_ARM_RELATIVE</code>-only PIC, <code>&le; 96 KiB</code> cap + dual-address QEMU smoke) plus a <strong>double-fenced runtime write barrier</strong>: <code>mzb1_write_sector()</code> AND patch <code>0003</code> disable <code>mmc_berase</code> and reject every <code>mmc_bwrite</code> unless <code>hwpart == 2 &amp;&amp; blkcnt == 1 &amp;&amp; lba &isin; {1, 5}</code>.
             </p>
             <div class="lock-chips" aria-label="Disabled Stage 1 Kconfig hardware locks">
               <span class="lock-chip off">CONFIG_NAND=n</span>
@@ -4420,7 +4420,7 @@ cargo run --release --bin mzd-bootstrap -- stage-usb \
               <tr><td>FMVSS 111 Reverse failover</td><td class="num">&lt; 5 ms</td><td>Direct <code>mzdd</code> DRM takeover from <code>/run/mzd/camera.shm</code> for default Guests (<code>CAP_REVERSE_RENDER = 0</code>); opted-out Guests (<code>= 1</code>) get zero interference</td></tr>
               <tr><td>ACC-OFF Guest quiesce</td><td class="num">250 ms / 410 ms</td><td>USB/SD power drops ~410 ms after <code>ACC_OFF</code>; Guest flushes &amp; sends <code>PowerdownReady</code> in 250 ms</td></tr>
               <tr><td><code>CmdPowerHold</code> ceiling</td><td class="num">50 s / ~60 s</td><td>VIP hard-cuts PMIC ~60 s after CAN sleep (~63.8 s post-ACC-OFF); <code>mzdd</code> bounds holds to &le; 50 s (53 s safety ceiling)</td></tr>
-              <tr><td>Non-lethal USB prompt (<code>GUEST_CAP_BOOT_UI=0</code>)</td><td class="num">500 ms / &le; 15 ms</td><td>Parked USB bundle triggers non-lethal cooperative yield (never kills Guest) for the 1-screen <code>Cancel</code> &middot; <code>Try</code> &middot; <code>Install</code> popup (choosing <code>Install</code> reboots ~2 s into standalone <code>mzd-boot</code> confirm); Reverse / motion / ACC-OFF / unplug preempts in &le;15 ms; <code>=1</code> opts out (<code>EvtUsbBundleReady 0x0015</code>)</td></tr>
+              <tr><td>Non-lethal USB prompt (<code>GUEST_CAP_BOOT_UI=0</code>)</td><td class="num">500 ms / &le; 15 ms</td><td>Parked USB bundle triggers non-lethal cooperative yield (never kills Guest) for the 1-screen <code>Cancel</code> &middot; <code>Try Once</code> &middot; <code>Install</code> popup (choosing <code>Install</code> reboots ~2 s into standalone <code>mzd-boot</code> confirm); Reverse / motion / ACC-OFF / unplug preempts in &le;15 ms; <code>=1</code> opts out (<code>EvtUsbBundleReady 0x0015</code>)</td></tr>
               <tr><td><code>Hold Back</code> while booting</td><td class="num">0 ms idle</td><td>Universal standalone Commander-only <code>mzd-boot</code> menu &amp; 3&times; crash auto-recovery (100% ghost-touch immune; works from key-on or right after Mazda&rsquo;s 10&nbsp;s <code>Back + Nav + Mute</code> hard reset)</td></tr>
             </tbody>
           </table>

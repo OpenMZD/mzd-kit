@@ -9,7 +9,7 @@
 `boot/` has **zero** compile-time, runtime, or operational dependency on `mzdd`, `libmzd`, `mzd-protocol`, `mzd-pack`, Wayland, or any specific guest OS:
 
 - `mzd-boot-layout` and `mzd-boot-cli` (`mzd-boot`) enforce `#![forbid(unsafe_code)]` across planning, `MZB1 v2`, `os/meta.toml`, storage classification (`classify_cmu_storage`), and CLI orchestration, using only minimal pure-Rust standard crates (`crc32fast`, `sha2`, `serde`, `toml`, `thiserror`) with zero Layer-1/Layer-2 dependencies.
-- `mzd-boot-kexec`, `mzd-boot-menu`, `mzd-carrier` (Stock Linux 3.0.35 static musl carrier), and `mzd-option-a2-ffx00` (atomic `/dev/ffx00` Stage 1 + Pure-Stock-`3.0.35` Stage 2 orchestrator) use only minimal standard crates (`libc`, `zip`, `flate2`, `ruzstd`, `serde`, `toml`, `crc32fast`, `thiserror`) and never touch `/run/mzd/*` or any Layer-1/Layer-2 daemon.
+- `mzd-boot-kexec`, `mzd-boot-menu`, `mzd-carrier` (Stock Linux 3.0.35 static musl carrier), and `mzd-option-a2-ffx00` (atomic `/dev/ffx00` Stage 1 + Pure-Stock-`3.0.35` Stage 2 orchestrator) use only minimal standard crates (`libc`, `relrs`, `zip`, `flate2`, `ruzstd`, `serde`, `toml`, `crc32fast`, `thiserror`) and never touch `/run/mzd/*` or any Layer-1/Layer-2 daemon.
 - `mzd-bootstrap` + `boot/crates/mzd-bootstrap/assets/tweaks.sh` (6-line POSIX `/bin/sh` trampoline) know only the single-file `.mzd` OS bundle boundary and invoke `mzd_carrier` in-process (zero Stock rootfs writes).
 
 This boundary is enforced via Cargo workspace dependency graphs (`boot/` crates never depend on `mzdd`, `libmzd`, `mzd-protocol`, or `mzd-pack`), `#![forbid(unsafe_code)]` on `mzd-boot-layout` and `mzd-boot-cli`, `cargo publish --dry-run` dependency-closure checks in CI, and code review.

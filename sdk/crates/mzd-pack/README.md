@@ -43,7 +43,7 @@ mzd-bootstrap stage-usb --bin dist/mzd-bootstrap --bundle dist/<your-guest>.mzd 
 
 ## Safety & Versioning
 
-- `#![forbid(unsafe_code)]`, built on maintained standard crates (`clap`, `serde`, `toml`, `tar`, `zip`, `flate2`, `zstd`, `lz4_flex`, `goblin`, `sha2`, `crc32fast`, `thiserror`) alongside `mzd-boot-layout`, `mzd-boot-kexec`, and `mzd-option-a2-ffx00`.
+- `#![forbid(unsafe_code)]`, built on maintained standard crates (`clap`, `serde`, `serde_json`, `toml`, `tar`, `zip`, `flate2`, `zstd`, `lz4_flex`, `goblin`, `sha2`, `crc32fast`, `walkdir`, `thiserror`) alongside `mzd-boot-layout`, `mzd-boot-kexec`, and `mzd-option-a2-ffx00`.
 - Rejects symlinks, path traversal, non-ARM32 ELFs, protected Layer-1 overwrites, and `p4` / IBC size-ceiling overflows fail-closed.
 - Emits `MZD_COMPAT_WARN` diagnostics when `mzd-kit.lock`, `mzd-kit-base` `manifest.json`, and Guest Cargo SDK crates drift out of the [`PROTOCOL_V1` compatibility matrix](../../../docs/VERSIONING.md).
 

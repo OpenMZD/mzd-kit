@@ -1253,7 +1253,7 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
             direction: CapabilityDirection::Bidirectional,
             status: VerificationStatus::VerifiedOnBench,
             notes: "Capture compact drive diagnostics and hardware logs onto a plain FAT32 USB stick so you can debug issues after a drive without cables or laptops in the car.",
-            tech_note: "Streams bounded `64 KiB` Layer-1 ring via chunked `EvtFlightRecorder` (`CmdDumpFlightRecorder` `0x0168` / `mzdctl diag`) and sweeps `$MZD_GUEST_LOG_DIR` when `MZD_DRIVE_DIAG` is present.",
+            tech_note: "Streams bounded `64 KiB` Layer-1 ring via chunked `EvtFlightRecorder` (`CmdDumpFlightRecorder` `0x0168` / `mzdctl diag`) and flushes allowlisted/sidecar logs & snapshots flat into `mzd-drive-logs/` when `MZD_DRIVE_DIAG` is present.",
             wire_ref: WireRef::Protocol {
                 label: "PROTOCOL_V1 §6.2 (0x0013) & §6.3 (0x0168)",
                 protocol_anchor: "62-events-mzdd--guest-0x00010x0025--0x00ff",

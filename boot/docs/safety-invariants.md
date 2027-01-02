@@ -42,9 +42,13 @@ Every invariant below is **fail-closed**: if any precondition cannot be verified
 - Stock's `/dev/ffx00` active kernel/cmdline/initrd sectors (`1..stock_end`) are never overwritten during install or update.
 
 ## INV-08: Clean-Room & Public-Repo Hygiene
-- **CI-enforced automatically (`cargo test -p xtask`, `cargo test --workspace`, `cargo xtask docs --check`, and `cargo xtask build-base` / `build-stage1`):**
-  - DTS/Kconfig/Stage-1 MTD, SPI-NOR, NAND, and OCOTP write locks plus runtime forbidden-device guards.
-  - Zero host `.sh`/`.py` scripts in git, `MZB1 v2` C11 parity, `slot-init` sanitizer tests, `MIT-Kenatia.txt` parity, and doc link/anchor/hygiene checks.
+- **PR CI enforced (`.github/workflows/ci.yml`):**
+  - `cargo test -p xtask`: source DTS/Kconfig MTD, SPI-NOR, NAND, and OCOTP locks; zero host `.sh`/`.py` scripts in git; `MZB1 v2` C11 parity; `slot-init` sanitizer tests; and `MIT-Kenatia.txt` parity.
+  - `cargo test --workspace`: runtime forbidden-device write guards and layout/revert invariants.
+  - `cargo xtask docs --check`: generated-doc sync, link/anchor checks, and doc hygiene lints.
+- **Release & artifact-build gates (`.github/workflows/release.yml`):**
+  - `cargo xtask build-base`: compiled-DTB and Kconfig Zero-Brick hardware lock audits.
+  - `cargo xtask build-stage1`: Stage-1 `.config` lock and `goblin` ELF forbidden-symbol / PIC relocation audits.
 - **Code-review and pre-publish enforced:**
   - Zero proprietary blobs or `.up`/`.ko`/`.bin` dumps in git.
   - Zero private LAN/VPN IPs, local lab hostnames, personal home directory paths, or internal agent identifiers.

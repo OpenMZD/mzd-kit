@@ -15,7 +15,7 @@ Mode B: Two-Stage Daily-Driver Install (4-Partition eMMC + Bare-Metal Stage 1)
   ├── /dev/mmcblk0boot1: dual-sector atomic MZB1 v2 (sectors 1 & 5) + write-once MZF1 factory anchor (2..3/6..7)
   │     └── Zero-write steady-state boots (mzb_w = 0); PARTITION_ACCESS=0 restored on Stock handoff
   ├── /dev/mmcblk0p2 (data_persist, 572.24 MiB): 100% BIT-IDENTICAL UNTOUCHED FOREVER (kernel hard-RO)
-  ├── /dev/mmcblk0p1 (resources, RelFS): dynamically shrunk from live usage, SHA-256 verified (kernel hard-RO)
+  ├── /dev/mmcblk0p1 (resources, RelFS): dynamically shrunk in place via relrs CoW; strict 1:1 verified (kernel hard-RO)
   ├── /dev/mmcblk0p3 (16 MiB ext4, 4 MiB-aligned): Pure-Stock-3.0.35 Stage 2 + car's own factory backups (kernel hard-RO forever)
   └── /dev/mmcblk0p4 (512–1,968 MiB ext4, 4 MiB-aligned): ONLY writable user-area partition (Patch 0010 MAZDA_P4_PARTNO=4)
         ├── /mzd-boot/os/{boot,rootfs,meta.toml}  (Single installed OS; power-cut-safe atomic os.next -> os swap)
