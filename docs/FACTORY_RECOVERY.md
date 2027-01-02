@@ -55,7 +55,7 @@ Use this path if `mzd-boot` is installed and you want to rescue a crashing/black
 3. **Or return to 100% bone-stock (`Restore Factory`, 0 bytes different):**
    - Plug in any ordinary FAT32 USB drive (or writable dash SD card) with **`>= 3 GB` free**. *(Your existing files are never erased; factory Mazda Navigation SD cards are hardware read-only and are ignored automatically.)*
    - Select **`Restore Factory`** → confirm **`Restore Factory`**.
-   - Keep the engine running (or press the brake pedal / open the driver door every 5 minutes) until **`Factory Restored`** appears (`~5–6 min` / measured `5m 39s` on NA `877 MiB` `p1`; proportionally `~15–18 min` on EU `~2.4 GiB` `p1`).
+   - Keep the engine running (or press the brake pedal / open the driver door every 5 minutes) until **`Factory Restored`** appears (`~6 min` / measured `5m 39s` on NA `877 MiB` `p1`; `~16 min` on EU `2,413 MiB` `p1`).
    - Remove the USB/SD drive (unlocking **`Restart`**) and press **`OK`** to reboot straight into 100% bone-stock **Mazda Connect**.
 
 > **Reminder:** Never use **Restore Factory** just to update or switch custom systems; plug in the new USB drive and choose **`Install`** instead (`~10–25 s` atomic single-slot swap with 0 Mazda `p1` writes). See [`docs/MZD_BOOT_GUIDE.md`](MZD_BOOT_GUIDE.md).
@@ -64,12 +64,19 @@ Use this path if `mzd-boot` is installed and you want to rescue a crashing/black
 
 ## 4. Recovery Path C: Official Stock Mazda Connect `.up` Firmware Recovery (Ultimate Fallback)
 
+> [!IMPORTANT]
+> **Always run `Restore Factory` BEFORE applying any official Mazda `.up` firmware update.** Restoring factory layout first gives Mazda's updater the full original `mmcblk0p1` partition table and clean `/dev/ffx00` before it rewrites Mazda Connect.
+>
+> **What if an official `.up` was applied while `mzd-boot` was still installed?** An official `.up` overwrites `/dev/ffx00` Sector 0 with the newer Mazda Connect kernel while leaving `p3`/`p4` intact (so `Hold Back` no longer fires until Stage 1 is restored). `mzd-boot` handles that post-`.up` state cleanly via live `/dev/ffx00` Sector 0 checks:
+> - **To reinstall/update:** Plug in a full `.mzd` USB stick (containing `boot/loader.bin`) in Mazda Connect and confirm **`Install`**. Stage 2 verifies `mtd0..mtd3`, refreshes `p3:/mzd-boot/factory/*` and `MZF1` on `boot1` from the newer live `/dev/ffx00` (preserving `boot1_factory_fill` and restoring `EXT_CSD[179] = 0`), re-flashes Stage 1, and updates `p4` in `~20 s`. Pressing **`Back`** on that Confirm screen opens the Main Menu so **`Restore Factory`** is never hidden.
+> - **To return to 100% bone-stock:** Select **`Restore Factory`** from that Main Menu. Because live `/dev/ffx00` Sector 0 is already valid newer `FactoryStock`, `Restore Factory` preserves live Sector 0 untouched (never overwriting it with stale pre-`.up` backups), scrubs only orphaned Stage 1 bytes past the live Stock window, restores the factory MBR + full `p1`, and scrubs `boot1`.
+
 You will **only** ever need this path if power was cut **after** `mmcblk0p1` was modified during an Install or Restore **and** the USB/SD drive holding `MZD_RECOVERY/p1-backup.tar` was physically lost, destroyed, or formatted before running Path A (`Resume`).
 
 ### Why Official `.up` Recovery Always Works
 Because `mzd-kit` **never overwrites**:
 - Mazda's permanent factory bootloader chip (`SPI-NOR mtd0..mtd8`),
-- Factory **Mazda Connect** kernel/initrd sectors (`/dev/ffx00` protected Stock `TOOB` window, `1..=7,788` on `74.00.324A`), or
+- Factory **Mazda Connect** kernel/initrd sectors (`/dev/ffx00` protected Stock `TOOB` window, dynamically probed: `1..=7,788` on NA/EU `74.00.324A`, `1..=7,790` on 4A ADR `74.00.333A`), or
 - Factory car configuration & licenses (`mmcblk0p2`),
 
 your head unit can still boot factory **Mazda Connect** and run Mazda's built-in official firmware updater to cleanly rebuild `mmcblk0p1` and `/dev/ffx00`.

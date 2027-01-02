@@ -9,8 +9,8 @@ use super::identity::{
     DEFAULT_COMPLETE_AUTO_RESTART_S, DEFAULT_INSTALLED_NAME, DEFAULT_USB_NAME,
 };
 use super::types::{
-    CompleteKind, DefaultOsChoice, ErrorScreenKind, InstallPolicy, MainMenuItem, ScratchIssue,
-    ScratchMedia, Screen, UsbBundleInfo, USB_MUTATION_PRESS_INHIBIT,
+    CompleteKind, DefaultOsChoice, ErrorScreenKind, InstallPolicy, MainMenuItem, ReturnScreen,
+    ScratchIssue, ScratchMedia, Screen, UsbBundleInfo, USB_MUTATION_PRESS_INHIBIT,
 };
 use std::time::{Duration, Instant};
 
@@ -34,6 +34,14 @@ pub struct MenuState {
     /// Stock Mazda Connect (`mzd_boot.confirm_install=1`) so `Exit`/`Back` returns straight to
     /// Stock Mazda Connect even when Two-Stage `p3`/`p4` is already installed.
     pub cancel_exits_to_stock: bool,
+    /// Return destination for direct-entry `InitialScreen::ConfirmInstall` (defaults to
+    /// `ReturnScreen::ExitToCaller`, overridden to `ReturnScreen::MainWithUsb` on post-`.up`
+    /// CMUs where existing `p3`/`p4` is present and live `/dev/ffx00` Sector 0 is `FactoryStock`
+    /// so `Back`/`Cancel` reaches the Main Menu and `Restore Factory` is never hidden).
+    pub confirm_return_to: ReturnScreen,
+    /// Optional realistic size-based duration estimate in minutes (`~6 min` NA / `~16 min` EU)
+    /// rendered on first-time `ConfirmInstall`.
+    pub first_install_est_mins: Option<u8>,
     pub default_os: DefaultOsChoice,
     /// Require a writable `>= 3 GiB` USB/SD scratch drive on `ConfirmUninstall`.
     pub require_scratch_for_uninstall: bool,
@@ -90,6 +98,8 @@ impl MenuState {
             installed_mzd_boot_sha256: None,
             is_first_time_install: false,
             cancel_exits_to_stock: false,
+            confirm_return_to: ReturnScreen::ExitToCaller,
+            first_install_est_mins: None,
             default_os: DefaultOsChoice::Custom,
             require_scratch_for_uninstall: true,
             scratch_media: None,
@@ -120,6 +130,8 @@ impl MenuState {
             installed_mzd_boot_sha256: None,
             is_first_time_install: false,
             cancel_exits_to_stock: false,
+            confirm_return_to: ReturnScreen::ExitToCaller,
+            first_install_est_mins: None,
             default_os: DefaultOsChoice::Custom,
             require_scratch_for_uninstall: true,
             scratch_media: None,
@@ -153,6 +165,8 @@ impl MenuState {
             installed_mzd_boot_sha256: None,
             is_first_time_install: false,
             cancel_exits_to_stock: false,
+            confirm_return_to: ReturnScreen::ExitToCaller,
+            first_install_est_mins: None,
             default_os: DefaultOsChoice::Custom,
             require_scratch_for_uninstall: false,
             scratch_media: None,
@@ -186,6 +200,8 @@ impl MenuState {
             installed_mzd_boot_sha256: None,
             is_first_time_install: false,
             cancel_exits_to_stock: false,
+            confirm_return_to: ReturnScreen::ExitToCaller,
+            first_install_est_mins: None,
             default_os: DefaultOsChoice::Custom,
             require_scratch_for_uninstall: false,
             scratch_media: None,
@@ -218,6 +234,8 @@ impl MenuState {
             installed_mzd_boot_sha256: None,
             is_first_time_install: false,
             cancel_exits_to_stock: false,
+            confirm_return_to: ReturnScreen::ExitToCaller,
+            first_install_est_mins: None,
             default_os: DefaultOsChoice::Custom,
             require_scratch_for_uninstall: false,
             scratch_media: None,

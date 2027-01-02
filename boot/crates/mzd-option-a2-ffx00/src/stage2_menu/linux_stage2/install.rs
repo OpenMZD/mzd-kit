@@ -49,10 +49,11 @@ fn should_run_pre_mbr_upfront_check(single_stick: bool, old_ro_root: &Path) -> b
 
 /// Guards #1 + #4A: Strictly BEFORE dropping the RO USB mount or mounting USB RW (and BEFORE any
 /// `MZD_RECOVERY/journal.toml` can be created!), verify `boot1` clean canvas and RO `p1` health +
-/// shrink plan on fresh / pre-MBR installs! Leaves `p1` mounted RO on `Ok(())`.
+/// regional `74.x` shrink plan on fresh / pre-MBR installs! Leaves `p1` mounted RO on `Ok(())`.
 fn verify_upfront_p1_and_boot1_guards(
     paths: &LinuxStage2Paths,
     p1_str: &str,
+    region: mzd_boot_layout::RegionProfile,
 ) -> Result<(), String> {
     if let Some(ref b1) = paths.boot1_path {
         crate::preflight::verify_boot1_clean_canvas(b1, true).map_err(|e| e.to_string())?;
@@ -88,7 +89,7 @@ fn verify_upfront_p1_and_boot1_guards(
         };
         let factory_mbr = parse_factory_mbr_sector(&raw_mbr, geom).map_err(|e| e.to_string())?;
         let (_files, used_p1_bytes) = measure_dir_tree(&paths.p1_dir).map_err(|e| e.to_string())?;
-        let policy = ShrinkPolicy::default();
+        let policy = ShrinkPolicy::for_region(region);
         plan_two_stage_install(&factory_mbr, used_p1_bytes.max(4096), &policy)
             .map(|_| ())
             .map_err(|e| e.to_string())
@@ -262,7 +263,7 @@ fn run_path_a_install_and_cleanup(
         scratch_dir: scratch_mnt.to_path_buf(),
         scratch_kind: ScratchMediaKind::UsbDrive,
         min_scratch_free_bytes: MIN_SCRATCH_FREE_BYTES,
-        policy: ShrinkPolicy::default(),
+        policy: ShrinkPolicy::for_region(hw.cfg.detected_region),
         bundle_path: effective_bundle_path,
         expected_stock_sha256: hw.paths.expected_stock_sha256,
         stop_after_stage_for_test: None,
@@ -342,6 +343,13 @@ pub(super) fn execute_first_time_install(
         }
     };
 
+    // Single canonical SPI-NOR mtd0..mtd3 allowlist preflight strictly BEFORE any USB RW mount,
+    // journal creation, or internal eMMC/NAND mutation!
+    if let Err(err) = crate::pid1_helper::linux_sys::verify_live_stage2_bootloader_preflight() {
+        hw.finish_vip_for_action(vip_guard);
+        return fail_install(ERR_INS_PREFLIGHT, err, false);
+    }
+
     let _ = fs::create_dir_all(&hw.paths.p1_dir);
     let _ = fs::create_dir_all(&hw.paths.p3_dir);
     let _ = fs::create_dir_all(&hw.paths.data_dir);
@@ -351,7 +359,9 @@ pub(super) fn execute_first_time_install(
 
     let mut p1_mounted_ro_upfront = false;
     if should_run_pre_mbr_upfront_check(single_stick, &old_ro_root) {
-        if let Err(err) = verify_upfront_p1_and_boot1_guards(&hw.paths, &p1_str) {
+        if let Err(err) =
+            verify_upfront_p1_and_boot1_guards(&hw.paths, &p1_str, hw.cfg.detected_region)
+        {
             hw.finish_vip_for_action(vip_guard);
             return fail_install(ERR_INS_PREFLIGHT, err, false);
         }

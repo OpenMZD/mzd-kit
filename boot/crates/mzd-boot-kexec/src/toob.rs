@@ -34,6 +34,9 @@ pub const MAX_TOOB_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
 pub const MTD0_BOOTSTRAP_BYTES: usize = 64 * 1024;
 pub const MTD2_IBC_BYTES: usize = 128 * 1024;
 pub const MTD3_IBC_BYTES: usize = 128 * 1024;
+/// Expected first byte of SPI-NOR `mtd1` (`boot_select` flag): `0xff` selects normal `mtd2`
+/// (`ibc1`) boot rather than `mtd3` (`ibc2`) recovery mode.
+pub const MTD1_BOOT_SELECT_NORMAL_BYTE: u8 = 0xff;
 
 /// Architecture-exact `O_NOFOLLOW` constant (zero external crates).
 #[cfg(all(target_os = "linux", any(target_arch = "arm", target_arch = "aarch64")))]
@@ -79,17 +82,56 @@ pub struct BootloaderCheckReport {
     pub allowlisted: bool,
 }
 
-/// Combined read-only preflight result for `mtd0`, `mtd2`, `mtd3`.
+/// Combined read-only preflight result for `mtd0`, `mtd1`, `mtd2`, `mtd3`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BootloaderPreflightReport {
     pub mtd0: BootloaderCheckReport,
+    /// First byte read strictly `O_RDONLY` from `mtd1` (`0xff` = normal `mtd2-ibc1` boot).
+    pub mtd1_first_byte: u8,
     pub mtd2: BootloaderCheckReport,
     pub mtd3: BootloaderCheckReport,
 }
 
 impl BootloaderPreflightReport {
+    /// True iff `mtd1[0] == 0xff` (normal `mtd2` `ibc1` boot; not in `mtd3` recovery mode).
+    pub const fn mtd1_normal_boot(&self) -> bool {
+        self.mtd1_first_byte == MTD1_BOOT_SELECT_NORMAL_BYTE
+    }
+
     pub fn all_allowlisted(&self) -> bool {
-        self.mtd0.allowlisted && self.mtd2.allowlisted && self.mtd3.allowlisted
+        self.mtd0.allowlisted
+            && self.mtd1_normal_boot()
+            && self.mtd2.allowlisted
+            && self.mtd3.allowlisted
+    }
+
+    /// Return a concise diagnostic reason when any `mtd0..mtd3` check failed, or `None` on pass.
+    pub fn mismatch_summary(&self) -> Option<String> {
+        if !self.mtd0.allowlisted {
+            return Some(format!(
+                "unrecognized mtd0 (IBS) sha256={}",
+                self.mtd0.sha256
+            ));
+        }
+        if !self.mtd1_normal_boot() {
+            return Some(format!(
+                "mtd1[0]=0x{:02x} (expected 0x{:02x} for normal mtd2-ibc1 boot; CMU appears in recovery mode)",
+                self.mtd1_first_byte, MTD1_BOOT_SELECT_NORMAL_BYTE
+            ));
+        }
+        if !self.mtd2.allowlisted {
+            return Some(format!(
+                "unrecognized mtd2 (IBC1) sha256={}",
+                self.mtd2.sha256
+            ));
+        }
+        if !self.mtd3.allowlisted {
+            return Some(format!(
+                "unrecognized mtd3 (IBC2) sha256={}",
+                self.mtd3.sha256
+            ));
+        }
+        None
     }
 }
 
@@ -365,16 +407,25 @@ pub fn check_bootloader_partition_ro(
     })
 }
 
-/// Run the full read-only SPI-NOR bootloader allowlist check across `mtd0`, `mtd2`, and `mtd3`.
+/// Run the single canonical read-only SPI-NOR bootloader allowlist check across `mtd0..mtd3`
+/// (`mtd0` 64 KiB IBS SHA-256, `mtd1[0] == 0xff` normal boot-select prefix, `mtd2` 128 KiB IBC1
+/// SHA-256, `mtd3` 128 KiB IBC2 SHA-256), strictly `O_RDONLY | O_NOFOLLOW | O_CLOEXEC`.
 pub fn verify_bootloader_preflight_ro(
     mtd0_path: &Path,
+    mtd1_path: &Path,
     mtd2_path: &Path,
     mtd3_path: &Path,
 ) -> Result<BootloaderPreflightReport, ToobError> {
     let mtd0 = check_bootloader_partition_ro(BootloaderPartition::Mtd0Bootstrap, mtd0_path)?;
+    let mtd1_first_byte = read_ro_prefix_exact(mtd1_path, 1)?[0];
     let mtd2 = check_bootloader_partition_ro(BootloaderPartition::Mtd2Ibc1, mtd2_path)?;
     let mtd3 = check_bootloader_partition_ro(BootloaderPartition::Mtd3Ibc2, mtd3_path)?;
-    Ok(BootloaderPreflightReport { mtd0, mtd2, mtd3 })
+    Ok(BootloaderPreflightReport {
+        mtd0,
+        mtd1_first_byte,
+        mtd2,
+        mtd3,
+    })
 }
 
 /// Parse a 512-byte MBR sector 0 into a [`FactoryMbrLayout`] (read-only).
@@ -742,6 +793,61 @@ mod tests {
             })
             .expect("spawn 128 KiB stack thread");
         handle.join().expect("128 KiB stack thread panicked");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_bootloader_preflight_ro_checks_mtd1_prefix_and_fits_128kib_stack() {
+        let dir = std::env::temp_dir().join(format!(
+            "mzd-kexec-mtd-128k-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let m0 = dir.join("mtd0");
+        let m1 = dir.join("mtd1");
+        let m2 = dir.join("mtd2");
+        let m3 = dir.join("mtd3");
+        std::fs::write(&m0, vec![0x11u8; MTD0_BOOTSTRAP_BYTES]).unwrap();
+        // Multi-byte mtd1 image where only byte 0 is read (prefix-only check).
+        let mut m1_bytes = vec![0x00u8; 64 * 1024];
+        m1_bytes[0] = 0xff;
+        std::fs::write(&m1, &m1_bytes).unwrap();
+        std::fs::write(&m2, vec![0x22u8; MTD2_IBC_BYTES]).unwrap();
+        std::fs::write(&m3, vec![0x33u8; MTD3_IBC_BYTES]).unwrap();
+
+        let (p0, p1, p2, p3) = (m0.clone(), m1.clone(), m2.clone(), m3.clone());
+        let rep = std::thread::Builder::new()
+            .name("mtd-preflight-128k".to_string())
+            .stack_size(128 * 1024)
+            .spawn(move || verify_bootloader_preflight_ro(&p0, &p1, &p2, &p3).unwrap())
+            .expect("spawn 128 KiB stack thread")
+            .join()
+            .expect("128 KiB stack thread panicked");
+        assert!(rep.mtd1_normal_boot());
+        assert_eq!(rep.mtd1_first_byte, 0xff);
+        assert!(!rep.all_allowlisted());
+        assert!(rep
+            .mismatch_summary()
+            .unwrap()
+            .contains("unrecognized mtd0"));
+
+        // Flip mtd1[0] to 0x00 (ibc2 recovery mode) -> mtd1_normal_boot() fails closed.
+        m1_bytes[0] = 0x00;
+        std::fs::write(&m1, &m1_bytes).unwrap();
+        let mut rep_rec = verify_bootloader_preflight_ro(&m0, &m1, &m2, &m3).unwrap();
+        assert!(!rep_rec.mtd1_normal_boot());
+        assert_eq!(rep_rec.mtd1_first_byte, 0x00);
+        // Even if mtd0/mtd2/mtd3 hashes matched, mtd1[0] != 0xff MUST fail all_allowlisted()!
+        rep_rec.mtd0.allowlisted = true;
+        rep_rec.mtd2.allowlisted = true;
+        rep_rec.mtd3.allowlisted = true;
+        assert!(!rep_rec.all_allowlisted());
+        assert!(rep_rec.mismatch_summary().unwrap().contains("mtd1[0]=0x00"));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

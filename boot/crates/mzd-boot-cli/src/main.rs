@@ -34,7 +34,7 @@ pub(crate) fn print_usage() {
         "mzd-boot {} (ZERO internal flash writes)\n\
          \n\
          Usage:\n\
-           mzd-boot preflight [--mtd0 <PATH>] [--mtd2 <PATH>] [--mtd3 <PATH>] [--mbr <PATH>] [--total-sectors <N>] [--json]\n\
+           mzd-boot preflight [--mtd0 <PATH>] [--mtd1 <PATH>] [--mtd2 <PATH>] [--mtd3 <PATH>] [--mbr <PATH>] [--total-sectors <N>] [--json]\n\
            mzd-boot plan [--region na|4a|eu | --used-mib <MiB>] [--p1-mib <MiB>] [--min-p3-mib <MiB>] [--json]\n\
            mzd-boot verify-revert [--region na|4a|eu | --used-mib <MiB>] [--p1-mib <MiB>] [--json]\n\
            mzd-boot verify-bundle --bundle <FILE.mzd> [--json]\n\

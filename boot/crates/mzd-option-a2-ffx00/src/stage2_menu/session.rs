@@ -138,17 +138,24 @@ pub fn build_initial_menu_state(
         }
     };
 
-    let (installed_meta, is_installed_two_stage, default_os, mzd_boot_sha, failed_boot_loop) =
-        match loaded {
-            Some(ref snap) => (
-                snap.os_meta.clone(),
-                snap.is_installed_two_stage(),
-                default_os_to_choice(snap.default_os),
-                snap.mzd_boot_sha256.clone(),
-                snap.is_boot_loop_exhausted(),
-            ),
-            None => (None, false, DefaultOsChoice::Custom, None, false),
-        };
+    let (
+        installed_meta,
+        is_installed_two_stage,
+        default_os,
+        mzd_boot_sha,
+        failed_boot_loop,
+        ffx00_is_factory_stock,
+    ) = match loaded {
+        Some(ref snap) => (
+            snap.os_meta.clone(),
+            snap.is_installed_two_stage(),
+            default_os_to_choice(snap.default_os),
+            snap.mzd_boot_sha256.clone(),
+            snap.is_boot_loop_exhausted(),
+            snap.ffx00_is_factory_stock,
+        ),
+        None => (None, false, DefaultOsChoice::Custom, None, false, false),
+    };
 
     let installed_name_opt = installed_meta.as_ref().map(|m| m.name.as_str());
     let installed_id = installed_meta.as_ref().and_then(|m| m.id.clone());
@@ -188,6 +195,13 @@ pub fn build_initial_menu_state(
     state.default_os = default_os;
     state.require_scratch_for_uninstall = true;
     state.cancel_exits_to_stock = cfg.cancel_exits_to_stock || is_first_time;
+    state.confirm_return_to = if !is_first_time && ffx00_is_factory_stock {
+        mzd_boot_menu::state::ReturnScreen::MainWithUsb
+    } else {
+        mzd_boot_menu::state::ReturnScreen::ExitToCaller
+    };
+    state.first_install_est_mins =
+        is_first_time.then(|| cfg.detected_region.estimated_first_install_minutes());
     state
 }
 

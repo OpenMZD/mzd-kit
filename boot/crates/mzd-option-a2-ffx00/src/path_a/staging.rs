@@ -14,8 +14,8 @@ use crate::tar_stream::{
     extract_cpio_zst_reader_to_dir_with_writeback, hash_dir_tree_with_policy,
 };
 use crate::{
-    OptionA2Error, SECTOR_SIZE, extract_stock_components_from_ffx00,
-    write_atomic_regular_backup_with_progress,
+    ExtractedStockComponents, OptionA2Error, SECTOR_SIZE, extract_stock_components_from_ffx00,
+    write_atomic_regular_backup, write_atomic_regular_backup_with_progress,
 };
 use mzd_boot_layout::os_meta::{
     FACTORY_MBR_REL_PATH, FACTORY_SECTOR0_REL_PATH, OsMeta, save_os_meta_atomic,
@@ -53,6 +53,32 @@ pub fn stage_two_stage_p3_factory_files(
         expected_stage2_overlay_sha256,
         |_, _| {},
     )
+}
+
+/// Refresh `p3:/mzd-boot/factory/{ffx00-sector0.bin,stock-zimage,stock-initrd,stock-cmdline}`
+/// atomically from live `/dev/ffx00` `FactoryStock` during post-`.up` self-repair, preserving
+/// the existing original `mbr-factory.bin` untouched!
+pub(super) fn refresh_p3_stock_factory_files_from_live_ffx00(
+    p3_rw_dir: &Path,
+    ffx00_path: &Path,
+    live_factory_s0: &[u8; SECTOR_SIZE],
+) -> Result<ExtractedStockComponents, OptionA2Error> {
+    let factory_dir = p3_rw_dir.join("mzd-boot/factory");
+    fs::create_dir_all(&factory_dir)
+        .map_err(|e| OptionA2Error::Io(format!("create {}: {e}", factory_dir.display())))?;
+
+    let stock = extract_stock_components_from_ffx00(ffx00_path, live_factory_s0)?;
+    let cmd_bytes = format!("{}\n", stock.stock_cmdline.trim());
+    for (rel_path, data) in [
+        (FACTORY_SECTOR0_REL_PATH, live_factory_s0.as_slice()),
+        (STAGE2_STOCK_ZIMAGE_REL, stock.stock_zimage.as_slice()),
+        (STAGE2_STOCK_INITRD_REL, stock.stock_initrd.as_slice()),
+        (STAGE2_STOCK_CMDLINE_REL, cmd_bytes.as_bytes()),
+    ] {
+        write_atomic_regular_backup(&p3_rw_dir.join(rel_path), data)?;
+    }
+    sync_os_partition_durable(&factory_dir);
+    Ok(stock)
 }
 
 /// Progress-reporting variant of [`stage_two_stage_p3_factory_files`] using incremental

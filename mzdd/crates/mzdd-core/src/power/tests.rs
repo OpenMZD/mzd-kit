@@ -1013,3 +1013,63 @@ fn acc_ever_on_stays_false_across_idle_prewake_and_latches_on_real_acc() {
     assert!(normal.is_prewake_active());
     assert!(normal.acc_ever_on());
 }
+
+#[test]
+fn verify_stock_backup_accepts_dynamic_74_324a_and_4a_adr_74_333a_toob_geometries() {
+    use std::fs;
+
+    fn make_toob_sector(end_excl: u32, kernel_start: u32) -> [u8; 512] {
+        let mut s0 = [0u8; 512];
+        s0[0..4].copy_from_slice(&0x424f_4f54u32.to_le_bytes());
+        s0[4..8].copy_from_slice(&2u32.to_le_bytes());
+        let k_secs = end_excl - kernel_start - 1;
+        // Entry 0: type=0 kernel
+        s0[0x40..0x44].copy_from_slice(&0u32.to_le_bytes());
+        s0[0x44..0x48].copy_from_slice(&20u32.to_le_bytes());
+        s0[0x48..0x4c].copy_from_slice(&(k_secs * 512).to_le_bytes());
+        s0[0x4c..0x50].copy_from_slice(&kernel_start.to_le_bytes());
+        s0[0x50..0x54].copy_from_slice(&k_secs.to_le_bytes());
+        // Entry 1: type=1 initrd
+        s0[0x54..0x58].copy_from_slice(&1u32.to_le_bytes());
+        s0[0x58..0x5c].copy_from_slice(&20u32.to_le_bytes());
+        s0[0x5c..0x60].copy_from_slice(&512u32.to_le_bytes());
+        s0[0x60..0x64].copy_from_slice(&(end_excl - 1).to_le_bytes());
+        s0[0x64..0x68].copy_from_slice(&1u32.to_le_bytes());
+        s0
+    }
+
+    let dir = std::env::temp_dir().join(format!("mzdd-stock-bak-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    // NA/EU 74.00.324A (7,784 / 7,789 sectors) AND 4A ADR 74.00.333A (7,786 / 7,791 sectors) pass.
+    for (entries_end, file_secs) in [(7_784u32, 7_784u32), (7_786, 7_786), (7_786, 7_791)] {
+        let p = dir.join(format!("stock-{entries_end}-{file_secs}.bin"));
+        let mut img = vec![0u8; (file_secs as usize) * 512];
+        img[..512].copy_from_slice(&make_toob_sector(entries_end, 1));
+        fs::write(&p, &img).unwrap();
+        assert!(
+            verify_stock_backup(&p),
+            "expected valid Stock TOOB ({entries_end}/{file_secs} sectors) to pass"
+        );
+    }
+
+    // Truncated file, Stage 1 TOOB (kernel start >= 512), and non-TOOB zeros fail closed.
+    let trunc = dir.join("trunc.bin");
+    let mut t_img = vec![0u8; 7_780 * 512];
+    t_img[..512].copy_from_slice(&make_toob_sector(7_786, 1));
+    fs::write(&trunc, &t_img).unwrap();
+    assert!(!verify_stock_backup(&trunc));
+
+    let stage1 = dir.join("stage1.bin");
+    let mut s1_img = vec![0u8; 8_220 * 512];
+    s1_img[..512].copy_from_slice(&make_toob_sector(8_220, 8_208));
+    fs::write(&stage1, &s1_img).unwrap();
+    assert!(!verify_stock_backup(&stage1));
+
+    let zeros = dir.join("zeros.bin");
+    fs::write(&zeros, vec![0u8; 7_784 * 512]).unwrap();
+    assert!(!verify_stock_backup(&zeros));
+
+    let _ = fs::remove_dir_all(&dir);
+}

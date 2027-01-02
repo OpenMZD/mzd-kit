@@ -316,6 +316,14 @@ fn path_a_unified_cpio_rootfs_swap_preserves_symlinks_and_verifies_sha256() {
 
     let ffx00 = base.join("ffx00.img");
     let (_s0, _stock_sha) = make_synthetic_ffx00(&ffx00);
+    // Installed Two-Stage CMU has Stage 1 2-entry TOOB in Sector 0 (not FactoryStock).
+    let stage1_s0 = crate::build_option_a2_toob_sector(78_548, 154, 23).unwrap();
+    {
+        use std::io::{Seek, SeekFrom, Write};
+        let mut f = fs::OpenOptions::new().write(true).open(&ffx00).unwrap();
+        f.seek(SeekFrom::Start(0)).unwrap();
+        f.write_all(&stage1_s0).unwrap();
+    }
     let boot1 = base.join("boot1.img");
     fs::write(&boot1, vec![0u8; 512 * 1024]).unwrap();
     write_mzb1_atomic_to_boot1(&boot1, &Mzb1ControlBlock::default(), true).unwrap();
@@ -857,5 +865,153 @@ fn single_slot_update_with_progress_emits_smooth_monotonic_zero_to_hundred() {
             .iter()
             .any(|(p, _)| *p == PathAProgressPhase::Finalizing)
     );
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn seed_stale_post_up_p3_and_boot1(
+    root: &Path,
+    p3_dir: &Path,
+    boot1: &Path,
+) -> ([u8; 512], [u8; 512]) {
+    use crate::mzf1::ensure_mzf1_anchor;
+    use mzd_boot_layout::os_meta::{FACTORY_MBR_REL_PATH, FACTORY_SECTOR0_REL_PATH};
+    use mzd_boot_layout::two_stage_mbr::{
+        STAGE2_STOCK_CMDLINE_REL, STAGE2_STOCK_INITRD_REL, STAGE2_STOCK_ZIMAGE_REL,
+    };
+
+    fs::create_dir_all(p3_dir.join("mzd-boot/factory")).unwrap();
+    let (stale_s0, stale_stock_sha) = make_synthetic_ffx00(&root.join("stale_ffx00.img"));
+    let factory_mbr = make_synthetic_factory_mbr(&FactoryMbrLayout::hardware_factory());
+    write_atomic_regular_backup(&p3_dir.join(FACTORY_MBR_REL_PATH), &factory_mbr).unwrap();
+    write_atomic_regular_backup(&p3_dir.join(FACTORY_SECTOR0_REL_PATH), &stale_s0).unwrap();
+    write_atomic_regular_backup(&p3_dir.join(STAGE2_STOCK_ZIMAGE_REL), b"stale-zimage").unwrap();
+    write_atomic_regular_backup(&p3_dir.join(STAGE2_STOCK_INITRD_REL), b"stale-initrd").unwrap();
+    write_atomic_regular_backup(&p3_dir.join(STAGE2_STOCK_CMDLINE_REL), b"stale-cmdline\n")
+        .unwrap();
+    fs::write(boot1, vec![0xffu8; 1024 * 1024]).unwrap();
+    ensure_mzf1_anchor(boot1, &stale_s0, stale_stock_sha, true, false).unwrap();
+    write_mzb1_atomic_to_boot1(boot1, &Mzb1ControlBlock::default(), true).unwrap();
+    (factory_mbr, stale_s0)
+}
+
+#[test]
+fn post_up_single_slot_update_refreshes_p3_and_mzf1_preserving_boot1_fill_and_flashes_stage1() {
+    use crate::mzf1::read_mzf1_anchor;
+    use mzd_boot_layout::os_meta::{FACTORY_MBR_REL_PATH, FACTORY_SECTOR0_REL_PATH};
+    use mzd_boot_layout::two_stage_mbr::{
+        STAGE2_STOCK_CMDLINE_REL, STAGE2_STOCK_INITRD_REL, STAGE2_STOCK_ZIMAGE_REL,
+    };
+
+    let root = std::env::temp_dir().join(format!(
+        "mzd-a2-post-up-update-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    let p3_dir = root.join("p3");
+    let p4_dir = root.join("p4");
+    let boot1 = root.join("boot1.img");
+    fs::create_dir_all(&p4_dir).unwrap();
+    let (factory_mbr, stale_s0) = seed_stale_post_up_p3_and_boot1(&root, &p3_dir, &boot1);
+
+    let ffx00 = root.join("ffx00.img");
+    let (newer_s0, newer_stock_sha, _) = super::make_synthetic_newer_post_up_ffx00(
+        &ffx00,
+        b"console=ttymxc1,115200 up=1\0",
+        0x66,
+        0xCD,
+    );
+    let os_cpio = build_newc_archive(&[CpioEntry {
+        name: "bin/init",
+        mode: CPIO_MODE_REG_EXEC,
+        data: b"#!/bin/sh\necho post-up\n",
+    }])
+    .unwrap();
+    let base_opts = |bundle_path: PathBuf| SingleSlotUpdateOptions {
+        p4_dir: p4_dir.clone(),
+        p3_dir: p3_dir.clone(),
+        ffx00_path: ffx00.clone(),
+        boot1_path: boot1.clone(),
+        auth: WriteSafetyAuth {
+            allow_regular_file: true,
+            ..WriteSafetyAuth::default()
+        },
+        bundle_path,
+        expected_stock_sha256: None,
+        allow_p3_overlay_refresh: true,
+    };
+
+    // 1. OS-only bundle without boot/loader.bin fails closed upfront with 0 writes.
+    let os_only = build_test_mzd_bundle(
+        &root.join("os-only.mzd"),
+        &TestMzdBundleSpec::os_only("greenlight", "Greenlight", "2.5.0", os_cpio.clone()),
+    );
+    let err = execute_single_slot_update(&base_opts(os_only))
+        .expect_err("post-.up OS-only bundle without loader.bin must fail closed");
+    assert!(matches!(err, OptionA2Error::InvalidInput(_)));
+    assert_eq!(
+        read_prefix_512(&p3_dir.join(FACTORY_SECTOR0_REL_PATH)).unwrap(),
+        stale_s0
+    );
+
+    // 2. Full bundle refreshes p3 + MZF1 (preserving boot1_factory_fill = 0xFF), flashes Stage 1
+    //    over dirty orphaned tail, and updates p4.
+    let (s1_new, ov_new) = make_synthetic_boot_pair("post-up", 3, 0x91);
+    let s1_new_sha = Sha256::hash_bytes(&s1_new);
+    let ei_new = make_synthetic_early_init_zst("post-up");
+    let full = build_test_mzd_bundle(
+        &root.join("full-post-up.mzd"),
+        &TestMzdBundleSpec::two_stage(
+            "greenlight",
+            "Greenlight",
+            "2.5.0",
+            os_cpio,
+            s1_new,
+            ov_new,
+            ei_new,
+        ),
+    );
+    let rep = execute_single_slot_update(&base_opts(full)).expect("post-.up self-repair update");
+    assert_eq!(rep.os_meta.version.as_deref(), Some("2.5.0"));
+    assert_eq!(
+        read_prefix_512(&p3_dir.join(FACTORY_MBR_REL_PATH)).unwrap(),
+        factory_mbr
+    );
+    assert_eq!(
+        read_prefix_512(&p3_dir.join(FACTORY_SECTOR0_REL_PATH)).unwrap(),
+        newer_s0
+    );
+    assert_eq!(
+        fs::read_to_string(p3_dir.join(STAGE2_STOCK_CMDLINE_REL)).unwrap(),
+        "console=ttymxc1,115200 up=1\n"
+    );
+    assert_eq!(
+        fs::metadata(p3_dir.join(STAGE2_STOCK_ZIMAGE_REL))
+            .unwrap()
+            .len(),
+        4_002 * 512
+    );
+    assert_eq!(
+        fs::metadata(p3_dir.join(STAGE2_STOCK_INITRD_REL))
+            .unwrap()
+            .len(),
+        3_782 * 512
+    );
+    let mzf1 = read_mzf1_anchor(&boot1).unwrap().unwrap().anchor;
+    assert_eq!(mzf1.factory_sector0, newer_s0);
+    assert_eq!(mzf1.stock_protected_sha256, newer_stock_sha);
+    assert_eq!(mzf1.boot1_factory_fill, 0xff);
+    assert_eq!(
+        inspect_installed_stage1_mzd1(&ffx00)
+            .unwrap()
+            .unwrap()
+            .sha256,
+        s1_new_sha
+    );
+    let mzb = read_mzb1_from_boot1(&boot1, true).unwrap().unwrap().block;
+    assert!(mzb.trial_pending && mzb.default_os == DefaultOs::Custom);
     let _ = fs::remove_dir_all(&root);
 }

@@ -40,8 +40,14 @@ fn validate_scratch_dev_hint(raw: &str) -> Result<(), KexecError> {
     Ok(())
 }
 
-/// Validate a 512-byte factory Stock 3.0.35 sector-0 `TOOB` (all entries strictly in `1..=7,788`).
+/// Validate a 512-byte factory Stock 3.0.35 sector-0 `TOOB` dynamically against `Ffx00Layout`
+/// invariants (accepting `74.00.324A` `7,784` sectors, 4A ADR `74.00.333A` `7,786` / `7,791`
+/// sectors, and any other valid factory Stock layout while rejecting Stage 1 / Option A2 tables).
 pub fn validate_factory_sector0_for_helper(sector0: &[u8; 512]) -> Result<(), KexecError> {
+    const STOCK_KERNEL_MAX_START_SECTOR: u32 = 512;
+    const STOCK_TAIL_GUARD_SECTORS: u32 = 5;
+    const FFX00_MAX_SAFE_END_SECTORS: u32 = 262_144 - 64;
+
     let magic = u32::from_le_bytes(sector0[0..4].try_into().unwrap());
     if magic != 0x424f_4f54 {
         return Err(KexecError::InvalidInput(format!(
@@ -55,28 +61,47 @@ pub fn validate_factory_sector0_for_helper(sector0: &[u8; 512]) -> Result<(), Ke
         )));
     }
     let mut has_kernel = false;
+    let mut max_end_excl = 0u32;
     for i in 0..count {
         let off = 0x40 + i * 20;
         let kind = u32::from_le_bytes(sector0[off..off + 4].try_into().unwrap());
         let esz = u32::from_le_bytes(sector0[off + 4..off + 8].try_into().unwrap());
+        let payload_bytes = u32::from_le_bytes(sector0[off + 8..off + 12].try_into().unwrap());
         let start = u32::from_le_bytes(sector0[off + 12..off + 16].try_into().unwrap());
         let nsec = u32::from_le_bytes(sector0[off + 16..off + 20].try_into().unwrap());
         let end = start
             .checked_add(nsec)
             .ok_or_else(|| KexecError::InvalidInput("factory sector 0 overflow".to_string()))?;
-        if esz != 20 || start < 1 || nsec == 0 || end > 7_789 {
+        if esz != 20
+            || start < 1
+            || nsec == 0
+            || payload_bytes == 0
+            || u64::from(payload_bytes) > u64::from(nsec) * 512
+            || end > FFX00_MAX_SAFE_END_SECTORS
+        {
             return Err(KexecError::InvalidInput(format!(
-                "factory sector 0 entry[{i}] range [{start}..{end}) outside Stock 1..=7,788"
+                "factory sector 0 entry[{i}] invalid geometry [{start}..{end}) payload={payload_bytes}"
             )));
         }
         if kind == 0 {
+            if start >= STOCK_KERNEL_MAX_START_SECTOR {
+                return Err(KexecError::InvalidInput(format!(
+                    "factory sector 0 type=0 kernel starts at {start} >= {STOCK_KERNEL_MAX_START_SECTOR} (not a factory Stock TOOB)"
+                )));
+            }
             has_kernel = true;
         }
+        max_end_excl = max_end_excl.max(end);
     }
     if !has_kernel {
         return Err(KexecError::InvalidInput(
             "factory sector 0 missing type=0 kernel entry".to_string(),
         ));
+    }
+    if max_end_excl.saturating_add(STOCK_TAIL_GUARD_SECTORS) >= FFX00_MAX_SAFE_END_SECTORS {
+        return Err(KexecError::InvalidInput(format!(
+            "factory sector 0 end {max_end_excl} leaves insufficient IBC tail headroom"
+        )));
     }
     Ok(())
 }

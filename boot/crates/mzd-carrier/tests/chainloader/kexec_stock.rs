@@ -1004,6 +1004,25 @@ fn kexec_stock_stage2_overlay_builds_direct_entry_and_rejects_invalid_inputs() {
         Err(KexecError::InvalidInput(_))
     ));
 
+    // 4A ADR 74.00.333A (7,786 entries / 7,791 protected sectors) must pass dynamically!
+    let mut adr4a_s0 = [0u8; 512];
+    adr4a_s0[0..4].copy_from_slice(&0x424f_4f54u32.to_le_bytes());
+    adr4a_s0[4..8].copy_from_slice(&2u32.to_le_bytes());
+    // Entry 0: kernel [1..4700)
+    adr4a_s0[0x40..0x44].copy_from_slice(&0u32.to_le_bytes());
+    adr4a_s0[0x44..0x48].copy_from_slice(&20u32.to_le_bytes());
+    adr4a_s0[0x48..0x4c].copy_from_slice(&(4699u32 * 512).to_le_bytes());
+    adr4a_s0[0x4c..0x50].copy_from_slice(&1u32.to_le_bytes());
+    adr4a_s0[0x50..0x54].copy_from_slice(&4699u32.to_le_bytes());
+    // Entry 1: initrd [4700..7786) -> 7,791 protected sectors with 5-sector guard!
+    adr4a_s0[0x54..0x58].copy_from_slice(&1u32.to_le_bytes());
+    adr4a_s0[0x58..0x5c].copy_from_slice(&20u32.to_le_bytes());
+    adr4a_s0[0x5c..0x60].copy_from_slice(&(3086u32 * 512).to_le_bytes());
+    adr4a_s0[0x60..0x64].copy_from_slice(&4700u32.to_le_bytes());
+    adr4a_s0[0x64..0x68].copy_from_slice(&3086u32.to_le_bytes());
+    mzd_carrier::validate_factory_sector0_for_helper(&adr4a_s0)
+        .expect("4A ADR 7,786/7,791 sector TOOB must pass");
+
     // 6. Real CLI E2E
     assert_stage2_overlay_cli_e2e(&toob_img, &gz_overlay);
 }

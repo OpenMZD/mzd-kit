@@ -277,27 +277,61 @@ pub(super) fn flush_blkdev_cache(file: &File, _is_block: bool) {
     let _ = file.sync_all();
 }
 
-/// On Linux hardware, perform a strictly read-only 512-byte read from `/dev/mmcblk0` offset 0
-/// so the kernel `mmc_block` driver switches `EXT_CSD[179]` `PARTITION_ACCESS` back to `0`
-/// (User Data Area) before rebooting into Stock IBC/U-Boot.
+/// On Linux hardware, perform a strictly read-only `BLKFLSBUF` + 512-byte read from `/dev/mmcblk0`
+/// offset 0 so `mmc_blk_part_switch()` unconditionally restores `EXT_CSD[179] PARTITION_ACCESS = 0`
+/// (User Data Area) before rebooting into Stock Linux `3.0.35` (Zero-Brick Invariant #6).
 #[cfg(target_os = "linux")]
-pub(super) fn switch_emmc_back_to_user_area_ro() {
-    use crate::SECTOR_SIZE;
-    use std::io::Read;
-
-    let p = Path::new("/dev/mmcblk0");
-    if let Ok(sym) = std::fs::symlink_metadata(p)
-        && !sym.file_type().is_symlink()
-        && sym.file_type().is_block_device()
-        && let Ok(mut f) = OpenOptions::new()
-            .read(true)
-            .custom_flags(crate::os_o_nofollow() | crate::os_o_cloexec())
-            .open(p)
-    {
-        let mut sec0 = [0u8; SECTOR_SIZE];
-        let _ = f.read_exact(&mut sec0);
+pub fn restore_emmc_user_area_if_linux(is_hardware_block: bool) -> Result<(), OptionA2Error> {
+    if !is_hardware_block {
+        return Ok(());
     }
+    let switched = mzd_boot_kexec::kexec::switch_emmc_to_user_area(Path::new("/dev/mmcblk0"))
+        .map_err(|e| {
+            OptionA2Error::Io(format!(
+                "restore eMMC EXT_CSD[179] PARTITION_ACCESS=0 via /dev/mmcblk0: {e}"
+            ))
+        })?;
+    if !switched {
+        return Err(OptionA2Error::Io(
+            "restore eMMC EXT_CSD[179] PARTITION_ACCESS=0 failed: /dev/mmcblk0 missing".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(super) fn switch_emmc_back_to_user_area_ro() {}
+pub fn restore_emmc_user_area_if_linux(_is_hardware_block: bool) -> Result<(), OptionA2Error> {
+    Ok(())
+}
+
+/// RAII guard guaranteeing `EXT_CSD[179] PARTITION_ACCESS = 0` is restored on EVERY exit path
+/// (including error returns and unwinds) after accessing hardware `/dev/mmcblk0boot1`.
+/// Call [`Self::restore_now`] on normal exit paths to propagate failures loudly.
+pub(super) struct EmmcUserAreaGuard {
+    active: bool,
+}
+
+impl EmmcUserAreaGuard {
+    pub(super) fn arm(is_hardware_block: bool) -> Self {
+        Self {
+            active: is_hardware_block,
+        }
+    }
+
+    pub(super) fn restore_now(mut self) -> Result<(), OptionA2Error> {
+        let was_active = self.active;
+        self.active = false;
+        restore_emmc_user_area_if_linux(was_active)
+    }
+}
+
+impl Drop for EmmcUserAreaGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            if let Err(e) = restore_emmc_user_area_if_linux(true) {
+                eprintln!("MZF1_EMMC_USER_AREA_RESTORE_WARN: {e}");
+            }
+        }
+    }
+}

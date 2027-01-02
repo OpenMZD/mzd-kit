@@ -14,9 +14,9 @@ use crate::toob::{
     validate_factory_sector0_for_total,
 };
 use crate::{
-    ARM_ZIMAGE_MAGIC_LE, ARM_ZIMAGE_MAGIC_OFFSET, FFX_ERASED_FILL_BYTE, LINUX7_CMDLINE_SECTOR,
-    OptionA2Error, SECTOR_SIZE, STOCK_PROTECTED_FIRST_SECTOR, STOCK_PROTECTED_LAST_SECTOR_INCL,
-    TOOB_TYPE_CMDLINE, TOOB_TYPE_INITRD, TOOB_TYPE_KERNEL, WriteSafetyAuth,
+    ARM_ZIMAGE_MAGIC_LE, ARM_ZIMAGE_MAGIC_OFFSET, FFX_ERASED_FILL_BYTE, FFX00_SLOT_ALIGN_SECTORS,
+    OptionA2Error, SECTOR_SIZE, STOCK_PROTECTED_FIRST_SECTOR, TOOB_TYPE_CMDLINE, TOOB_TYPE_INITRD,
+    TOOB_TYPE_KERNEL, WriteSafetyAuth,
 };
 use std::path::Path;
 
@@ -86,6 +86,20 @@ pub struct ExtractedStockComponents {
     pub stock_protected_sha256: Digest,
 }
 
+/// Strictly read-only invariant check returning `true` iff live `/dev/ffx00` Sector 0 is a valid
+/// factory Stock `3.0.35` `TOOB` for the live device's total sector capacity (never returns `true`
+/// for Stage 1 / Option A2 2-entry tables or corrupt Sector 0).
+pub fn is_ffx00_live_factory_stock(target_path: &Path) -> bool {
+    let Ok(opened) = open_target(target_path, false, None) else {
+        return false;
+    };
+    let mut sec0 = [0u8; SECTOR_SIZE];
+    if read_exact_at_offset(&opened.file, &mut sec0, 0).is_err() {
+        return false;
+    }
+    validate_factory_sector0_for_total(&sec0, opened.total_sectors).is_ok()
+}
+
 /// 100% read-only inspection of a `/dev/ffx00` device or mock image (dynamic geometry & Stock ceiling).
 pub fn inspect_target(target_path: &Path) -> Result<InspectReport, OptionA2Error> {
     let opened = open_target(target_path, false, None)?;
@@ -115,15 +129,9 @@ pub fn inspect_target(target_path: &Path) -> Result<InspectReport, OptionA2Error
         } else if let Some(ref tbl) = toob
             && let Some(min_start) = tbl.entries.iter().map(|e| e.start_sector).min()
         {
-            if min_start == LINUX7_CMDLINE_SECTOR
-                && opened.total_sectors > STOCK_PROTECTED_LAST_SECTOR_INCL + 1
-            {
-                STOCK_PROTECTED_LAST_SECTOR_INCL + 1
-            } else {
-                min_start.clamp(STOCK_PROTECTED_FIRST_SECTOR + 1, opened.total_sectors)
-            }
+            min_start.clamp(STOCK_PROTECTED_FIRST_SECTOR + 1, opened.total_sectors)
         } else {
-            (STOCK_PROTECTED_LAST_SECTOR_INCL + 1).min(opened.total_sectors)
+            FFX00_SLOT_ALIGN_SECTORS.min(opened.total_sectors)
         };
 
     let stock_protected_sha256 =
@@ -193,11 +201,6 @@ pub fn revert_to_factory_from_bytes(
 
     let mut cur_sec0 = [0u8; SECTOR_SIZE];
     read_exact_at_offset(&opened.file, &mut cur_sec0, 0)?;
-    let refill_start_sector = parse_toob_sector_for_total(&cur_sec0, opened.total_sectors)
-        .ok()
-        .and_then(|t| t.entries.iter().map(|e| e.start_sector).min())
-        .filter(|&s| s >= layout.stock_protected_end_excl && s < layout.cmdline_sector)
-        .unwrap_or(layout.cmdline_sector);
 
     if opts.dry_run {
         let full_image_sha256 = hash_range(&opened.file, 0, opened.size_bytes)?;
@@ -223,22 +226,26 @@ pub fn revert_to_factory_from_bytes(
         });
     }
 
-    // 1. Atomic 512 B sector-0 restore to Stock FIRST (so Stock is immediately bootable!)
-    write_all_at_offset(&opened.file, factory_sec0, 0)?;
-    flush_and_drop_cache(&opened)?;
+    // 1. Atomic 512 B sector-0 restore to Stock FIRST (so Stock is immediately bootable!).
+    //    When live Sector 0 already equals `factory_sec0` (e.g. post-.up live FactoryStock or
+    //    tail scrub after Step 2 already restored Sector 0), leave Sector 0 literally untouched!
+    if cur_sec0 != *factory_sec0 {
+        write_all_at_offset(&opened.file, factory_sec0, 0)?;
+        flush_and_drop_cache(&opened)?;
 
-    let mut readback = [0u8; SECTOR_SIZE];
-    read_exact_at_offset(&opened.file, &mut readback, 0)?;
-    let readback_sha = Sha256::hash_bytes(&readback);
-    if readback_sha != factory_sector0_sha256 {
-        return Err(OptionA2Error::IntegrityMismatch(format!(
-            "sector-0 readback mismatch after factory revert (got {readback_sha}, expected {factory_sector0_sha256})"
-        )));
+        let mut readback = [0u8; SECTOR_SIZE];
+        read_exact_at_offset(&opened.file, &mut readback, 0)?;
+        let readback_sha = Sha256::hash_bytes(&readback);
+        if readback_sha != factory_sector0_sha256 {
+            return Err(OptionA2Error::IntegrityMismatch(format!(
+                "sector-0 readback mismatch after factory revert (got {readback_sha}, expected {factory_sector0_sha256})"
+            )));
+        }
     }
 
-    // 2. Optional byte-for-byte FlashFX 0xfe refill of dynamic custom slot (strictly past Stock!)
+    // 2. Optional byte-for-byte FlashFX 0xfe refill strictly past live `stock_protected_end_excl`!
     if opts.restore_erased_fill {
-        let fill_start = (refill_start_sector as u64) * (SECTOR_SIZE as u64);
+        let fill_start = (layout.stock_protected_end_excl as u64) * (SECTOR_SIZE as u64);
         let fill_end = (layout.max_end_sector_excl as u64) * (SECTOR_SIZE as u64);
         // Heap-allocated to stay well inside Stock Linux 3.0.35's 128 KiB `RLIMIT_STACK`.
         let fill_buf = vec![FFX_ERASED_FILL_BYTE; 65_536];

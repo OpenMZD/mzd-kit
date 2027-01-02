@@ -14,6 +14,7 @@ pub(crate) use display_wait::{
     blank_lvds_display_best_effort, stop_vip_and_log, wake_lvds_display_best_effort,
 };
 pub use entry::run_as_pid1;
+pub(crate) use modules_bringup::read_stock_region_profile_ro;
 pub(crate) use path_a_ops::{Pid1PathAOps, Pid1PathAOpsConfig};
 pub(crate) use scratch_ops::ensure_sd_block_node;
 pub(crate) use stage2_launch::{execve_in_place, write_reexec_sentinel_atomic};
@@ -206,6 +207,42 @@ pub(super) fn wait_char_dev(
             false
         }
     }
+}
+
+/// Single canonical live Stage 2 read-only SPI-NOR `mtd0..mtd3` allowlist preflight.
+///
+/// Stock `3.0.35` builds `spi_imx`, `mtdchar`, and `m25p80` directly into `zImage` alongside
+/// `CONFIG_DEVTMPFS=y`; `wait_char_dev` verifies/materializes `/dev/mtd0..mtd3` from
+/// `/sys/class/mtd/mtd{0..3}/dev` and fails closed if any device is missing, unreadable,
+/// unrecognized in the allowlist, or `mtd1[0] != 0xff`.
+pub(crate) fn verify_live_stage2_bootloader_preflight() -> Result<(), String> {
+    for idx in 0..4 {
+        let dev = format!("/dev/mtd{idx}");
+        let sysfs = format!("/sys/class/mtd/mtd{idx}/dev");
+        if !wait_char_dev(Path::new(&dev), &sysfs, 20, Duration::from_millis(50)) {
+            return Err(format!(
+                "SPI-NOR preflight failed closed: {dev} unavailable ({sysfs})"
+            ));
+        }
+    }
+    let report = mzd_boot_kexec::toob::verify_bootloader_preflight_ro(
+        Path::new("/dev/mtd0"),
+        Path::new("/dev/mtd1"),
+        Path::new("/dev/mtd2"),
+        Path::new("/dev/mtd3"),
+    )
+    .map_err(|e| format!("SPI-NOR preflight read failed: {e}"))?;
+    if !report.all_allowlisted() {
+        let detail = report
+            .mismatch_summary()
+            .unwrap_or_else(|| "unrecognized SPI-NOR bootloader".to_string());
+        return Err(format!("SPI-NOR preflight refused: {detail}"));
+    }
+    mzd_boot_menu::diag_log::log_stdout(&format!(
+        "STAGE2_MTD_PREFLIGHT_PASS: mtd0={} mtd1=0x{:02x} mtd2={} mtd3={}",
+        report.mtd0.sha256, report.mtd1_first_byte, report.mtd2.sha256, report.mtd3.sha256
+    ));
+    Ok(())
 }
 
 pub(super) fn is_fs_registered(fstype: &str) -> bool {

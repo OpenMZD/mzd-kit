@@ -60,6 +60,7 @@ fn sample_installed_snapshot(name: &str, ver: &str, attempts: u8) -> Stage2BootS
         boot_attempts: attempts,
         max_attempts: 3,
         mzd_boot_sha256: Some("a".repeat(64)),
+        ffx00_is_factory_stock: false,
     }
 }
 
@@ -1462,4 +1463,77 @@ fn stage2_boot_subdir_install_resume_journal_and_reexec_install_action_route_to_
     assert_eq!(exit_fat, Stage2ExitReason::BootedStock);
     assert_eq!(hw_fat.actions_log, vec!["boot_stock"]);
     assert_eq!(hw_fat.errors_recorded[0].0, error_report::ERR_UPD_RESUME);
+}
+
+#[test]
+fn post_up_confirm_install_back_reaches_main_menu_and_first_install_est_mins_tracks_region() {
+    use mzd_boot_layout::RegionProfile;
+    use mzd_boot_menu::state::{MainMenuItem, ReturnScreen};
+
+    // 1. Post-.up CMU (existing p3/p4 + live FactoryStock /dev/ffx00) launched straight to
+    //    ConfirmInstall from Stock Mazda Connect (`cancel_exits_to_stock: true`):
+    //    Back/Cancel MUST reach MainWithUsb so Restore Factory is never hidden!
+    let mut post_up_snap = sample_installed_snapshot("Greenlight", "2.0.0", 0);
+    post_up_snap.ffx00_is_factory_stock = true;
+    let mut store = InMemoryBootControlStore::with_state(post_up_snap);
+    let cfg = Stage2SessionConfig {
+        initial_screen: Stage2InitialScreen::ConfirmInstall,
+        cancel_exits_to_stock: true,
+        detected_region: RegionProfile::Na,
+        ..Stage2SessionConfig::default()
+    };
+    let usb_bundle = sample_usb_bundle("Greenlight", "2.1.0");
+    let mut hw = ScriptedStage2Hw::new();
+    hw.steps.push_back(Box::new(move |state, _store| {
+        assert_eq!(state.confirm_return_to, ReturnScreen::MainWithUsb);
+        assert_eq!(state.first_install_est_mins, None);
+        state.set_usb_bundles(vec![usb_bundle.clone()]);
+        state.apply_initial_screen(InitialScreen::ConfirmInstall);
+        assert_eq!(
+            state.screen,
+            Screen::ConfirmInstall {
+                focus: 0,
+                return_to: ReturnScreen::MainWithUsb,
+            }
+        );
+        // Pressing Back reaches MainWithUsb with RestoreFactory visible!
+        assert_eq!(state.handle_input(MenuInput::Back), MenuAction::None);
+        assert_eq!(state.screen, Screen::MainWithUsb { focus: 0 });
+        assert!(
+            state
+                .main_menu_items()
+                .contains(&MainMenuItem::RestoreFactory),
+            "RestoreFactory must be reachable from post-.up ConfirmInstall Back"
+        );
+        // Rotate to Boot Mazda Connect (focus = 1) and exit cleanly
+        assert_eq!(state.handle_input(MenuInput::RotateCw), MenuAction::None);
+        Stage2MenuRunResult {
+            action: state.handle_input(MenuInput::OkPress),
+            usb_dev: Some(PathBuf::from("/dev/sda1")),
+            scratch_dev: None,
+            recovered_stock_toob: None,
+            last_battery_mv: Some(12_400),
+        }
+    }));
+    let exit = run_stage2_session(&cfg, &mut store, &mut hw).expect("post-.up session");
+    assert_eq!(exit, Stage2ExitReason::BootedStock);
+    assert_eq!(hw.actions_log, vec!["boot_stock"]);
+
+    // 2. First-time install on bone-stock CMU sets realistic region-based duration estimates.
+    let empty_store = InMemoryBootControlStore::empty();
+    for (region, expected_mins) in [
+        (RegionProfile::Na, 6u8),
+        (RegionProfile::Adr4a, 13u8),
+        (RegionProfile::Eu, 16u8),
+    ] {
+        let state = build_initial_menu_state(
+            &empty_store,
+            &Stage2SessionConfig {
+                detected_region: region,
+                ..Stage2SessionConfig::default()
+            },
+        );
+        assert_eq!(state.confirm_return_to, ReturnScreen::ExitToCaller);
+        assert_eq!(state.first_install_est_mins, Some(expected_mins));
+    }
 }

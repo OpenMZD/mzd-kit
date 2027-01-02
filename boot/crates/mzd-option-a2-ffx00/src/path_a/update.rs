@@ -7,15 +7,20 @@ use super::payloads::{
     open_mzd_bundle, p3_stage2_overlay_matches_sha256, read_verified_mzd_entry,
     recover_interrupted_os_swap, remove_dir_or_file_nofollow, sync_os_partition_durable,
 };
-use super::staging::{StageProgressRange, stage_os_from_mzd_with_progress};
+use super::staging::{
+    StageProgressRange, refresh_p3_stock_factory_files_from_live_ffx00,
+    stage_os_from_mzd_with_progress,
+};
 use super::{
     MzdBootFlashReport, PathAProgressPhase, SingleSlotUpdateOptions, SingleSlotUpdateReport,
     Stage1UpdateReport, read_prefix_512,
 };
+use crate::mzf1::{refresh_mzf1_anchor_from_live_stock, restore_emmc_user_area_if_linux};
 use crate::sha256::{Digest, Sha256};
 use crate::{
     DEFAULT_STAGE1_CMDLINE, OptionA2Error, SECTOR_SIZE, Stage1InstallOptions, WriteSafetyAuth,
-    inspect_installed_stage1_mzd1, install_stage1_toob_bytes, validate_factory_sector0,
+    extract_stock_components_from_ffx00, inspect_installed_stage1_mzd1, install_stage1_toob_bytes,
+    probe_ffx00_size_bytes, validate_factory_sector0, validate_factory_sector0_for_total,
     write_atomic_regular_backup,
 };
 use mzd_boot_layout::mzb1::{MZB1_STAGE1_ABI_V2, Mzb1NextAction};
@@ -276,7 +281,20 @@ fn commit_mzb1_v2_after_update(opts: &SingleSlotUpdateOptions) -> Result<(), Opt
         Ok(next)
     })
     .map_err(OptionA2Error::Io)?;
+    restore_emmc_user_area_if_linux(!opts.auth.allow_regular_file)?;
     Ok(())
+}
+
+/// Inspect live `/dev/ffx00` Sector 0 directly: returns `Some(live_s0)` iff live `/dev/ffx00`
+/// Sector 0 is currently valid `FactoryStock` (indicating an official Mazda `.up` update
+/// superseded Stage 1 while leaving existing `p3`/`p4` intact).
+fn detect_live_factory_stock_sector0(ffx00_path: &Path) -> Option<[u8; SECTOR_SIZE]> {
+    let total_bytes = probe_ffx00_size_bytes(ffx00_path).ok()?;
+    let total_sectors = (total_bytes / (SECTOR_SIZE as u64)) as u32;
+    let live_s0 = read_prefix_512(ffx00_path).ok()?;
+    validate_factory_sector0_for_total(&live_s0, total_sectors)
+        .ok()
+        .map(|_| live_s0)
 }
 
 /// Power-cut-safe single-slot OS update on `mmcblk0p4:/mzd-boot/os/` directly from a single-file
@@ -300,6 +318,20 @@ where
     let mut reader = open_mzd_bundle(&opts.bundle_path)?;
     require_mzb1_v2(opts)?;
     let boot_payloads = validate_optional_boot_payloads_from_mzd(&mut reader, opts)?;
+
+    // Invariant-based post-.up self-repair check (#103): if live `/dev/ffx00` Sector 0 is
+    // valid `FactoryStock` on an existing `p3`/`p4` CMU, verify upfront (0 writes!) that the
+    // bundle includes `boot/loader.bin` and live Stock components extract cleanly before touching p4.
+    let live_factory_s0 = detect_live_factory_stock_sector0(&opts.ffx00_path);
+    if let Some(ref live_s0) = live_factory_s0 {
+        if boot_payloads.stage1_bytes.is_none() {
+            return Err(OptionA2Error::InvalidInput(
+                "reinstalling after a Mazda Connect update requires a bundle with Bootloader (boot/loader.bin)"
+                    .to_string(),
+            ));
+        }
+        let _ = extract_stock_components_from_ffx00(&opts.ffx00_path, live_s0)?;
+    }
 
     on_progress(PathAProgressPhase::Preparing, 2);
     ensure_persist_dirs(&opts.p4_dir)?;
@@ -336,7 +368,30 @@ where
     let mut mzd_boot_flash = None;
     if let Some((ref s1_bytes, s1_sha)) = boot_payloads.stage1_bytes {
         on_progress(PathAProgressPhase::UpdatingBootloader, 94);
-        let factory_s0 = read_prefix_512(&opts.p3_dir.join(FACTORY_SECTOR0_REL_PATH))?;
+        let (factory_s0, expected_stock_sha) = if let Some(live_s0) = live_factory_s0 {
+            // Post-.up self-repair: refresh `p3:/mzd-boot/factory/{stock-zimage,stock-initrd,
+            // stock-cmdline,ffx00-sector0.bin}` and `MZF1` (preserving `boot1_factory_fill` and
+            // restoring EXT_CSD[179]=0!) from live `/dev/ffx00` before flashing Stage 1
+            // (`require_clean_canvas = false` tolerates orphaned Stage 1 tail bytes).
+            let live_stock = refresh_p3_stock_factory_files_from_live_ffx00(
+                &opts.p3_dir,
+                &opts.ffx00_path,
+                &live_s0,
+            )?;
+            let _ = refresh_mzf1_anchor_from_live_stock(
+                &opts.boot1_path,
+                &live_s0,
+                live_stock.stock_protected_sha256,
+                opts.auth.allow_regular_file,
+                false,
+            )?;
+            (live_s0, Some(live_stock.stock_protected_sha256))
+        } else {
+            (
+                read_prefix_512(&opts.p3_dir.join(FACTORY_SECTOR0_REL_PATH))?,
+                opts.expected_stock_sha256,
+            )
+        };
         let p3_rw_overlay = boot_payloads
             .overlay_bytes
             .as_ref()
@@ -350,7 +405,7 @@ where
             factory_sector0: &factory_s0,
             stage1_bytes: s1_bytes.as_slice(),
             expected_stage1_sha256: Some(s1_sha),
-            expected_stock_sha256: opts.expected_stock_sha256,
+            expected_stock_sha256: expected_stock_sha,
             boot1_path: Some(&opts.boot1_path),
             p3_rw_overlay,
             auth: opts.auth,

@@ -210,6 +210,17 @@ pub(in crate::pid1_helper) fn run_pid1_stage2_menu(
         mount_stage2_initial_partitions(&mmc, &p3_dir, &data_dir);
     }
 
+    // Read Stock `/jci/version.ini` `JCI_SW_FLAVOR` strictly RO (unmounting `/newroot` immediately)
+    // while VIP SPI keepalive is still active, pinning the regional 74.x `p1` shrink floor and
+    // realistic Confirm Install duration estimate.
+    let detected_region = super::read_stock_region_profile_ro();
+    mzd_boot_menu::diag_log::log_stdout(&format!(
+        "STAGE2_STOCK_REGION: region={} min_p1_mib={} est_mins={}",
+        detected_region.as_str(),
+        detected_region.min_p1_mib(),
+        detected_region.estimated_first_install_minutes()
+    ));
+
     // Release initial bring-up VipKeepaliveGuard cleanly BEFORE handing `/dev/spidev1.0`
     // to the interactive Stage 2 `/dev/fb0` menu loop (so there is zero SPI contention!),
     // preserving any VIP `0x00E0`/`0x0118` illumination state observed during early bring-up.
@@ -243,6 +254,7 @@ pub(in crate::pid1_helper) fn run_pid1_stage2_menu(
         initial_screen: effective_initial,
         bench_stdin: launch.bench_stdin || is_bench_cmdline(),
         cancel_exits_to_stock: launch.cancel_exits_to_stock,
+        detected_region,
         ..Stage2SessionConfig::default()
     };
 

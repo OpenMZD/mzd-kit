@@ -185,7 +185,11 @@ pub(crate) fn run_plan_or_revert(subcmd: &str, args: &[String]) -> Result<CmdRes
     }
 
     let factory = build_factory(p1_mib_override)?;
-    let mut policy = ShrinkPolicy::default();
+    let mut policy = if used_mib_override.is_some() {
+        ShrinkPolicy::default()
+    } else {
+        ShrinkPolicy::for_region(region)
+    };
     if let Some(min_p3) = min_p3_mib_override {
         policy.min_p3_mib = min_p3;
     }
@@ -217,6 +221,7 @@ pub(crate) fn run_plan_or_revert(subcmd: &str, args: &[String]) -> Result<CmdRes
 
 struct PreflightArgs {
     mtd0: PathBuf,
+    mtd1: PathBuf,
     mtd2: PathBuf,
     mtd3: PathBuf,
     mbr_path: Option<PathBuf>,
@@ -228,6 +233,7 @@ struct PreflightArgs {
 fn parse_preflight_args(args: &[String]) -> Result<PreflightArgs, String> {
     let mut parsed = PreflightArgs {
         mtd0: PathBuf::from("/dev/mtd0"),
+        mtd1: PathBuf::from("/dev/mtd1"),
         mtd2: PathBuf::from("/dev/mtd2"),
         mtd3: PathBuf::from("/dev/mtd3"),
         mbr_path: None,
@@ -240,6 +246,10 @@ fn parse_preflight_args(args: &[String]) -> Result<PreflightArgs, String> {
         match args[i].as_str() {
             "--mtd0" => {
                 parsed.mtd0 = PathBuf::from(require_str("--mtd0", args.get(i + 1))?);
+                i += 2;
+            }
+            "--mtd1" => {
+                parsed.mtd1 = PathBuf::from(require_str("--mtd1", args.get(i + 1))?);
                 i += 2;
             }
             "--mtd2" => {
@@ -289,12 +299,15 @@ fn format_preflight_json(
          \x20 \"mode\": \"preflight_ro\",\n\
          \x20 \"allowlisted\": {all_ok},\n\
          \x20 \"mtd0\": {{\"sha256\": \"{}\", \"allowlisted\": {}}},\n\
+         \x20 \"mtd1\": {{\"first_byte\": \"0x{:02x}\", \"normal_boot\": {}}},\n\
          \x20 \"mtd2\": {{\"sha256\": \"{}\", \"allowlisted\": {}}},\n\
          \x20 \"mtd3\": {{\"sha256\": \"{}\", \"allowlisted\": {}}},\n\
          \x20 \"mbr\": {mbr_json}\n\
          }}",
         report.mtd0.sha256,
         report.mtd0.allowlisted,
+        report.mtd1_first_byte,
+        report.mtd1_normal_boot(),
         report.mtd2.sha256,
         report.mtd2.allowlisted,
         report.mtd3.sha256,
@@ -317,6 +330,15 @@ fn format_preflight_human(
             "  mtd0 (IBS) : {} [{}]",
             report.mtd0.sha256,
             tag(report.mtd0.allowlisted)
+        ),
+        format!(
+            "  mtd1 (SEL) : 0x{:02x} [{}]",
+            report.mtd1_first_byte,
+            if report.mtd1_normal_boot() {
+                "NORMAL"
+            } else {
+                "RECOVERY_MODE"
+            }
         ),
         format!(
             "  mtd2 (IBC1): {} [{}]",
@@ -345,8 +367,9 @@ pub(crate) fn run_preflight(args: &[String]) -> Result<CmdResult, String> {
         return Ok(CmdResult::ok(String::new()));
     }
 
-    let report = verify_bootloader_preflight_ro(&parsed.mtd0, &parsed.mtd2, &parsed.mtd3)
-        .map_err(|e| e.to_string())?;
+    let report =
+        verify_bootloader_preflight_ro(&parsed.mtd0, &parsed.mtd1, &parsed.mtd2, &parsed.mtd3)
+            .map_err(|e| e.to_string())?;
     let mbr_layout = match parsed.mbr_path {
         Some(ref p) => {
             let s0 = read_ro_prefix_exact(p, TOOB_SECTOR_SIZE).map_err(|e| e.to_string())?;

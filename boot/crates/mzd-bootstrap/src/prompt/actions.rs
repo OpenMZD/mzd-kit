@@ -7,6 +7,7 @@
 use super::{BundleInfo, OemPromptArgs, PromptState, RecoveryPayloads, report_error};
 use crate::sys::{
     UsbLog, check_battery_voltage, is_regular_non_symlink, is_reverse_engaged, sync_fs,
+    verify_live_bootloader_allowlist, verify_stock_kernel_compatible,
 };
 use crate::{ExitError, exit_err};
 use anyhow::{Context, Result, bail};
@@ -37,6 +38,63 @@ use option_a2_ffx00::{probe_ffx00_size_bytes, validate_factory_sector0_for_total
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
+
+const STOCK_KERNEL_UPDATE_TITLE: &str = "Mazda Connect update required";
+const STOCK_KERNEL_UPDATE_MSG: &str =
+    "Update Mazda Connect to 74.00.324A first — no changes were made.";
+const BOOTLOADER_REFUSED_TITLE: &str = "Unsupported Mazda bootloader";
+const BOOTLOADER_REFUSED_MSG: &str =
+    "This car's factory bootloader is not recognized — no changes were made.";
+
+/// Fail-closed pre-`SYS_init_module(oc_kexec_jump.ko)` hardware gates shared across ALL
+/// `mzd-bootstrap` kexec paths (Try Once, Install, Boot Menu, Resume):
+/// 1. Stock `3.0.35` `/proc/kallsyms` ABI match for all 9 `oc_kexec_jump.c` symbol addresses
+///    (`70.00.367A` / `74.x` NA/EU/4A only; refuses older `v55`/`v59`/early `v70` with 0 writes).
+/// 2. Single canonical read-only SPI-NOR `mtd0..mtd3` allowlist + `mtd1[0] == 0xff` preflight.
+fn verify_pre_kexec_hardware_gates(
+    args: &OemPromptArgs,
+    live_cmu: bool,
+    state: &Arc<Mutex<PromptState>>,
+    log: &mut UsbLog,
+) -> Result<()> {
+    if let Err(err) = verify_stock_kernel_compatible(&args.root) {
+        log.log(format!(
+            "OEM_PREFLIGHT_REFUSED: stock_kernel_incompatible detail={err}"
+        ));
+        log.flush();
+        report_error(
+            state,
+            live_cmu,
+            1,
+            STOCK_KERNEL_UPDATE_TITLE,
+            STOCK_KERNEL_UPDATE_MSG,
+        );
+        return Err(err);
+    }
+    match verify_live_bootloader_allowlist(&args.root) {
+        Ok(rep) => {
+            log.log(format!(
+                "OEM_MTD_PREFLIGHT_PASS: mtd0={} mtd1=0x{:02x} mtd2={} mtd3={}",
+                rep.mtd0.sha256, rep.mtd1_first_byte, rep.mtd2.sha256, rep.mtd3.sha256
+            ));
+            Ok(())
+        }
+        Err(err) => {
+            log.log(format!(
+                "OEM_PREFLIGHT_REFUSED: bootloader_allowlist detail={err}"
+            ));
+            log.flush();
+            report_error(
+                state,
+                live_cmu,
+                1,
+                BOOTLOADER_REFUSED_TITLE,
+                BOOTLOADER_REFUSED_MSG,
+            );
+            Err(err)
+        }
+    }
+}
 
 pub(super) fn execute_choice(
     args: &OemPromptArgs,
@@ -78,6 +136,7 @@ fn execute_try(
         );
         return Err(exit_err(13, "OEM_TRY_REFUSED: reverse_engaged"));
     }
+    verify_pre_kexec_hardware_gates(args, live_cmu, state, log)?;
     let mzd_path = bundle
         .bundle_path
         .as_deref()
@@ -134,6 +193,7 @@ fn execute_install_or_menu(
         );
         return Err(exit_err(13, "OEM_INSTALL_REFUSED: reverse_engaged"));
     }
+    verify_pre_kexec_hardware_gates(args, live_cmu, state, log)?;
     if check_battery_voltage(None, &args.root).is_err() {
         report_error(
             state,
@@ -634,6 +694,106 @@ mod tests {
             )?,
             Some(s0)
         );
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn execute_choice_blocks_incompatible_stock_kernel_and_unknown_mtd_across_try_and_install()
+    -> Result<()> {
+        use super::super::SessionLifecycle;
+
+        let dir = std::env::temp_dir().join(format!("mzd-bs-gates-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("root");
+        let usb = dir.join("usb");
+        fs::create_dir_all(root.join("proc"))?;
+        fs::create_dir_all(root.join("dev"))?;
+        fs::create_dir_all(&usb)?;
+
+        let dummy_mzd = usb.join("demo.mzd");
+        fs::write(&dummy_mzd, b"dummy")?;
+        let args = OemPromptArgs {
+            usb_dir: usb.clone(),
+            root: root.clone(),
+            work_dir: Some(dir.clone()),
+            lock_dir: None,
+            port: 0,
+            timeout_s: 1,
+            no_remount: true,
+            no_reboot: true,
+        };
+        let bundle = BundleInfo {
+            bundle_path: Some(dummy_mzd.clone()),
+            watch_path: dummy_mzd,
+            os_label: "Demo OS".to_string(),
+            clean_name: "Demo".to_string(),
+            mode: "usb".to_string(),
+            bundle_count: None,
+            resume_op: None,
+            resume_stage: None,
+            allow_install: true,
+            recovery: None,
+        };
+
+        let make_state = || {
+            Arc::new(Mutex::new(PromptState {
+                token: "0123456789abcdef0123456789abcdef".to_string(),
+                cfg_json: "{}".to_string(),
+                usb_dir: usb.clone(),
+                watch_path: usb.join("demo.mzd"),
+                work_dir: dir.clone(),
+                root: root.clone(),
+                allow_install: true,
+                rev_fail_closed: false,
+                js_fetched: false,
+                lifecycle: SessionLifecycle::Active,
+                choice: None,
+                error: None,
+                error_ack: false,
+            }))
+        };
+
+        // 1. Incompatible older Stock kernel (v59 shifted printk) refused on BOTH Try & Install/Menu.
+        fs::write(
+            root.join("proc/kallsyms"),
+            "80340000 T printk\n8004f3e4 T __arm_ioremap\n",
+        )?;
+        for choice in ["try", "install", "menu"] {
+            let st = make_state();
+            let mut log = UsbLog::new(usb.clone(), false, true, None);
+            assert!(execute_choice(&args, false, &bundle, choice, &st, &mut log).is_err());
+            let err = st.lock().unwrap().error.clone().expect("calm prompt error");
+            assert_eq!(err.title, STOCK_KERNEL_UPDATE_TITLE);
+            assert_eq!(err.message, STOCK_KERNEL_UPDATE_MSG);
+        }
+
+        // 2. Compatible 74.x kernel + unrecognized SPI-NOR mtd0..mtd3 refused on BOTH Try & Install.
+        fs::write(
+            root.join("proc/kallsyms"),
+            "8004c3a4 T smp_send_stop\n\
+             8004f0d8 T setup_mm_for_reboot\n\
+             8004f174 T __iounmap\n\
+             8004f3e4 T __arm_ioremap\n\
+             800509cc T v7_flush_kern_cache_all\n\
+             80051324 t l2x0_disable\n\
+             80051374 t l2x0_flush_all\n\
+             801adf10 T __copy_from_user\n\
+             80350534 T printk\n",
+        )?;
+        fs::write(root.join("dev/mtd0"), vec![0xaa; 64 * 1024])?;
+        fs::write(root.join("dev/mtd1"), [0xffu8; 4])?;
+        fs::write(root.join("dev/mtd2"), vec![0xbb; 128 * 1024])?;
+        fs::write(root.join("dev/mtd3"), vec![0xcc; 128 * 1024])?;
+        for choice in ["try", "install"] {
+            let st = make_state();
+            let mut log = UsbLog::new(usb.clone(), false, true, None);
+            assert!(execute_choice(&args, false, &bundle, choice, &st, &mut log).is_err());
+            let err = st.lock().unwrap().error.clone().expect("calm prompt error");
+            assert_eq!(err.title, BOOTLOADER_REFUSED_TITLE);
+            assert_eq!(err.message, BOOTLOADER_REFUSED_MSG);
+        }
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())

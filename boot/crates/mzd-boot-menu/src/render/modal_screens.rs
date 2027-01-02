@@ -254,7 +254,25 @@ pub(super) fn render_confirm_install(
 
     if state.is_first_time_install {
         // Minimalist first-time confirm: OS Title (`Greenlight  2.0.0`, fallback `Install`) +
+        // optional realistic size-based duration line (`~6 min` NA / `~16 min` EU) +
         // `Exit`/`Cancel` (safe default focus 0) / `Install`.
+        if let Some(mins) = state.first_install_est_mins {
+            let sub_h = 28;
+            let title_gap = 8;
+            let sub_bottom_gap = 24;
+            let total_h = title_h + title_gap + sub_h + sub_bottom_gap + list_h;
+            let mut y = BODY_Y + (BODY_H - total_h) / 2;
+
+            draw_confirm_install_title(c, y, usb_base, usb_ver, title_h);
+            y += title_h + title_gap;
+            let dur_txt = format!("First-time install  \u{00b7}  ~{mins} min");
+            let fitted = Canvas::fit_text(&INTER_REG_22, &dur_txt, text_max_w);
+            c.draw_text_vcenter(&INTER_REG_22, text_x, y, sub_h, COL_MUTED, &fitted);
+            y += sub_h + sub_bottom_gap;
+
+            draw_confirm_install_buttons(c, y, safe_focus, cancel_label, "Install");
+            return;
+        }
         let title_gap = 24;
         let total_h = title_h + title_gap + list_h;
         let y = BODY_Y + (BODY_H - total_h) / 2;

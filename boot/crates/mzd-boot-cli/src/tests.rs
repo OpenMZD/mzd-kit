@@ -276,9 +276,11 @@ fn cli_reboot_stock_dry_run_and_preflight_fail_closed() {
 
     // Unrecognized SPI-NOR dumps must fail closed!
     let m0 = dir.join("m0");
+    let m1 = dir.join("m1");
     let m2 = dir.join("m2");
     let m3 = dir.join("m3");
     fs::write(&m0, [0xAAu8; 1024]).unwrap();
+    fs::write(&m1, [0xFFu8; 16]).unwrap();
     fs::write(&m2, [0xBBu8; 1024]).unwrap();
     fs::write(&m3, [0xCCu8; 1024]).unwrap();
     let err = run(&s(&[
@@ -286,6 +288,8 @@ fn cli_reboot_stock_dry_run_and_preflight_fail_closed() {
         "preflight",
         "--mtd0",
         m0.to_str().unwrap(),
+        "--mtd1",
+        m1.to_str().unwrap(),
         "--mtd2",
         m2.to_str().unwrap(),
         "--mtd3",
@@ -294,6 +298,25 @@ fn cli_reboot_stock_dry_run_and_preflight_fail_closed() {
     .err()
     .unwrap();
     assert!(err.contains("unrecognized SPI-NOR hash"));
+    assert!(err.contains("mtd1 (SEL) : 0xff [NORMAL]"));
+
+    // Recovery-mode mtd1[0] != 0xff surfaces RECOVERY_MODE and fails closed.
+    fs::write(&m1, [0x00u8; 16]).unwrap();
+    let err_rec = run(&s(&[
+        "mzd-boot",
+        "preflight",
+        "--mtd0",
+        m0.to_str().unwrap(),
+        "--mtd1",
+        m1.to_str().unwrap(),
+        "--mtd2",
+        m2.to_str().unwrap(),
+        "--mtd3",
+        m3.to_str().unwrap(),
+    ]))
+    .err()
+    .unwrap();
+    assert!(err_rec.contains("mtd1 (SEL) : 0x00 [RECOVERY_MODE]"));
 
     let _ = fs::remove_dir_all(&dir);
 }

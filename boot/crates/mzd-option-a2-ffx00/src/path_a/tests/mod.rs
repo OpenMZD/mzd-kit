@@ -472,3 +472,46 @@ impl PathAOps for MockPathAOps {
         self.progress_events.push((phase, pct, multi_minute));
     }
 }
+
+/// Build a synthetic post-`.up` `/dev/ffx00` image with a newer 4A ADR `74.00.333A`-sized
+/// `FactoryStock` TOOB (`stock_entries_end_excl = 7,786`, protected `1..7,791`) plus dirty
+/// non-`0xFE` orphaned Stage 1 bytes at sectors `8,192..8,260`.
+pub(super) fn make_synthetic_newer_post_up_ffx00(
+    path: &Path,
+    cmdline: &[u8],
+    fill_byte: u8,
+    orphan_byte: u8,
+) -> ([u8; 512], Digest, crate::Ffx00Layout) {
+    let mut s0 = [0u8; 512];
+    s0[0..4].copy_from_slice(&TOOB_MAGIC.to_le_bytes());
+    s0[4..8].copy_from_slice(&3u32.to_le_bytes());
+    for (i, (k, sz, st, n)) in [
+        (TOOB_TYPE_KERNEL, 4_002 * 512u32, 1u32, 4_002u32),
+        (TOOB_TYPE_CMDLINE, cmdline.len() as u32, 4_003u32, 1u32),
+        (TOOB_TYPE_INITRD, 3_782 * 512u32, 4_004u32, 3_782u32),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let o = TOOB_ENTRIES_OFFSET + i * 20;
+        s0[o..o + 4].copy_from_slice(&k.to_le_bytes());
+        s0[o + 4..o + 8].copy_from_slice(&TOOB_ENTRY_SIZE.to_le_bytes());
+        s0[o + 8..o + 12].copy_from_slice(&sz.to_le_bytes());
+        s0[o + 12..o + 16].copy_from_slice(&st.to_le_bytes());
+        s0[o + 16..o + 20].copy_from_slice(&n.to_le_bytes());
+    }
+    let (_, layout) = crate::Ffx00Layout::from_factory_toob(&s0, crate::FFX00_TOTAL_SECTORS)
+        .expect("newer 7,791-sector FactoryStock layout");
+    let mut img = vec![FFX_ERASED_FILL_BYTE; FFX00_TOTAL_BYTES as usize];
+    img[0..512].copy_from_slice(&s0);
+    let stock_slice = &mut img[512..(layout.stock_protected_end_excl as usize) * 512];
+    stock_slice.fill(fill_byte);
+    stock_slice[ARM_ZIMAGE_MAGIC_OFFSET..ARM_ZIMAGE_MAGIC_OFFSET + 4]
+        .copy_from_slice(&ARM_ZIMAGE_MAGIC_LE);
+    let cmd_off = 4_002 * 512;
+    stock_slice[cmd_off..cmd_off + cmdline.len()].copy_from_slice(cmdline);
+    let stock_sha = Sha256::hash_bytes(stock_slice);
+    img[8_192 * 512..8_260 * 512].fill(orphan_byte);
+    fs::write(path, &img).unwrap();
+    (s0, stock_sha, layout)
+}

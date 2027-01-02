@@ -884,6 +884,7 @@ fn wdog_reset_cli_and_stage2_cancel_exits_to_stock_contract() {
     s0[4..8].copy_from_slice(&1u32.to_le_bytes());
     s0[0x40..0x44].copy_from_slice(&0u32.to_le_bytes());
     s0[0x44..0x48].copy_from_slice(&20u32.to_le_bytes());
+    s0[0x48..0x4c].copy_from_slice(&512u32.to_le_bytes());
     s0[0x4c..0x50].copy_from_slice(&1u32.to_le_bytes());
     s0[0x50..0x54].copy_from_slice(&1u32.to_le_bytes());
     let fake_stock_initrd = vec![0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];

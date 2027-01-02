@@ -213,3 +213,83 @@ fn slot_initramfs_format_single_source_magic_and_filenames() {
         );
     }
 }
+
+#[test]
+fn regional_74x_p1_floor_flavor_parsing_and_install_duration_estimates() {
+    // Exact 74.x region payload sizes and calibrated Confirm Install durations.
+    assert_eq!(
+        RegionProfile::Na.typical_resources_used_bytes(),
+        919_593_532
+    );
+    assert_eq!(
+        RegionProfile::Adr4a.typical_resources_used_bytes(),
+        2_074_701_158
+    );
+    assert_eq!(
+        RegionProfile::Eu.typical_resources_used_bytes(),
+        2_529_973_599
+    );
+    assert_eq!(RegionProfile::Na.estimated_first_install_minutes(), 6);
+    assert_eq!(RegionProfile::Adr4a.estimated_first_install_minutes(), 13);
+    assert_eq!(RegionProfile::Eu.estimated_first_install_minutes(), 16);
+
+    // Exact Stock /jci/version.ini JCI_SW_FLAVOR parsing (with conservative EU fallback).
+    assert_eq!(
+        RegionProfile::from_version_ini(
+            "JCI_SW_VER=\"MAZ_CMU-150_74.00.324\"\nJCI_SW_FLAVOR=\"cmu150_NA\"\n"
+        ),
+        RegionProfile::Na
+    );
+    assert_eq!(
+        RegionProfile::from_version_ini(
+            "JCI_SW_VER=\"MAZ_CMU-150_74.00.333\"\nJCI_SW_FLAVOR=\"cmu150_ADR\"\n"
+        ),
+        RegionProfile::Adr4a
+    );
+    assert_eq!(
+        RegionProfile::from_version_ini(
+            "JCI_SW_VER=\"MAZ_CMU-150_74.00.324\"\nJCI_SW_FLAVOR=\"cmu150_EU\"\n"
+        ),
+        RegionProfile::Eu
+    );
+    assert_eq!(
+        RegionProfile::from_version_ini("JCI_SW_FLAVOR=\"cmu150_JP\"\n"),
+        RegionProfile::Eu
+    );
+    assert_eq!(
+        RegionProfile::from_version_ini("JCI_SW_VER=\"74.00.324A\"\n"),
+        RegionProfile::Eu
+    );
+
+    // Even when live p1 usage is tiny (e.g. older firmware), regional 74.x floor holds!
+    let factory = FactoryMbrLayout::hardware_factory();
+    for (region, min_mib) in [
+        (RegionProfile::Na, REGION_MIN_P1_NA_MIB),
+        (RegionProfile::Adr4a, REGION_MIN_P1_4A_MIB),
+        (RegionProfile::Eu, REGION_MIN_P1_EU_MIB),
+    ] {
+        let policy = ShrinkPolicy::for_region(region);
+        let plan = two_stage_mbr::plan_two_stage_install(&factory, 500 * MIB, &policy)
+            .unwrap_or_else(|e| panic!("region {} floor plan failed: {e}", region.as_str()));
+        let shrunk_p1_mib = plan.installed.p1.size_mib(SECTOR_SIZE).unwrap();
+        assert!(
+            shrunk_p1_mib >= min_mib,
+            "region {} p1 shrunk to {shrunk_p1_mib} MiB (< floor {min_mib} MiB)",
+            region.as_str()
+        );
+        assert!(plan.installed.p4.size_mib(SECTOR_SIZE).unwrap() >= policy.min_p3_mib);
+        // Typical 74.x payload also fits cleanly with p4 >= 512 MiB!
+        let typ_plan = two_stage_mbr::plan_two_stage_install(
+            &factory,
+            region.typical_resources_used_bytes(),
+            &policy,
+        )
+        .unwrap_or_else(|e| panic!("region {} typical plan failed: {e}", region.as_str()));
+        assert!(
+            typ_plan.installed.p1.size_mib(SECTOR_SIZE).unwrap() >= min_mib,
+            "region {} typical p1 below floor",
+            region.as_str()
+        );
+        assert!(typ_plan.installed.p4.size_mib(SECTOR_SIZE).unwrap() >= policy.min_p3_mib);
+    }
+}

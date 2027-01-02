@@ -240,6 +240,18 @@ fn unified_confirm_install_variants_and_inline_versions_render_distinctly() {
     assert_ne!(c_same.pixels, c_first.pixels);
     assert_ne!(c_diff.pixels, c_first.pixels);
 
+    // First-time ConfirmInstall renders distinct NA (~6 min) vs EU (~16 min) duration subtitles.
+    let mut st_na = st_first.clone();
+    st_na.first_install_est_mins = Some(6);
+    let mut st_eu = st_first.clone();
+    st_eu.first_install_est_mins = Some(16);
+    let mut c_na = Canvas::new();
+    let mut c_eu = Canvas::new();
+    render_menu(&st_na, &mut c_na);
+    render_menu(&st_eu, &mut c_eu);
+    assert_ne!(c_first.pixels, c_na.pixels);
+    assert_ne!(c_na.pixels, c_eu.pixels);
+
     // Vector right-arrow renders visible pixels cleanly on a blank canvas
     let mut c_arr = Canvas::new();
     let w = c_arr.draw_right_arrow(100, 120, COL_MUTED);

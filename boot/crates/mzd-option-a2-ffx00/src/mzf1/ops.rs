@@ -2,8 +2,8 @@
 //! High-level `MZF1` anchor read/ensure, fallback Sector-0 resolution, and factory `boot1` scrub.
 
 use crate::mzf1::boot1_io::{
-    Boot1ForceRoGuard, flush_blkdev_cache, open_boot1, read_exact_at,
-    switch_emmc_back_to_user_area_ro, write_all_at,
+    Boot1ForceRoGuard, EmmcUserAreaGuard, flush_blkdev_cache, open_boot1, read_exact_at,
+    write_all_at,
 };
 use crate::mzf1::{
     Boot1ScrubReport, DEFAULT_STOCK_TOOB_FALLBACK, FactorySector0Source, MZF1_RECORD_LEN,
@@ -24,8 +24,12 @@ use std::path::Path;
 ///   slot was torn by a power cut).
 /// - Fails closed with `IntegrityMismatch` if BOTH slots decode validly but disagree!
 pub fn read_mzf1_anchor(boot1_path: &Path) -> Result<Option<Mzf1AnchorLoad>, OptionA2Error> {
-    let (file, _size, _is_block) = open_boot1(boot1_path, false, true)?;
-    read_mzf1_anchor_from_file(&file, boot1_path)
+    let (file, _size, is_block) = open_boot1(boot1_path, false, true)?;
+    let emmc_guard = EmmcUserAreaGuard::arm(is_block);
+    let res = read_mzf1_anchor_from_file(&file, boot1_path);
+    drop(file);
+    let _ = emmc_guard.restore_now();
+    res
 }
 
 fn read_mzf1_anchor_from_file(
@@ -133,6 +137,35 @@ fn detect_boot1_factory_fill(file: &File, size: u64, path: &Path) -> Result<u8, 
     )))
 }
 
+fn write_both_mzf1_slots_verified(
+    boot1_path: &Path,
+    anchor: &Mzf1Anchor,
+    is_block: bool,
+    allow_regular_file: bool,
+) -> Result<(), OptionA2Error> {
+    let encoded = anchor.encode();
+    let _ro_guard = Boot1ForceRoGuard::acquire(is_block)?;
+    let (rw_file, _, _) = open_boot1(boot1_path, true, allow_regular_file)?;
+
+    write_all_at(&rw_file, &encoded, MZF1_SLOT_A_OFFSET, boot1_path)?;
+    flush_blkdev_cache(&rw_file, is_block);
+    write_all_at(&rw_file, &encoded, MZF1_SLOT_B_OFFSET, boot1_path)?;
+    flush_blkdev_cache(&rw_file, is_block);
+
+    let mut rb_a = [0u8; MZF1_RECORD_LEN];
+    let mut rb_b = [0u8; MZF1_RECORD_LEN];
+    read_exact_at(&rw_file, &mut rb_a, MZF1_SLOT_A_OFFSET, boot1_path)?;
+    read_exact_at(&rw_file, &mut rb_b, MZF1_SLOT_B_OFFSET, boot1_path)?;
+    if rb_a != encoded || rb_b != encoded {
+        return Err(OptionA2Error::IntegrityMismatch(
+            "MZF1 readback verification failed after writing Slots A/B".to_string(),
+        ));
+    }
+    drop(rw_file);
+    drop(_ro_guard);
+    Ok(())
+}
+
 /// Write-once / preserve-on-upgrade helper for mirrored A/B `MZF1` anchors in `mmcblk0boot1`.
 ///
 /// - On first install: captures clean-canvas `boot1_factory_fill`, writes Copy A (`0x00400`)
@@ -149,6 +182,7 @@ pub fn ensure_mzf1_anchor(
 ) -> Result<Mzf1AnchorOutcome, OptionA2Error> {
     validate_factory_sector0(factory_sector0)?;
     let (ro_file, size, is_block) = open_boot1(boot1_path, false, allow_regular_file)?;
+    let emmc_guard = EmmcUserAreaGuard::arm(is_block);
 
     if let Some(existing) = read_mzf1_anchor_from_file(&ro_file, boot1_path)? {
         if existing.anchor.factory_sector0 != *factory_sector0 {
@@ -160,12 +194,14 @@ pub fn ensure_mzf1_anchor(
         }
         if existing.anchor.stock_protected_sha256 != stock_protected_sha256 {
             return Err(OptionA2Error::IntegrityMismatch(format!(
-                "existing MZF1 anchor stock_1_7788 ({}) does not match live Stock ({stock_protected_sha256})",
+                "existing MZF1 anchor stock_protected ({}) does not match live Stock ({stock_protected_sha256})",
                 existing.anchor.stock_protected_sha256
             )));
         }
         let fill = existing.anchor.boot1_factory_fill;
         if existing.slot_a_valid && existing.slot_b_valid {
+            drop(ro_file);
+            emmc_guard.restore_now()?;
             return Ok(if dry_run {
                 Mzf1AnchorOutcome::DryRun {
                     already_present: true,
@@ -179,6 +215,8 @@ pub fn ensure_mzf1_anchor(
             });
         }
         if dry_run {
+            drop(ro_file);
+            emmc_guard.restore_now()?;
             return Ok(Mzf1AnchorOutcome::DryRun {
                 already_present: true,
                 boot1_factory_fill: fill,
@@ -204,9 +242,7 @@ pub fn ensure_mzf1_anchor(
         }
         drop(rw_file);
         drop(_ro_guard);
-        if is_block {
-            switch_emmc_back_to_user_area_ro();
-        }
+        emmc_guard.restore_now()?;
         return Ok(Mzf1AnchorOutcome::Preserved {
             boot1_factory_fill: fill,
             healed_slot: true,
@@ -215,40 +251,91 @@ pub fn ensure_mzf1_anchor(
 
     let fill = detect_boot1_factory_fill(&ro_file, size, boot1_path)?;
     let anchor = Mzf1Anchor::new(*factory_sector0, stock_protected_sha256, fill)?;
+    drop(ro_file);
     if dry_run {
+        emmc_guard.restore_now()?;
         return Ok(Mzf1AnchorOutcome::DryRun {
             already_present: false,
             boot1_factory_fill: fill,
         });
     }
-    drop(ro_file);
 
-    let encoded = anchor.encode();
-    let _ro_guard = Boot1ForceRoGuard::acquire(is_block)?;
-    let (rw_file, _, _) = open_boot1(boot1_path, true, allow_regular_file)?;
-
-    write_all_at(&rw_file, &encoded, MZF1_SLOT_A_OFFSET, boot1_path)?;
-    flush_blkdev_cache(&rw_file, is_block);
-    write_all_at(&rw_file, &encoded, MZF1_SLOT_B_OFFSET, boot1_path)?;
-    flush_blkdev_cache(&rw_file, is_block);
-
-    let mut rb_a = [0u8; MZF1_RECORD_LEN];
-    let mut rb_b = [0u8; MZF1_RECORD_LEN];
-    read_exact_at(&rw_file, &mut rb_a, MZF1_SLOT_A_OFFSET, boot1_path)?;
-    read_exact_at(&rw_file, &mut rb_b, MZF1_SLOT_B_OFFSET, boot1_path)?;
-    if rb_a != encoded || rb_b != encoded {
-        return Err(OptionA2Error::IntegrityMismatch(
-            "MZF1 readback verification failed after writing Slots A/B".to_string(),
-        ));
-    }
-    drop(rw_file);
-    drop(_ro_guard);
-    if is_block {
-        switch_emmc_back_to_user_area_ro();
-    }
+    write_both_mzf1_slots_verified(boot1_path, &anchor, is_block, allow_regular_file)?;
+    emmc_guard.restore_now()?;
 
     Ok(Mzf1AnchorOutcome::WrittenFresh {
         boot1_factory_fill: fill,
+    })
+}
+
+/// Post-`.up` self-repair helper: refresh mirrored A/B `MZF1` anchors in `mmcblk0boot1` from live
+/// `/dev/ffx00` `FactoryStock` Sector 0 + live `stock_protected_sha256`, **preserving** any
+/// existing `boot1_factory_fill` byte (`0x00`/`0xFF`) and **unconditionally restoring** eMMC
+/// `EXT_CSD[179] PARTITION_ACCESS = 0` before returning (Zero-Brick Invariant #6).
+pub fn refresh_mzf1_anchor_from_live_stock(
+    boot1_path: &Path,
+    live_factory_sector0: &[u8; SECTOR_SIZE],
+    live_stock_protected_sha256: Digest,
+    allow_regular_file: bool,
+    dry_run: bool,
+) -> Result<Mzf1AnchorOutcome, OptionA2Error> {
+    validate_factory_sector0(live_factory_sector0)?;
+    let (ro_file, size, is_block) = open_boot1(boot1_path, false, allow_regular_file)?;
+    let emmc_guard = EmmcUserAreaGuard::arm(is_block);
+
+    let existing_opt = read_mzf1_anchor_from_file(&ro_file, boot1_path)?;
+    let (fill, already_present, unchanged_and_both_valid) = match existing_opt {
+        Some(existing) => {
+            let matches = existing.anchor.factory_sector0 == *live_factory_sector0
+                && existing.anchor.stock_protected_sha256 == live_stock_protected_sha256;
+            (
+                existing.anchor.boot1_factory_fill,
+                true,
+                matches && existing.slot_a_valid && existing.slot_b_valid,
+            )
+        }
+        None => (
+            detect_boot1_factory_fill(&ro_file, size, boot1_path)?,
+            false,
+            false,
+        ),
+    };
+    drop(ro_file);
+
+    if unchanged_and_both_valid {
+        emmc_guard.restore_now()?;
+        return Ok(if dry_run {
+            Mzf1AnchorOutcome::DryRun {
+                already_present: true,
+                boot1_factory_fill: fill,
+            }
+        } else {
+            Mzf1AnchorOutcome::Preserved {
+                boot1_factory_fill: fill,
+                healed_slot: false,
+            }
+        });
+    }
+    if dry_run {
+        emmc_guard.restore_now()?;
+        return Ok(Mzf1AnchorOutcome::DryRun {
+            already_present,
+            boot1_factory_fill: fill,
+        });
+    }
+
+    let anchor = Mzf1Anchor::new(*live_factory_sector0, live_stock_protected_sha256, fill)?;
+    write_both_mzf1_slots_verified(boot1_path, &anchor, is_block, allow_regular_file)?;
+    emmc_guard.restore_now()?;
+
+    Ok(if already_present {
+        Mzf1AnchorOutcome::Refreshed {
+            boot1_factory_fill: fill,
+        }
+    } else {
+        Mzf1AnchorOutcome::WrittenFresh {
+            boot1_factory_fill: fill,
+        }
     })
 }
 
@@ -332,6 +419,7 @@ pub fn scrub_boot1_to_factory_fill(
     dry_run: bool,
 ) -> Result<Boot1ScrubReport, OptionA2Error> {
     let (ro_file, size, is_block) = open_boot1(boot1_path, false, allow_regular_file)?;
+    let emmc_guard = EmmcUserAreaGuard::arm(is_block);
     let detected_fill = read_mzf1_anchor_from_file(&ro_file, boot1_path)
         .ok()
         .flatten()
@@ -353,6 +441,8 @@ pub fn scrub_boot1_to_factory_fill(
             hasher.update(&buf[..take]);
             off += take as u64;
         }
+        drop(ro_file);
+        emmc_guard.restore_now()?;
         return Ok(Boot1ScrubReport {
             dry_run: true,
             size_bytes: size,
@@ -399,9 +489,7 @@ pub fn scrub_boot1_to_factory_fill(
 
     drop(rw_file);
     drop(_ro_guard);
-    if is_block {
-        switch_emmc_back_to_user_area_ro();
-    }
+    emmc_guard.restore_now()?;
 
     Ok(Boot1ScrubReport {
         dry_run: false,

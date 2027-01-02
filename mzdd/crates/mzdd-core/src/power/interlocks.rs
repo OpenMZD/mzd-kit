@@ -2,9 +2,10 @@
 //! Hardware ACC GPIO debouncer, smart camera power policy, early-boot `Back` hold trigger,
 //! and fail-closed lifecycle/flash safety interlocks.
 
-use super::{SafeShutdownLatch, GPIO106_DEBOUNCE_SAMPLES, STOCK_FFX00_BACKUP_BYTES};
+use super::{SafeShutdownLatch, GPIO106_DEBOUNCE_SAMPLES, MAX_STOCK_FFX00_BACKUP_BYTES};
 use mzd_protocol::{CarKey, InterlockBlock};
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::Path;
 
 /// Portable edge-triggered `GPIO106` (`DI_ACC_SENSE`, `GPIO4_IO10`, active-low) glitch debouncer.
@@ -247,12 +248,82 @@ impl EarlyBootBackTrigger {
     }
 }
 
-/// Verify `/lib/stock/ffx00-stock.bin` is a regular non-symlink file of exact size (`3,985,408 B`).
+/// Verify a Stock `/lib/stock/ffx00-stock.bin` backup is a regular non-symlink file whose
+/// 512-byte Sector 0 `"TOOB"` header describes a valid factory Stock `3.0.35` image matching
+/// the file's sector length (supporting `74.00.324A` `7,784` sectors, 4A ADR `74.00.333A`
+/// `7,786` / `7,791` sectors, and any other valid Mazda Gen-1 geometry dynamically).
 pub fn verify_stock_backup(path: &Path) -> bool {
+    const SECTOR_SIZE: u64 = 512;
+    const TOOB_MAGIC: u32 = 0x424f_4f54;
+    const TOOB_ENTRIES_OFF: usize = 0x40;
+    const TOOB_ENTRY_SIZE: u32 = 20;
+    const TOOB_MAX_ENTRIES: usize = 22;
+    const STOCK_KERNEL_MAX_START_SECTOR: u32 = 512;
+    const STOCK_TAIL_GUARD_SECTORS: u32 = 5;
+    const FFX00_MAX_SAFE_END_SECTORS: u32 = 262_144 - 64;
+
     let Ok(meta) = fs::symlink_metadata(path) else {
         return false;
     };
-    meta.file_type().is_file() && meta.len() == STOCK_FFX00_BACKUP_BYTES
+    let len = meta.len();
+    if !meta.file_type().is_file()
+        || !(SECTOR_SIZE..=MAX_STOCK_FFX00_BACKUP_BYTES).contains(&len)
+        || len % SECTOR_SIZE != 0
+    {
+        return false;
+    }
+
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut s0 = [0u8; 512];
+    if file.read_exact(&mut s0).is_err() {
+        return false;
+    }
+
+    let magic = u32::from_le_bytes([s0[0], s0[1], s0[2], s0[3]]);
+    let count = u32::from_le_bytes([s0[4], s0[5], s0[6], s0[7]]) as usize;
+    if magic != TOOB_MAGIC || count == 0 || count > TOOB_MAX_ENTRIES {
+        return false;
+    }
+
+    let mut has_kernel = false;
+    let mut max_end_excl = 0u32;
+    for i in 0..count {
+        let off = TOOB_ENTRIES_OFF + i * (TOOB_ENTRY_SIZE as usize);
+        let kind = u32::from_le_bytes([s0[off], s0[off + 1], s0[off + 2], s0[off + 3]]);
+        let esz = u32::from_le_bytes([s0[off + 4], s0[off + 5], s0[off + 6], s0[off + 7]]);
+        let payload_bytes =
+            u32::from_le_bytes([s0[off + 8], s0[off + 9], s0[off + 10], s0[off + 11]]);
+        let start = u32::from_le_bytes([s0[off + 12], s0[off + 13], s0[off + 14], s0[off + 15]]);
+        let nsec = u32::from_le_bytes([s0[off + 16], s0[off + 17], s0[off + 18], s0[off + 19]]);
+        let Some(end) = start.checked_add(nsec) else {
+            return false;
+        };
+        if esz != TOOB_ENTRY_SIZE
+            || start == 0
+            || nsec == 0
+            || payload_bytes == 0
+            || u64::from(payload_bytes) > u64::from(nsec) * SECTOR_SIZE
+        {
+            return false;
+        }
+        if kind == 0 {
+            if start >= STOCK_KERNEL_MAX_START_SECTOR {
+                return false;
+            }
+            has_kernel = true;
+        }
+        max_end_excl = max_end_excl.max(end);
+    }
+
+    if !has_kernel
+        || max_end_excl.saturating_add(STOCK_TAIL_GUARD_SECTORS) >= FFX00_MAX_SAFE_END_SECTORS
+    {
+        return false;
+    }
+    let file_sectors = (len / SECTOR_SIZE) as u32;
+    file_sectors == max_end_excl || file_sectors == max_end_excl + STOCK_TAIL_GUARD_SECTORS
 }
 
 /// Whether the 12 V rail meets the fail-closed `MIN_SAFE_BATTERY_MV` flash guard.

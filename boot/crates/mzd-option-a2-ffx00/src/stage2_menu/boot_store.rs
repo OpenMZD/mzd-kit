@@ -23,6 +23,9 @@ pub struct Stage2BootSnapshot {
     pub boot_attempts: u8,
     pub max_attempts: u8,
     pub mzd_boot_sha256: Option<String>,
+    /// True iff live `/dev/ffx00` Sector 0 is currently a valid `FactoryStock` `TOOB`
+    /// (e.g. Bone-Stock CMU OR an official Mazda `.up` update superseded Stage 1 over `p3`/`p4`).
+    pub ffx00_is_factory_stock: bool,
 }
 
 impl Stage2BootSnapshot {
@@ -188,6 +191,8 @@ impl Mzb1BootControlStore {
             .as_deref()
             .ok_or_else(|| "boot1 path not configured for MZB1 write".to_string())?;
         let out = write_mzb1_atomic_to_boot1(boot1, block, self.allow_regular_boot1)?;
+        crate::mzf1::restore_emmc_user_area_if_linux(!self.allow_regular_boot1)
+            .map_err(|e| e.to_string())?;
         if self.sync_on_write {
             mzd_boot_menu::hw_linux::sync_filesystems();
         }
@@ -207,6 +212,8 @@ impl Mzb1BootControlStore {
             next.last_stage1_rc = 0;
             Ok(next)
         })?;
+        crate::mzf1::restore_emmc_user_area_if_linux(!self.allow_regular_boot1)
+            .map_err(|e| e.to_string())?;
         if self.sync_on_write {
             mzd_boot_menu::hw_linux::sync_filesystems();
         }
@@ -235,6 +242,10 @@ impl BootControlStore for Mzb1BootControlStore {
         let mzd_boot_sha256 = self
             .inspect_installed_stage1()
             .map(|info| info.sha256.to_string());
+        let ffx00_is_factory_stock = self
+            .ffx00_path
+            .as_deref()
+            .is_some_and(crate::is_ffx00_live_factory_stock);
         if let Some(arb) = mzb_v2 {
             Ok(Some(Stage2BootSnapshot {
                 os_meta,
@@ -243,6 +254,7 @@ impl BootControlStore for Mzb1BootControlStore {
                 boot_attempts: arb.block.boot_attempts,
                 max_attempts: arb.block.max_attempts.max(1),
                 mzd_boot_sha256,
+                ffx00_is_factory_stock,
             }))
         } else {
             Ok(Some(Stage2BootSnapshot {
@@ -252,6 +264,7 @@ impl BootControlStore for Mzb1BootControlStore {
                 boot_attempts: 0,
                 max_attempts: mzd_boot_layout::mzb1::MZB1_DEFAULT_MAX_ATTEMPTS,
                 mzd_boot_sha256,
+                ffx00_is_factory_stock,
             }))
         }
     }
@@ -270,6 +283,8 @@ impl BootControlStore for Mzb1BootControlStore {
             Ok(next)
         })
         .map_err(|e| format!("persist MZB1 default_os: {e}"))?;
+        crate::mzf1::restore_emmc_user_area_if_linux(!self.allow_regular_boot1)
+            .map_err(|e| e.to_string())?;
         if self.sync_on_write {
             mzd_boot_menu::hw_linux::sync_filesystems();
         }
@@ -334,6 +349,8 @@ impl BootControlStore for Mzb1BootControlStore {
             Ok(next)
         })
         .map_err(|e| format!("arm MZB1 BootCustomOnce: {e}"))?;
+        crate::mzf1::restore_emmc_user_area_if_linux(!self.allow_regular_boot1)
+            .map_err(|e| e.to_string())?;
         if self.sync_on_write {
             mzd_boot_menu::hw_linux::sync_filesystems();
         }

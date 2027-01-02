@@ -51,8 +51,10 @@ pub const UNCALIBRATED_POWER_HOLD_MS: u64 = PROTO_UNCALIBRATED_POWER_HOLD_MS as 
 pub const VIP_ALIVE_MAX_AGE_MS: u64 = 5_000;
 pub const BATTERY_MAX_AGE_MS: u64 = BATTERY_FRESH_TTL_MS as u64;
 
-/// Exact byte length of verified `/lib/stock/ffx00-stock.bin` (`7,784 * 512 B = 3,985,408 B`).
-pub const STOCK_FFX00_BACKUP_BYTES: u64 = 7_784 * 512;
+/// Maximum plausible byte length of a verified Stock `TOOB` backup image (`32 MiB`).
+/// Exact sector geometry is validated dynamically from Sector 0 `"TOOB"` entries (supporting
+/// `74.00.324A` `7,784` sectors, 4A ADR `74.00.333A` `7,786` / `7,791` sectors, etc.).
+pub const MAX_STOCK_FFX00_BACKUP_BYTES: u64 = 32 * 1024 * 1024;
 pub const DEFAULT_STOCK_BACKUP_PATH: &str = "/lib/stock/ffx00-stock.bin";
 
 #[derive(Debug, Clone, PartialEq, Eq)]

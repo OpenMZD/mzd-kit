@@ -323,6 +323,25 @@ impl RoStockRootGuard {
     }
 }
 
+/// Read Stock `/jci/version.ini` (`JCI_SW_FLAVOR`, `<= 64 KiB`) strictly read-only via
+/// [`RoStockRootGuard`] (unconditionally unmounting `/newroot` before returning), safely
+/// defaulting to [`mzd_boot_layout::RegionProfile::Eu`] (`2,415 MiB` floor) if absent or unknown.
+pub(crate) fn read_stock_region_profile_ro() -> mzd_boot_layout::RegionProfile {
+    let Ok(_ro_root) = RoStockRootGuard::mount() else {
+        return mzd_boot_layout::RegionProfile::Eu;
+    };
+    let Ok(bytes) = mzd_boot_kexec::toob::read_regular_bounded(
+        Path::new("/newroot/jci/version.ini"),
+        64 * 1024,
+    ) else {
+        return mzd_boot_layout::RegionProfile::Eu;
+    };
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return mzd_boot_layout::RegionProfile::Eu;
+    };
+    mzd_boot_layout::RegionProfile::from_version_ini(text)
+}
+
 impl Drop for RoStockRootGuard {
     fn drop(&mut self) {
         umount_path("/newroot");
