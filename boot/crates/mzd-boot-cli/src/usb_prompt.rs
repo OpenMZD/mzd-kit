@@ -7,21 +7,18 @@ use crate::{
     print_usage, read_installed_os_name_and_version, require_str, resolve_stock_toob_default,
     version_badge, CmdResult,
 };
-use mzd_boot_kexec::kexec::{verify_os_bundle, VerifiedBundleReport, DEFAULT_STOCK_TOOB_PATH};
+use mzd_boot_kexec::kexec::{verify_mzd_bundle, DEFAULT_STOCK_TOOB_PATH};
 use mzd_boot_menu::hw_linux::{
-    load_optional_install_tips, run_hosted_usb_prompt, HostedPromptConfig,
+    build_usb_bundle_info_from_report, run_hosted_usb_prompt, HostedPromptConfig,
 };
 use mzd_boot_menu::png::write_xrgb8888_png;
 use mzd_boot_menu::render::{render_menu, Canvas, SCREEN_H, SCREEN_W};
-use mzd_boot_menu::state::{
-    sanitize_os_label, sanitize_os_version, MenuState, TwoStageBundleInfo, UsbBundleInfo,
-    DEFAULT_USB_NAME,
-};
-use std::path::{Path, PathBuf};
+use mzd_boot_menu::state::{sanitize_os_label, sanitize_os_version, MenuState, DEFAULT_USB_NAME};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 struct UsbPromptCliArgs {
-    bundle_dir: Option<PathBuf>,
+    bundle: Option<PathBuf>,
     stdin_keys: bool,
     no_hw_io: bool,
     headless: bool,
@@ -38,7 +35,7 @@ struct UsbPromptCliArgs {
 
 fn parse_usb_prompt_args(args: &[String]) -> Result<UsbPromptCliArgs, String> {
     let mut parsed = UsbPromptCliArgs {
-        bundle_dir: None,
+        bundle: None,
         stdin_keys: false,
         no_hw_io: false,
         headless: false,
@@ -56,9 +53,8 @@ fn parse_usb_prompt_args(args: &[String]) -> Result<UsbPromptCliArgs, String> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--bundle-dir" => {
-                parsed.bundle_dir =
-                    Some(PathBuf::from(require_str("--bundle-dir", args.get(i + 1))?));
+            "--bundle" => {
+                parsed.bundle = Some(PathBuf::from(require_str("--bundle", args.get(i + 1))?));
                 i += 2;
             }
             "--stdin-keys" => {
@@ -122,55 +118,6 @@ fn parse_usb_prompt_args(args: &[String]) -> Result<UsbPromptCliArgs, String> {
     Ok(parsed)
 }
 
-fn build_usb_bundle_from_report(
-    dir: &Path,
-    report: VerifiedBundleReport,
-    os_name_arg: Option<&str>,
-    os_ver_arg: Option<&str>,
-) -> UsbBundleInfo {
-    let usb_name = sanitize_os_label(os_name_arg.or(Some(report.name.as_str())), DEFAULT_USB_NAME);
-    let usb_ver = sanitize_os_version(os_ver_arg.or(report.version.as_deref()));
-    let two_stage = match (
-        report.stage1_bin_path,
-        report.stage1_bin_sha256,
-        report.stage1_version,
-        report.stage2_overlay_path,
-        report.stage2_overlay_sha256,
-    ) {
-        (Some(s1_rel), Some(s1_sha), Some(s1_ver), Some(s2_rel), Some(s2_sha)) => {
-            Some(TwoStageBundleInfo {
-                stage1_bin_path: dir.join(s1_rel),
-                stage1_bin_sha256: s1_sha,
-                stage1_version: s1_ver,
-                stage2_overlay_path: dir.join(s2_rel),
-                stage2_overlay_sha256: s2_sha,
-                slot_initramfs_path: report.slot_initramfs_path.map(|p| dir.join(p)),
-                slot_initramfs_sha256: report.slot_initramfs_sha256,
-            })
-        }
-        _ => None,
-    };
-    UsbBundleInfo {
-        bundle_dir: dir.to_path_buf(),
-        id: report.id,
-        name: usb_name,
-        version: usb_ver,
-        kernel_path: dir.join(&report.kernel_path),
-        kernel_sha256: report.kernel_sha256.to_string(),
-        dtb_path: dir.join(&report.dtb_path),
-        dtb_sha256: report.dtb_sha256.to_string(),
-        initramfs_path: report.initramfs_path.map(|p| dir.join(p)),
-        initramfs_sha256: report.initramfs_sha256.map(|d| d.to_string()),
-        two_stage,
-        rootfs_tar_sha256: report.rootfs_tar_sha256,
-        cmdline: report.cmdline,
-        bundled_mzd_boot_sha256: report.mzd_boot_payload_sha256,
-        bundled_mzd_boot_version: report.mzd_boot_version,
-        install_tips: load_optional_install_tips(dir),
-        rootfs_install_error: report.initramfs_install_error,
-    }
-}
-
 pub(crate) fn run_usb_prompt(args: &[String]) -> Result<CmdResult, String> {
     let parsed = parse_usb_prompt_args(args)?;
     if parsed.show_help {
@@ -178,10 +125,10 @@ pub(crate) fn run_usb_prompt(args: &[String]) -> Result<CmdResult, String> {
         return Ok(CmdResult::ok(String::new()));
     }
 
-    let dir = parsed
-        .bundle_dir
-        .ok_or_else(|| "usb-prompt requires --bundle-dir <DIR>".to_string())?;
-    let report = verify_os_bundle(&dir).map_err(|e| e.to_string())?;
+    let bundle_path = parsed
+        .bundle
+        .ok_or_else(|| "usb-prompt requires --bundle <FILE.mzd>".to_string())?;
+    let report = verify_mzd_bundle(&bundle_path).map_err(|e| e.to_string())?;
     let (installed_name, installed_version) = read_installed_os_name_and_version(
         parsed.installed_name_arg.as_deref(),
         parsed.installed_ver_arg.as_deref(),
@@ -190,12 +137,13 @@ pub(crate) fn run_usb_prompt(args: &[String]) -> Result<CmdResult, String> {
     let allow_install = parsed
         .allow_install_override
         .unwrap_or_else(|| stock_toob.is_file());
-    let usb = build_usb_bundle_from_report(
-        &dir,
-        report,
-        parsed.os_name_arg.as_deref(),
-        parsed.os_ver_arg.as_deref(),
-    );
+    let mut usb = build_usb_bundle_info_from_report(bundle_path, report);
+    if let Some(ref name_arg) = parsed.os_name_arg {
+        usb.name = sanitize_os_label(Some(name_arg.as_str()), DEFAULT_USB_NAME);
+    }
+    if let Some(ref ver_arg) = parsed.os_ver_arg {
+        usb.version = sanitize_os_version(Some(ver_arg.as_str()));
+    }
 
     let mut state =
         MenuState::new_parked_popup(version_badge(), Some(&installed_name), usb, allow_install);

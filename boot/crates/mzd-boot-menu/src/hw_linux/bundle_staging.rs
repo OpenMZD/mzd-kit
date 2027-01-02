@@ -1,185 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Safe USB bundle auxiliary asset readers (`boot/install-tips.txt` and Bone-Stock
-//! `MZD_RECOVERY/stock-ffx00.bin` fallback staging).
+//! USB `.mzd` OS bundle info builder and Bone-Stock `MZD_RECOVERY/stock-ffx00.bin`
+//! fallback staging.
 
 #![forbid(unsafe_code)]
 
 use crate::state::{TwoStageBundleInfo, UsbBundleInfo};
 use mzd_boot_kexec::kexec::VerifiedBundleReport;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 #[cfg(target_os = "linux")]
 use super::jobs::KeepaliveWorkerToken;
 
-/// Maximum OS-sourced first-time install tips loaded from `boot/install-tips.txt`.
-pub const MAX_INSTALL_TIPS: usize = 8;
-/// Maximum byte length of each printable-ASCII OS-sourced install tip (`INTER_REG_22` 736 px cap).
-pub const MAX_INSTALL_TIP_BYTES: usize = 72;
-/// Maximum byte length of `install-tips.txt` (bounded read cap).
-pub const MAX_INSTALL_TIPS_FILE_BYTES: u64 = 4096;
-
 /// Maximum valid Stock 3.0.35 `0..=7,783` snapshot size (`3,985,408 B` <= `4 MiB`).
 const MAX_USB_STOCK_TOOB_BYTES: u64 = 4 * 1024 * 1024;
 
-enum TipsCandidate {
-    NotFound,
-    Rejected,
-    Ready(PathBuf, std::fs::File),
-}
-
-fn open_regular_tips_file(bundle_dir: &Path, rel: &str) -> TipsCandidate {
-    #[cfg(unix)]
-    use std::os::unix::fs::OpenOptionsExt;
-
-    // Also reject symlinked intermediate `boot` directory!
-    if rel.contains('/') {
-        let boot_dir = bundle_dir.join("boot");
-        match std::fs::symlink_metadata(&boot_dir) {
-            Ok(m) if m.file_type().is_symlink() || !m.file_type().is_dir() => {
-                eprintln!(
-                    "MZD_BOOT_INSTALL_TIPS_WARN: refusing symlink/non-dir {}",
-                    boot_dir.display()
-                );
-                return TipsCandidate::Rejected;
-            }
-            Err(_) => return TipsCandidate::NotFound,
-            Ok(_) => {}
-        }
-    }
-    let path = bundle_dir.join(rel);
-    let meta = match std::fs::symlink_metadata(&path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return TipsCandidate::NotFound,
-        Err(e) => {
-            eprintln!("MZD_BOOT_INSTALL_TIPS_WARN: lstat {}: {e}", path.display());
-            return TipsCandidate::Rejected;
-        }
-    };
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        eprintln!(
-            "MZD_BOOT_INSTALL_TIPS_WARN: refusing symlink/non-regular {}",
-            path.display()
-        );
-        return TipsCandidate::Rejected;
-    }
-    if meta.len() > MAX_INSTALL_TIPS_FILE_BYTES {
-        eprintln!(
-            "MZD_BOOT_INSTALL_TIPS_WARN: {} exceeds {} bytes ({} bytes); ignoring",
-            path.display(),
-            MAX_INSTALL_TIPS_FILE_BYTES,
-            meta.len()
-        );
-        return TipsCandidate::Rejected;
-    }
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(target_os = "linux")]
-    {
-        #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
-        const OPEN_NOFOLLOW: i32 = 0o100000;
-        #[cfg(not(any(target_arch = "arm", target_arch = "aarch64")))]
-        const OPEN_NOFOLLOW: i32 = 0o400000;
-        const OPEN_CLOEXEC: i32 = 0o2000000;
-        opts.custom_flags(OPEN_NOFOLLOW | OPEN_CLOEXEC);
-    }
-    #[cfg(target_os = "macos")]
-    {
-        const OPEN_NOFOLLOW: i32 = 0x0100;
-        const OPEN_CLOEXEC: i32 = 0x0100_0000;
-        opts.custom_flags(OPEN_NOFOLLOW | OPEN_CLOEXEC);
-    }
-    let file = match opts.open(&path) {
-        Ok(f) => f,
-        Err(e) => {
-            eprintln!("MZD_BOOT_INSTALL_TIPS_WARN: open {}: {e}", path.display());
-            return TipsCandidate::Rejected;
-        }
-    };
-    if !file.metadata().is_ok_and(|m| m.file_type().is_file()) {
-        eprintln!(
-            "MZD_BOOT_INSTALL_TIPS_WARN: {} is not a regular file after open; ignoring",
-            path.display()
-        );
-        return TipsCandidate::Rejected;
-    }
-    TipsCandidate::Ready(path, file)
-}
-
-fn parse_install_tips_text(path: &Path, text: &str) -> Vec<String> {
-    let mut tips = Vec::new();
-    for (idx, line) in text.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if tips.len() >= MAX_INSTALL_TIPS {
-            eprintln!(
-                "MZD_BOOT_INSTALL_TIPS_WARN: {} has > {} tips; truncating",
-                path.display(),
-                MAX_INSTALL_TIPS
-            );
-            break;
-        }
-        if trimmed.len() > MAX_INSTALL_TIP_BYTES
-            || !trimmed.bytes().all(|b| (0x20..=0x7e).contains(&b))
-        {
-            eprintln!(
-                "MZD_BOOT_INSTALL_TIPS_WARN: {}:{} invalid printable-ASCII/length tip; skipping",
-                path.display(),
-                idx + 1
-            );
-            continue;
-        }
-        tips.push(trimmed.to_string());
-    }
-    tips
-}
-
-/// Load optional OS-sourced first-time install tips from `<bundle_dir>/boot/install-tips.txt` (or
-/// fallback `<bundle_dir>/install-tips.txt`). Strictly rejects symlinks / non-regular files,
-/// enforces a 4 KiB bounded read, trims each line, skips blank lines, rejects non-printable-ASCII
-/// lines loudly, and caps at 8 lines × 72 bytes. Returns an empty `Vec` when omitted.
-pub fn load_optional_install_tips(bundle_dir: &Path) -> Vec<String> {
-    for rel in ["boot/install-tips.txt", "install-tips.txt"] {
-        let (path, file) = match open_regular_tips_file(bundle_dir, rel) {
-            TipsCandidate::NotFound => continue,
-            TipsCandidate::Rejected => return Vec::new(),
-            TipsCandidate::Ready(p, f) => (p, f),
-        };
-        let mut raw = Vec::new();
-        if let Err(e) = file
-            .take(MAX_INSTALL_TIPS_FILE_BYTES + 1)
-            .read_to_end(&mut raw)
-        {
-            eprintln!("MZD_BOOT_INSTALL_TIPS_WARN: read {}: {e}", path.display());
-            return Vec::new();
-        }
-        if (raw.len() as u64) > MAX_INSTALL_TIPS_FILE_BYTES {
-            eprintln!(
-                "MZD_BOOT_INSTALL_TIPS_WARN: {} grew past {} bytes during read; ignoring",
-                path.display(),
-                MAX_INSTALL_TIPS_FILE_BYTES
-            );
-            return Vec::new();
-        }
-        let text = match std::str::from_utf8(&raw) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!(
-                    "MZD_BOOT_INSTALL_TIPS_WARN: {} invalid UTF-8: {e}",
-                    path.display()
-                );
-                return Vec::new();
-            }
-        };
-        return parse_install_tips_text(&path, text);
-    }
-    Vec::new()
-}
-
-fn read_validated_usb_stock_toob(bundle_dir: &Path) -> Option<Vec<u8>> {
-    let rec_dir = bundle_dir.join("MZD_RECOVERY");
+fn read_validated_usb_stock_toob(usb_root_dir: &Path) -> Option<Vec<u8>> {
+    let rec_dir = usb_root_dir.join("MZD_RECOVERY");
     let rec_meta = match std::fs::symlink_metadata(&rec_dir) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
@@ -318,44 +155,37 @@ fn write_atomic_stock_toob(dst: &Path, bytes: &[u8]) -> Option<PathBuf> {
 }
 
 /// Best-effort fail-closed copy of a Bone-Stock USB handoff snapshot
-/// (`<usb_bundle_dir>/MZD_RECOVERY/stock-ffx00.bin`) into a RAM destination (e.g.
+/// (`<usb_root_dir>/MZD_RECOVERY/stock-ffx00.bin`) into a RAM destination (e.g.
 /// `/run/mzd-boot/ffx00-stock.bin`) when no on-board `/lib/stock/ffx00-stock.bin` exists yet.
 /// Rejects symlinks, invalid sizes, and non-`TOOB` payloads (logging loudly when a present
 /// snapshot is rejected or fails I/O).
-pub fn stage_usb_stock_toob_fallback(bundle_dir: &Path, dst: &Path) -> Option<PathBuf> {
-    let bytes = read_validated_usb_stock_toob(bundle_dir)?;
+pub fn stage_usb_stock_toob_fallback(usb_root_dir: &Path, dst: &Path) -> Option<PathBuf> {
+    let bytes = read_validated_usb_stock_toob(usb_root_dir)?;
     write_atomic_stock_toob(dst, &bytes)
 }
 
-/// Single-source builder converting a verified `cmu-boot.toml` report into [`UsbBundleInfo`],
-/// populating Two-Stage payload metadata, optional install tips, and upfront rootfs extractability.
-pub fn build_usb_bundle_info_from_report(dir: PathBuf, rep: VerifiedBundleReport) -> UsbBundleInfo {
+/// Single-source builder converting a verified `.mzd` [`VerifiedBundleReport`] into
+/// [`UsbBundleInfo`], populating bootloader metadata, inline `install_tips`, and upfront rootfs
+/// extractability while holding zero open file handles.
+pub fn build_usb_bundle_info_from_report(
+    bundle_path: PathBuf,
+    rep: VerifiedBundleReport,
+) -> UsbBundleInfo {
     let two_stage = match (
-        rep.stage1_bin_path,
         rep.stage1_bin_sha256,
         rep.stage1_version,
-        rep.stage2_overlay_path,
         rep.stage2_overlay_sha256,
     ) {
-        (Some(s1_rel), Some(s1_sha), Some(s1_ver), Some(s2_rel), Some(s2_sha)) => {
-            Some(TwoStageBundleInfo {
-                stage1_bin_path: dir.join(s1_rel),
-                stage1_bin_sha256: s1_sha,
-                stage1_version: s1_ver,
-                stage2_overlay_path: dir.join(s2_rel),
-                stage2_overlay_sha256: s2_sha,
-                slot_initramfs_path: rep.slot_initramfs_path.map(|p| dir.join(p)),
-                slot_initramfs_sha256: rep.slot_initramfs_sha256,
-            })
-        }
+        (Some(s1_sha), Some(s1_ver), Some(s2_sha)) => Some(TwoStageBundleInfo {
+            stage1_bin_sha256: s1_sha,
+            stage1_version: s1_ver,
+            stage2_overlay_sha256: s2_sha,
+            slot_initramfs_sha256: rep.slot_initramfs_sha256,
+        }),
         _ => None,
     };
-    let install_tips = load_optional_install_tips(&dir);
     UsbBundleInfo {
-        kernel_path: dir.join(&rep.kernel_path),
-        dtb_path: dir.join(&rep.dtb_path),
-        initramfs_path: rep.initramfs_path.map(|p| dir.join(p)),
-        bundle_dir: dir,
+        bundle_path,
         id: rep.id,
         name: rep.name,
         version: rep.version,
@@ -363,11 +193,10 @@ pub fn build_usb_bundle_info_from_report(dir: PathBuf, rep: VerifiedBundleReport
         dtb_sha256: rep.dtb_sha256,
         initramfs_sha256: rep.initramfs_sha256,
         two_stage,
-        rootfs_tar_sha256: rep.rootfs_tar_sha256,
         cmdline: rep.cmdline,
         bundled_mzd_boot_sha256: rep.mzd_boot_payload_sha256,
         bundled_mzd_boot_version: rep.mzd_boot_version,
-        install_tips,
+        install_tips: rep.install_tips,
         rootfs_install_error: rep.initramfs_install_error,
     }
 }
@@ -375,8 +204,8 @@ pub fn build_usb_bundle_info_from_report(dir: PathBuf, rep: VerifiedBundleReport
 #[cfg(target_os = "linux")]
 pub(super) fn stage_usb_stock_toob_fallback_blocking(
     _worker: KeepaliveWorkerToken,
-    bundle_dir: &Path,
+    usb_root_dir: &Path,
     dst: &Path,
 ) -> Option<PathBuf> {
-    stage_usb_stock_toob_fallback(bundle_dir, dst)
+    stage_usb_stock_toob_fallback(usb_root_dir, dst)
 }

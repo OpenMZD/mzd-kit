@@ -7,7 +7,7 @@ use super::identity::DEFAULT_RECOVERY_COUNTDOWN_S;
 use super::machine::MenuState;
 use super::types::{
     DefaultOsChoice, ErrorScreenKind, InitialScreen, MainMenuItem, MenuAction, MenuInput,
-    ProgressKind, ReturnScreen, Screen,
+    ProgressKind, ReturnScreen, Screen, UsbPickerIntent,
 };
 use std::time::Instant;
 
@@ -18,17 +18,23 @@ impl MenuState {
     pub fn apply_initial_screen(&mut self, initial: InitialScreen) {
         match initial {
             InitialScreen::Menu => {
-                if matches!(self.screen, Screen::Main { .. }) && self.usb.is_some() {
+                if matches!(self.screen, Screen::Main { .. }) && !self.usb_bundles.is_empty() {
                     self.screen = Screen::MainWithUsb { focus: 0 };
                 }
             }
             InitialScreen::ConfirmInstall => {
-                if self.usb.is_some() && self.install_allowed() {
+                if self.usb_bundles.len() > 1 && self.install_allowed() {
+                    self.screen = Screen::UsbPicker {
+                        focus: 0,
+                        intent: UsbPickerIntent::Install,
+                        return_to: ReturnScreen::ExitToCaller,
+                    };
+                } else if !self.usb_bundles.is_empty() && self.install_allowed() {
                     self.screen = Screen::ConfirmInstall {
                         focus: 0,
                         return_to: ReturnScreen::ExitToCaller,
                     };
-                } else if self.usb.is_some() {
+                } else if !self.usb_bundles.is_empty() {
                     self.screen = Screen::MainWithUsb { focus: 0 };
                 } else {
                     self.screen = Screen::Main { focus: 0 };
@@ -40,7 +46,7 @@ impl MenuState {
                         focus: 0,
                         return_to: ReturnScreen::ExitToCaller,
                     };
-                } else if self.usb.is_some() {
+                } else if !self.usb_bundles.is_empty() {
                     self.screen = Screen::MainWithUsb { focus: 0 };
                 } else {
                     self.screen = Screen::Main { focus: 0 };
@@ -52,7 +58,24 @@ impl MenuState {
     fn return_to_screen(&mut self, target: ReturnScreen) {
         self.screen = match target {
             ReturnScreen::Main | ReturnScreen::ExitToCaller | ReturnScreen::MainWithUsb => {
-                if self.usb.is_some() {
+                if !self.usb_bundles.is_empty() {
+                    Screen::MainWithUsb { focus: 0 }
+                } else {
+                    Screen::Main { focus: 0 }
+                }
+            }
+            ReturnScreen::UsbPicker { from_caller } => {
+                if self.usb_bundles.len() > 1 {
+                    Screen::UsbPicker {
+                        focus: self.selected_usb.min(self.usb_bundles.len() - 1),
+                        intent: UsbPickerIntent::Install,
+                        return_to: if from_caller {
+                            ReturnScreen::ExitToCaller
+                        } else {
+                            ReturnScreen::MainWithUsb
+                        },
+                    }
+                } else if !self.usb_bundles.is_empty() {
                     Screen::MainWithUsb { focus: 0 }
                 } else {
                     Screen::Main { focus: 0 }
@@ -70,6 +93,15 @@ impl MenuState {
     fn cancel_or_return(&mut self, target: ReturnScreen) -> MenuAction {
         match target {
             ReturnScreen::ExitToCaller => {
+                if self.is_first_time_install || self.cancel_exits_to_stock {
+                    MenuAction::BootStock
+                } else {
+                    MenuAction::BootInstalled
+                }
+            }
+            ReturnScreen::UsbPicker { from_caller }
+                if self.usb_bundles.len() <= 1 && from_caller =>
+            {
                 if self.is_first_time_install || self.cancel_exits_to_stock {
                     MenuAction::BootStock
                 } else {
@@ -123,7 +155,7 @@ impl MenuState {
                 MenuAction::None
             }
             MenuInput::Tick1s => self.handle_tick_1s(),
-            MenuInput::UsbInserted(info) => self.handle_usb_inserted(*info, now),
+            MenuInput::UsbInserted(bundles) => self.handle_usb_inserted(bundles, now),
             MenuInput::UsbRemoved => self.handle_usb_removed(now),
             MenuInput::RotateCw | MenuInput::Right => {
                 self.status_notice = None;
@@ -235,6 +267,17 @@ impl MenuState {
                     focus: step(*focus),
                 };
             }
+            Screen::UsbPicker {
+                focus,
+                intent,
+                return_to,
+            } => {
+                self.screen = Screen::UsbPicker {
+                    focus: step(*focus),
+                    intent: *intent,
+                    return_to: *return_to,
+                };
+            }
             Screen::ConfirmUninstall { focus, return_to } => {
                 let next_focus = if self.uninstall_ready() {
                     step(*focus)
@@ -264,7 +307,8 @@ impl MenuState {
     fn handle_back(&mut self) -> MenuAction {
         match &self.screen {
             Screen::ConfirmUninstall { return_to, .. }
-            | Screen::ConfirmInstall { return_to, .. } => {
+            | Screen::ConfirmInstall { return_to, .. }
+            | Screen::UsbPicker { return_to, .. } => {
                 let target = *return_to;
                 self.cancel_or_return(target)
             }
@@ -314,12 +358,30 @@ impl MenuState {
                 };
                 MenuAction::None
             }
-            Some(MainMenuItem::TryUsb) => self
-                .usb
-                .clone()
-                .map_or(MenuAction::None, |usb| MenuAction::TryUsb(Box::new(usb))),
+            Some(MainMenuItem::TryUsb) => {
+                if self.usb_bundles.len() > 1 {
+                    let focus = self.selected_usb.min(self.usb_bundles.len() - 1);
+                    self.screen = Screen::UsbPicker {
+                        focus,
+                        intent: UsbPickerIntent::Try,
+                        return_to: ReturnScreen::MainWithUsb,
+                    };
+                    MenuAction::None
+                } else {
+                    self.usb()
+                        .cloned()
+                        .map_or(MenuAction::None, |usb| MenuAction::TryUsb(Box::new(usb)))
+                }
+            }
             Some(MainMenuItem::InstallUsb) if self.install_allowed() => {
-                if self.usb.is_some() {
+                if self.usb_bundles.len() > 1 {
+                    let focus = self.selected_usb.min(self.usb_bundles.len() - 1);
+                    self.screen = Screen::UsbPicker {
+                        focus,
+                        intent: UsbPickerIntent::Install,
+                        return_to: ReturnScreen::MainWithUsb,
+                    };
+                } else if !self.usb_bundles.is_empty() {
                     self.screen = Screen::ConfirmInstall {
                         focus: 0,
                         return_to: ReturnScreen::MainWithUsb,
@@ -331,11 +393,39 @@ impl MenuState {
         }
     }
 
+    fn handle_ok_usb_picker(
+        &mut self,
+        focus: usize,
+        intent: UsbPickerIntent,
+        return_to: ReturnScreen,
+    ) -> MenuAction {
+        if self.usb_bundles.is_empty() {
+            return self.cancel_or_return(return_to);
+        }
+        let idx = focus.min(self.usb_bundles.len() - 1);
+        self.selected_usb = idx;
+        let Some(usb) = self.usb_bundles.get(idx).cloned() else {
+            return self.cancel_or_return(return_to);
+        };
+        match intent {
+            UsbPickerIntent::Try => MenuAction::TryUsb(Box::new(usb)),
+            UsbPickerIntent::Install => {
+                self.screen = Screen::ConfirmInstall {
+                    focus: 0,
+                    return_to: ReturnScreen::UsbPicker {
+                        from_caller: return_to == ReturnScreen::ExitToCaller,
+                    },
+                };
+                MenuAction::None
+            }
+        }
+    }
+
     fn handle_ok_confirm_install(&mut self, focus: usize, return_to: ReturnScreen) -> MenuAction {
         if focus == 0 {
             return self.cancel_or_return(return_to);
         }
-        let Some(usb) = self.usb.clone() else {
+        let Some(usb) = self.usb().cloned() else {
             return self.cancel_or_return(return_to);
         };
         let progress_kind = if self.is_first_time_install {
@@ -370,6 +460,14 @@ impl MenuState {
                 _ => MenuAction::None,
             },
             Screen::MainWithUsb { .. } => self.handle_ok_main_menu(ReturnScreen::MainWithUsb),
+            Screen::UsbPicker {
+                focus,
+                intent,
+                return_to,
+            } => {
+                let (focus, intent, return_to) = (*focus, *intent, *return_to);
+                self.handle_ok_usb_picker(focus, intent, return_to)
+            }
             Screen::ConfirmUninstall { focus, return_to } => {
                 let focus = *focus;
                 let return_to = *return_to;
@@ -393,7 +491,7 @@ impl MenuState {
             Screen::ParkedPopup { focus } => match *focus {
                 0 => MenuAction::Dismiss,
                 1 => {
-                    if let Some(usb) = self.usb.clone() {
+                    if let Some(usb) = self.usb().cloned() {
                         MenuAction::TryUsb(Box::new(usb))
                     } else {
                         MenuAction::Dismiss
@@ -477,8 +575,8 @@ impl MenuState {
         let prev_scratch_issue = self.scratch_issue;
         let prev_status_notice = self.status_notice.clone();
         let usb_would_change = match &input {
-            MenuInput::UsbInserted(info) => self.usb.as_ref() != Some(info.as_ref()),
-            MenuInput::UsbRemoved => self.usb.is_some(),
+            MenuInput::UsbInserted(bundles) => &self.usb_bundles != bundles,
+            MenuInput::UsbRemoved => !self.usb_bundles.is_empty(),
             _ => false,
         };
         let (act, suppressed) =

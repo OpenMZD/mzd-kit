@@ -72,8 +72,7 @@ pub use reexec_resume::{
 pub use usb_reexec::{
     USB_REEXEC_FLAG, USB_REEXEC_MAX_BIN_BYTES, USB_REEXEC_MAX_OVERLAY_UNCOMPRESSED_BYTES,
     USB_REEXEC_SENTINEL_PATH, USB_REEXEC_STAGED_BIN_PATH, UsbReexecDecision, build_usb_reexec_argv,
-    is_usb_reexec_active, stage_verified_overlay_mzd_boot_for_reexec,
-    stage_verified_usb_mzd_boot_for_reexec, validate_stage2_arm32_static_elf,
+    is_usb_reexec_active, stage_verified_mzd_overlay_for_reexec, validate_stage2_arm32_static_elf,
 };
 
 use crate::sha256::Digest;

@@ -35,7 +35,7 @@ mod uninstall;
 mod update;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub use install::execute_path_a_install_or_resume;
 pub use payloads::{
@@ -104,22 +104,6 @@ pub trait PathAOps {
     }
 }
 
-/// Verified `#37 + #38` Two-Stage 4-partition install payload (`p3` 16 MiB Stage 2 + factory
-/// backups, `p4` ~1.97 GiB writable OS sandbox, `MZB1` on `boot1`, and `~77 KiB` `MZD1` Stage 1
-/// SPL in `/dev/ffx00`).
-#[derive(Debug, Clone)]
-pub struct TwoStagePayloadSpec {
-    pub stage1_bin_path: PathBuf,
-    pub expected_stage1_sha256: Option<Digest>,
-    pub stage2_overlay_path: PathBuf,
-    pub expected_stage2_overlay_sha256: Option<Digest>,
-    pub slot_kernel_path: PathBuf,
-    pub slot_dtb_path: PathBuf,
-    pub slot_initramfs_path: Option<PathBuf>,
-    pub slot_cmdline: Option<String>,
-    pub expected_stock_sha256: Option<Digest>,
-}
-
 /// Summary report returned by [`update_stage1_bootloader`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Stage1UpdateReport {
@@ -131,7 +115,7 @@ pub struct Stage1UpdateReport {
 }
 
 /// Options for power-cut-safe single-slot OS update (`p4:/mzd-boot/os.next -> os` + `MZB1 v2`
-/// trial commit + optional Stage 1 `MZD1 v2` & `p3` Stage 2 overlay refresh + `v1 -> v2` upgrade).
+/// trial commit + optional Bootloader `MZD1 v2` & `p3` Boot Menu / Recovery refresh).
 #[derive(Debug, Clone)]
 pub struct SingleSlotUpdateOptions {
     pub p4_dir: PathBuf,
@@ -139,44 +123,16 @@ pub struct SingleSlotUpdateOptions {
     pub ffx00_path: PathBuf,
     pub boot1_path: PathBuf,
     pub auth: WriteSafetyAuth,
-    pub os_spec: OsInstallSpec,
-    pub slot_kernel_path: PathBuf,
-    pub slot_dtb_path: PathBuf,
-    pub slot_initramfs_path: Option<PathBuf>,
-    pub slot_cmdline: Option<String>,
-    pub stage1_bin_path: Option<PathBuf>,
-    pub expected_stage1_sha256: Option<Digest>,
-    pub stage2_overlay_path: Option<PathBuf>,
-    pub expected_stage2_overlay_sha256: Option<Digest>,
+    /// Single-file `.mzd` OS bundle archive (USB root or `p4:/mzd-boot/staged-update.mzd`).
+    pub bundle_path: PathBuf,
     pub expected_stock_sha256: Option<Digest>,
-    /// When `true` and `stage2_overlay_path` differs from `p3:/mzd-boot/factory/stage2-overlay.*`,
-    /// writes the refreshed overlay into `p3_dir` (caller must mount `p3_dir` RW only when updating).
+    /// When `true` and the bundle's `boot/recovery.cpio.*` differs from
+    /// `p3:/mzd-boot/factory/stage2-overlay.*`, writes the refreshed recovery image into `p3_dir`
+    /// (caller must mount `p3_dir` RW only when updating).
     pub allow_p3_overlay_refresh: bool,
 }
 
-/// Source of the OS rootfs payload staged into `mmcblk0p4:/mzd-boot/os/rootfs`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RootfsSource {
-    /// Unified OS initramfs archive (zero-gap multi-frame RFC 8878 Zstandard and/or SVR4 `newc`
-    /// CPIO, 100% FAT32-safe and hardlink-preserving).
-    InitramfsCpioZst {
-        path: PathBuf,
-        expected_sha256: Option<Digest>,
-    },
-}
-
-/// OS payload to install into `mmcblk0p4:/mzd-boot/os/`.
-#[derive(Debug, Clone)]
-pub struct OsInstallSpec {
-    pub os_id: Option<String>,
-    pub os_name: String,
-    pub os_version: Option<String>,
-    /// Unified `.cpio.zst` / `.cpio` initramfs staged into `mzd-boot/os/rootfs`.
-    pub rootfs_source: RootfsSource,
-    pub cmdline: Option<String>,
-}
-
-/// Report summarizing Stage 1 `/dev/ffx00` flash results during install/update.
+/// Report summarizing Bootloader `/dev/ffx00` flash results during install/update.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MzdBootFlashReport {
     pub skipped_identical: bool,
@@ -184,7 +140,7 @@ pub struct MzdBootFlashReport {
     pub mzd_boot_sha256: String,
 }
 
-/// Summary report from first-time Two-Stage Path A install (or resumed install).
+/// Summary report from first-time 4-partition install (or resumed install).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PathAInstallReport {
     pub resumed_from: Option<RecoveryStage>,
@@ -198,18 +154,18 @@ pub struct PathAInstallReport {
     pub recovery_cleaned: bool,
 }
 
-/// Options controlling first-time Two-Stage 4-partition install (or power-cut resume).
+/// Options controlling first-time 4-partition install (or power-cut resume) from a single `.mzd`
+/// OS bundle archive.
 #[derive(Debug, Clone)]
 pub struct PathAInstallOptions {
     pub scratch_dir: PathBuf,
     pub scratch_kind: ScratchMediaKind,
     pub min_scratch_free_bytes: u64,
     pub policy: ShrinkPolicy,
-    pub os_spec: OsInstallSpec,
-    /// Mandatory `#37 + #38` Two-Stage 4-partition bootloader & OS payloads (`p3` 16 MiB
-    /// kernel-RO Stage 2 + factory backups, `p4` ~1.97 GiB OS sandbox, `MZB1 v2` on `boot1`, and
-    /// `MZD1 v2` Stage 1 SPL in `/dev/ffx00`).
-    pub two_stage: TwoStagePayloadSpec,
+    /// Single-file `.mzd` OS bundle archive containing `os/{zImage,board.dtb,initramfs.cpio.*}`
+    /// and `boot/{loader.bin,recovery.cpio.*}`.
+    pub bundle_path: PathBuf,
+    pub expected_stock_sha256: Option<Digest>,
     /// Optional fault-injection hook for offline power-cut tests: stops cleanly right AFTER
     /// committing the specified journal stage (leaving `MZD_RECOVERY/` intact for resume proof!).
     pub stop_after_stage_for_test: Option<RecoveryStage>,

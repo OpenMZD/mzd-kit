@@ -3,8 +3,8 @@
 
 #![forbid(unsafe_code)]
 
-use super::bundle::read_artifact_under_root;
 use super::linux_ffi::linux_evdev_back_pressed;
+use super::mzd_bundle::{discover_mzd_bundles_in_dir, MzdBundleReader};
 use super::planner::{plan_linux_kexec, plan_stock_kexec_from_toob_file};
 use super::usb_scan::scan_removable_usb_devices;
 use super::{
@@ -12,12 +12,13 @@ use super::{
     LIVE_USB_CMDLINE_GUARD, MAX_LINUX_DTB_BYTES, MAX_LINUX_INITRD_BYTES, PHYS_LINUX_INITRD,
 };
 use crate::fdt::patch_fdt_chosen;
-use crate::manifest::{parse_manifest, LiveUsbManifest, MAX_MANIFEST_BYTES};
+use crate::manifest::LiveUsbManifest;
 use crate::sha256::Sha256;
-use crate::toob::{read_regular_bounded, read_virtual_file_bounded};
+use crate::toob::read_virtual_file_bounded;
 use crate::zimage::{splice_zimage_with_dtb, MAX_ZIMAGE_BYTES};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
 /// Check whether a `/proc/cmdline` string contains an exact whitespace-separated token.
 pub fn cmdline_has_token(cmdline: &str, token: &str) -> bool {
@@ -239,44 +240,19 @@ pub(super) struct VerifiedUsbPayload {
     pub(super) initramfs: Option<Vec<u8>>,
 }
 
-pub(super) fn inspect_and_verify_usb_dir(usb_root: &Path) -> Result<InspectedUsb, KexecError> {
-    // Escape marker ALWAYS takes priority over cmu-boot.toml!
-    if has_regular_marker(usb_root, "boot-stock")
-        || has_regular_marker(usb_root, "greenlight-boot-stock")
-    {
-        return Ok(InspectedUsb::BootStockMarker);
-    }
+/// Verify and load kernel/DTB/optional initramfs directly from a single `.mzd` OS bundle file.
+pub(super) fn inspect_and_verify_mzd_file(
+    mzd_path: &Path,
+) -> Result<VerifiedUsbPayload, KexecError> {
+    let cancel = AtomicBool::new(false);
+    let mut reader = MzdBundleReader::open(mzd_path)?;
+    let manifest = LiveUsbManifest::from(reader.manifest().clone());
 
-    let manifest_path = usb_root.join("cmu-boot.toml");
-    let manifest_meta = match fs::symlink_metadata(&manifest_path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(InspectedUsb::NotLiveUsb),
-        Err(e) => {
-            return Err(KexecError::Io(format!(
-                "lstat {}: {e}",
-                manifest_path.display()
-            )));
-        }
-    };
-    if !manifest_meta.file_type().is_file() {
-        return Err(KexecError::InvalidInput(format!(
-            "{} is not a regular file",
-            manifest_path.display()
-        )));
-    }
-
-    if has_regular_marker(usb_root, "skip-once") {
-        return Ok(InspectedUsb::SkipOnceMarker);
-    }
-
-    let manifest_bytes = read_regular_bounded(&manifest_path, MAX_MANIFEST_BYTES)
-        .map_err(|e| KexecError::Io(format!("read cmu-boot.toml: {e}")))?;
-    let manifest_str = std::str::from_utf8(&manifest_bytes)
-        .map_err(|e| KexecError::InvalidInput(format!("cmu-boot.toml is not valid UTF-8: {e}")))?;
-    let manifest = parse_manifest(manifest_str)
-        .map_err(|e| KexecError::InvalidInput(format!("invalid cmu-boot.toml: {e}")))?;
-
-    let kernel = read_artifact_under_root(usb_root, &manifest.kernel, MAX_ZIMAGE_BYTES as u64)?;
+    let kernel = reader.read_entry_bounded(
+        &manifest.kernel.to_string_lossy(),
+        MAX_ZIMAGE_BYTES as u64,
+        &cancel,
+    )?;
     let actual_k = Sha256::hash_bytes(&kernel);
     if actual_k != manifest.kernel_sha256 {
         return Err(KexecError::IntegrityMismatch(format!(
@@ -285,7 +261,11 @@ pub(super) fn inspect_and_verify_usb_dir(usb_root: &Path) -> Result<InspectedUsb
         )));
     }
 
-    let dtb = read_artifact_under_root(usb_root, &manifest.dtb, MAX_LINUX_DTB_BYTES as u64)?;
+    let dtb = reader.read_entry_bounded(
+        &manifest.dtb.to_string_lossy(),
+        MAX_LINUX_DTB_BYTES as u64,
+        &cancel,
+    )?;
     let actual_d = Sha256::hash_bytes(&dtb);
     if actual_d != manifest.dtb_sha256 {
         return Err(KexecError::IntegrityMismatch(format!(
@@ -296,7 +276,11 @@ pub(super) fn inspect_and_verify_usb_dir(usb_root: &Path) -> Result<InspectedUsb
 
     let initramfs = match (&manifest.initramfs, &manifest.initramfs_sha256) {
         (Some(rel), Some(expected)) => {
-            let buf = read_artifact_under_root(usb_root, rel, MAX_LINUX_INITRD_BYTES as u64)?;
+            let buf = reader.read_entry_bounded(
+                &rel.to_string_lossy(),
+                MAX_LINUX_INITRD_BYTES as u64,
+                &cancel,
+            )?;
             let actual_i = Sha256::hash_bytes(&buf);
             if actual_i != *expected {
                 return Err(KexecError::IntegrityMismatch(format!(
@@ -308,12 +292,33 @@ pub(super) fn inspect_and_verify_usb_dir(usb_root: &Path) -> Result<InspectedUsb
         _ => None,
     };
 
-    Ok(InspectedUsb::Verified(Box::new(VerifiedUsbPayload {
+    Ok(VerifiedUsbPayload {
         manifest,
         kernel,
         dtb,
         initramfs,
-    })))
+    })
+}
+
+pub(super) fn inspect_and_verify_usb_dir(usb_root: &Path) -> Result<InspectedUsb, KexecError> {
+    // Escape marker ALWAYS takes priority over any `.mzd` OS bundle!
+    if has_regular_marker(usb_root, "boot-stock")
+        || has_regular_marker(usb_root, "greenlight-boot-stock")
+    {
+        return Ok(InspectedUsb::BootStockMarker);
+    }
+
+    let bundles = discover_mzd_bundles_in_dir(usb_root)?;
+    let Some(first_bundle) = bundles.first() else {
+        return Ok(InspectedUsb::NotLiveUsb);
+    };
+
+    if has_regular_marker(usb_root, "skip-once") {
+        return Ok(InspectedUsb::SkipOnceMarker);
+    }
+
+    let payload = inspect_and_verify_mzd_file(first_bundle)?;
+    Ok(InspectedUsb::Verified(Box::new(payload)))
 }
 
 /// Evaluate one scan pass across multiple USB candidate roots so that a `boot-stock` rescue
@@ -391,14 +396,20 @@ pub fn run_live_usb_override(
 
     // 3. Locate and verify Live-USB payload in RAM (unmounting any temporary probe mount
     //    BEFORE Reverse check or SYS_kexec_load!).
-    let inspected: Option<(String, InspectedUsb)> = if let Some(ref dir) = opts.usb_dir {
+    let inspected: Option<(String, InspectedUsb)> = if let Some(ref bundle_path) = opts.bundle {
+        let payload = inspect_and_verify_mzd_file(bundle_path)?;
+        Some((
+            bundle_path.display().to_string(),
+            InspectedUsb::Verified(Box::new(payload)),
+        ))
+    } else if let Some(ref dir) = opts.usb_dir {
         let res = inspect_and_verify_usb_dir(dir)?;
         Some((dir.display().to_string(), res))
     } else if opts.scan_dev {
         scan_removable_usb_devices(opts.poll_ms)?
     } else {
         return Err(KexecError::InvalidInput(
-            "must specify either --usb-dir <DIR> or --scan-dev".to_string(),
+            "must specify --bundle <FILE.mzd>, --usb-dir <DIR>, or --scan-dev".to_string(),
         ));
     };
 

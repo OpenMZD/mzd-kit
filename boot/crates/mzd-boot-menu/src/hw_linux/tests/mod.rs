@@ -9,18 +9,14 @@ use std::path::{Path, PathBuf};
 
 fn sample_usb_bundle(bundle_dir: &str, id: &str, name: &str, version: &str) -> UsbBundleInfo {
     UsbBundleInfo {
-        bundle_dir: PathBuf::from(bundle_dir),
+        bundle_path: PathBuf::from(format!("{bundle_dir}/{id}.mzd")),
         id: Some(id.to_string()),
         name: name.to_string(),
         version: Some(version.to_string()),
-        kernel_path: PathBuf::from(format!("{bundle_dir}/boot/zImage")),
         kernel_sha256: "aa".repeat(32),
-        dtb_path: PathBuf::from(format!("{bundle_dir}/boot/imx6q-mazda-cmu.dtb")),
         dtb_sha256: "bb".repeat(32),
-        initramfs_path: None,
         initramfs_sha256: None,
         two_stage: None,
-        rootfs_tar_sha256: None,
         cmdline: None,
         bundled_mzd_boot_sha256: None,
         bundled_mzd_boot_version: None,

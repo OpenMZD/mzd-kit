@@ -1,25 +1,85 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Two-Stage payload magic/header validation, `p4` crash-recovery swap reconciliation, cmdline
+//! `.mzd` OS bundle payload validation, `p4` crash-recovery swap reconciliation, cmdline
 //! sanitization, and filesystem durability helpers.
 
-use super::{OsSwapRecovery, PathAInstallOptions, PathAOps, TwoStagePayloadSpec, read_prefix_512};
+use super::{OsSwapRecovery, PathAInstallOptions, PathAOps, read_prefix_512};
 use crate::sha256::{Digest, Sha256};
-use crate::tar_stream::measure_dir_tree;
+use crate::tar_stream::{MAX_CPIO_ZST_COMPRESSED_BYTES, measure_dir_tree, verify_cpio_zst_reader};
 use crate::{
     ARM_ZIMAGE_MAGIC_LE, ARM_ZIMAGE_MAGIC_OFFSET, FDT_MAGIC_BE, OptionA2Error, SECTOR_SIZE,
 };
 use mzd_boot_layout::mzb1::MZB1_STAGE1_ABI_V2;
+use mzd_boot_layout::mzd1::MZD1_MAX_BYTES;
 use mzd_boot_layout::os_meta::{
     OS_DIR_REL_PATH, OS_NEXT_DIR_REL_PATH, OS_PREV_DIR_REL_PATH, load_os_meta,
 };
 use mzd_boot_layout::parse_factory_mbr_sector;
 use mzd_boot_layout::two_stage_mbr::plan_two_stage_install;
+use mzd_boot_menu::mzd_boot_kexec::kexec::{
+    KexecError, MAX_LINUX_DTB_BYTES, MAX_LINUX_INITRD_BYTES, MzdBundleReader,
+};
+use mzd_boot_menu::mzd_boot_kexec::zimage::MAX_ZIMAGE_BYTES;
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
-/// Sanitize a Two-Stage OS `cmdline` file written to `p4:/mzd-boot/os/boot/cmdline`:
-/// removes transient Live-USB, PID-1, and Stage 1 handoff tokens (Stage 1 appends fresh
-/// `mzd_boot.stage1_*` and `mzd_boot.target=os` tokens dynamically at boot).
+/// Maximum compressed `boot/recovery.cpio.*` size (`12 MiB`).
+pub(super) const MAX_RECOVERY_OVERLAY_BYTES: u64 = 12 * 1024 * 1024;
+
+pub(super) enum BundleStreamErr {
+    Kexec(KexecError),
+    A2(OptionA2Error),
+}
+
+impl From<KexecError> for BundleStreamErr {
+    fn from(e: KexecError) -> Self {
+        Self::Kexec(e)
+    }
+}
+
+impl BundleStreamErr {
+    pub(super) fn into_a2(self) -> OptionA2Error {
+        match self {
+            Self::Kexec(e) => map_kexec_error(e),
+            Self::A2(e) => e,
+        }
+    }
+}
+
+pub(super) fn map_kexec_error(e: KexecError) -> OptionA2Error {
+    match e {
+        KexecError::IntegrityMismatch(m) => OptionA2Error::IntegrityMismatch(m),
+        KexecError::Io(m) => OptionA2Error::Io(m),
+        other => OptionA2Error::InvalidInput(other.to_string()),
+    }
+}
+
+pub(super) fn open_mzd_bundle(bundle_path: &Path) -> Result<MzdBundleReader, OptionA2Error> {
+    MzdBundleReader::open(bundle_path).map_err(map_kexec_error)
+}
+
+pub(super) fn read_verified_mzd_entry(
+    reader: &mut MzdBundleReader,
+    rel: &str,
+    expected: Digest,
+    max_bytes: u64,
+    label: &str,
+) -> Result<Vec<u8>, OptionA2Error> {
+    let never_cancel = AtomicBool::new(false);
+    let buf = reader
+        .read_entry_bounded(rel, max_bytes, &never_cancel)
+        .map_err(map_kexec_error)?;
+    let actual = Sha256::hash_bytes(&buf);
+    if actual != expected {
+        return Err(OptionA2Error::IntegrityMismatch(format!(
+            "{label} SHA-256 mismatch (expected {expected}, got {actual})"
+        )));
+    }
+    Ok(buf)
+}
+
+/// Sanitize an installed OS `cmdline` file written to `p4:/mzd-boot/os/boot/cmdline`:
+/// removes transient Live-USB, PID-1, and bootloader handoff tokens.
 pub fn sanitize_two_stage_slot_cmdline(raw: &str) -> String {
     raw.split_whitespace()
         .filter(|tok| {
@@ -99,13 +159,6 @@ pub(super) fn remove_dir_or_file_nofollow(path: &Path) -> Result<bool, OptionA2E
 }
 
 /// Crash-recovery reconciliation for interrupted single-slot atomic OS updates (`os.next` / `os.prev`).
-///
-/// Safe to invoke on Stage 2 startup (once `p4` is mounted RW) AND immediately before every update:
-/// - If `os/` is complete and stale `os.next` or `os.prev` exists: removes stale temp dirs.
-/// - If `os/` is missing/incomplete and `os.next/` is complete (power cut between the 2 renames):
-///   finishes `rename(os.next -> os)` + `fsync(mzd-boot)` and removes `os.prev`.
-/// - If `os/` is missing/incomplete, `os.next/` is incomplete, and `os.prev/` is complete:
-///   restores `rename(os.prev -> os)` + `fsync(mzd-boot)` and removes incomplete `os.next`.
 pub fn recover_interrupted_os_swap(p4_dir: &Path) -> Result<OsSwapRecovery, OptionA2Error> {
     let mzd_boot = p4_dir.join("mzd-boot");
     let os_dir = p4_dir.join(OS_DIR_REL_PATH);
@@ -176,7 +229,7 @@ pub(super) fn classify_stage2_overlay_filename(
         Some(mzd_boot_layout::SlotInitramfsFormat::Gzip) => Ok("stage2-overlay.cpio.gz"),
         Some(mzd_boot_layout::SlotInitramfsFormat::NewcCpio) => Ok("stage2-overlay.cpio"),
         _ => Err(OptionA2Error::InvalidInput(
-            "stage2-overlay must be gzip (1f 8b) or uncompressed newc CPIO (070701/070702)"
+            "Boot Menu / Recovery image must be gzip (1f 8b) or uncompressed newc CPIO (070701/070702)"
                 .to_string(),
         )),
     }
@@ -189,7 +242,7 @@ pub(super) fn classify_slot_initramfs_filename(
         .map(mzd_boot_layout::SlotInitramfsFormat::os_boot_filename)
         .ok_or_else(|| {
             OptionA2Error::InvalidInput(
-                "slot initramfs missing lz4-legacy (02 21 4c 18), zstd (28 b5 2f fd), gzip (1f 8b), or newc CPIO magic"
+                "boot initramfs missing lz4-legacy (02 21 4c 18), zstd (28 b5 2f fd), gzip (1f 8b), or newc CPIO magic"
                     .to_string(),
             )
         })
@@ -230,72 +283,101 @@ pub(super) fn validate_dtb_bytes(bytes: &[u8], label: &str) -> Result<(), Option
     Ok(())
 }
 
-pub(super) fn validate_two_stage_payload_upfront(
-    ts: &TwoStagePayloadSpec,
-) -> Result<(), OptionA2Error> {
-    let s1 = fs::read(&ts.stage1_bin_path).map_err(|e| {
-        OptionA2Error::Io(format!(
-            "read stage1_bin {}: {e}",
-            ts.stage1_bin_path.display()
-        ))
-    })?;
+/// Strictly read-only upfront verification of an `.mzd` OS bundle required for first-time
+/// install: verifies `boot/loader.bin` (`MZD1` ABI >= 2), `boot/recovery.cpio.*`, `os/zImage`,
+/// `os/board.dtb`, optional `boot/early-init.cpio.*`, and stream-verifies `os/initramfs.cpio.*`
+/// directly from the ZIP with zero temp files or full-initramfs RAM buffering.
+fn validate_mzd_bundle_for_first_time_install(bundle_path: &Path) -> Result<String, OptionA2Error> {
+    let mut reader = open_mzd_bundle(bundle_path)?;
+    let manifest = reader.manifest().clone();
+
+    let (Some(s1_rel), Some(s1_sha), Some(ov_rel), Some(ov_sha)) = (
+        manifest.stage1_bin.as_ref(),
+        manifest.sha256.stage1_bin,
+        manifest.stage2_overlay.as_ref(),
+        manifest.sha256.stage2_overlay,
+    ) else {
+        return Err(OptionA2Error::InvalidInput(
+            "OS bundle missing required Bootloader or Boot Menu / Recovery image".to_string(),
+        ));
+    };
+    let (Some(ir_rel), Some(ir_sha)) = (manifest.initramfs.as_ref(), manifest.sha256.initramfs)
+    else {
+        return Err(OptionA2Error::InvalidInput(
+            "OS bundle missing OS rootfs archive (os/initramfs.cpio.*)".to_string(),
+        ));
+    };
+
+    let s1 = read_verified_mzd_entry(
+        &mut reader,
+        s1_rel.as_str(),
+        s1_sha,
+        MZD1_MAX_BYTES as u64,
+        "bootloader loader.bin",
+    )?;
     let s1_hdr = mzd_boot_layout::mzd1::parse_and_verify_mzd1(&s1)
-        .map_err(|e| OptionA2Error::IntegrityMismatch(format!("stage1_bin MZD1 verify: {e}")))?;
+        .map_err(|e| OptionA2Error::IntegrityMismatch(format!("bootloader MZD1 verify: {e}")))?;
     if u32::from(s1_hdr.abi_ver) < MZB1_STAGE1_ABI_V2 {
         return Err(OptionA2Error::InvalidInput(format!(
-            "stage1_bin ABI v{} is too old for MZB1 v2 single-slot (requires abi_ver >= {MZB1_STAGE1_ABI_V2})",
+            "bootloader ABI v{} is too old for MZB1 v2 (requires abi_ver >= {MZB1_STAGE1_ABI_V2})",
             s1_hdr.abi_ver
         )));
     }
-    if let Some(exp) = ts.expected_stage1_sha256 {
-        let actual = Sha256::hash_bytes(&s1);
-        if actual != exp {
-            return Err(OptionA2Error::IntegrityMismatch(format!(
-                "stage1_bin SHA-256 mismatch (expected {exp}, got {actual})"
-            )));
-        }
-    }
 
-    let ov = fs::read(&ts.stage2_overlay_path).map_err(|e| {
-        OptionA2Error::Io(format!(
-            "read stage2_overlay {}: {e}",
-            ts.stage2_overlay_path.display()
-        ))
-    })?;
+    let ov = read_verified_mzd_entry(
+        &mut reader,
+        ov_rel.as_str(),
+        ov_sha,
+        MAX_RECOVERY_OVERLAY_BYTES,
+        "Boot Menu / Recovery image",
+    )?;
     let _ = classify_stage2_overlay_filename(&ov)?;
-    if let Some(exp) = ts.expected_stage2_overlay_sha256 {
-        let actual = Sha256::hash_bytes(&ov);
-        if actual != exp {
-            return Err(OptionA2Error::IntegrityMismatch(format!(
-                "stage2_overlay SHA-256 mismatch (expected {exp}, got {actual})"
-            )));
-        }
+
+    let k = read_verified_mzd_entry(
+        &mut reader,
+        manifest.kernel.as_str(),
+        manifest.sha256.kernel,
+        MAX_ZIMAGE_BYTES as u64,
+        "OS zImage",
+    )?;
+    validate_zimage_bytes(&k, "OS zImage")?;
+
+    let d = read_verified_mzd_entry(
+        &mut reader,
+        manifest.dtb.as_str(),
+        manifest.sha256.dtb,
+        MAX_LINUX_DTB_BYTES as u64,
+        "OS board.dtb",
+    )?;
+    validate_dtb_bytes(&d, "OS board.dtb")?;
+
+    if let (Some(ei_rel), Some(ei_sha)) = (
+        manifest.slot_initramfs.as_ref(),
+        manifest.sha256.slot_initramfs,
+    ) {
+        let ei = read_verified_mzd_entry(
+            &mut reader,
+            ei_rel.as_str(),
+            ei_sha,
+            MAX_LINUX_INITRD_BYTES as u64,
+            "early-init image",
+        )?;
+        let _ = classify_slot_initramfs_filename(&ei)?;
     }
 
-    let k = fs::read(&ts.slot_kernel_path).map_err(|e| {
-        OptionA2Error::Io(format!(
-            "read slot kernel {}: {e}",
-            ts.slot_kernel_path.display()
-        ))
-    })?;
-    validate_zimage_bytes(&k, "slot zImage")?;
+    reader
+        .with_entry_reader(ir_rel.as_str(), MAX_CPIO_ZST_COMPRESSED_BYTES, |r, sz| {
+            verify_cpio_zst_reader(r, sz, ir_rel.as_str(), Some(ir_sha))
+                .map(|_| ())
+                .map_err(BundleStreamErr::A2)
+        })
+        .map_err(BundleStreamErr::into_a2)?;
 
-    let d = fs::read(&ts.slot_dtb_path).map_err(|e| {
-        OptionA2Error::Io(format!("read slot dtb {}: {e}", ts.slot_dtb_path.display()))
-    })?;
-    validate_dtb_bytes(&d, "slot board.dtb")?;
-
-    if let Some(ref ir_path) = ts.slot_initramfs_path {
-        let ir = fs::read(ir_path).map_err(|e| {
-            OptionA2Error::Io(format!("read slot initramfs {}: {e}", ir_path.display()))
-        })?;
-        let _ = classify_slot_initramfs_filename(&ir)?;
-    }
-    Ok(())
+    Ok(manifest.name)
 }
 
 /// Check if an existing `p3:/mzd-boot/factory/stage2-overlay.{cpio.gz,cpio}` already matches
-/// `expected_sha256` (strictly read-only — lets Stage 2 avoid unnecessary RW remount of `p3`).
+/// `expected_sha256` (strictly read-only — lets Recovery avoid unnecessary RW remount of `p3`).
 pub fn p3_stage2_overlay_matches_sha256(p3_dir: &Path, expected_sha256: Digest) -> bool {
     let factory_dir = p3_dir.join("mzd-boot/factory");
     for name in ["stage2-overlay.cpio.gz", "stage2-overlay.cpio"] {
@@ -310,6 +392,7 @@ pub fn p3_stage2_overlay_matches_sha256(p3_dir: &Path, expected_sha256: Digest) 
 }
 
 pub(super) struct UpfrontInstallPreflight {
+    pub(super) os_name: String,
     pub(super) raw_mbr: [u8; 512],
     pub(super) factory_s0: [u8; 512],
     pub(super) used_p1_bytes: u64,
@@ -318,41 +401,21 @@ pub(super) struct UpfrontInstallPreflight {
     pub(super) target_p3_sectors: u64,
 }
 
-fn validate_rootfs_source_upfront(source: &super::RootfsSource) -> Result<(), OptionA2Error> {
-    match source {
-        super::RootfsSource::InitramfsCpioZst {
-            path,
-            expected_sha256,
-        } => {
-            crate::tar_stream::verify_cpio_zst_file(path, *expected_sha256)?;
-            Ok(())
-        }
-    }
-}
-
 /// Strictly read-only upfront preflight executed BEFORE creating `MZD_RECOVERY/journal.toml`
-/// (fresh install) and before mutating eMMC/NAND (resumed pre-MBR install):
-/// - Validates Two-Stage payloads (`MZD1`, `stage2-overlay`, slot kernel/dtb/initramfs) and the
-///   OS rootfs source (`InitramfsCpioZst` full stream verify)
-/// - Guard #1: verifies `/dev/mmcblk0boot1` is blank or known `MZB1`/`MZF1`/`GLC1` (refuses
-///   unknown non-zero `boot1` bytes fail-closed before any write!)
-/// - Guard #4: reads factory MBR, walks RO `p1` (`measure_dir_tree`), and proves the shrink plan
-///   (`plan_two_stage_install`) succeeds with zero orphan journal on failure
-/// - Guard #2: validates factory `/dev/ffx00` Sector 0 against live `/dev/ffx00` capacity.
+/// (fresh install) and before mutating eMMC/NAND (resumed pre-MBR install).
 pub(super) fn run_upfront_install_preflight<O: PathAOps>(
     ops: &O,
     opts: &PathAInstallOptions,
 ) -> Result<UpfrontInstallPreflight, OptionA2Error> {
-    validate_two_stage_payload_upfront(&opts.two_stage)?;
-    validate_rootfs_source_upfront(&opts.os_spec.rootfs_source)?;
+    let os_name = validate_mzd_bundle_for_first_time_install(&opts.bundle_path)?;
     if ops.p4_dir().is_none() {
         return Err(OptionA2Error::InvalidInput(
-            "two-stage 4-partition install requires ops.p4_dir()".to_string(),
+            "4-partition install requires ops.p4_dir()".to_string(),
         ));
     }
     let boot1 = ops.boot1_path().ok_or_else(|| {
         OptionA2Error::SafetyInterlock(
-            "two-stage install requires /dev/mmcblk0boot1 for MZB1 + MZF1".to_string(),
+            "install requires /dev/mmcblk0boot1 for MZB1 + MZF1".to_string(),
         )
     })?;
     crate::preflight::verify_boot1_clean_canvas(
@@ -372,6 +435,7 @@ pub(super) fn run_upfront_install_preflight<O: PathAOps>(
     crate::validate_factory_sector0_for_total(&factory_s0, ffx_sectors)?;
 
     Ok(UpfrontInstallPreflight {
+        os_name,
         raw_mbr,
         factory_s0,
         used_p1_bytes,

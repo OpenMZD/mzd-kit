@@ -51,7 +51,7 @@ pub use ffx_ops::{
 };
 pub use stage1_install::{
     DEFAULT_STAGE1_CMDLINE, InstalledStage1Info, Stage1InstallOptions, Stage1InstallReport,
-    inspect_installed_stage1_mzd1, install_stage1_toob,
+    inspect_installed_stage1_mzd1, install_stage1_toob, install_stage1_toob_bytes,
 };
 pub use sys_io::{
     read_bounded_regular, write_atomic_regular_backup, write_atomic_regular_backup_with_progress,

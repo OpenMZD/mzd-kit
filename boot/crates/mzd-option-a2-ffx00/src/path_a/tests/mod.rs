@@ -5,7 +5,7 @@ mod lifecycle;
 mod progress;
 mod updates;
 
-use super::staging::{OsStageRequest, stage_os_into_dir};
+use super::staging::{StageProgressRange, stage_os_from_mzd_with_progress};
 use super::*;
 use crate::sha256::{Digest, Sha256};
 use crate::{
@@ -19,9 +19,67 @@ use mzd_boot_layout::recovery::{
     RECOVERY_SECTOR0_FILE, RecoveryStage, load_recovery_journal,
 };
 use mzd_boot_layout::{MBR_SIG_OFFSET, MBR_SIGNATURE, MBR_TABLE_OFFSET};
+use mzd_boot_menu::mzd_boot_kexec::kexec::{BUNDLE_README_TEXT, MzdBundleReader};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+
+/// Write a standard Stored (`method = 0`) ZIP archive for offline `.mzd` unit tests.
+pub(crate) fn write_stored_test_zip(out: &Path, entries: &[(&str, &[u8])]) {
+    let mut zip = Vec::new();
+    let mut cd = Vec::new();
+    for (name, data) in entries {
+        let off = zip.len() as u32;
+        let crc = crc32fast::hash(data);
+        let nb = name.as_bytes();
+        let len = data.len() as u32;
+        zip.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        zip.extend_from_slice(&20u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&crc.to_le_bytes());
+        zip.extend_from_slice(&len.to_le_bytes());
+        zip.extend_from_slice(&len.to_le_bytes());
+        zip.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(nb);
+        zip.extend_from_slice(data);
+
+        cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        cd.extend_from_slice(&((3u16 << 8) | 20).to_le_bytes());
+        cd.extend_from_slice(&20u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&crc.to_le_bytes());
+        cd.extend_from_slice(&len.to_le_bytes());
+        cd.extend_from_slice(&len.to_le_bytes());
+        cd.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&((0o100_644u32) << 16).to_le_bytes());
+        cd.extend_from_slice(&off.to_le_bytes());
+        cd.extend_from_slice(nb);
+    }
+    let cd_off = zip.len() as u32;
+    let cd_len = cd.len() as u32;
+    let n = entries.len() as u16;
+    zip.extend_from_slice(&cd);
+    zip.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    zip.extend_from_slice(&0u16.to_le_bytes());
+    zip.extend_from_slice(&0u16.to_le_bytes());
+    zip.extend_from_slice(&n.to_le_bytes());
+    zip.extend_from_slice(&n.to_le_bytes());
+    zip.extend_from_slice(&cd_len.to_le_bytes());
+    zip.extend_from_slice(&cd_off.to_le_bytes());
+    zip.extend_from_slice(&0u16.to_le_bytes());
+    fs::write(out, &zip).unwrap();
+}
 
 pub(super) fn make_synthetic_factory_mbr(factory: &FactoryMbrLayout) -> [u8; 512] {
     let mut mbr = [0u8; 512];
@@ -63,7 +121,6 @@ pub(super) fn make_synthetic_ffx00(path: &Path) -> ([u8; 512], Digest) {
 
     // Stock protected sectors 1..=7788
     let mut stock_buf = vec![0x33u8; (STOCK_PROTECTED_SECTOR_COUNT as usize) * 512];
-    // Put valid ARM zImage magic in Stock kernel & valid gzip/text cmdline
     stock_buf[ARM_ZIMAGE_MAGIC_OFFSET..ARM_ZIMAGE_MAGIC_OFFSET + 4]
         .copy_from_slice(&ARM_ZIMAGE_MAGIC_LE);
     let cmd_off = 4000 * 512;
@@ -87,17 +144,182 @@ pub(super) fn make_synthetic_ffx00(path: &Path) -> ([u8; 512], Digest) {
     (s0, stock_sha)
 }
 
-pub(super) fn make_synthetic_zimage_dtb(path: &Path, salt: u8) {
-    let mut buf = vec![salt; 16 * 1024];
+pub(super) fn make_synthetic_zimage_bytes(len: usize, salt: u8) -> Vec<u8> {
+    let mut buf = vec![salt; len];
     buf[ARM_ZIMAGE_MAGIC_OFFSET..ARM_ZIMAGE_MAGIC_OFFSET + 4].copy_from_slice(&ARM_ZIMAGE_MAGIC_LE);
-    // Append minimal valid FDT blob at offset 12 KiB
-    let fdt_off = 12 * 1024;
-    buf[fdt_off..fdt_off + 4].copy_from_slice(&FDT_MAGIC_BE);
-    let fdt_size: u32 = 4096;
-    buf[fdt_off + 4..fdt_off + 8].copy_from_slice(&fdt_size.to_be_bytes());
     buf[0x28..0x2c].copy_from_slice(&0u32.to_le_bytes());
-    buf[0x2c..0x30].copy_from_slice(&(fdt_off as u32).to_le_bytes());
-    fs::write(path, &buf).unwrap();
+    buf[0x2c..0x30].copy_from_slice(&(len as u32).to_le_bytes());
+    buf
+}
+
+pub(super) fn make_synthetic_dtb_bytes() -> Vec<u8> {
+    let mut dtb = vec![0u8; 4096];
+    dtb[0..4].copy_from_slice(&FDT_MAGIC_BE);
+    dtb[4..8].copy_from_slice(&(4096u32).to_be_bytes());
+    dtb
+}
+
+pub(super) fn make_synthetic_boot_pair(tag: &str, ver_patch: u16, salt: u8) -> (Vec<u8>, Vec<u8>) {
+    let s1 = mzd_boot_layout::mzd1::build_synthetic_mzd1_image(
+        2,
+        0,
+        ver_patch,
+        2,
+        &vec![salt; 76 * 1024],
+    );
+    let mut ov = vec![0x1fu8, 0x8bu8, 0x08u8, 0x00u8];
+    ov.extend_from_slice(format!("synthetic-stage2-overlay-{tag}").as_bytes());
+    (s1, ov)
+}
+
+pub(super) fn make_synthetic_early_init_zst(tag: &str) -> Vec<u8> {
+    let mut zst = vec![0x28u8, 0xb5u8, 0x2fu8, 0xfdu8];
+    zst.extend_from_slice(format!("synthetic-zstd-slot-initramfs-{tag}").as_bytes());
+    zst
+}
+
+pub(super) struct TestMzdBundleSpec<'a> {
+    pub(super) id: Option<&'a str>,
+    pub(super) name: &'a str,
+    pub(super) version: Option<&'a str>,
+    pub(super) cmdline: Option<&'a str>,
+    pub(super) kernel: Vec<u8>,
+    pub(super) dtb: Vec<u8>,
+    pub(super) initramfs_name: &'a str,
+    pub(super) initramfs: Vec<u8>,
+    pub(super) initramfs_manifest_sha_override: Option<Digest>,
+    pub(super) loader_bin: Option<Vec<u8>>,
+    pub(super) recovery: Option<(&'a str, Vec<u8>)>,
+    pub(super) early_init: Option<(&'a str, Vec<u8>)>,
+}
+
+impl<'a> TestMzdBundleSpec<'a> {
+    pub(super) fn two_stage(
+        id: &'a str,
+        name: &'a str,
+        version: &'a str,
+        initramfs: Vec<u8>,
+        loader_bin: Vec<u8>,
+        recovery_gz: Vec<u8>,
+        early_init_zst: Vec<u8>,
+    ) -> Self {
+        Self {
+            id: Some(id),
+            name,
+            version: Some(version),
+            cmdline: Some("console=ttymxc1,115200 quiet"),
+            kernel: make_synthetic_zimage_bytes(16 * 1024, 0x11),
+            dtb: make_synthetic_dtb_bytes(),
+            initramfs_name: "os/initramfs.cpio",
+            initramfs,
+            initramfs_manifest_sha_override: None,
+            loader_bin: Some(loader_bin),
+            recovery: Some(("boot/recovery.cpio.gz", recovery_gz)),
+            early_init: Some(("boot/early-init.cpio.zst", early_init_zst)),
+        }
+    }
+
+    pub(super) fn os_only(
+        id: &'a str,
+        name: &'a str,
+        version: &'a str,
+        initramfs: Vec<u8>,
+    ) -> Self {
+        Self {
+            id: Some(id),
+            name,
+            version: Some(version),
+            cmdline: Some("console=ttymxc1,115200 quiet"),
+            kernel: make_synthetic_zimage_bytes(16 * 1024, 0x22),
+            dtb: make_synthetic_dtb_bytes(),
+            initramfs_name: "os/initramfs.cpio",
+            initramfs,
+            initramfs_manifest_sha_override: None,
+            loader_bin: None,
+            recovery: None,
+            early_init: None,
+        }
+    }
+}
+
+pub(super) fn build_test_mzd_bundle(out: &Path, spec: &TestMzdBundleSpec<'_>) -> PathBuf {
+    let k_sha = Sha256::hash_bytes(&spec.kernel);
+    let d_sha = Sha256::hash_bytes(&spec.dtb);
+    let i_sha = spec
+        .initramfs_manifest_sha_override
+        .unwrap_or_else(|| Sha256::hash_bytes(&spec.initramfs));
+
+    let mut manifest = String::from("schema = 2\n");
+    if let Some(id) = spec.id {
+        manifest.push_str(&format!("id = \"{id}\"\n"));
+    }
+    manifest.push_str(&format!("name = \"{}\"\n", spec.name));
+    if let Some(ver) = spec.version {
+        manifest.push_str(&format!("version = \"{ver}\"\n"));
+    }
+    manifest.push_str("board = \"mazda-gen1-imx6q\"\n");
+    if let Some(cmd) = spec.cmdline {
+        manifest.push_str(&format!("cmdline = \"{cmd}\"\n"));
+    }
+    manifest.push_str("[files]\n");
+    manifest.push_str(&format!("\"os/zImage\" = \"{k_sha}\"\n"));
+    manifest.push_str(&format!("\"os/board.dtb\" = \"{d_sha}\"\n"));
+    manifest.push_str(&format!("\"{}\" = \"{i_sha}\"\n", spec.initramfs_name));
+
+    let mut entries: Vec<(&str, &[u8])> = Vec::new();
+    entries.push(("README.txt", BUNDLE_README_TEXT.as_bytes()));
+    if let Some(ref loader) = spec.loader_bin {
+        let s1_sha = Sha256::hash_bytes(loader);
+        manifest.push_str(&format!("\"boot/loader.bin\" = \"{s1_sha}\"\n"));
+    }
+    if let Some((rec_name, ref rec_bytes)) = spec.recovery {
+        let r_sha = Sha256::hash_bytes(rec_bytes);
+        manifest.push_str(&format!("\"{rec_name}\" = \"{r_sha}\"\n"));
+    }
+    if let Some((ei_name, ref ei_bytes)) = spec.early_init {
+        let e_sha = Sha256::hash_bytes(ei_bytes);
+        manifest.push_str(&format!("\"{ei_name}\" = \"{e_sha}\"\n"));
+    }
+    let manifest_bytes = manifest.into_bytes();
+    entries.push(("manifest.toml", &manifest_bytes));
+    entries.push(("os/zImage", &spec.kernel));
+    entries.push(("os/board.dtb", &spec.dtb));
+    entries.push((spec.initramfs_name, &spec.initramfs));
+    if let Some(ref loader) = spec.loader_bin {
+        entries.push(("boot/loader.bin", loader));
+    }
+    if let Some((rec_name, ref rec_bytes)) = spec.recovery {
+        entries.push((rec_name, rec_bytes));
+    }
+    if let Some((ei_name, ref ei_bytes)) = spec.early_init {
+        entries.push((ei_name, ei_bytes));
+    }
+    write_stored_test_zip(out, &entries);
+    out.to_path_buf()
+}
+
+pub(super) fn seed_staged_os_from_mzd(
+    p4_dir: &Path,
+    os_rel: &str,
+    bundle_path: &Path,
+    mzd_boot_version: Option<&str>,
+) -> (OsMeta, Digest) {
+    let mut reader = MzdBundleReader::open(bundle_path).unwrap();
+    stage_os_from_mzd_with_progress(
+        &mut reader,
+        p4_dir,
+        os_rel,
+        mzd_boot_version,
+        StageProgressRange {
+            extract_start: 0,
+            extract_end: 70,
+            verify_end: 80,
+            boot_start: 80,
+            boot_end: 95,
+        },
+        &mut |_, _| {},
+    )
+    .unwrap()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -249,89 +471,4 @@ impl PathAOps for MockPathAOps {
     ) {
         self.progress_events.push((phase, pct, multi_minute));
     }
-}
-
-pub(super) fn make_synthetic_two_stage_payload(
-    root: &Path,
-    tag: &str,
-    ver_patch: u16,
-    salt: u8,
-    stock_sha: Digest,
-) -> TwoStagePayloadSpec {
-    let s1 = mzd_boot_layout::mzd1::build_synthetic_mzd1_image(
-        2,
-        0,
-        ver_patch,
-        2,
-        &vec![salt; 76 * 1024],
-    );
-    let s1_path = root.join(format!("mzd-stage1-{tag}.bin"));
-    fs::write(&s1_path, &s1).unwrap();
-    let s1_sha = Sha256::hash_bytes(&s1);
-
-    let mut ov = vec![0x1fu8, 0x8bu8, 0x08u8, 0x00u8];
-    ov.extend_from_slice(format!("synthetic-stage2-overlay-{tag}").as_bytes());
-    let ov_path = root.join(format!("stage2-overlay-{tag}.cpio.gz"));
-    fs::write(&ov_path, &ov).unwrap();
-    let ov_sha = Sha256::hash_bytes(&ov);
-
-    let slot_k = root.join(format!("zImage-slot-{tag}"));
-    make_synthetic_zimage_dtb(&slot_k, salt);
-    let slot_dtb = root.join(format!("board-{tag}.dtb"));
-    let mut dtb_bytes = vec![0u8; 4096];
-    dtb_bytes[0..4].copy_from_slice(&FDT_MAGIC_BE);
-    dtb_bytes[4..8].copy_from_slice(&(4096u32).to_be_bytes());
-    fs::write(&slot_dtb, &dtb_bytes).unwrap();
-    let slot_ir = root.join(format!("slot-initramfs-{tag}.cpio.zst"));
-    let mut zst_ir = vec![0x28u8, 0xb5u8, 0x2fu8, 0xfdu8];
-    zst_ir.extend_from_slice(format!("synthetic-zstd-slot-initramfs-{tag}").as_bytes());
-    fs::write(&slot_ir, &zst_ir).unwrap();
-
-    TwoStagePayloadSpec {
-        stage1_bin_path: s1_path,
-        expected_stage1_sha256: Some(s1_sha),
-        stage2_overlay_path: ov_path,
-        expected_stage2_overlay_sha256: Some(ov_sha),
-        slot_kernel_path: slot_k,
-        slot_dtb_path: slot_dtb,
-        slot_initramfs_path: Some(slot_ir),
-        slot_cmdline: Some("console=ttymxc1,115200 quiet".to_string()),
-        expected_stock_sha256: Some(stock_sha),
-    }
-}
-
-pub(super) fn make_test_rootfs_cpio(
-    path: &Path,
-    entries: &[crate::cpio::CpioEntry<'_>],
-) -> (RootfsSource, Digest) {
-    let raw = crate::cpio::build_newc_archive(entries).unwrap();
-    let sha = Sha256::hash_bytes(&raw);
-    fs::write(path, &raw).unwrap();
-    (
-        RootfsSource::InitramfsCpioZst {
-            path: path.to_path_buf(),
-            expected_sha256: Some(sha),
-        },
-        sha,
-    )
-}
-
-pub(super) fn seed_staged_os(
-    p4_dir: &Path,
-    os_rel: &str,
-    spec: &OsInstallSpec,
-    ts: &TwoStagePayloadSpec,
-    mzd_boot_version: Option<&str>,
-) -> (OsMeta, Digest) {
-    stage_os_into_dir(&OsStageRequest {
-        p4_dir,
-        os_rel,
-        spec,
-        kernel_path: &ts.slot_kernel_path,
-        dtb_path: &ts.slot_dtb_path,
-        initramfs_path: ts.slot_initramfs_path.as_deref(),
-        cmdline: ts.slot_cmdline.as_deref(),
-        mzd_boot_version,
-    })
-    .unwrap()
 }

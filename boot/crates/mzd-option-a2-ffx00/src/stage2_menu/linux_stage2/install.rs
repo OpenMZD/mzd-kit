@@ -3,21 +3,16 @@
 
 use super::{LinuxStage2Hardware, LinuxStage2Paths, probe_emmc_total_sectors_linux};
 use crate::fb_progress::FbProgressKind;
-use crate::path_a::{
-    OsInstallSpec, PathAInstallOptions, RootfsSource, TwoStagePayloadSpec,
-    execute_path_a_install_or_resume,
-};
+use crate::path_a::{PathAInstallOptions, execute_path_a_install_or_resume};
 use crate::pid1_helper::linux_sys::{
     MS_NOATIME, MS_RDONLY, MS_REMOUNT, Pid1PathAOps, Pid1PathAOpsConfig, VipKeepaliveGuard,
     is_mountpoint_active, mount_fs, umount_path, wait_block_dev, wake_lvds_display_best_effort,
 };
 use crate::scratch::{MIN_SCRATCH_FREE_BYTES, ScratchMediaKind};
-use crate::sha256::Digest;
 use crate::stage2_menu::error_report::{
-    ERR_INS_EXEC, ERR_INS_MOUNT, ERR_INS_PREFLIGHT, ERR_INS_ROOTFS, ERR_INS_SCRATCH, ERR_INS_TWOS,
-    ERR_INS_VIP,
+    ERR_INS_EXEC, ERR_INS_MOUNT, ERR_INS_PREFLIGHT, ERR_INS_SCRATCH, ERR_INS_TWOS, ERR_INS_VIP,
 };
-use crate::stage2_menu::{Stage2ActionOutcome, bundle_ro_mount_root, resolve_bundle_rootfs_source};
+use crate::stage2_menu::{Stage2ActionOutcome, bundle_ro_mount_root};
 use crate::tar_stream::measure_dir_tree;
 use mzd_boot_layout::recovery::{
     RECOVERY_DIR_NAME, RECOVERY_JOURNAL_FILE, RecoveryJournal, RecoveryStage, load_recovery_journal,
@@ -26,7 +21,7 @@ use mzd_boot_layout::two_stage_mbr::plan_two_stage_install;
 use mzd_boot_layout::{
     DiskGeometry, SECTOR_SIZE as LAYOUT_SECTOR_SIZE, ShrinkPolicy, parse_factory_mbr_sector,
 };
-use mzd_boot_menu::state::{TwoStageBundleInfo, UsbBundleInfo};
+use mzd_boot_menu::state::UsbBundleInfo;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -110,61 +105,6 @@ fn verify_upfront_p1_and_boot1_guards(
         ));
     }
     Ok(())
-}
-
-struct PreparedInstallInputs {
-    two_stage_spec: TwoStagePayloadSpec,
-    rootfs_source: RootfsSource,
-}
-
-fn prepare_install_inputs(
-    bundle: &UsbBundleInfo,
-    ts_bundle: &TwoStageBundleInfo,
-    paths: &LinuxStage2Paths,
-    single_stick: bool,
-    old_ro_root: &Path,
-    scratch_mnt: &Path,
-) -> Result<PreparedInstallInputs, String> {
-    let remap = |p: &Path| -> PathBuf {
-        if single_stick {
-            LinuxStage2Hardware::remap_under_mount(p, old_ro_root, scratch_mnt)
-        } else {
-            p.to_path_buf()
-        }
-    };
-    let effective_bundle_root = remap(&bundle.bundle_dir);
-    let kernel_path = remap(&bundle.kernel_path);
-    let dtb_path = remap(&bundle.dtb_path);
-
-    let s1_sha = Some(
-        Digest::from_hex(&ts_bundle.stage1_bin_sha256)
-            .map_err(|e| format!("invalid stage1_bin SHA-256: {e}"))?,
-    );
-    let ov_sha = Some(
-        Digest::from_hex(&ts_bundle.stage2_overlay_sha256)
-            .map_err(|e| format!("invalid stage2_overlay SHA-256: {e}"))?,
-    );
-    let slot_ir = ts_bundle
-        .slot_initramfs_path
-        .as_deref()
-        .or(bundle.initramfs_path.as_deref())
-        .map(&remap);
-    let two_stage_spec = TwoStagePayloadSpec {
-        stage1_bin_path: remap(&ts_bundle.stage1_bin_path),
-        expected_stage1_sha256: s1_sha,
-        stage2_overlay_path: remap(&ts_bundle.stage2_overlay_path),
-        expected_stage2_overlay_sha256: ov_sha,
-        slot_kernel_path: kernel_path,
-        slot_dtb_path: dtb_path,
-        slot_initramfs_path: slot_ir,
-        slot_cmdline: bundle.cmdline.clone(),
-        expected_stock_sha256: paths.expected_stock_sha256,
-    };
-    let rootfs_source = resolve_bundle_rootfs_source(&effective_bundle_root, bundle)?;
-    Ok(PreparedInstallInputs {
-        two_stage_spec,
-        rootfs_source,
-    })
 }
 
 fn load_journal_opt(scratch_mnt: &Path) -> Option<RecoveryJournal> {
@@ -270,7 +210,7 @@ fn run_path_a_install_and_cleanup(
     bundle: &UsbBundleInfo,
     scratch_dev_path: &Path,
     scratch_mnt: &Path,
-    prepared: PreparedInstallInputs,
+    effective_bundle_path: PathBuf,
 ) -> (
     Result<crate::path_a::PathAInstallReport, crate::OptionA2Error>,
     bool,
@@ -328,14 +268,8 @@ fn run_path_a_install_and_cleanup(
         scratch_kind: ScratchMediaKind::UsbDrive,
         min_scratch_free_bytes: MIN_SCRATCH_FREE_BYTES,
         policy: ShrinkPolicy::default(),
-        os_spec: OsInstallSpec {
-            os_id: bundle.id.clone(),
-            os_name: bundle.name.clone(),
-            os_version: bundle.version.clone(),
-            rootfs_source: prepared.rootfs_source,
-            cmdline: bundle.cmdline.clone(),
-        },
-        two_stage: prepared.two_stage_spec,
+        bundle_path: effective_bundle_path,
+        expected_stock_sha256: hw.paths.expected_stock_sha256,
         stop_after_stage_for_test: None,
     };
 
@@ -388,16 +322,16 @@ pub(super) fn execute_first_time_install(
             false,
         );
     };
-    let Some(ref ts_bundle) = bundle.two_stage else {
+    if bundle.two_stage.is_none() {
         return fail_install(
             ERR_INS_TWOS,
-            "USB OS bundle missing required Two-Stage bootloader payloads (stage1_bin + stage2_overlay)",
+            "OS bundle missing required Bootloader and Boot Menu / Recovery images",
             false,
         );
-    };
+    }
 
     let single_stick = usb_dev.is_some_and(|u| u == scratch_dev_path.as_path());
-    let old_ro_root = bundle_ro_mount_root(&bundle.bundle_dir);
+    let old_ro_root = bundle_ro_mount_root(&bundle.bundle_path);
 
     // Start VIP SPI keepalive BEFORE upfront RO p1 / boot1 checks and before releasing
     // `active_usb` (belt-and-suspenders alongside `umount2_rcu_safe` so Renesas VIP
@@ -446,23 +380,10 @@ pub(super) fn execute_first_time_install(
         return fail_install(ERR_INS_SCRATCH, err, false);
     }
 
-    let prepared = match prepare_install_inputs(
-        bundle,
-        ts_bundle,
-        &hw.paths,
-        single_stick,
-        &old_ro_root,
-        &scratch_mnt,
-    ) {
-        Ok(p) => p,
-        Err(err) => {
-            if p1_mounted_ro_upfront {
-                umount_path(&p1_str);
-            }
-            umount_path(&scratch_str);
-            hw.finish_vip_for_action(vip_guard);
-            return fail_install(ERR_INS_ROOTFS, err, false);
-        }
+    let effective_bundle_path = if single_stick {
+        LinuxStage2Hardware::remap_under_mount(&bundle.bundle_path, &old_ro_root, &scratch_mnt)
+    } else {
+        bundle.bundle_path.clone()
     };
 
     if let Err((err, rec)) = mount_install_partitions(
@@ -484,7 +405,7 @@ pub(super) fn execute_first_time_install(
         bundle,
         &scratch_dev_path,
         &scratch_mnt,
-        prepared,
+        effective_bundle_path,
     );
     hw.finish_vip_for_action(vip_guard);
 

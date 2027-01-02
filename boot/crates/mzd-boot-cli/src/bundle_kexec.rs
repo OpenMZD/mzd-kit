@@ -9,7 +9,7 @@ use crate::{
 };
 use mzd_boot_kexec::kexec::{
     execute_kexec_plan, native_kexec_transport, plan_stock_kexec_from_toob_file,
-    run_live_usb_override, verify_os_bundle, KexecPlan, LiveUsbOptions, LiveUsbOutcome,
+    run_live_usb_override, verify_mzd_bundle, KexecPlan, LiveUsbOptions, LiveUsbOutcome,
     VerifiedBundleReport, DEFAULT_STOCK_TOOB_PATH,
 };
 use std::path::PathBuf;
@@ -131,6 +131,8 @@ fn format_bundle_report_json(report: &VerifiedBundleReport) -> String {
     let id_json = format_opt_str_json(report.id.as_deref());
     let version_json = format_opt_str_json(report.version.as_deref());
     let rootfs_tar_sha_json = format_opt_str_json(report.rootfs_tar_sha256.as_deref());
+    let initramfs_install_error_json =
+        format_opt_str_json(report.initramfs_install_error.as_deref());
 
     format!(
         "{{\n\
@@ -145,6 +147,7 @@ fn format_bundle_report_json(report: &VerifiedBundleReport) -> String {
          \x20 \"kernel\": {{\"path\": \"{}\", \"bytes\": {}, \"sha256\": \"{}\"}},\n\
          \x20 \"dtb\": {{\"path\": \"{}\", \"bytes\": {}, \"sha256\": \"{}\", \"bootargs\": {dtb_bootargs_json}}},\n\
          \x20 \"initramfs\": {initramfs_json},\n\
+         \x20 \"initramfs_install_error\": {initramfs_install_error_json},\n\
          \x20 \"stage1_bin\": {stage1_bin_json},\n\
          \x20 \"stage2_overlay\": {stage2_overlay_json},\n\
          \x20 \"slot_initramfs\": {slot_initramfs_json},\n\
@@ -210,6 +213,9 @@ fn format_bundle_report_human(report: &VerifiedBundleReport) -> String {
     } else {
         lines.push("  initramfs : none (kernel-embedded or omitted)".to_string());
     }
+    if let Some(ref err) = report.initramfs_install_error {
+        lines.push(format!("  install_err: {err}"));
+    }
     if let (Some(p), Some(bytes), Some(sha)) = (
         &report.stage1_bin_path,
         report.stage1_bin_bytes,
@@ -252,14 +258,14 @@ fn format_bundle_report_human(report: &VerifiedBundleReport) -> String {
 }
 
 pub(crate) fn run_verify_bundle(args: &[String]) -> Result<CmdResult, String> {
-    let mut boot_dir: Option<PathBuf> = None;
+    let mut bundle: Option<PathBuf> = None;
     let mut json = false;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--boot-dir" => {
-                boot_dir = Some(PathBuf::from(require_str("--boot-dir", args.get(i + 1))?));
+            "--bundle" => {
+                bundle = Some(PathBuf::from(require_str("--bundle", args.get(i + 1))?));
                 i += 2;
             }
             "--json" => {
@@ -274,8 +280,9 @@ pub(crate) fn run_verify_bundle(args: &[String]) -> Result<CmdResult, String> {
         }
     }
 
-    let dir = boot_dir.ok_or_else(|| "verify-bundle requires --boot-dir <DIR>".to_string())?;
-    let report = verify_os_bundle(&dir).map_err(|e| e.to_string())?;
+    let bundle_path =
+        bundle.ok_or_else(|| "verify-bundle requires --bundle <FILE.mzd>".to_string())?;
+    let report = verify_mzd_bundle(&bundle_path).map_err(|e| e.to_string())?;
     let out = if json {
         format_bundle_report_json(&report)
     } else {
@@ -297,6 +304,10 @@ fn parse_live_usb_args(args: &[String]) -> Result<LiveUsbCliArgs, String> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--bundle" => {
+                opts.bundle = Some(PathBuf::from(require_str("--bundle", args.get(i + 1))?));
+                i += 2;
+            }
             "--usb-dir" => {
                 opts.usb_dir = Some(PathBuf::from(require_str("--usb-dir", args.get(i + 1))?));
                 i += 2;

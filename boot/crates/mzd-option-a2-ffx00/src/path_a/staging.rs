@@ -1,17 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Atomic staging of `p3:/mzd-boot/factory/` vehicle backups and `p4:/mzd-boot/os[.next]/`
-//! rootfs + boot files with double-buffered incremental `sync_file_range` progress reporting.
+//! rootfs + boot files directly from an `.mzd` OS bundle with zero temporary files.
 
 use super::payloads::{
-    classify_slot_initramfs_filename, classify_stage2_overlay_filename,
-    remove_dir_or_file_nofollow, sanitize_two_stage_slot_cmdline, sync_dir_durable,
-    sync_os_partition_durable, validate_dtb_bytes, validate_zimage_bytes,
+    BundleStreamErr, classify_slot_initramfs_filename, classify_stage2_overlay_filename,
+    read_verified_mzd_entry, remove_dir_or_file_nofollow, sanitize_two_stage_slot_cmdline,
+    sync_dir_durable, sync_os_partition_durable, validate_dtb_bytes, validate_zimage_bytes,
 };
-use super::{OsInstallSpec, PathAProgressPhase, RootfsSource, lerp_pct};
+use super::{PathAProgressPhase, lerp_pct};
 use crate::sha256::{Digest, Sha256};
 use crate::tar_stream::{
-    TarTreePolicy, TarWritebackMode, extract_cpio_zst_to_dir_with_writeback,
-    hash_dir_tree_with_policy,
+    MAX_CPIO_ZST_COMPRESSED_BYTES, TarTreePolicy, TarWritebackMode,
+    extract_cpio_zst_reader_to_dir_with_writeback, hash_dir_tree_with_policy,
 };
 use crate::{
     OptionA2Error, SECTOR_SIZE, extract_stock_components_from_ffx00,
@@ -23,19 +23,25 @@ use mzd_boot_layout::os_meta::{
 use mzd_boot_layout::two_stage_mbr::{
     STAGE2_STOCK_CMDLINE_REL, STAGE2_STOCK_INITRD_REL, STAGE2_STOCK_ZIMAGE_REL,
 };
-use std::fs;
+use mzd_boot_menu::mzd_boot_kexec::kexec::{
+    MAX_LINUX_DTB_BYTES, MAX_LINUX_INITRD_BYTES, MzdBundleReader,
+};
+use mzd_boot_menu::mzd_boot_kexec::zimage::MAX_ZIMAGE_BYTES;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 /// Populate `p3:/mzd-boot/factory/` with this vehicle's own extracted Stock `3.0.35` boot images
 /// (`stock-zimage`, `stock-initrd`, `stock-cmdline` from `/dev/ffx00` `1..=7,788` — zero
 /// redistribution!), factory backups (`mbr-factory.bin`, `ffx00-sector0.bin`), and the verified
-/// Stage 2 overlay (`stage2-overlay.cpio.gz` or `stage2-overlay.cpio`).
+/// Boot Menu / Recovery image (`stage2-overlay.cpio.gz` or `stage2-overlay.cpio`).
 pub fn stage_two_stage_p3_factory_files(
     p3_dir: &Path,
     raw_mbr: &[u8; SECTOR_SIZE],
     raw_s0: &[u8; SECTOR_SIZE],
     ffx00_path: &Path,
-    stage2_overlay_path: &Path,
+    stage2_overlay_bytes: &[u8],
     expected_stage2_overlay_sha256: Option<Digest>,
 ) -> Result<(), OptionA2Error> {
     stage_two_stage_p3_factory_files_with_progress(
@@ -43,7 +49,7 @@ pub fn stage_two_stage_p3_factory_files(
         raw_mbr,
         raw_s0,
         ffx00_path,
-        stage2_overlay_path,
+        stage2_overlay_bytes,
         expected_stage2_overlay_sha256,
         |_, _| {},
     )
@@ -57,7 +63,7 @@ pub(super) fn stage_two_stage_p3_factory_files_with_progress<F>(
     raw_mbr: &[u8; SECTOR_SIZE],
     raw_s0: &[u8; SECTOR_SIZE],
     ffx00_path: &Path,
-    stage2_overlay_path: &Path,
+    ov_bytes: &[u8],
     expected_stage2_overlay_sha256: Option<Digest>,
     mut on_progress: F,
 ) -> Result<(), OptionA2Error>
@@ -71,19 +77,13 @@ where
     let stock = extract_stock_components_from_ffx00(ffx00_path, raw_s0)?;
     let cmd_bytes = format!("{}\n", stock.stock_cmdline.trim());
 
-    let ov_bytes = fs::read(stage2_overlay_path).map_err(|e| {
-        OptionA2Error::Io(format!(
-            "read stage2_overlay {}: {e}",
-            stage2_overlay_path.display()
-        ))
-    })?;
-    let target_name = classify_stage2_overlay_filename(&ov_bytes)?;
-    let actual_ov_sha = Sha256::hash_bytes(&ov_bytes);
+    let target_name = classify_stage2_overlay_filename(ov_bytes)?;
+    let actual_ov_sha = Sha256::hash_bytes(ov_bytes);
     if let Some(exp) = expected_stage2_overlay_sha256
         && actual_ov_sha != exp
     {
         return Err(OptionA2Error::IntegrityMismatch(format!(
-            "stage2_overlay SHA-256 mismatch (expected {exp}, got {actual_ov_sha})"
+            "Boot Menu / Recovery SHA-256 mismatch (expected {exp}, got {actual_ov_sha})"
         )));
     }
 
@@ -121,7 +121,7 @@ where
     let _ = fs::remove_file(factory_dir.join(sibling));
     let written_sha = write_atomic_regular_backup_with_progress(
         &factory_dir.join(target_name),
-        &ov_bytes,
+        ov_bytes,
         |done, _| {
             on_progress(
                 done_bytes.saturating_add(done).min(total_bytes),
@@ -131,7 +131,7 @@ where
     )?;
     if written_sha != actual_ov_sha {
         return Err(OptionA2Error::IntegrityMismatch(
-            "stage2_overlay write SHA-256 mismatch".to_string(),
+            "Boot Menu / Recovery write SHA-256 mismatch".to_string(),
         ));
     }
     sync_os_partition_durable(&factory_dir);
@@ -139,62 +139,150 @@ where
     Ok(())
 }
 
-/// Stage Stage 1's canonical single-slot OS boot files (`zImage`, `board.dtb`, optional
-/// `initramfs.cpio.{lz4,zst,gz}` / `initrd.cpio`, sanitized `cmdline`) inside `<os_dir>/boot/` —
-/// 100% matching `boot/stage1/board/mazda/cmu_gen1/cmu_gen1.c::try_boot_linux_dir`.
-#[cfg(test)]
-pub(super) fn stage_os_boot_files(
-    os_dir: &Path,
-    kernel_path: &Path,
-    dtb_path: &Path,
-    initramfs_path: Option<&Path>,
-    cmdline: Option<&str>,
+/// Stream a verified boot initramfs entry directly from an `.mzd` ZIP entry into `<boot_dir>`
+/// (classifying the destination filename from the first bytes, hashing SHA-256 in flight,
+/// fsyncing, and atomically renaming into place without buffering a 64 MiB archive in RAM).
+fn stream_mzd_initrd_to_boot_dir(
+    reader: &mut MzdBundleReader,
+    boot_dir: &Path,
+    rel: &str,
+    expected_sha: Digest,
+    on_chunk_progress: &mut dyn FnMut(u64),
 ) -> Result<(), OptionA2Error> {
-    stage_os_boot_files_with_progress(
-        os_dir,
-        kernel_path,
-        dtb_path,
-        initramfs_path,
-        cmdline,
-        |_, _| {},
-    )
+    let tmp_path = boot_dir.join(format!(".initrd.tmp.{}", std::process::id()));
+    let _ = fs::remove_file(&tmp_path);
+
+    let res = reader
+        .with_entry_reader(rel, MAX_LINUX_INITRD_BYTES as u64, |r, _sz| {
+            let mut out = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .custom_flags(crate::os_o_nofollow() | crate::os_o_cloexec())
+                .open(&tmp_path)
+                .map_err(|e| {
+                    BundleStreamErr::A2(OptionA2Error::Io(format!(
+                        "create {}: {e}",
+                        tmp_path.display()
+                    )))
+                })?;
+            let mut hasher = Sha256::new();
+            let mut buf = vec![0u8; 64 * 1024];
+            let mut prefix = [0u8; 16];
+            let mut prefix_len = 0usize;
+            let mut written = 0u64;
+            loop {
+                let n = r.read(&mut buf).map_err(|e| {
+                    BundleStreamErr::A2(OptionA2Error::Io(format!("stream `{rel}`: {e}")))
+                })?;
+                if n == 0 {
+                    break;
+                }
+                if prefix_len < prefix.len() {
+                    let take = (prefix.len() - prefix_len).min(n);
+                    prefix[prefix_len..prefix_len + take].copy_from_slice(&buf[..take]);
+                    prefix_len += take;
+                }
+                hasher.update(&buf[..n]);
+                out.write_all(&buf[..n]).map_err(|e| {
+                    BundleStreamErr::A2(OptionA2Error::Io(format!(
+                        "write {}: {e}",
+                        tmp_path.display()
+                    )))
+                })?;
+                written = written.saturating_add(n as u64);
+                on_chunk_progress(written);
+            }
+            out.sync_all().map_err(|e| {
+                BundleStreamErr::A2(OptionA2Error::Io(format!(
+                    "fsync {}: {e}",
+                    tmp_path.display()
+                )))
+            })?;
+            let actual = hasher.finalize();
+            if actual != expected_sha {
+                return Err(BundleStreamErr::A2(OptionA2Error::IntegrityMismatch(
+                    format!("boot initramfs `{rel}` SHA-256 mismatch (expected {expected_sha}, got {actual})"),
+                )));
+            }
+            let target_name = classify_slot_initramfs_filename(&prefix[..prefix_len])
+                .map_err(BundleStreamErr::A2)?;
+            Ok(target_name)
+        })
+        .map_err(BundleStreamErr::into_a2);
+
+    let target_name = match res {
+        Ok(name) => name,
+        Err(e) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+    };
+    for old_name in mzd_boot_layout::SlotInitramfsFormat::ALL_OS_BOOT_FILENAMES {
+        let _ = fs::remove_file(boot_dir.join(old_name));
+    }
+    fs::rename(&tmp_path, boot_dir.join(target_name)).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        OptionA2Error::Io(format!("rename boot initramfs -> {target_name}: {e}"))
+    })?;
+    Ok(())
 }
 
-/// Progress-reporting variant of [`stage_os_boot_files`] streaming `zImage`, `board.dtb`,
-/// optional initramfs, and `cmdline` with double-buffered `512 KiB` `sync_file_range` writeback.
-fn stage_os_boot_files_with_progress<F>(
+/// Stage the bootloader's canonical single-slot OS boot files (`zImage`, `board.dtb`,
+/// `initramfs.cpio.{lz4,zst,gz}` / `initrd.cpio`, sanitized `cmdline`) inside `<os_dir>/boot/`
+/// directly from an open `.mzd` bundle archive.
+fn stage_os_boot_files_from_mzd_with_progress<F>(
+    reader: &mut MzdBundleReader,
     os_dir: &Path,
-    kernel_path: &Path,
-    dtb_path: &Path,
-    initramfs_path: Option<&Path>,
-    cmdline: Option<&str>,
     mut on_progress: F,
 ) -> Result<(), OptionA2Error>
 where
     F: FnMut(u64, u64),
 {
+    let manifest = reader.manifest().clone();
     let boot_dir = os_dir.join("boot");
     fs::create_dir_all(&boot_dir)
         .map_err(|e| OptionA2Error::Io(format!("create {}: {e}", boot_dir.display())))?;
 
-    let k_bytes = fs::read(kernel_path)
-        .map_err(|e| OptionA2Error::Io(format!("read {}: {e}", kernel_path.display())))?;
+    let k_bytes = read_verified_mzd_entry(
+        reader,
+        manifest.kernel.as_str(),
+        manifest.sha256.kernel,
+        MAX_ZIMAGE_BYTES as u64,
+        "OS zImage",
+    )?;
     validate_zimage_bytes(&k_bytes, "OS zImage")?;
 
-    let d_bytes = fs::read(dtb_path)
-        .map_err(|e| OptionA2Error::Io(format!("read {}: {e}", dtb_path.display())))?;
+    let d_bytes = read_verified_mzd_entry(
+        reader,
+        manifest.dtb.as_str(),
+        manifest.sha256.dtb,
+        MAX_LINUX_DTB_BYTES as u64,
+        "OS board.dtb",
+    )?;
     validate_dtb_bytes(&d_bytes, "OS board.dtb")?;
 
-    let ir_staged = if let Some(ir_path) = initramfs_path {
-        let ir_bytes = fs::read(ir_path)
-            .map_err(|e| OptionA2Error::Io(format!("read {}: {e}", ir_path.display())))?;
-        let ir_name = classify_slot_initramfs_filename(&ir_bytes)?;
-        Some((ir_name, ir_bytes))
-    } else {
-        None
+    let initrd_entry: Option<(String, Digest)> = match (
+        manifest.slot_initramfs.as_ref(),
+        manifest.sha256.slot_initramfs,
+    ) {
+        (Some(rel), Some(sha)) => Some((rel.as_str().to_string(), sha)),
+        _ => match (manifest.initramfs.as_ref(), manifest.sha256.initramfs) {
+            (Some(rel), Some(sha)) => Some((rel.as_str().to_string(), sha)),
+            _ => None,
+        },
     };
+    let initrd_est_bytes = initrd_entry
+        .as_ref()
+        .and_then(|(rel, _)| {
+            reader
+                .with_entry_reader(rel, MAX_LINUX_INITRD_BYTES as u64, |_, sz| {
+                    Ok::<u64, BundleStreamErr>(sz)
+                })
+                .ok()
+        })
+        .unwrap_or(0);
 
-    let cmd_bytes = cmdline.and_then(|raw_cmd| {
+    let cmd_bytes = manifest.cmdline.as_deref().and_then(|raw_cmd| {
         let clean = sanitize_two_stage_slot_cmdline(raw_cmd);
         if clean.is_empty() {
             None
@@ -203,10 +291,10 @@ where
         }
     });
 
-    let total_bytes = (k_bytes.len()
-        + d_bytes.len()
-        + ir_staged.as_ref().map_or(0, |(_, b)| b.len())
-        + cmd_bytes.as_ref().map_or(0, Vec::len)) as u64;
+    let total_bytes = (k_bytes.len() as u64)
+        .saturating_add(d_bytes.len() as u64)
+        .saturating_add(initrd_est_bytes)
+        .saturating_add(cmd_bytes.as_ref().map_or(0, |v| v.len() as u64));
     let mut done_bytes = 0u64;
     on_progress(0, total_bytes);
 
@@ -224,22 +312,17 @@ where
         done_bytes = done_bytes.saturating_add(data.len() as u64);
     }
 
-    // Remove all known initrd filenames first so Stage 1 can never pick a stale older format.
-    for old_name in mzd_boot_layout::SlotInitramfsFormat::ALL_OS_BOOT_FILENAMES {
-        let _ = fs::remove_file(boot_dir.join(old_name));
-    }
-    if let Some((ir_name, ir_bytes)) = ir_staged {
-        let _ = write_atomic_regular_backup_with_progress(
-            &boot_dir.join(ir_name),
-            &ir_bytes,
-            |done, _| {
-                on_progress(
-                    done_bytes.saturating_add(done).min(total_bytes),
-                    total_bytes,
-                );
-            },
-        )?;
-        done_bytes = done_bytes.saturating_add(ir_bytes.len() as u64);
+    if let Some((ir_rel, ir_sha)) = initrd_entry {
+        let base_done = done_bytes;
+        let mut emit_ir = |done: u64| {
+            on_progress(base_done.saturating_add(done).min(total_bytes), total_bytes);
+        };
+        stream_mzd_initrd_to_boot_dir(reader, &boot_dir, &ir_rel, ir_sha, &mut emit_ir)?;
+        done_bytes = done_bytes.saturating_add(initrd_est_bytes);
+    } else {
+        for old_name in mzd_boot_layout::SlotInitramfsFormat::ALL_OS_BOOT_FILENAMES {
+            let _ = fs::remove_file(boot_dir.join(old_name));
+        }
     }
 
     let cmd_file = boot_dir.join("cmdline");
@@ -267,34 +350,40 @@ pub(super) struct StageProgressRange {
     pub(super) boot_end: u8,
 }
 
-pub(super) struct OsStageRequest<'a> {
-    pub(super) p4_dir: &'a Path,
-    pub(super) os_rel: &'a str,
-    pub(super) spec: &'a OsInstallSpec,
-    pub(super) kernel_path: &'a Path,
-    pub(super) dtb_path: &'a Path,
-    pub(super) initramfs_path: Option<&'a Path>,
-    pub(super) cmdline: Option<&'a str>,
-    pub(super) mzd_boot_version: Option<&'a str>,
-}
-
-fn stage_rootfs_payload(
-    rootfs_dst: &Path,
-    source: &RootfsSource,
+/// Stream-extract `os/initramfs.cpio.*` and stage `os/{zImage,board.dtb}` + optional
+/// `boot/early-init.cpio.*` + `meta.toml` straight from an open `.mzd` OS bundle into
+/// `<p4_dir>/<os_rel>` with zero temporary files.
+pub(super) fn stage_os_from_mzd_with_progress(
+    reader: &mut MzdBundleReader,
+    p4_dir: &Path,
+    os_rel: &str,
+    mzd_boot_version: Option<&str>,
     range: StageProgressRange,
     on_progress: &mut dyn FnMut(PathAProgressPhase, u8),
-) -> Result<(Digest, Option<Digest>), OptionA2Error> {
-    match source {
-        RootfsSource::InitramfsCpioZst {
-            path,
-            expected_sha256,
-        } => {
-            // Direct streaming multi-frame Zstd + hardlink-preserving SVR4 newc CPIO extraction
-            // straight into `os[.next]/rootfs` with incremental `sync_file_range` writeback pacing.
-            let ext = extract_cpio_zst_to_dir_with_writeback(
-                path,
-                rootfs_dst,
-                *expected_sha256,
+) -> Result<(OsMeta, Digest), OptionA2Error> {
+    let manifest = reader.manifest().clone();
+    let (Some(ir_rel), Some(ir_sha)) = (manifest.initramfs.as_ref(), manifest.sha256.initramfs)
+    else {
+        return Err(OptionA2Error::InvalidInput(
+            "OS bundle missing OS rootfs archive (os/initramfs.cpio.*)".to_string(),
+        ));
+    };
+
+    let os_dir = p4_dir.join(os_rel);
+    let rootfs_dst = os_dir.join("rootfs");
+    remove_dir_or_file_nofollow(&os_dir)?;
+    fs::create_dir_all(&rootfs_dst)
+        .map_err(|e| OptionA2Error::Io(format!("mkdir {}: {e}", rootfs_dst.display())))?;
+
+    on_progress(PathAProgressPhase::InstallingOs, range.extract_start);
+    let ext = reader
+        .with_entry_reader(ir_rel.as_str(), MAX_CPIO_ZST_COMPRESSED_BYTES, |r, sz| {
+            extract_cpio_zst_reader_to_dir_with_writeback(
+                r,
+                ir_rel.as_str(),
+                sz,
+                &rootfs_dst,
+                Some(ir_sha),
                 TarWritebackMode::Incremental,
                 |done, total| {
                     on_progress(
@@ -302,85 +391,43 @@ fn stage_rootfs_payload(
                         lerp_pct(range.extract_start, range.extract_end, done, total),
                     );
                 },
-            )?;
-            if ext.extracted_files == 0 {
-                return Err(OptionA2Error::InvalidInput(format!(
-                    "initramfs archive {} contains zero regular files",
-                    path.display()
-                )));
-            }
-            on_progress(PathAProgressPhase::Verifying, range.extract_end);
-            let verify =
-                hash_dir_tree_with_policy(rootfs_dst, TarTreePolicy::OsRootfs, |done, total| {
-                    on_progress(
-                        PathAProgressPhase::Verifying,
-                        lerp_pct(range.extract_end, range.verify_end, done, total),
-                    );
-                })?;
-            Ok((verify.tree_sha256, Some(ext.archive_sha256)))
-        }
+            )
+            .map_err(BundleStreamErr::A2)
+        })
+        .map_err(BundleStreamErr::into_a2)?;
+    if ext.extracted_files == 0 {
+        return Err(OptionA2Error::InvalidInput(format!(
+            "OS rootfs archive `{}` contains zero regular files",
+            ir_rel.as_str()
+        )));
     }
-}
-
-#[cfg(test)]
-pub(super) fn stage_os_into_dir(
-    req: &OsStageRequest<'_>,
-) -> Result<(OsMeta, Digest), OptionA2Error> {
-    let mut noop = |_, _| {};
-    stage_os_into_dir_with_progress(
-        req,
-        StageProgressRange {
-            extract_start: 2,
-            extract_end: 72,
-            verify_end: 80,
-            boot_start: 80,
-            boot_end: 91,
-        },
-        &mut noop,
-    )
-}
-
-pub(super) fn stage_os_into_dir_with_progress(
-    req: &OsStageRequest<'_>,
-    range: StageProgressRange,
-    on_progress: &mut dyn FnMut(PathAProgressPhase, u8),
-) -> Result<(OsMeta, Digest), OptionA2Error> {
-    let os_dir = req.p4_dir.join(req.os_rel);
-    let rootfs_dst = os_dir.join("rootfs");
-    remove_dir_or_file_nofollow(&os_dir)?;
-    fs::create_dir_all(&rootfs_dst)
-        .map_err(|e| OptionA2Error::Io(format!("mkdir {}: {e}", rootfs_dst.display())))?;
-
-    on_progress(PathAProgressPhase::InstallingOs, range.extract_start);
-    let (rootfs_tree_sha, rootfs_tar_sha) =
-        stage_rootfs_payload(&rootfs_dst, &req.spec.rootfs_source, range, on_progress)?;
+    on_progress(PathAProgressPhase::Verifying, range.extract_end);
+    let verify = hash_dir_tree_with_policy(&rootfs_dst, TarTreePolicy::OsRootfs, |done, total| {
+        on_progress(
+            PathAProgressPhase::Verifying,
+            lerp_pct(range.extract_end, range.verify_end, done, total),
+        );
+    })?;
 
     on_progress(PathAProgressPhase::InstallingOs, range.boot_start);
-    stage_os_boot_files_with_progress(
-        os_dir.as_path(),
-        req.kernel_path,
-        req.dtb_path,
-        req.initramfs_path,
-        req.cmdline,
-        |done, total| {
-            on_progress(
-                PathAProgressPhase::InstallingOs,
-                lerp_pct(range.boot_start, range.boot_end, done, total),
-            );
-        },
-    )?;
+    stage_os_boot_files_from_mzd_with_progress(reader, os_dir.as_path(), |done, total| {
+        on_progress(
+            PathAProgressPhase::InstallingOs,
+            lerp_pct(range.boot_start, range.boot_end, done, total),
+        );
+    })?;
 
     let meta = OsMeta {
-        id: req.spec.os_id.clone(),
-        name: req.spec.os_name.clone(),
-        version: req.spec.os_version.clone(),
-        rootfs_tar_sha256: rootfs_tar_sha.map(|d| d.to_string()),
-        mzd_boot_version: req.mzd_boot_version.map(ToString::to_string),
+        id: manifest.id,
+        name: manifest.name,
+        version: manifest.version,
+        rootfs_tar_sha256: Some(ext.archive_sha256.to_string()),
+        mzd_boot_version: mzd_boot_version.map(ToString::to_string),
     };
     save_os_meta_atomic(&os_dir.join("meta.toml"), &meta)
         .map_err(|e| OptionA2Error::Io(e.to_string()))?;
     sync_dir_durable(&os_dir);
     on_progress(PathAProgressPhase::InstallingOs, range.boot_end);
 
-    Ok((meta, rootfs_tree_sha))
+    Ok((meta, verify.tree_sha256))
 }

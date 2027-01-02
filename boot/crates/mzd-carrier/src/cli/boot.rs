@@ -1,22 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Core chainload & watchdog CLI commands (`verify`, `dry-run`, `boot`, `settle`, `skip-once`,
-//! `wdog-reset`).
+//! Core `.mzd` chainload & watchdog CLI commands (`verify`, `dry-run`, `boot`, `settle`,
+//! `skip-once`, `wdog-reset`).
 
 use super::next_val;
-use mzd_carrier::manifest::{BootManifest, DEFAULT_MANIFEST_FILENAME};
+use mzd_boot_kexec::kexec::read_mzd_bundle_manifest;
 use mzd_carrier::platform::{
     PlatformConfig, ReversePolarity, native_platform, trigger_imx6q_wdog1_warm_reset,
 };
 use mzd_carrier::stager::{GLKX_FLAG_IBC_COLD_GPIO, GLKX_FLAG_IBC_EMU, IbcEmuMode};
 use mzd_carrier::{
     BootOutcome, DryRunOutcome, dry_run, execute_boot, load_state, request_skip_once, settle_boot,
-    verify_all_streaming,
+    verify_mzd_streaming,
 };
 use std::path::{Path, PathBuf};
 
 struct CommonBootArgs {
+    bundle_path: PathBuf,
     boot_dir: PathBuf,
-    manifest_path: PathBuf,
     platform_cfg: PlatformConfig,
     module_params: String,
 }
@@ -26,8 +26,7 @@ fn parse_common_boot_args(
     allow_platform: bool,
     allow_params: bool,
 ) -> Result<CommonBootArgs, String> {
-    let mut boot_dir: Option<PathBuf> = None;
-    let mut manifest_path: Option<PathBuf> = None;
+    let mut bundle_path: Option<PathBuf> = None;
     let mut platform_cfg = PlatformConfig::default();
     let mut module_params = String::new();
 
@@ -50,11 +49,8 @@ fn parse_common_boot_args(
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--boot-dir" => {
-                boot_dir = Some(PathBuf::from(next_val(args, &mut i, "--boot-dir")?));
-            }
-            "--manifest" => {
-                manifest_path = Some(PathBuf::from(next_val(args, &mut i, "--manifest")?));
+            "--bundle" => {
+                bundle_path = Some(PathBuf::from(next_val(args, &mut i, "--bundle")?));
             }
             "--reverse-gpio" if allow_platform => {
                 let p = PathBuf::from(next_val(args, &mut i, "--reverse-gpio")?);
@@ -123,42 +119,22 @@ fn parse_common_boot_args(
         (false, true) => unreachable!(),
     };
 
-    let (boot_dir, manifest_path) = resolve_boot_and_manifest(boot_dir, manifest_path);
+    let bundle_path =
+        bundle_path.ok_or_else(|| "missing required `--bundle <FILE.mzd>`".to_string())?;
+    let boot_dir = bundle_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
     if allow_platform {
         platform_cfg.boot_mount_path = Some(boot_dir.clone());
     }
     Ok(CommonBootArgs {
+        bundle_path,
         boot_dir,
-        manifest_path,
         platform_cfg,
         module_params,
     })
-}
-
-fn resolve_boot_and_manifest(
-    boot_dir: Option<PathBuf>,
-    manifest_path: Option<PathBuf>,
-) -> (PathBuf, PathBuf) {
-    match (boot_dir, manifest_path) {
-        (Some(d), Some(m)) => (d, m),
-        (Some(d), None) => {
-            let m = d.join(DEFAULT_MANIFEST_FILENAME);
-            (d, m)
-        }
-        (None, Some(m)) => {
-            let d = m
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| PathBuf::from("."));
-            (d, m)
-        }
-        (None, None) => {
-            let d = PathBuf::from(".");
-            let m = d.join(DEFAULT_MANIFEST_FILENAME);
-            (d, m)
-        }
-    }
 }
 
 pub(crate) fn cmd_verify(args: &[String]) -> i32 {
@@ -170,16 +146,8 @@ pub(crate) fn cmd_verify(args: &[String]) -> i32 {
         }
     };
 
-    let manifest = match BootManifest::from_file(&parsed.manifest_path) {
-        Ok(m) => m,
-        Err(e) => {
-            eprintln!("VERIFY_FAIL [MANIFEST_INVALID]: {e}");
-            return 10;
-        }
-    };
-
-    let report = match verify_all_streaming(&parsed.boot_dir, &manifest) {
-        Ok(r) => r,
+    let (manifest, report) = match verify_mzd_streaming(&parsed.bundle_path) {
+        Ok(v) => v,
         Err(e) => {
             eprintln!("VERIFY_FAIL [INTEGRITY_FAILED]: {e}");
             return 11;
@@ -226,7 +194,7 @@ pub(crate) fn cmd_dry_run(args: &[String]) -> i32 {
     };
 
     let mut platform = native_platform(parsed.platform_cfg);
-    match dry_run(&parsed.boot_dir, &parsed.manifest_path, platform.as_mut()) {
+    match dry_run(&parsed.bundle_path, platform.as_mut()) {
         DryRunOutcome::WouldChainload {
             manifest,
             report,
@@ -279,8 +247,7 @@ pub(crate) fn cmd_boot(args: &[String]) -> i32 {
 
     let mut platform = native_platform(parsed.platform_cfg);
     match execute_boot(
-        &parsed.boot_dir,
-        &parsed.manifest_path,
+        &parsed.bundle_path,
         &parsed.module_params,
         platform.as_mut(),
     ) {
@@ -334,7 +301,7 @@ pub(crate) fn cmd_settle(args: &[String]) -> i32 {
         }
     };
 
-    let manifest = match BootManifest::from_file(&parsed.manifest_path) {
+    let manifest = match read_mzd_bundle_manifest(&parsed.bundle_path) {
         Ok(m) => m,
         Err(e) => {
             eprintln!("SETTLE_FAIL [MANIFEST_INVALID]: {e}");
@@ -366,7 +333,7 @@ pub(crate) fn cmd_skip_once(args: &[String]) -> i32 {
         }
     };
 
-    let manifest = match BootManifest::from_file(&parsed.manifest_path) {
+    let manifest = match read_mzd_bundle_manifest(&parsed.bundle_path) {
         Ok(m) => m,
         Err(e) => {
             eprintln!("SKIP_ONCE_FAIL [MANIFEST_INVALID]: {e}");

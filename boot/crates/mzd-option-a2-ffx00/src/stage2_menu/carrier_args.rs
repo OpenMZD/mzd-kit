@@ -1,13 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Pure Stage 2 `mzd-carrier` CLI argument builders, Stock cmdline sanitization, and USB bundle
-//! rootfs resolution helpers.
+//! Pure Boot Menu / Recovery `mzd-carrier` CLI argument builders and Stock cmdline sanitization.
 
-use mzd_boot_menu::mzd_boot_kexec::kexec::check_initramfs_file_installable;
-use mzd_boot_menu::state::UsbBundleInfo;
 use std::path::Path;
 
-/// Pure helper selecting the active Two-Stage OS data block device on Stock `3.0.35`
-/// (strictly `mmcblk0p4`; legacy 3-partition `p3`-as-OS-data is retired).
+/// Pure helper selecting the active OS data block device on Stock `3.0.35` (`mmcblk0p4`).
 pub fn select_stage2_os_data_dev(p4_exists: bool) -> Option<&'static str> {
     if p4_exists {
         Some("/dev/mmcblk0p4")
@@ -16,10 +12,10 @@ pub fn select_stage2_os_data_dev(p4_exists: bool) -> Option<&'static str> {
     }
 }
 
-/// Build the `mzd-carrier boot` CLI argument list for Live-USB `Try <OS>` (uses the bundle's
-/// own SHA-256-verified `kexec_module` from `cmu-boot.toml`, zero flash writes, `MzdFlags::LIVE_USB`
-/// enabled, FMVSS 111 Reverse check intact).
-pub fn build_stage2_try_usb_args(bundle_dir: &Path, extra_cmdline: Option<&str>) -> Vec<String> {
+/// Build the `mzd-carrier boot` CLI argument list for Live-USB `Try Once` directly from a
+/// single-file `.mzd` OS bundle (zero flash writes, `mzd_boot.live_usb=1`, FMVSS 111 Reverse
+/// interlock intact).
+pub fn build_stage2_try_usb_args(bundle_path: &Path, extra_cmdline: Option<&str>) -> Vec<String> {
     let mut cmdline = String::from("mzd_boot.live_usb=1");
     if let Some(extra) = extra_cmdline {
         let trimmed = extra.trim();
@@ -30,39 +26,16 @@ pub fn build_stage2_try_usb_args(bundle_dir: &Path, extra_cmdline: Option<&str>)
     }
     vec![
         "boot".to_string(),
-        "--boot-dir".to_string(),
-        bundle_dir.to_string_lossy().to_string(),
+        "--bundle".to_string(),
+        bundle_path.to_string_lossy().to_string(),
         "--extra-cmdline".to_string(),
         cmdline,
         "--no-bootloop-track".to_string(),
     ]
 }
 
-/// Build the `mzd-carrier boot` CLI argument list for booting an installed OS slot from Stage 2
-/// (uses the slot's own verified `cmu-boot.toml` `kexec_module` and skips `cmu-boot.state`
-/// writes because Stage 2 `BootControlStore` owns boot-attempt tracking).
-pub fn build_stage2_boot_installed_args(
-    boot_dir: &Path,
-    extra_cmdline: Option<&str>,
-) -> Vec<String> {
-    let mut args = vec![
-        "boot".to_string(),
-        "--boot-dir".to_string(),
-        boot_dir.to_string_lossy().to_string(),
-        "--no-bootloop-track".to_string(),
-    ];
-    if let Some(extra) = extra_cmdline {
-        let trimmed = extra.trim();
-        if !trimmed.is_empty() {
-            args.push("--extra-cmdline".to_string());
-            args.push(trimmed.to_string());
-        }
-    }
-    args
-}
-
 /// Mandatory Stock `3.0.35` `ATAG_CMDLINE` source for [`build_stage2_boot_stock_args`], ensuring
-/// at compile time that Stage 2 never boots Stock Mazda Connect with an empty `ATAG_CMDLINE`.
+/// at compile time that Recovery never boots Stock Mazda Connect with an empty `ATAG_CMDLINE`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StockCmdlineSource<'a> {
     File(&'a Path),
@@ -70,7 +43,7 @@ pub enum StockCmdlineSource<'a> {
 }
 
 /// Sanitize the currently running Stock `3.0.35` `/proc/cmdline` as a fallback `ATAG_CMDLINE`
-/// when `p3:/mzd-boot/factory/stock-cmdline` is absent: strips Stage 2 / PID-1 / bench tokens
+/// when `p3:/mzd-boot/factory/stock-cmdline` is absent: strips Recovery / PID-1 / bench tokens
 /// (`rdinit=*`, `usbcore.authorized_default=*`, `mzd_boot.*`, `mzd.bench=*`, `gl_fh.*`) while
 /// preserving Mazda's factory `console=`, `video=mxcfb0:...`, `gpumem`, `dmfc=3`, etc.
 pub fn sanitize_stock_cmdline_fallback(raw_proc_cmdline: &str) -> Option<String> {
@@ -104,7 +77,7 @@ pub fn build_stage2_wdog_reset_args() -> Vec<String> {
 }
 
 /// Build the `mzd-carrier kexec-stock --via-kexec-module` CLI argument list for booting factory
-/// Stock Mazda Connect from verified Stage 2 factory backups (`p3:/mzd-boot/factory/`), always
+/// Stock Mazda Connect from verified Recovery factory backups (`p3:/mzd-boot/factory/`), always
 /// supplying Stock's `ATAG_CMDLINE` (`--cmdline-file` or sanitized `--cmdline`).
 pub fn build_stage2_boot_stock_args(
     stock_zimage: &Path,
@@ -132,35 +105,4 @@ pub fn build_stage2_boot_stock_args(
         }
     }
     args
-}
-
-/// Resolve an OS bundle's unified extractable initramfs payload (`.cpio.zst` or SVR4 `newc`
-/// `.cpio`, rejecting symlinks and live-only gzip/lz4 formats via `check_initramfs_file_installable`).
-pub fn resolve_bundle_rootfs_source(
-    bundle_root: &Path,
-    bundle: &UsbBundleInfo,
-) -> Result<crate::path_a::RootfsSource, String> {
-    let orig_ir = bundle.initramfs_path.as_deref().ok_or_else(|| {
-        format!(
-            "OS bundle {} has no initramfs entry in cmu-boot.toml",
-            bundle_root.display()
-        )
-    })?;
-    // Re-base `initramfs_path` onto `bundle_root` when single-stick installs remount the USB
-    // partition from its initial RO path onto RW `scratch_mnt`.
-    let ir_cand = match orig_ir.strip_prefix(&bundle.bundle_dir) {
-        Ok(rel) if !rel.as_os_str().is_empty() => bundle_root.join(rel),
-        _ => orig_ir.to_path_buf(),
-    };
-    check_initramfs_file_installable(&ir_cand)?;
-    let sha = bundle
-        .initramfs_sha256
-        .as_deref()
-        .map(crate::sha256::Digest::from_hex)
-        .transpose()
-        .map_err(|e| format!("invalid initramfs SHA-256: {e}"))?;
-    Ok(crate::path_a::RootfsSource::InitramfsCpioZst {
-        path: ir_cand,
-        expected_sha256: sha,
-    })
 }

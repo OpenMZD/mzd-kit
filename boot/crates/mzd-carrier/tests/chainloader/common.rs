@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Shared fixtures, synthetic payloads, and FDT/GLP1/CPIO test helpers.
 
-use mzd_carrier::manifest::SafetyPolicy;
-use mzd_carrier::pack::{PackOptions, pack_boot_dir};
+use mzd_boot_kexec::kexec::{BUNDLE_README_TEXT, read_mzd_bundle_manifest};
+use mzd_carrier::manifest::{BootManifest, SafetyPolicy};
+use mzd_carrier::sha256::{Digest, Sha256};
 use mzd_carrier::stager::align_up_32;
 use mzd_carrier::state::state_file_path;
 use mzd_carrier::verify::{ARM_ZIMAGE_MAGIC_LE, ARM_ZIMAGE_MAGIC_OFFSET, ELF_MAGIC, FDT_MAGIC};
@@ -62,56 +63,139 @@ pub(crate) fn synthetic_initramfs_bytes(tag: &[u8]) -> Vec<u8> {
     v
 }
 
+pub(crate) struct MzdFixtureSpec<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) cmdline: Option<&'a str>,
+    pub(crate) safety: SafetyPolicy,
+    pub(crate) kexec_module: Option<&'a [u8]>,
+    pub(crate) kernel: &'a [u8],
+    pub(crate) dtb: &'a [u8],
+    pub(crate) initramfs: Option<(&'a str, &'a [u8])>,
+    pub(crate) kexec_sha_override: Option<Digest>,
+    pub(crate) kernel_sha_override: Option<Digest>,
+    pub(crate) dtb_sha_override: Option<Digest>,
+    pub(crate) initramfs_sha_override: Option<Digest>,
+}
+
+impl<'a> MzdFixtureSpec<'a> {
+    pub(crate) fn new(
+        name: &'a str,
+        kexec_module: Option<&'a [u8]>,
+        kernel: &'a [u8],
+        dtb: &'a [u8],
+        initramfs: Option<(&'a str, &'a [u8])>,
+    ) -> Self {
+        Self {
+            name,
+            cmdline: None,
+            safety: SafetyPolicy::default(),
+            kexec_module,
+            kernel,
+            dtb,
+            initramfs,
+            kexec_sha_override: None,
+            kernel_sha_override: None,
+            dtb_sha_override: None,
+            initramfs_sha_override: None,
+        }
+    }
+}
+
+pub(crate) fn write_test_mzd_bundle(out: &Path, spec: &MzdFixtureSpec<'_>) -> BootManifest {
+    let k_sha = spec
+        .kernel_sha_override
+        .unwrap_or_else(|| Sha256::hash_bytes(spec.kernel));
+    let d_sha = spec
+        .dtb_sha_override
+        .unwrap_or_else(|| Sha256::hash_bytes(spec.dtb));
+    let mut manifest = format!(
+        "schema = 2\nname = \"{}\"\nboard = \"mazda-gen1-imx6q\"\n",
+        spec.name
+    );
+    if let Some(cmd) = spec.cmdline {
+        manifest.push_str(&format!("cmdline = \"{cmd}\"\n"));
+    }
+    manifest.push_str("[files]\n");
+    if let Some(ko) = spec.kexec_module {
+        let ko_sha = spec
+            .kexec_sha_override
+            .unwrap_or_else(|| Sha256::hash_bytes(ko));
+        manifest.push_str(&format!("\"boot/kexec.ko\" = \"{ko_sha}\"\n"));
+    }
+    manifest.push_str(&format!("\"os/zImage\" = \"{k_sha}\"\n"));
+    manifest.push_str(&format!("\"os/board.dtb\" = \"{d_sha}\"\n"));
+    if let Some((ir_name, ir_bytes)) = spec.initramfs {
+        let ir_sha = spec
+            .initramfs_sha_override
+            .unwrap_or_else(|| Sha256::hash_bytes(ir_bytes));
+        manifest.push_str(&format!("\"{ir_name}\" = \"{ir_sha}\"\n"));
+    }
+    manifest.push_str(&format!(
+        "[safety]\nmax_unsettled_boots = {}\ndefer_on_reverse = {}\nescape_hatch = \"{}\"\n",
+        spec.safety.max_unsettled_boots, spec.safety.defer_on_reverse, spec.safety.escape_hatch
+    ));
+    let manifest_bytes = manifest.into_bytes();
+    let mut entries: Vec<(&str, &[u8])> = vec![
+        ("README.txt", BUNDLE_README_TEXT.as_bytes()),
+        ("manifest.toml", &manifest_bytes),
+        ("os/zImage", spec.kernel),
+        ("os/board.dtb", spec.dtb),
+    ];
+    if let Some(ko) = spec.kexec_module {
+        entries.push(("boot/kexec.ko", ko));
+    }
+    if let Some((ir_name, ir_bytes)) = spec.initramfs {
+        entries.push((ir_name, ir_bytes));
+    }
+    write_stored_zip(out, &entries);
+    read_mzd_bundle_manifest(out).expect("read test .mzd manifest")
+}
+
 pub(crate) struct Fixture {
     pub(crate) dir: TempDir,
-    pub(crate) manifest_path: PathBuf,
+    pub(crate) bundle_path: PathBuf,
+    pub(crate) manifest: BootManifest,
     pub(crate) kexec_bytes: Vec<u8>,
+    pub(crate) kernel_bytes: Vec<u8>,
+    pub(crate) dtb_bytes: Vec<u8>,
+    pub(crate) initramfs_bytes: Vec<u8>,
 }
 
 impl Fixture {
     pub(crate) fn create(prefix: &str, safety: SafetyPolicy) -> Self {
         let dir = TempDir::new(prefix);
-        let src = TempDir::new(&format!("{prefix}-src"));
-
-        // Synthetic payloads large enough to span multiple SHA-256 blocks with valid binary headers
         let kexec_bytes = synthetic_kexec_bytes(b"OC-KEXEC-TRAMPOLINE-PAYLOAD");
         let kernel_bytes = synthetic_zimage_bytes(b"ARM-ZIMAGE-7.3.7-GREENLIGHT");
         let dtb_bytes = synthetic_dtb_bytes(b"IMX6Q-MAZDA-CMU-DTB");
         let initramfs_bytes = synthetic_initramfs_bytes(b"INITRAMFS-CPIO-GZ");
 
-        let kexec_src = src.path().join("oc_kexec_greenlight-hw11.ko");
-        let kernel_src = src.path().join("zImage-7.3.7-greenlight");
-        let dtb_src = src.path().join("imx6q-mazda-cmu.dtb");
-        let initramfs_src = src.path().join("initramfs-hw11.cpio.gz");
-
-        fs::write(&kexec_src, &kexec_bytes).unwrap();
-        fs::write(&kernel_src, &kernel_bytes).unwrap();
-        fs::write(&dtb_src, &dtb_bytes).unwrap();
-        fs::write(&initramfs_src, &initramfs_bytes).unwrap();
-
-        let packed = pack_boot_dir(&PackOptions {
-            out_dir: dir.path().to_path_buf(),
-            name: "Greenlight OS 0.1.0".to_string(),
-            board: "mazda-gen1-imx6q".to_string(),
-            cmdline: Some("console=ttymxc1,115200 quiet loglevel=4 root=/dev/sda2 ro".to_string()),
-            kexec_mode: None,
-            safety,
-            kexec_module_src: kexec_src,
-            kernel_src,
-            dtb_src,
-            initramfs_src,
-            boot_subdir: "boot".to_string(),
-            in_place: false,
-        })
-        .expect("pack valid fixture");
-
-        // Remove initial settled state when testing fresh boot behavior unless caller wants it
+        let bundle_path = dir.path().join("greenlight-0.1.0.mzd");
+        let manifest = write_test_mzd_bundle(
+            &bundle_path,
+            &MzdFixtureSpec {
+                name: "Greenlight OS 0.1.0",
+                cmdline: Some("console=ttymxc1,115200 quiet loglevel=4 root=/dev/sda2 ro"),
+                safety,
+                kexec_module: Some(&kexec_bytes),
+                kernel: &kernel_bytes,
+                dtb: &dtb_bytes,
+                initramfs: Some(("os/initramfs.cpio.gz", &initramfs_bytes)),
+                kexec_sha_override: None,
+                kernel_sha_override: None,
+                dtb_sha_override: None,
+                initramfs_sha_override: None,
+            },
+        );
         let _ = fs::remove_file(state_file_path(dir.path()));
 
         Self {
             dir,
-            manifest_path: packed.manifest_path,
+            bundle_path,
+            manifest,
             kexec_bytes,
+            kernel_bytes,
+            dtb_bytes,
+            initramfs_bytes,
         }
     }
 
@@ -340,4 +424,64 @@ pub(crate) fn minimal_valid_fdt_with_chosen_bootargs(bootargs: &str) -> Vec<u8> 
     out.extend_from_slice(&dt_struct);
     out.extend_from_slice(&strings);
     out
+}
+
+/// Write a standard Stored ZIP archive (UNIX host OS=3, regular file mode 0o100644) using
+/// `mzd_carrier::crc32_ieee` so integration tests build valid `.mzd` bundles with zero extra deps.
+pub(crate) fn write_stored_zip(out: &Path, entries: &[(&str, &[u8])]) {
+    let mut buf = Vec::new();
+    let mut cd = Vec::new();
+    for &(name, data) in entries {
+        let name_b = name.as_bytes();
+        let crc = mzd_carrier::crc32_ieee(data);
+        let len = data.len() as u32;
+        let lho = buf.len() as u32;
+        // Local file header
+        buf.extend_from_slice(b"PK\x03\x04");
+        buf.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        buf.extend_from_slice(&0u16.to_le_bytes()); // flags
+        buf.extend_from_slice(&0u16.to_le_bytes()); // method Stored
+        buf.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        buf.extend_from_slice(&0u16.to_le_bytes()); // mod date
+        buf.extend_from_slice(&crc.to_le_bytes());
+        buf.extend_from_slice(&len.to_le_bytes());
+        buf.extend_from_slice(&len.to_le_bytes());
+        buf.extend_from_slice(&(name_b.len() as u16).to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        buf.extend_from_slice(name_b);
+        buf.extend_from_slice(data);
+
+        // Central directory header
+        cd.extend_from_slice(b"PK\x01\x02");
+        cd.extend_from_slice(&((3u16 << 8) | 20u16).to_le_bytes()); // version made by: Unix
+        cd.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        cd.extend_from_slice(&0u16.to_le_bytes()); // flags
+        cd.extend_from_slice(&0u16.to_le_bytes()); // method Stored
+        cd.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        cd.extend_from_slice(&0u16.to_le_bytes()); // mod date
+        cd.extend_from_slice(&crc.to_le_bytes());
+        cd.extend_from_slice(&len.to_le_bytes());
+        cd.extend_from_slice(&len.to_le_bytes());
+        cd.extend_from_slice(&(name_b.len() as u16).to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        cd.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        cd.extend_from_slice(&0u16.to_le_bytes()); // disk number
+        cd.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+        cd.extend_from_slice(&(0o100_644u32 << 16).to_le_bytes()); // external attrs (regular)
+        cd.extend_from_slice(&lho.to_le_bytes());
+        cd.extend_from_slice(name_b);
+    }
+    let cd_start = buf.len() as u32;
+    let cd_size = cd.len() as u32;
+    buf.extend_from_slice(&cd);
+    // EOCD
+    buf.extend_from_slice(b"PK\x05\x06");
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    buf.extend_from_slice(&cd_size.to_le_bytes());
+    buf.extend_from_slice(&cd_start.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    fs::write(out, &buf).expect("write stored zip");
 }

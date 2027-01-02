@@ -10,8 +10,8 @@ use super::storage_probe::read_prefix_512_nofollow;
 use super::{
     BootControlStore, OsUpdateSource, SelfReexecError, SelfReexecRequest, Stage2ActionOutcome,
     Stage2HardwareOps, Stage2MenuRunResult, Stage2SessionConfig, StockCmdlineSource,
-    build_stage2_boot_installed_args, build_stage2_boot_stock_args, build_stage2_try_usb_args,
-    probe_cmu_storage_from_paths, sanitize_stock_cmdline_fallback,
+    build_stage2_boot_stock_args, build_stage2_try_usb_args, probe_cmu_storage_from_paths,
+    sanitize_stock_cmdline_fallback,
 };
 use crate::WriteSafetyAuth;
 use crate::fb_progress::Fb0ProgressPresenter;
@@ -24,7 +24,7 @@ use crate::pid1_helper::linux_sys::{
 use crate::sha256::Digest;
 use mzd_boot_layout::SECTOR_SIZE as LAYOUT_SECTOR_SIZE;
 use mzd_boot_layout::classifier::CmuStorageState;
-use mzd_boot_layout::os_meta::{OS_BOOT_DIR_REL_PATH, OS_DIR_REL_PATH, OsMeta};
+use mzd_boot_layout::os_meta::{OS_BOOT_DIR_REL_PATH, OsMeta};
 use mzd_boot_layout::recovery::{
     RECOVERY_DIR_NAME, RECOVERY_JOURNAL_FILE, RecoveryStage, load_recovery_journal,
 };
@@ -456,31 +456,19 @@ impl Stage2HardwareOps for LinuxStage2Hardware {
         _meta: &OsMeta,
         store: &mut dyn BootControlStore,
     ) -> Result<(), String> {
-        // Two-Stage #38 Stage 1 cold-boot handoff: when valid MZB1 v2 exists and the canonical
-        // single-slot boot directory (`p4:/mzd-boot/os/boot/`) has zImage + board.dtb, arm
-        // MZB1 BootCustomOnce (with boot_attempts = 0 so Recovery Retry works cleanly) and
-        // cold-reboot into Stage 1!
+        // Bootloader cold-boot handoff: when valid MZB1 v2 exists and the canonical single-slot
+        // boot directory (`p4:/mzd-boot/os/boot/`) has zImage + board.dtb, arm MZB1 BootCustomOnce
+        // (with boot_attempts = 0 so Recovery Retry works cleanly) and cold-reboot into Bootloader.
         let stage1_boot_dir = self.paths.data_dir.join(OS_BOOT_DIR_REL_PATH);
         let has_stage1_os_boot =
             stage1_boot_dir.join("zImage").is_file() && stage1_boot_dir.join("board.dtb").is_file();
         if store.has_valid_mzb1() && has_stage1_os_boot && store.prepare_stage1_boot_custom()? {
             return self.reboot_system();
         }
-
-        let os_dir = self.paths.data_dir.join(OS_DIR_REL_PATH);
-        let boot_dir = if os_dir.join("cmu-boot.toml").is_file() {
-            os_dir
-        } else {
-            stage1_boot_dir
-        };
-        if !boot_dir.join("cmu-boot.toml").is_file() {
-            return Err(format!(
-                "installed OS missing boot payload under {}",
-                boot_dir.display()
-            ));
-        }
-        let args = build_stage2_boot_installed_args(&boot_dir, None);
-        self.run_carrier(&args, false, "stage2-boot-installed")
+        Err(format!(
+            "installed OS boot files missing or bootloader state invalid under {}",
+            stage1_boot_dir.display()
+        ))
     }
 
     fn boot_stock_mazda_connect(&mut self, store: &mut dyn BootControlStore) -> Result<(), String> {
@@ -546,7 +534,7 @@ impl Stage2HardwareOps for LinuxStage2Hardware {
         bundle: &UsbBundleInfo,
         _usb_dev: Option<&Path>,
     ) -> Result<(), String> {
-        let args = build_stage2_try_usb_args(&bundle.bundle_dir, None);
+        let args = build_stage2_try_usb_args(&bundle.bundle_path, None);
         self.run_carrier(&args, false, "stage2-try-usb")
     }
 

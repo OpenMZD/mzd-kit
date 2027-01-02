@@ -357,26 +357,28 @@ fn keepalive_fires_continuously_during_slow_simulated_usb_verify() {
 
     let k_sha = mzd_boot_kexec::sha256::Sha256::hash_bytes(&z);
     let d_sha = mzd_boot_kexec::sha256::Sha256::hash_bytes(&dtb);
-    std::fs::write(boot_dir.join("zImage"), &z).unwrap();
-    std::fs::write(boot_dir.join("cmu.dtb"), &dtb).unwrap();
-    std::fs::write(
-        tmp.join("cmu-boot.toml"),
-        format!(
-            "schema = 1\nname = \"Slow Stick OS\"\nboard = \"mazda-gen1-imx6q\"\n\
-             kernel = \"boot/zImage\"\ndtb = \"boot/cmu.dtb\"\n\
-             [sha256]\nkernel = \"{k_sha}\"\ndtb = \"{d_sha}\"\n\
-             [safety]\nmax_unsettled_boots = 2\ndefer_on_reverse = true\nescape_hatch = \"hold-back\"\n"
-        ),
-    )
-    .unwrap();
+    let manifest = format!(
+        "schema = 2\nname = \"Slow Stick OS\"\nboard = \"mazda-gen1-imx6q\"\n\
+         [files]\n\"os/zImage\" = \"{k_sha}\"\n\"os/board.dtb\" = \"{d_sha}\"\n\
+         [safety]\nmax_unsettled_boots = 2\ndefer_on_reverse = true\nescape_hatch = \"hold-back\"\n"
+    );
+    let mzd_path = tmp.join("slow-stick-os.mzd");
+    write_stored_test_zip(
+        &mzd_path,
+        &[
+            ("manifest.toml", manifest.as_bytes()),
+            ("os/zImage", &z),
+            ("os/board.dtb", &dtb),
+        ],
+    );
 
-    let bundle_dir = tmp.clone();
+    let verify_path = mzd_path.clone();
     let mut ticks = 0usize;
     let rep = run_with_keepalive(
         Duration::from_millis(15),
         move || {
             std::thread::sleep(Duration::from_millis(120));
-            mzd_boot_kexec::kexec::verify_os_bundle(&bundle_dir).map_err(|e| e.to_string())
+            mzd_boot_kexec::kexec::verify_mzd_bundle(&verify_path).map_err(|e| e.to_string())
         },
         || {
             ticks += 1;
@@ -559,12 +561,12 @@ fn vip_blind_poll_pacing_and_reverse_suppression_reporting_work() {
     let mut st = MenuState::new_main("v1.0.0", Some("Greenlight"), None, true, true);
     st.is_first_time_install = true;
     st.cancel_exits_to_stock = true;
-    st.usb = Some(sample_usb_bundle(
+    st.set_usb_bundles(vec![sample_usb_bundle(
         "/mnt/usb",
         "greenlight",
         "Greenlight",
         "2.0.0",
-    ));
+    )]);
     st.apply_initial_screen(InitialScreen::ConfirmInstall);
 
     let (act_tick, sup_tick) = st.handle_input_with_reverse_guard_report(MenuInput::Tick1s, true);
@@ -582,75 +584,112 @@ fn vip_blind_poll_pacing_and_reverse_suppression_reporting_work() {
     assert_eq!(sup_ok, None);
 }
 
-#[test]
-fn load_optional_install_tips_validates_bounds_ascii_and_rejects_symlinks() {
-    let base = std::env::temp_dir().join(format!(
-        "mzd-boot-install-tips-test-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let _ = std::fs::remove_dir_all(&base);
-    std::fs::create_dir_all(&base).unwrap();
+fn write_stored_test_zip(out: &Path, entries: &[(&str, &[u8])]) {
+    let mut buf = Vec::new();
+    let mut cd = Vec::new();
+    for &(name, data) in entries {
+        let nb = name.as_bytes();
+        let crc = crc32fast::hash(data);
+        let len = data.len() as u32;
+        let lho = buf.len() as u32;
+        buf.extend_from_slice(b"PK\x03\x04");
+        buf.extend_from_slice(&20u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&crc.to_le_bytes());
+        buf.extend_from_slice(&len.to_le_bytes());
+        buf.extend_from_slice(&len.to_le_bytes());
+        buf.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(nb);
+        buf.extend_from_slice(data);
 
-    assert!(load_optional_install_tips(&base).is_empty());
-
-    let boot_dir = base.join("boot");
-    std::fs::create_dir_all(&boot_dir).unwrap();
-    let tips_content = "\
-Dual-boot anytime: hold Back at boot, or switch in Settings.
-
-Restore to stock removes everything like it was never there.
-Non-ASCII café line must be skipped
-Touchscreen unlocked, right alongside the Commander knob.
-Wireless CarPlay on stock hardware. No dongles or hub swap.
-";
-    std::fs::write(boot_dir.join("install-tips.txt"), tips_content).unwrap();
-    let loaded = load_optional_install_tips(&base);
-    assert_eq!(
-        loaded,
-        vec![
-            "Dual-boot anytime: hold Back at boot, or switch in Settings.".to_string(),
-            "Restore to stock removes everything like it was never there.".to_string(),
-            "Touchscreen unlocked, right alongside the Commander knob.".to_string(),
-            "Wireless CarPlay on stock hardware. No dongles or hub swap.".to_string(),
-        ]
-    );
-
-    let flat_dir = base.join("flat");
-    std::fs::create_dir_all(&flat_dir).unwrap();
-    std::fs::write(flat_dir.join("install-tips.txt"), "Tip one.\nTip two.\n").unwrap();
-    assert_eq!(
-        load_optional_install_tips(&flat_dir),
-        vec!["Tip one.".to_string(), "Tip two.".to_string()]
-    );
-
-    let big_dir = base.join("big");
-    std::fs::create_dir_all(big_dir.join("boot")).unwrap();
-    std::fs::write(big_dir.join("boot/install-tips.txt"), vec![b'a'; 4097]).unwrap();
-    assert!(load_optional_install_tips(&big_dir).is_empty());
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::symlink;
-        let sym_file_dir = base.join("sym-file");
-        std::fs::create_dir_all(sym_file_dir.join("boot")).unwrap();
-        symlink(
-            flat_dir.join("install-tips.txt"),
-            sym_file_dir.join("boot/install-tips.txt"),
-        )
-        .unwrap();
-        assert!(load_optional_install_tips(&sym_file_dir).is_empty());
-
-        let sym_boot_dir = base.join("sym-boot");
-        std::fs::create_dir_all(&sym_boot_dir).unwrap();
-        symlink(&boot_dir, sym_boot_dir.join("boot")).unwrap();
-        assert!(load_optional_install_tips(&sym_boot_dir).is_empty());
+        cd.extend_from_slice(b"PK\x01\x02");
+        cd.extend_from_slice(&((3u16 << 8) | 20u16).to_le_bytes());
+        cd.extend_from_slice(&20u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&crc.to_le_bytes());
+        cd.extend_from_slice(&len.to_le_bytes());
+        cd.extend_from_slice(&len.to_le_bytes());
+        cd.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&(0o100_644u32 << 16).to_le_bytes());
+        cd.extend_from_slice(&lho.to_le_bytes());
+        cd.extend_from_slice(nb);
     }
+    let cd_start = buf.len() as u32;
+    let cd_size = cd.len() as u32;
+    buf.extend_from_slice(&cd);
+    buf.extend_from_slice(b"PK\x05\x06");
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    buf.extend_from_slice(&cd_size.to_le_bytes());
+    buf.extend_from_slice(&cd_start.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    std::fs::write(out, &buf).unwrap();
+}
 
-    let _ = std::fs::remove_dir_all(&base);
+#[test]
+fn build_usb_bundle_info_from_report_carries_inline_install_tips_and_bundle_path() {
+    let tmp =
+        std::env::temp_dir().join(format!("mzd-boot-inline-tips-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let mut z = vec![0x5Au8; 4096];
+    let zlen = z.len() as u32;
+    z[0x24..0x28].copy_from_slice(&0x016f_2818u32.to_le_bytes());
+    z[0x28..0x2c].copy_from_slice(&0u32.to_le_bytes());
+    z[0x2c..0x30].copy_from_slice(&zlen.to_le_bytes());
+
+    let mut dtb = vec![0u8; 64];
+    dtb[0..4].copy_from_slice(&0xd00d_feedu32.to_be_bytes());
+    dtb[4..8].copy_from_slice(&64u32.to_be_bytes());
+    dtb[8..12].copy_from_slice(&40u32.to_be_bytes());
+    dtb[12..16].copy_from_slice(&64u32.to_be_bytes());
+    dtb[16..20].copy_from_slice(&40u32.to_be_bytes());
+    dtb[20..24].copy_from_slice(&17u32.to_be_bytes());
+    dtb[24..28].copy_from_slice(&16u32.to_be_bytes());
+    dtb[36..40].copy_from_slice(&24u32.to_be_bytes());
+    dtb[40..44].copy_from_slice(&1u32.to_be_bytes());
+    dtb[48..52].copy_from_slice(&2u32.to_be_bytes());
+    dtb[52..56].copy_from_slice(&9u32.to_be_bytes());
+
+    let k_sha = mzd_boot_kexec::sha256::Sha256::hash_bytes(&z);
+    let d_sha = mzd_boot_kexec::sha256::Sha256::hash_bytes(&dtb);
+    let manifest = format!(
+        "schema = 2\nid = \"greenlight\"\nname = \"Greenlight\"\nversion = \"2.0.0\"\n\
+         board = \"mazda-gen1-imx6q\"\n\
+         install_tips = [\"Tip one.\", \"Tip two.\"]\n\
+         [files]\n\"os/zImage\" = \"{k_sha}\"\n\"os/board.dtb\" = \"{d_sha}\"\n"
+    );
+    let mzd_path = tmp.join("greenlight-2.0.0.mzd");
+    write_stored_test_zip(
+        &mzd_path,
+        &[
+            ("manifest.toml", manifest.as_bytes()),
+            ("os/zImage", &z),
+            ("os/board.dtb", &dtb),
+        ],
+    );
+
+    let rep = mzd_boot_kexec::kexec::verify_mzd_bundle(&mzd_path).expect("verify .mzd");
+    let info = build_usb_bundle_info_from_report(mzd_path.clone(), rep);
+    assert_eq!(info.bundle_path, mzd_path);
+    assert_eq!(info.id.as_deref(), Some("greenlight"));
+    assert_eq!(info.install_tips, vec!["Tip one.", "Tip two."]);
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 #[test]

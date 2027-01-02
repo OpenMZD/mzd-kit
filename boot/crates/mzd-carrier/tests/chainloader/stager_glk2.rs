@@ -2,19 +2,18 @@
 //! `stager_glk2` integration tests for `mzd-carrier`.
 
 use crate::common::{
-    Fixture, TempDir, build_synthetic_fdt_v17, minimal_valid_fdt_with_chosen_bootargs,
+    MzdFixtureSpec, TempDir, build_synthetic_fdt_v17, minimal_valid_fdt_with_chosen_bootargs,
     reference_c_fnv1a_words, synthetic_dtb_bytes, synthetic_glk2_jump_module_bytes,
     synthetic_initramfs_bytes, synthetic_kexec_bytes, synthetic_zimage_bytes,
-    synthetic_zimage_with_end_header,
+    synthetic_zimage_with_end_header, write_test_mzd_bundle,
 };
-use mzd_carrier::manifest::{BootManifest, EscapeHatch, KexecMode, PayloadKind, SafetyPolicy};
-use mzd_carrier::pack::{PackOptions, pack_boot_dir};
+use mzd_carrier::manifest::{EscapeHatch, KexecMode, PayloadKind};
 use mzd_carrier::platform::{MockPlatform, PlatformError, PlatformEvent};
 use mzd_carrier::sha256::Sha256;
 use mzd_carrier::stager::{GLK2_MAGIC, MAX_STAGED_JUMP_MODULE_BYTES, ZIMAGE_MAGIC, align_up_32};
 use mzd_carrier::state::state_file_path;
 use mzd_carrier::verify::{
-    FDT_MAGIC, MAX_DTB_BYTES, UIMAGE_MAGIC_BE, VerifyError, verify_all_streaming,
+    FDT_MAGIC, MAX_DTB_BYTES, UIMAGE_MAGIC_BE, VerifyError, verify_mzd_streaming,
 };
 use mzd_carrier::{BootOutcome, FallthroughReason, execute_boot};
 use std::collections::VecDeque;
@@ -24,45 +23,25 @@ use std::process::Command;
 
 #[test]
 fn staged_kexec_end_to_end_verifies_glkx_header_fnv1a_and_appended_dtb() {
-    let src = TempDir::new("staged-e2e-src");
     let out = TempDir::new("staged-e2e-out");
 
-    // Deliberately use non-4-byte-aligned zImage (len % 4 == 3) and dtb (len % 4 == 1)
-    // to exercise word-packer boundary stitching across kernel -> dtb -> 32B zero-pad!
     let kexec_bytes = synthetic_kexec_bytes(b"JUMP5K");
     let kernel_bytes = synthetic_zimage_with_end_header(8195, b"");
     let mut dtb_bytes = FDT_MAGIC.to_vec();
     dtb_bytes.extend_from_slice(&[0x5a; 1025]); // 1029 bytes (len % 4 == 1)
-    let initramfs_bytes = b"\xfd7zXZ\x00SYNTHETIC-XZ-INITRAMFS".repeat(128);
 
-    let kexec_src = src.path().join("oc_kexec_jump-hw11.ko");
-    let kernel_src = src.path().join("zImage-7.3.7-greenlight-hw11");
-    let dtb_src = src.path().join("imx6q-mazda-cmu.dtb");
-    let initramfs_src = src.path().join("initramfs-hw11.cpio.xz");
-    fs::write(&kexec_src, &kexec_bytes).unwrap();
-    fs::write(&kernel_src, &kernel_bytes).unwrap();
-    fs::write(&dtb_src, &dtb_bytes).unwrap();
-    fs::write(&initramfs_src, &initramfs_bytes).unwrap();
-
-    let packed = pack_boot_dir(&PackOptions {
-        out_dir: out.path().to_path_buf(),
-        name: "Greenlight Staged Kodo".to_string(),
-        board: "mazda-gen1-imx6q".to_string(),
-        cmdline: None,
-        kexec_mode: None, // auto -> Staged because filename contains "jump"!
-        safety: SafetyPolicy::default(),
-        kexec_module_src: kexec_src,
-        kernel_src,
-        dtb_src,
-        initramfs_src: PathBuf::new(),
-        boot_subdir: "boot".to_string(),
-        in_place: false,
-    })
-    .expect("pack staged fixture");
-
-    assert_eq!(packed.manifest.kexec_mode, KexecMode::Staged);
-    let raw_toml = fs::read_to_string(&packed.manifest_path).unwrap();
-    assert!(raw_toml.contains("kexec_mode = \"staged\""));
+    let bundle_path = out.path().join("staged-kodo.mzd");
+    let manifest = write_test_mzd_bundle(
+        &bundle_path,
+        &MzdFixtureSpec::new(
+            "Greenlight Staged Kodo",
+            Some(&kexec_bytes),
+            &kernel_bytes,
+            &dtb_bytes,
+            None,
+        ),
+    );
+    assert_eq!(manifest.kexec_mode, KexecMode::Staged);
 
     let mut expected_combined = Vec::new();
     expected_combined.extend_from_slice(&kernel_bytes);
@@ -70,7 +49,7 @@ fn staged_kexec_end_to_end_verifies_glkx_header_fnv1a_and_appended_dtb() {
     let expected_fnv = reference_c_fnv1a_words(&expected_combined);
 
     let mut mock = MockPlatform::with_state_inspection(out.path());
-    let outcome = execute_boot(out.path(), &packed.manifest_path, "", &mut mock);
+    let outcome = execute_boot(&bundle_path, "", &mut mock);
     match outcome {
         BootOutcome::Chainloaded {
             staged_summary: Some(st),
@@ -127,7 +106,6 @@ fn staged_kexec_end_to_end_verifies_glkx_header_fnv1a_and_appended_dtb() {
 
 #[test]
 fn staged_kexec_splices_authoritative_dtb_when_kernel_has_old_appended_dtb() {
-    let src = TempDir::new("staged-splice-src");
     let out = TempDir::new("staged-splice-out");
 
     let mut old_dtb = FDT_MAGIC.to_vec();
@@ -137,34 +115,21 @@ fn staged_kexec_splices_authoritative_dtb_when_kernel_has_old_appended_dtb() {
 
     let pure_zimage_len = 8192;
     let kernel_with_old_dtb = synthetic_zimage_with_end_header(pure_zimage_len, &old_dtb);
-
-    let kexec_src = src.path().join("oc_kexec_jump-hw11.ko");
-    let kernel_src = src.path().join("zImage-7.3.7-greenlight-hw11-dtb");
-    let dtb_src = src.path().join("imx6q-mazda-cmu.dtb");
-    let initramfs_src = src.path().join("initramfs-hw11.cpio.gz");
-    fs::write(&kexec_src, synthetic_glk2_jump_module_bytes(b"JUMP")).unwrap();
-    fs::write(&kernel_src, &kernel_with_old_dtb).unwrap();
-    fs::write(&dtb_src, &new_dtb).unwrap();
-    fs::write(&initramfs_src, synthetic_initramfs_bytes(b"INIT")).unwrap();
-
-    let packed = pack_boot_dir(&PackOptions {
-        out_dir: out.path().to_path_buf(),
-        name: "Splice Test".to_string(),
-        board: "mazda-gen1-imx6q".to_string(),
-        cmdline: None,
-        kexec_mode: Some(KexecMode::Staged),
-        safety: SafetyPolicy::default(),
-        kexec_module_src: kexec_src,
-        kernel_src,
-        dtb_src,
-        initramfs_src: PathBuf::new(),
-        boot_subdir: "boot".to_string(),
-        in_place: false,
-    })
-    .unwrap();
+    let ko = synthetic_glk2_jump_module_bytes(b"JUMP");
+    let bundle_path = out.path().join("splice.mzd");
+    write_test_mzd_bundle(
+        &bundle_path,
+        &MzdFixtureSpec::new(
+            "Splice Test",
+            Some(&ko),
+            &kernel_with_old_dtb,
+            &new_dtb,
+            None,
+        ),
+    );
 
     let mut mock = MockPlatform::default();
-    let out_boot = execute_boot(out.path(), &packed.manifest_path, "", &mut mock);
+    let out_boot = execute_boot(&bundle_path, "", &mut mock);
     let st = match out_boot {
         BootOutcome::Chainloaded {
             staged_summary: Some(st),
@@ -194,41 +159,32 @@ fn staged_kexec_splices_authoritative_dtb_when_kernel_has_old_appended_dtb() {
 #[test]
 fn staged_kexec_staging_err_late_reverse_and_kexec_err_clear_glk2_and_restore_storage() {
     let make_staged = |tag: &str| {
-        let src = TempDir::new(&format!("{tag}-src"));
         let out = TempDir::new(&format!("{tag}-out"));
-        let kexec_src = src.path().join("oc_kexec_jump-hw11.ko");
-        let kernel_src = src.path().join("zImage-7.3.7-hw11");
-        let dtb_src = src.path().join("imx6q-mazda-cmu.dtb");
-        let initramfs_src = src.path().join("initramfs-hw11.cpio.gz");
-        fs::write(&kexec_src, synthetic_glk2_jump_module_bytes(b"JUMP")).unwrap();
-        fs::write(&kernel_src, synthetic_zimage_with_end_header(8192, b"")).unwrap();
-        fs::write(&dtb_src, synthetic_dtb_bytes(b"DTB")).unwrap();
-        fs::write(&initramfs_src, synthetic_initramfs_bytes(b"INIT")).unwrap();
-        let packed = pack_boot_dir(&PackOptions {
-            out_dir: out.path().to_path_buf(),
-            name: "Staged Fault Test".to_string(),
-            board: "mazda-gen1-imx6q".to_string(),
-            cmdline: None,
-            kexec_mode: Some(KexecMode::Staged),
-            safety: SafetyPolicy::default(),
-            kexec_module_src: kexec_src,
-            kernel_src,
-            dtb_src,
-            initramfs_src,
-            boot_subdir: "boot".to_string(),
-            in_place: false,
-        })
-        .unwrap();
-        (out, packed.manifest_path)
+        let ko = synthetic_glk2_jump_module_bytes(b"JUMP");
+        let kern = synthetic_zimage_with_end_header(8192, b"");
+        let dtb = synthetic_dtb_bytes(b"DTB");
+        let ir = synthetic_initramfs_bytes(b"INIT");
+        let bundle = out.path().join("fault.mzd");
+        write_test_mzd_bundle(
+            &bundle,
+            &MzdFixtureSpec::new(
+                "Staged Fault Test",
+                Some(&ko),
+                &kern,
+                &dtb,
+                Some(("os/initramfs.cpio.gz", &ir)),
+            ),
+        );
+        (out, bundle)
     };
 
     // 1. GLK2 staging error -> KernelStagingFailed (exit 15), GLK2 cleared, storage restored, no kexec!
-    let (out1, m1) = make_staged("stage-err");
+    let (_out1, b1) = make_staged("stage-err");
     let mut mock1 = MockPlatform {
         stage_result: Some(Err(PlatformError::KernelStaging("mmap failed".into()))),
         ..MockPlatform::default()
     };
-    let r1 = execute_boot(out1.path(), &m1, "", &mut mock1);
+    let r1 = execute_boot(&b1, "", &mut mock1);
     assert!(matches!(
         r1,
         BootOutcome::FallthroughToStock {
@@ -240,12 +196,12 @@ fn staged_kexec_staging_err_late_reverse_and_kexec_err_clear_glk2_and_restore_st
     assert!(mock1.last_kexec_bytes.is_none());
 
     // 2. Late Reverse immediately AFTER staging -> GLK2 wiped, payload unpinned, storage restored, no kexec!
-    let (out2, m2) = make_staged("staged-late-rev");
+    let (_out2, b2) = make_staged("staged-late-rev");
     let mut mock2 = MockPlatform {
         reverse_sequence: VecDeque::from([Ok(false), Ok(false), Ok(true)]),
         ..MockPlatform::default()
     };
-    let r2 = execute_boot(out2.path(), &m2, "", &mut mock2);
+    let r2 = execute_boot(&b2, "", &mut mock2);
     assert!(matches!(
         r2,
         BootOutcome::FallthroughToStock {
@@ -271,12 +227,12 @@ fn staged_kexec_staging_err_late_reverse_and_kexec_err_clear_glk2_and_restore_st
     assert!(mock2.last_kexec_bytes.is_none());
 
     // 3. SYS_init_module failure after staging -> GLK2 wiped, payload unpinned, and storage restored!
-    let (out3, m3) = make_staged("staged-kexec-err");
+    let (_out3, b3) = make_staged("staged-kexec-err");
     let mut mock3 = MockPlatform {
         kexec_result: Err(PlatformError::KexecFailed("EIO".into())),
         ..MockPlatform::default()
     };
-    let r3 = execute_boot(out3.path(), &m3, "", &mut mock3);
+    let r3 = execute_boot(&b3, "", &mut mock3);
     assert!(matches!(
         r3,
         BootOutcome::FallthroughToStock {
@@ -302,34 +258,37 @@ fn staged_kexec_staging_err_late_reverse_and_kexec_err_clear_glk2_and_restore_st
 
 #[test]
 fn staged_jump_module_cap_and_arm_zimage_requirement_enforced() {
+    let dir = TempDir::new("staged-caps");
+    let kern = synthetic_zimage_bytes(b"OK-K");
+    let dtb = synthetic_dtb_bytes(b"OK-D");
+
     // 1. Staged mode jump .ko exceeding 512 KiB is rejected BEFORE Step 5!
-    let fix = Fixture::create("staged-jump-cap", SafetyPolicy::default());
-    let manifest = BootManifest::from_file(&fix.manifest_path).unwrap();
-    let ko_path = manifest
-        .kexec_module
-        .as_ref()
-        .expect("kexec_module")
-        .join_under(fix.boot_dir());
-    let f = fs::File::create(&ko_path).unwrap();
-    f.set_len(MAX_STAGED_JUMP_MODULE_BYTES + 1).unwrap();
+    let mut big_ko = vec![0u8; (MAX_STAGED_JUMP_MODULE_BYTES as usize) + 1];
+    big_ko[0..4].copy_from_slice(&mzd_carrier::verify::ELF_MAGIC);
+    let b_cap = dir.path().join("big-ko.mzd");
+    write_test_mzd_bundle(
+        &b_cap,
+        &MzdFixtureSpec::new("BigKO", Some(&big_ko), &kern, &dtb, None),
+    );
     assert!(matches!(
-        verify_all_streaming(fix.boot_dir(), &manifest),
-        Err(VerifyError::TooLarge {
+        verify_mzd_streaming(&b_cap),
+        Err(VerifyError::Bundle {
             kind: PayloadKind::KexecModule,
-            limit,
             ..
-        }) if limit == MAX_STAGED_JUMP_MODULE_BYTES
+        })
     ));
 
     // 2. Staged mode rejects U-Boot uImage (oc_kexec_jump.ko requires ARM zImage magic 0x016f2818)
-    let fix_uimg = Fixture::create("staged-uimage", SafetyPolicy::default());
-    let mut m_uimg = BootManifest::from_file(&fix_uimg.manifest_path).unwrap();
+    let ok_ko = synthetic_glk2_jump_module_bytes(b"OK");
     let mut uimage = UIMAGE_MAGIC_BE.to_vec();
     uimage.extend_from_slice(&[0u8; 8192]);
-    fs::write(m_uimg.kernel.join_under(fix_uimg.boot_dir()), &uimage).unwrap();
-    m_uimg.sha256.kernel = Sha256::hash_bytes(&uimage);
+    let b_uimg = dir.path().join("uimg.mzd");
+    write_test_mzd_bundle(
+        &b_uimg,
+        &MzdFixtureSpec::new("UImage", Some(&ok_ko), &uimage, &dtb, None),
+    );
     assert!(matches!(
-        verify_all_streaming(fix_uimg.boot_dir(), &m_uimg),
+        verify_mzd_streaming(&b_uimg),
         Err(VerifyError::InvalidMagic {
             kind: PayloadKind::Kernel,
             ..
@@ -457,10 +416,14 @@ fn assert_external_initramfs_staged_payload(
 
 fn assert_external_initramfs_fail_closed_cases(
     out_dir: &std::path::Path,
-    manifest_path: &std::path::Path,
-    packed_initramfs: &std::path::Path,
+    bundle_path: &std::path::Path,
+    kexec_bytes: &[u8],
+    kernel_bytes: &[u8],
+    dtb_bytes: &[u8],
+    initramfs_bytes: &[u8],
 ) {
     use mzd_carrier::IbcEmuMode;
+    use mzd_carrier::sha256::Digest;
 
     // 2. --ibc-emu with external initramfs MUST fail closed BEFORE burning a boot attempt!
     let _ = fs::remove_file(state_file_path(out_dir));
@@ -468,7 +431,7 @@ fn assert_external_initramfs_fail_closed_cases(
         ibc_emu_mode: IbcEmuMode::Standard,
         ..MockPlatform::default()
     };
-    let ibc_out = execute_boot(out_dir, manifest_path, "", &mut mock_ibc);
+    let ibc_out = execute_boot(bundle_path, "", &mut mock_ibc);
     assert!(matches!(
         ibc_out,
         BootOutcome::FallthroughToStock {
@@ -477,14 +440,21 @@ fn assert_external_initramfs_fail_closed_cases(
     ));
     assert!(!state_file_path(out_dir).exists());
 
-    // 3. Tampered, empty, or missing initramfs MUST fail closed in execute_boot too!
-    let mut tampered = fs::read(packed_initramfs).unwrap();
-    tampered[0] ^= 0xff;
-    fs::write(packed_initramfs, &tampered).unwrap();
+    // 3. Tampered or empty initramfs MUST fail closed in execute_boot too!
+    let bad_bundle = out_dir.join("bad-ir.mzd");
+    let mut bad_spec = MzdFixtureSpec::new(
+        "TamperedIR",
+        Some(kexec_bytes),
+        kernel_bytes,
+        dtb_bytes,
+        Some(("os/initramfs.cpio.zst", initramfs_bytes)),
+    );
+    bad_spec.initramfs_sha_override = Some(Digest([0xee; 32]));
+    write_test_mzd_bundle(&bad_bundle, &bad_spec);
 
     let mut mock_bad = MockPlatform::default();
     assert!(matches!(
-        execute_boot(out_dir, manifest_path, "", &mut mock_bad),
+        execute_boot(&bad_bundle, "", &mut mock_bad),
         BootOutcome::FallthroughToStock {
             reason: FallthroughReason::Integrity(VerifyError::HashMismatch {
                 kind: PayloadKind::Initramfs,
@@ -494,29 +464,31 @@ fn assert_external_initramfs_fail_closed_cases(
     ));
     assert!(!state_file_path(out_dir).exists());
 
-    fs::write(packed_initramfs, b"").unwrap();
+    let empty_bundle = out_dir.join("empty-ir.mzd");
+    write_test_mzd_bundle(
+        &empty_bundle,
+        &MzdFixtureSpec::new(
+            "EmptyIR",
+            Some(kexec_bytes),
+            kernel_bytes,
+            dtb_bytes,
+            Some(("os/initramfs.cpio.zst", b"")),
+        ),
+    );
     let mut mock_empty = MockPlatform::default();
-    assert!(matches!(
-        execute_boot(out_dir, manifest_path, "", &mut mock_empty),
-        BootOutcome::FallthroughToStock {
-            reason: FallthroughReason::Integrity(VerifyError::EmptyPayload {
-                kind: PayloadKind::Initramfs,
-                ..
-            })
-        }
-    ));
-
-    fs::remove_file(packed_initramfs).unwrap();
-    let mut mock_missing = MockPlatform::default();
-    assert!(matches!(
-        execute_boot(out_dir, manifest_path, "", &mut mock_missing),
-        BootOutcome::FallthroughToStock {
-            reason: FallthroughReason::Integrity(VerifyError::Missing {
-                kind: PayloadKind::Initramfs,
-                ..
-            })
-        }
-    ));
+    let out_empty = execute_boot(&empty_bundle, "", &mut mock_empty);
+    assert!(
+        matches!(
+            out_empty,
+            BootOutcome::FallthroughToStock {
+                reason: FallthroughReason::Integrity(VerifyError::EmptyPayload {
+                    kind: PayloadKind::Initramfs,
+                    ..
+                })
+            }
+        ),
+        "expected fail-closed empty initramfs rejection, got {out_empty:?}"
+    );
 }
 
 #[test]
@@ -530,11 +502,6 @@ fn staged_execute_boot_verifies_and_stages_external_initramfs_in_glk2() {
         (true, PHYS_STAGING as u32),
         (false, PHYS_LEGACY_ZIMAGE as u32),
     ] {
-        let src = TempDir::new(if in_place_flag {
-            "staged-ext-ir-inplace-src"
-        } else {
-            "staged-ext-ir-legacy-src"
-        });
         let out = TempDir::new(if in_place_flag {
             "staged-ext-ir-inplace-out"
         } else {
@@ -550,36 +517,23 @@ fn staged_execute_boot_verifies_and_stages_external_initramfs_in_glk2() {
         let dtb_bytes = build_synthetic_fdt_v17(in_place_flag, false, false);
         let initramfs_bytes = b"\x28\xb5\x2f\xfdZSTD-FASTBOOT-INITRAMFS-PAYLOAD".repeat(256);
 
-        let kexec_src = src.path().join("oc_kexec_jump-hw11.ko");
-        let kernel_src = src.path().join("zImage-7.3.7-fastboot");
-        let dtb_src = src.path().join("imx6q-mazda-cmu-fastboot.dtb");
-        let initramfs_src = src.path().join("guest-initramfs-hw11-fastboot.cpio.zst");
-        fs::write(&kexec_src, &kexec_bytes).unwrap();
-        fs::write(&kernel_src, &kernel_bytes).unwrap();
-        fs::write(&dtb_src, &dtb_bytes).unwrap();
-        fs::write(&initramfs_src, &initramfs_bytes).unwrap();
-
-        let packed = pack_boot_dir(&PackOptions {
-            out_dir: out.path().to_path_buf(),
-            name: "FastBoot Separate Initrd".to_string(),
-            board: "mazda-gen1-imx6q".to_string(),
-            cmdline: None,
-            kexec_mode: Some(KexecMode::Staged),
-            safety: SafetyPolicy::default(),
-            kexec_module_src: kexec_src,
-            kernel_src,
-            dtb_src,
-            initramfs_src,
-            boot_subdir: "boot".to_string(),
-            in_place: false,
-        })
-        .unwrap();
+        let bundle_path = out.path().join("fastboot-ext-ir.mzd");
+        write_test_mzd_bundle(
+            &bundle_path,
+            &MzdFixtureSpec::new(
+                "FastBoot Separate Initrd",
+                Some(&kexec_bytes),
+                &kernel_bytes,
+                &dtb_bytes,
+                Some(("os/initramfs.cpio.zst", &initramfs_bytes)),
+            ),
+        );
 
         let mut mock = MockPlatform {
             extra_cmdline: Some("mzd_boot.stock_pid1=1".to_string()),
             ..MockPlatform::with_state_inspection(out.path())
         };
-        match execute_boot(out.path(), &packed.manifest_path, "", &mut mock) {
+        match execute_boot(&bundle_path, "", &mut mock) {
             BootOutcome::Chainloaded {
                 report,
                 staged_summary: Some(st),
@@ -605,18 +559,13 @@ fn staged_execute_boot_verifies_and_stages_external_initramfs_in_glk2() {
             other => panic!("expected Staged Chainloaded with external initramfs, got {other:?}"),
         }
 
-        let packed_initramfs = out.path().join(
-            packed
-                .manifest
-                .initramfs
-                .as_ref()
-                .expect("initramfs packed")
-                .as_str(),
-        );
         assert_external_initramfs_fail_closed_cases(
             out.path(),
-            &packed.manifest_path,
-            &packed_initramfs,
+            &bundle_path,
+            &kexec_bytes,
+            &kernel_bytes,
+            &dtb_bytes,
+            &initramfs_bytes,
         );
     }
 }
@@ -736,37 +685,22 @@ fn run_glk2_staging_case(
     ko: &[u8],
     kernel_with_stale_dtb: &[u8],
     dtb: &[u8],
-    initramfs: &[u8],
+    _initramfs: &[u8],
 ) -> (BootOutcome, MockPlatform) {
     let out_dir = TempDir::new(prefix);
-    let src_dir = TempDir::new(&format!("{prefix}-src"));
-    let ko_path = src_dir.path().join("oc_kexec_jump.ko");
-    let k_path = src_dir.path().join("zImage-7.3.7-greenlight");
-    let d_path = src_dir.path().join("imx6q-mazda-cmu.dtb");
-    let i_path = src_dir.path().join("initramfs.cpio");
-    fs::write(&ko_path, ko).unwrap();
-    fs::write(&k_path, kernel_with_stale_dtb).unwrap();
-    fs::write(&d_path, dtb).unwrap();
-    fs::write(&i_path, initramfs).unwrap();
-
-    let packed = pack_boot_dir(&PackOptions {
-        out_dir: out_dir.path().to_path_buf(),
-        name: "Greenlight OS v1.1".to_string(),
-        board: "mazda-gen1-imx6q".to_string(),
-        cmdline: None,
-        kexec_mode: Some(KexecMode::Staged),
-        safety: SafetyPolicy::default(),
-        kexec_module_src: ko_path,
-        kernel_src: k_path,
-        dtb_src: d_path,
-        initramfs_src: PathBuf::new(),
-        boot_subdir: "boot".to_string(),
-        in_place: false,
-    })
-    .unwrap();
-
+    let bundle = out_dir.path().join("glk2.mzd");
+    write_test_mzd_bundle(
+        &bundle,
+        &MzdFixtureSpec::new(
+            "Greenlight OS v1.1",
+            Some(ko),
+            kernel_with_stale_dtb,
+            dtb,
+            None,
+        ),
+    );
     let mut plat = MockPlatform::default();
-    let outcome = execute_boot(out_dir.path(), &packed.manifest_path, "", &mut plat);
+    let outcome = execute_boot(&bundle, "", &mut plat);
     (outcome, plat)
 }
 
@@ -925,33 +859,23 @@ fn glk2_cached_staging_end_to_end_inplace_and_legacy_v1_fallback() {
 fn glk2_cached_staging_rollback_clears_header_unpins_payload_and_scrubs_vault() {
     use mzd_carrier::{DEFAULT_VAULT_CACHE_FILENAME, VaultBundle, VaultEntry, VaultEntryKind};
 
-    let make_boot_dir = |prefix: &str| -> (TempDir, PathBuf) {
+    let make_boot_bundle = |prefix: &str| -> (TempDir, PathBuf) {
         let out_dir = TempDir::new(prefix);
-        let src_dir = TempDir::new(&format!("{prefix}-src"));
-        let ko_path = src_dir.path().join("oc_kexec_jump.ko");
-        let k_path = src_dir.path().join("zImage-7.3.7-greenlight");
-        let d_path = src_dir.path().join("imx6q-mazda-cmu.dtb");
-        let i_path = src_dir.path().join("initramfs.cpio");
-        fs::write(&ko_path, synthetic_glk2_jump_module_bytes(b"GLK2-ROLLBACK")).unwrap();
-        fs::write(&k_path, synthetic_zimage_bytes(b"GLK2-ROLLBACK-K")).unwrap();
-        fs::write(&d_path, build_synthetic_fdt_v17(true, false, false)).unwrap();
-        fs::write(&i_path, synthetic_initramfs_bytes(b"GLK2-ROLLBACK-I")).unwrap();
-
-        let packed = pack_boot_dir(&PackOptions {
-            out_dir: out_dir.path().to_path_buf(),
-            name: "Greenlight Rollback".to_string(),
-            board: "mazda-gen1-imx6q".to_string(),
-            cmdline: None,
-            kexec_mode: Some(KexecMode::Staged),
-            safety: SafetyPolicy::default(),
-            kexec_module_src: ko_path,
-            kernel_src: k_path,
-            dtb_src: d_path,
-            initramfs_src: i_path,
-            boot_subdir: "boot".to_string(),
-            in_place: false,
-        })
-        .unwrap();
+        let ko = synthetic_glk2_jump_module_bytes(b"GLK2-ROLLBACK");
+        let kern = synthetic_zimage_bytes(b"GLK2-ROLLBACK-K");
+        let dtb = build_synthetic_fdt_v17(true, false, false);
+        let ir = synthetic_initramfs_bytes(b"GLK2-ROLLBACK-I");
+        let bundle = out_dir.path().join("rollback.mzd");
+        write_test_mzd_bundle(
+            &bundle,
+            &MzdFixtureSpec::new(
+                "Greenlight Rollback",
+                Some(&ko),
+                &kern,
+                &dtb,
+                Some(("os/initramfs.cpio.gz", &ir)),
+            ),
+        );
 
         let vault = VaultBundle {
             entries: vec![VaultEntry {
@@ -966,16 +890,16 @@ fn glk2_cached_staging_rollback_clears_header_unpins_payload_and_scrubs_vault() 
             vault.encode().unwrap(),
         )
         .unwrap();
-        (out_dir, packed.manifest_path)
+        (out_dir, bundle)
     };
 
     // 1. Late Reverse right after GLK2 staging & vault staging (Step 6b)
-    let (dir1, man1) = make_boot_dir("glk2-late-rev");
+    let (_dir1, b1) = make_boot_bundle("glk2-late-rev");
     let mut plat1 = MockPlatform {
         reverse_sequence: VecDeque::from([Ok(false), Ok(false), Ok(true)]),
         ..MockPlatform::default()
     };
-    let res1 = execute_boot(dir1.path(), &man1, "", &mut plat1);
+    let res1 = execute_boot(&b1, "", &mut plat1);
     assert!(matches!(
         res1,
         BootOutcome::FallthroughToStock {
@@ -990,12 +914,12 @@ fn glk2_cached_staging_rollback_clears_header_unpins_payload_and_scrubs_vault() 
     assert!(plat1.events.contains(&PlatformEvent::RestoreStorage));
 
     // 2. SYS_init_module failure at Step 7
-    let (dir2, man2) = make_boot_dir("glk2-kexec-err");
+    let (_dir2, b2) = make_boot_bundle("glk2-kexec-err");
     let mut plat2 = MockPlatform {
         kexec_result: Err(PlatformError::KexecFailed("simulated EFAULT".to_string())),
         ..MockPlatform::default()
     };
-    let res2 = execute_boot(dir2.path(), &man2, "", &mut plat2);
+    let res2 = execute_boot(&b2, "", &mut plat2);
     assert!(matches!(
         res2,
         BootOutcome::FallthroughToStock {
@@ -1091,27 +1015,17 @@ fn assert_ibc_emu_flag_validation_and_descriptor() {
     );
 }
 
-fn write_ibc_emu_manifest(
+fn write_ibc_emu_bundle(
     dir: &std::path::Path,
+    filename: &str,
     name: &str,
     ko: &[u8],
     zimg: &[u8],
     dtb: &[u8],
 ) -> PathBuf {
-    let boot = dir.join("boot");
-    fs::create_dir_all(&boot).unwrap();
-    fs::write(boot.join("oc_kexec_jump.ko"), ko).unwrap();
-    fs::write(boot.join("zImage"), zimg).unwrap();
-    fs::write(boot.join("board.dtb"), dtb).unwrap();
-    let manifest = dir.join("cmu-boot.toml");
-    let toml = format!(
-        "schema = 1\nname = \"{name}\"\nboard = \"mazda-gen1-imx6q\"\nkexec_mode = \"staged\"\nkexec_module = \"boot/oc_kexec_jump.ko\"\nkernel = \"boot/zImage\"\ndtb = \"boot/board.dtb\"\n\n[sha256]\nkexec_module = \"{}\"\nkernel = \"{}\"\ndtb = \"{}\"\n",
-        Sha256::hash_bytes(ko),
-        Sha256::hash_bytes(zimg),
-        Sha256::hash_bytes(dtb),
-    );
-    fs::write(&manifest, &toml).unwrap();
-    manifest
+    let path = dir.join(filename);
+    write_test_mzd_bundle(&path, &MzdFixtureSpec::new(name, Some(ko), zimg, dtb, None));
+    path
 }
 
 #[test]
@@ -1121,10 +1035,8 @@ fn ibc_emu_glk2_flags_validation_and_module_capability_gate() {
         IbcEmuMode, module_supports_ibc_emu,
     };
 
-    // 1. Flag resolution & validation fail-closed checks
     assert_ibc_emu_flag_validation_and_descriptor();
 
-    // 2. End-to-end execute_boot fail-closed when module lacks glkx_ibc_emu=1
     let mut old_ko = b"\x7fELF\x01\x01\x01\x00".to_vec();
     old_ko.extend_from_slice(GLKX_V2_ABI_MARKER);
     assert!(!module_supports_ibc_emu(&old_ko));
@@ -1132,36 +1044,46 @@ fn ibc_emu_glk2_flags_validation_and_module_capability_gate() {
     let zimg = synthetic_zimage_with_end_header(4096, &[]);
     let dtb = build_synthetic_fdt_v17(true, false, false);
     let old_dir = TempDir::new("ibc-emu-old-ko");
-    let old_manifest =
-        write_ibc_emu_manifest(old_dir.path(), "IBC Emu Old KO", &old_ko, &zimg, &dtb);
+    let old_bundle = write_ibc_emu_bundle(
+        old_dir.path(),
+        "old-ko.mzd",
+        "IBC Emu Old KO",
+        &old_ko,
+        &zimg,
+        &dtb,
+    );
 
     let mut plat_old = MockPlatform {
         ibc_emu_mode: IbcEmuMode::Standard,
         ..MockPlatform::default()
     };
-    let out_old = execute_boot(old_dir.path(), &old_manifest, "", &mut plat_old);
+    let out_old = execute_boot(&old_bundle, "", &mut plat_old);
     assert!(matches!(
         out_old,
         BootOutcome::FallthroughToStock {
             reason: FallthroughReason::KernelStagingFailed(ref msg)
         } if msg.contains("glkx_ibc_emu=1")
     ));
-    // Must fail BEFORE burning an attempt or quiescing storage!
     assert!(!old_dir.path().join("cmu-boot.state").exists());
     assert!(plat_old.last_kexec_bytes.is_none());
 
-    // 3. End-to-end execute_boot succeeds with glkx_ibc_emu=1 & clears INPLACE_BOOT
     let mut new_ko = old_ko;
     new_ko.extend_from_slice(GLKX_IBC_EMU_ABI_MARKER);
     assert!(module_supports_ibc_emu(&new_ko));
-    let new_manifest =
-        write_ibc_emu_manifest(old_dir.path(), "IBC Emu New KO", &new_ko, &zimg, &dtb);
+    let new_bundle = write_ibc_emu_bundle(
+        old_dir.path(),
+        "new-ko.mzd",
+        "IBC Emu New KO",
+        &new_ko,
+        &zimg,
+        &dtb,
+    );
 
     let mut plat_new = MockPlatform {
         ibc_emu_mode: IbcEmuMode::ColdGpio,
         ..MockPlatform::default()
     };
-    let out_new = execute_boot(old_dir.path(), &new_manifest, "", &mut plat_new);
+    let out_new = execute_boot(&new_bundle, "", &mut plat_new);
     match out_new {
         BootOutcome::Chainloaded {
             staged_summary: Some(st),
@@ -1175,13 +1097,12 @@ fn ibc_emu_glk2_flags_validation_and_module_capability_gate() {
     let ddr_hdr = plat_new.mock_ddr3.as_ref().unwrap().header_v2();
     assert_eq!(ddr_hdr[5], GLKX_FLAG_IBC_EMU | GLKX_FLAG_IBC_COLD_GPIO);
 
-    // 4. CLI rejects --ibc-cold-gpio without --ibc-emu
     let bin = env!("CARGO_BIN_EXE_mzd-carrier");
     let bad_cli = Command::new(bin)
         .args([
             "dry-run",
-            "--boot-dir",
-            old_dir.path().to_str().unwrap(),
+            "--bundle",
+            new_bundle.to_str().unwrap(),
             "--ibc-cold-gpio",
         ])
         .output()
@@ -1193,9 +1114,7 @@ fn ibc_emu_glk2_flags_validation_and_module_capability_gate() {
 #[test]
 fn p1_2_carrier_extra_cmdline_patches_staged_dtb_bootargs_in_ram() {
     let dir = TempDir::new("carrier-extra-cmdline");
-    let boot = dir.path();
 
-    // Minimal valid FDT v17 with /chosen/bootargs containing direct_ibc=1 (tests Trap A override!)
     let dtb = mzd_boot_kexec::fdt::patch_fdt_chosen(
         &minimal_valid_fdt_with_chosen_bootargs("console=ttymxc1,115200 greenlight.direct_ibc=1"),
         &[],
@@ -1203,7 +1122,7 @@ fn p1_2_carrier_extra_cmdline_patches_staged_dtb_bootargs_in_ram() {
     )
     .expect("valid test DTB");
     let mut kern = vec![0u8; 8192];
-    kern[0x24..0x28].copy_from_slice(&0x016f_2818u32.to_le_bytes()); // ARM zImage magic
+    kern[0x24..0x28].copy_from_slice(&0x016f_2818u32.to_le_bytes());
     kern[0x28..0x2c].copy_from_slice(&0u32.to_le_bytes());
     let klen = kern.len() as u32;
     kern[0x2c..0x30].copy_from_slice(&klen.to_le_bytes());
@@ -1211,23 +1130,24 @@ fn p1_2_carrier_extra_cmdline_patches_staged_dtb_bootargs_in_ram() {
     kmod.extend_from_slice(b"glkx_abi=v2_cached\0");
     kmod.resize(256, 0);
 
-    fs::write(boot.join("zImage"), &kern).unwrap();
-    fs::write(boot.join("board.dtb"), &dtb).unwrap();
-    fs::write(boot.join("oc_kexec_jump.ko"), &kmod).unwrap();
-
-    let toml = format!(
-        "schema = 1\nboard = \"mazda-gen1-imx6q\"\nname = \"TestOS\"\nkexec_module = \"oc_kexec_jump.ko\"\nkernel = \"zImage\"\ndtb = \"board.dtb\"\n\n[sha256]\nkexec_module = \"{}\"\nkernel = \"{}\"\ndtb = \"{}\"\n\n[safety]\nmax_unsettled_boots = 3\ndefer_on_reverse = true\nescape_hatch = \"none\"\n",
-        Sha256::hash_bytes(&kmod),
-        Sha256::hash_bytes(&kern),
-        Sha256::hash_bytes(&dtb),
+    let bundle = dir.path().join("extra-cmdline.mzd");
+    write_test_mzd_bundle(
+        &bundle,
+        &MzdFixtureSpec {
+            safety: mzd_carrier::manifest::SafetyPolicy {
+                max_unsettled_boots: 3,
+                defer_on_reverse: true,
+                escape_hatch: EscapeHatch::None,
+            },
+            ..MzdFixtureSpec::new("TestOS", Some(&kmod), &kern, &dtb, None)
+        },
     );
-    fs::write(boot.join("cmu-boot.toml"), toml).unwrap();
 
     let mut plat = MockPlatform {
         extra_cmdline: Some("mzd_boot.stock_pid1=1".to_string()),
         ..MockPlatform::default()
     };
-    let outcome = execute_boot(boot, &boot.join("cmu-boot.toml"), "", &mut plat);
+    let outcome = execute_boot(&bundle, "", &mut plat);
     assert!(
         matches!(outcome, BootOutcome::Chainloaded { .. }),
         "expected Chainloaded, got {outcome:?}"
@@ -1244,6 +1164,4 @@ fn p1_2_carrier_extra_cmdline_patches_staged_dtb_bootargs_in_ram() {
         bootargs.contains("mzd_boot.stock_pid1=1"),
         "got: {bootargs}"
     );
-    // Verified DTB file on disk stayed 100% untouched!
-    assert_eq!(fs::read(boot.join("board.dtb")).unwrap(), dtb);
 }

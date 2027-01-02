@@ -43,10 +43,7 @@ mod vip_protocol;
 #[cfg(test)]
 mod tests;
 
-pub use bundle_staging::{
-    build_usb_bundle_info_from_report, load_optional_install_tips, stage_usb_stock_toob_fallback,
-    MAX_INSTALL_TIPS, MAX_INSTALL_TIPS_FILE_BYTES, MAX_INSTALL_TIP_BYTES,
-};
+pub use bundle_staging::{build_usb_bundle_info_from_report, stage_usb_stock_toob_fallback};
 pub use gpio_lvds::{
     compute_lvds_brightness_level, encode_lvds_brightness_cmd, find_exported_sysfs_gpio_dir,
     initial_last_sent_brightness, kick_hw_wdi_at, percent_to_stock_boot_pwm, set_lvds_pwrdwn_gpio,

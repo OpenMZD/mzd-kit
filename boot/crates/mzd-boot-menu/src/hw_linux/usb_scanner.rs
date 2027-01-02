@@ -10,13 +10,18 @@ use super::linux_ffi::{mount, MS_NODEV, MS_NOEXEC, MS_NOSUID, MS_RDONLY};
 use super::rcu_umount::umount2_detach_best_effort;
 use super::sysfs::{ensure_dev_node_from_sysfs, SysfsDevKind};
 use crate::state::UsbBundleInfo;
-use mzd_boot_kexec::kexec::{verify_os_bundle_cancellable, KexecError};
+use mzd_boot_kexec::kexec::{
+    discover_mzd_bundles_in_dir, verify_mzd_bundle_cancellable, KexecError,
+};
 use std::ffi::CString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+/// Maximum verified `*.mzd` OS bundles surfaced in the Boot Menu picker per USB partition.
+const MAX_USB_MZD_BUNDLES: usize = 8;
 
 enum MountUsbOutcome {
     Mounted,
@@ -26,7 +31,7 @@ enum MountUsbOutcome {
 
 pub(super) enum UsbProbeOutcome {
     Verified {
-        info: Box<UsbBundleInfo>,
+        bundles: Vec<UsbBundleInfo>,
         recovered_stock_toob: Option<PathBuf>,
     },
     NotBundle,
@@ -35,7 +40,7 @@ pub(super) enum UsbProbeOutcome {
 
 pub(super) enum UsbScanEvent {
     Inserted {
-        info: Box<UsbBundleInfo>,
+        bundles: Vec<UsbBundleInfo>,
         recovered_stock_toob: Option<PathBuf>,
     },
     Removed,
@@ -47,14 +52,14 @@ struct UsbInFlight {
 }
 
 /// Live removable USB `/dev/sd*` scanner (read-only mount, ignores music/charging USBs).
-/// Runs slow USB 2.0 `mount()` + SHA-256 `verify_os_bundle_cancellable()` + optional stock
+/// Runs slow USB 2.0 `mount()` + SHA-256 `verify_mzd_bundle_cancellable()` + optional stock
 /// TOOB staging asynchronously on a cancellable background worker so the Commander UI loop
 /// experiences **0 ms** scroll/input stall.
 pub(super) struct LiveUsbScanner {
     mount_dir: PathBuf,
     mounted_dev: Option<String>,
     ignored_devs: Vec<String>,
-    current_bundle: Option<UsbBundleInfo>,
+    current_bundles: Vec<UsbBundleInfo>,
     in_flight: Option<UsbInFlight>,
 }
 
@@ -71,7 +76,7 @@ impl LiveUsbScanner {
             mount_dir,
             mounted_dev: None,
             ignored_devs: Vec::new(),
-            current_bundle: None,
+            current_bundles: Vec::new(),
             in_flight: None,
         }
     }
@@ -167,7 +172,7 @@ impl LiveUsbScanner {
         if self.mounted_dev.take().is_some() {
             umount2_detach_best_effort(&self.mount_dir);
         }
-        self.current_bundle = None;
+        self.current_bundles.clear();
     }
 
     /// Transfer ownership of the active USB mountpoint and block device out of this scanner
@@ -184,7 +189,7 @@ impl LiveUsbScanner {
             mount_dir,
             mounted_dev: Some(dev.to_string()),
             ignored_devs: Vec::new(),
-            current_bundle: None,
+            current_bundles: Vec::new(),
             in_flight: None,
         }
     }
@@ -263,60 +268,79 @@ impl LiveUsbScanner {
             umount2_detach_best_effort(mount_dir);
             return UsbProbeOutcome::Cancelled;
         }
-        let cand_root = mount_dir.to_path_buf();
-        let cand_sub = mount_dir.join("boot");
-        let t0 = Instant::now();
-        let verified = verify_os_bundle_cancellable(&cand_root, cancel)
-            .map(|r| (cand_root, r))
-            .or_else(|root_err| {
-                if matches!(root_err, KexecError::Cancelled) {
-                    return Err(root_err);
-                }
-                if cand_sub.join("cmu-boot.toml").is_file() {
-                    verify_os_bundle_cancellable(&cand_sub, cancel).map(|r| (cand_sub, r))
-                } else {
-                    Err(root_err)
-                }
-            });
-        let elapsed_ms = t0.elapsed().as_millis();
-        match verified {
-            Ok((dir, rep)) => {
-                if cancel.load(Ordering::Relaxed) {
-                    umount2_detach_best_effort(mount_dir);
-                    return UsbProbeOutcome::Cancelled;
-                }
-                crate::diag_log::log_stderr(&format!(
-                    "MZD_BOOT_USB_VERIFIED: dev={} name={} ms={}",
-                    dev, rep.name, elapsed_ms
-                ));
-                let recovered_stock_toob = stock_toob_fallback_dst
-                    .and_then(|dst| stage_usb_stock_toob_fallback_blocking(worker, &dir, dst));
-                if cancel.load(Ordering::Relaxed) {
-                    umount2_detach_best_effort(mount_dir);
-                    return UsbProbeOutcome::Cancelled;
-                }
-                UsbProbeOutcome::Verified {
-                    info: Box::new(build_usb_bundle_info_from_report(dir, rep)),
-                    recovered_stock_toob,
-                }
-            }
-            Err(KexecError::Cancelled) => {
-                crate::diag_log::log_stderr(&format!(
-                    "MZD_BOOT_USB_VERIFY_CANCELLED: dev={} ms={}",
-                    dev, elapsed_ms
-                ));
-                umount2_detach_best_effort(mount_dir);
-                UsbProbeOutcome::Cancelled
-            }
+        let candidates = match discover_mzd_bundles_in_dir(mount_dir) {
+            Ok(list) => list,
             Err(err) => {
-                crate::diag_log::log_stderr(&format!(
-                    "MZD_BOOT_USB_VERIFY_ERR: dev={} ms={} err={}",
-                    dev, elapsed_ms, err
-                ));
-                // Not a valid OS USB stick (e.g. music/charging) -> immediately unmount!
+                crate::diag_log::log_stderr(&format!("MZD_BOOT_USB_SCAN_ERR: dev={dev} err={err}"));
                 umount2_detach_best_effort(mount_dir);
-                UsbProbeOutcome::NotBundle
+                return UsbProbeOutcome::NotBundle;
             }
+        };
+        if candidates.is_empty() {
+            umount2_detach_best_effort(mount_dir);
+            return UsbProbeOutcome::NotBundle;
+        }
+
+        let mut verified_bundles = Vec::new();
+        for mzd_path in candidates.into_iter().take(MAX_USB_MZD_BUNDLES) {
+            if cancel.load(Ordering::Relaxed) {
+                umount2_detach_best_effort(mount_dir);
+                return UsbProbeOutcome::Cancelled;
+            }
+            let t0 = Instant::now();
+            let fname = mzd_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("bundle.mzd");
+            match verify_mzd_bundle_cancellable(&mzd_path, cancel) {
+                Ok(rep) => {
+                    crate::diag_log::log_stderr(&format!(
+                        "MZD_BOOT_USB_VERIFIED: dev={} file={} name={} ms={}",
+                        dev,
+                        fname,
+                        rep.name,
+                        t0.elapsed().as_millis()
+                    ));
+                    verified_bundles.push(build_usb_bundle_info_from_report(mzd_path, rep));
+                }
+                Err(KexecError::Cancelled) => {
+                    crate::diag_log::log_stderr(&format!(
+                        "MZD_BOOT_USB_VERIFY_CANCELLED: dev={} file={} ms={}",
+                        dev,
+                        fname,
+                        t0.elapsed().as_millis()
+                    ));
+                    umount2_detach_best_effort(mount_dir);
+                    return UsbProbeOutcome::Cancelled;
+                }
+                Err(err) => {
+                    crate::diag_log::log_stderr(&format!(
+                        "MZD_BOOT_USB_VERIFY_ERR: dev={} file={} ms={} err={}",
+                        dev,
+                        fname,
+                        t0.elapsed().as_millis(),
+                        err
+                    ));
+                }
+            }
+        }
+        if verified_bundles.is_empty() {
+            umount2_detach_best_effort(mount_dir);
+            return UsbProbeOutcome::NotBundle;
+        }
+        if cancel.load(Ordering::Relaxed) {
+            umount2_detach_best_effort(mount_dir);
+            return UsbProbeOutcome::Cancelled;
+        }
+        let recovered_stock_toob = stock_toob_fallback_dst
+            .and_then(|dst| stage_usb_stock_toob_fallback_blocking(worker, mount_dir, dst));
+        if cancel.load(Ordering::Relaxed) {
+            umount2_detach_best_effort(mount_dir);
+            return UsbProbeOutcome::Cancelled;
+        }
+        UsbProbeOutcome::Verified {
+            bundles: verified_bundles,
+            recovered_stock_toob,
         }
     }
 
@@ -327,14 +351,14 @@ impl LiveUsbScanner {
     ) -> (Option<UsbScanEvent>, bool) {
         match outcome {
             Ok(UsbProbeOutcome::Verified {
-                info,
+                bundles,
                 recovered_stock_toob,
             }) => {
                 self.mounted_dev = Some(dev);
-                self.current_bundle = Some((*info).clone());
+                self.current_bundles = bundles.clone();
                 (
                     Some(UsbScanEvent::Inserted {
-                        info,
+                        bundles,
                         recovered_stock_toob,
                     }),
                     false,
@@ -392,7 +416,7 @@ impl LiveUsbScanner {
                 return (Some(UsbScanEvent::Removed), false);
             }
         }
-        if self.current_bundle.is_some() || !allow_spawn {
+        if !self.current_bundles.is_empty() || !allow_spawn {
             return (None, false);
         }
         if !self.prepare_mount_dir() {
@@ -444,7 +468,7 @@ impl LiveUsbScanner {
                 return Some(UsbScanEvent::Removed);
             }
         }
-        if self.current_bundle.is_some() {
+        if !self.current_bundles.is_empty() {
             return None;
         }
         if !self.prepare_mount_dir() {

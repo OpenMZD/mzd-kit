@@ -29,9 +29,8 @@ mod tests;
 
 pub use boot_store::{BootControlStore, Mzb1BootControlStore, Stage2BootSnapshot};
 pub use carrier_args::{
-    StockCmdlineSource, build_stage2_boot_installed_args, build_stage2_boot_stock_args,
-    build_stage2_try_usb_args, build_stage2_wdog_reset_args, resolve_bundle_rootfs_source,
-    sanitize_stock_cmdline_fallback, select_stage2_os_data_dev,
+    StockCmdlineSource, build_stage2_boot_stock_args, build_stage2_try_usb_args,
+    build_stage2_wdog_reset_args, sanitize_stock_cmdline_fallback, select_stage2_os_data_dev,
 };
 pub use session::{
     Stage2HardwareOps, build_initial_menu_state, resolve_os_update_progress, run_stage2_session,
@@ -50,9 +49,9 @@ use std::path::{Path, PathBuf};
 /// Relative path of the one-shot Stage 2 boot intent file inside `p4`.
 /// Consumed and unlinked immediately before dispatch so power cuts never boot-loop.
 pub const NEXT_ACTION_REL_PATH: &str = "mzd-boot/next-action";
-/// Relative path under `p4` where the running OS stages an OTA/offline bundle for
-/// `next-action = apply-staged-update`.
-pub const STAGED_UPDATE_REL_PATH: &str = "mzd-boot/staged-update";
+/// Relative path under `p4` where the running OS stages an atomic OTA/offline `.mzd` OS bundle
+/// for `next-action = apply-staged-update`.
+pub const STAGED_UPDATE_REL_PATH: &str = "mzd-boot/staged-update.mzd";
 pub(crate) const MAX_NEXT_ACTION_BYTES: u64 = 64;
 
 /// Initial screen selector for Pure-Stock-`3.0.35` Stage 2 `mzd-boot`.
@@ -117,12 +116,12 @@ impl Stage2BootIntent {
     }
 }
 
-/// Source of a single-slot Stage 2 OS update.
+/// Source of a single-slot OS update.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OsUpdateSource {
-    /// Read-only removable USB stick bundle.
+    /// Read-only removable USB stick `.mzd` bundle.
     Usb,
-    /// Staged update directory at `p4:/mzd-boot/staged-update/` (deleted strictly after `MZB1 v2` commits).
+    /// Staged `.mzd` bundle at `p4:/mzd-boot/staged-update.mzd` (unlinked strictly after `MZB1 v2` commits).
     Staged,
 }
 
@@ -247,16 +246,14 @@ pub enum SelfReexecError {
     Fatal { code: &'static str, detail: String },
 }
 
-/// Normalize a verified bundle directory to its mount root by stripping a trailing `boot`
-/// subdirectory (standard `mzd-pack` USB layout places `cmu-boot.toml` under `<root>/boot/`
-/// while `MZD_RECOVERY/journal.toml` lives at `<root>/MZD_RECOVERY/`).
-pub(crate) fn bundle_ro_mount_root(bundle_dir: &Path) -> PathBuf {
-    if bundle_dir.file_name().and_then(|n| n.to_str()) == Some("boot")
-        && let Some(parent) = bundle_dir.parent()
-    {
-        return parent.to_path_buf();
-    }
-    bundle_dir.to_path_buf()
+/// Resolve a `.mzd` bundle file path back to its parent USB mount root directory (where
+/// `MZD_RECOVERY/journal.toml` lives).
+pub(crate) fn bundle_ro_mount_root(bundle_path: &Path) -> PathBuf {
+    bundle_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| bundle_path.to_path_buf())
 }
 
 /// Terminal exit reason of [`run_stage2_session`].

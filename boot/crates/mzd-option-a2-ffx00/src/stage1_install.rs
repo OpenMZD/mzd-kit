@@ -103,16 +103,19 @@ struct Stage1InstallPlan {
     mzf1_outcome: Option<mzf1::Mzf1AnchorOutcome>,
 }
 
-fn prepare_stage1_install(
+fn prepare_stage1_install_bytes(
     target_path: &Path,
-    stage1_bin_path: &Path,
+    stage1_bytes: Vec<u8>,
     factory_sec0: &[u8; SECTOR_SIZE],
     opts: &Stage1InstallOptions,
 ) -> Result<Stage1InstallPlan, OptionA2Error> {
-    let stage1_bytes = read_bounded_regular(
-        stage1_bin_path,
-        mzd_boot_layout::mzd1::MZD1_MAX_BYTES as u64,
-    )?;
+    if stage1_bytes.is_empty() || stage1_bytes.len() > mzd_boot_layout::mzd1::MZD1_MAX_BYTES {
+        return Err(OptionA2Error::InvalidInput(format!(
+            "bootloader loader.bin size {} outside 1..={}",
+            stage1_bytes.len(),
+            mzd_boot_layout::mzd1::MZD1_MAX_BYTES
+        )));
+    }
     let stage1_header = mzd_boot_layout::mzd1::parse_and_verify_mzd1(&stage1_bytes)
         .map_err(|e| OptionA2Error::IntegrityMismatch(format!("MZD1 verify failed: {e}")))?;
     let stage1_sha256 = Sha256::hash_bytes(&stage1_bytes);
@@ -297,21 +300,22 @@ fn commit_stage_b_sector0(plan: &Stage1InstallPlan) -> Result<Digest, OptionA2Er
     Ok(stock_final)
 }
 
-/// Flash a verified `MZD1` Stage 1 SPL (`mzd-stage1.bin`, `~77 KiB`) into `/dev/ffx00` using
-/// Stage 1's mandatory 2-entry `TOOB` (`type=0` @ sector `8,208` + 1-sector NUL `type=2` @ sector
-/// `8,192`, leaving `>= 64` tail sectors and preserving Stock `1..=7,788` 100% untouched!).
+/// Flash a verified `MZD1` bootloader image (`boot/loader.bin`, `<= 256 KiB`) from in-memory
+/// bytes into `/dev/ffx00` using the mandatory 2-entry `TOOB` (`type=0` @ sector `8,208` +
+/// 1-sector NUL `type=2` @ sector `8,192`), preserving Stock `1..=7,788` 100% untouched!
 ///
 /// Enforces ALL 6 zero-brick armor layers: `MZD1` header + payload CRC-32 validation, clean-canvas
 /// check on fresh Stock, immutable `MZF1` anchor on `boot1`, Layer-6 Stage-0 Stock-first revert on
 /// upgrades, Stage-A SHA-256 readback before touching Sector 0, and Stage-B atomic 512 B Sector 0
 /// flip with `BLKFLSBUF` readback verification.
-pub fn install_stage1_toob(
+pub fn install_stage1_toob_bytes(
     target_path: &Path,
-    stage1_bin_path: &Path,
+    stage1_bytes: &[u8],
     factory_sec0: &[u8; SECTOR_SIZE],
     opts: &Stage1InstallOptions,
 ) -> Result<Stage1InstallReport, OptionA2Error> {
-    let plan = prepare_stage1_install(target_path, stage1_bin_path, factory_sec0, opts)?;
+    let plan =
+        prepare_stage1_install_bytes(target_path, stage1_bytes.to_vec(), factory_sec0, opts)?;
 
     if opts.dry_run {
         return Ok(Stage1InstallReport {
@@ -360,6 +364,20 @@ pub fn install_stage1_toob(
         new_sector0_sha256: plan.new_sector0_sha256,
         mzf1_outcome: plan.mzf1_outcome,
     })
+}
+
+/// File-backed wrapper around [`install_stage1_toob_bytes`].
+pub fn install_stage1_toob(
+    target_path: &Path,
+    stage1_bin_path: &Path,
+    factory_sec0: &[u8; SECTOR_SIZE],
+    opts: &Stage1InstallOptions,
+) -> Result<Stage1InstallReport, OptionA2Error> {
+    let stage1_bytes = read_bounded_regular(
+        stage1_bin_path,
+        mzd_boot_layout::mzd1::MZD1_MAX_BYTES as u64,
+    )?;
+    install_stage1_toob_bytes(target_path, &stage1_bytes, factory_sec0, opts)
 }
 
 /// Read-only inspection of `/dev/ffx00` returning the installed Stage 1 [`InstalledStage1Info`]

@@ -8,18 +8,14 @@ use std::time::{Duration, Instant};
 
 fn sample_usb(name: &str) -> UsbBundleInfo {
     UsbBundleInfo {
-        bundle_dir: PathBuf::from("/mnt/usb"),
+        bundle_path: PathBuf::from(format!("/mnt/usb/{name}.mzd")),
         id: None,
         name: name.to_string(),
         version: None,
-        kernel_path: PathBuf::from("/mnt/usb/boot/zImage"),
         kernel_sha256: "00".repeat(32),
-        dtb_path: PathBuf::from("/mnt/usb/boot/imx6q-mazda-cmu.dtb"),
         dtb_sha256: "22".repeat(32),
-        initramfs_path: Some(PathBuf::from("/mnt/usb/boot/initramfs.cpio.zst")),
         initramfs_sha256: Some("11".repeat(32)),
         two_stage: None,
-        rootfs_tar_sha256: None,
         cmdline: None,
         bundled_mzd_boot_sha256: None,
         bundled_mzd_boot_version: None,
@@ -174,7 +170,7 @@ fn recovery_countdown_pauses_on_rotate_and_auto_boots_stock_on_zero() {
 fn parked_popup_flow_and_live_usb_hotplug_preserve_uninstall() {
     let mut st = MenuState::new_main("v0.4.0", None, None, true, true);
     assert_eq!(st.installed_name, DEFAULT_INSTALLED_NAME);
-    st.handle_input(MenuInput::UsbInserted(Box::new(sample_usb("MyOS"))));
+    st.handle_input(MenuInput::UsbInserted(vec![sample_usb("MyOS")]));
     assert_eq!(st.screen, Screen::MainWithUsb { focus: 0 });
     assert_eq!(st.row_count(), 5);
     st.handle_input(MenuInput::UsbRemoved);
@@ -355,13 +351,13 @@ fn unified_confirm_install_handles_same_different_first_time_and_hosted_modes() 
     );
 
     // Same version label with different SHA-256 -> "0.4.0 -> different"
-    st_diff.usb.as_mut().unwrap().bundled_mzd_boot_version = Some("0.4.0".to_string());
+    st_diff.usb_bundles[0].bundled_mzd_boot_version = Some("0.4.0".to_string());
     assert_eq!(
         st_diff.mzd_boot_transition_labels(),
         Some(("0.4.0".to_string(), "different".to_string()))
     );
     // Omitted bundled mzd-boot version with different SHA-256 -> "0.4.0 -> bundled"
-    st_diff.usb.as_mut().unwrap().bundled_mzd_boot_version = None;
+    st_diff.usb_bundles[0].bundled_mzd_boot_version = None;
     assert_eq!(
         st_diff.mzd_boot_transition_labels(),
         Some(("0.4.0".to_string(), "bundled".to_string()))
@@ -1047,7 +1043,7 @@ fn usb_inserted_preserves_logical_item_identity_across_every_row_and_policy() {
         assert_eq!(st.screen, Screen::Main { focus: start_row });
         assert_eq!(st.focused_main_item(), Some(expected_item));
 
-        st.handle_input_at(MenuInput::UsbInserted(Box::new(sample_usb("MyOS"))), t0);
+        st.handle_input_at(MenuInput::UsbInserted(vec![sample_usb("MyOS")]), t0);
         assert_eq!(
             st.screen,
             Screen::MainWithUsb { focus: start_row },
@@ -1083,7 +1079,7 @@ fn usb_inserted_preserves_logical_item_identity_across_every_row_and_policy() {
         st_try_only.focused_main_item(),
         Some(MainMenuItem::BootStock)
     );
-    st_try_only.handle_input_at(MenuInput::UsbInserted(Box::new(sample_usb("MyOS"))), t0);
+    st_try_only.handle_input_at(MenuInput::UsbInserted(vec![sample_usb("MyOS")]), t0);
     assert_eq!(st_try_only.screen, Screen::MainWithUsb { focus: 1 });
     assert_eq!(
         st_try_only.focused_main_item(),
@@ -1110,7 +1106,7 @@ fn usb_inserted_preserves_logical_item_identity_across_every_row_and_policy() {
         st_no_uninst.focused_main_item(),
         Some(MainMenuItem::BootStock)
     );
-    st_no_uninst.handle_input_at(MenuInput::UsbInserted(Box::new(sample_usb("MyOS"))), t0);
+    st_no_uninst.handle_input_at(MenuInput::UsbInserted(vec![sample_usb("MyOS")]), t0);
     assert_eq!(st_no_uninst.screen, Screen::MainWithUsb { focus: 1 });
     assert_eq!(
         st_no_uninst.main_menu_items(),
@@ -1221,7 +1217,7 @@ fn usb_mutation_press_inhibit_blocks_ok_for_400ms_while_keeping_scroll_responsiv
     // 1. Dynamic USB insertion arms 400 ms OkPress inhibit while keeping scrolling responsive.
     let mut st = MenuState::new_main("v2.0.0", Some("Greenlight"), None, true, true);
     let (act, sup, changed) = st.handle_input_with_change_report_at(
-        MenuInput::UsbInserted(Box::new(sample_usb("MyOS"))),
+        MenuInput::UsbInserted(vec![sample_usb("MyOS")]),
         false,
         t0,
     );
@@ -1295,7 +1291,7 @@ fn usb_mutation_press_inhibit_handles_duplicate_swap_recovery_and_policy_change(
     for _ in 0..3 {
         st_dup.handle_input_at(MenuInput::RotateCw, t1); // focus 3 = TryUsb
     }
-    st_dup.handle_input_at(MenuInput::UsbInserted(Box::new(sample_usb("MyOS"))), t1);
+    st_dup.handle_input_at(MenuInput::UsbInserted(vec![sample_usb("MyOS")]), t1);
     assert!(!st_dup.is_usb_press_inhibited_at(t1));
     assert_eq!(st_dup.focused_main_item(), Some(MainMenuItem::TryUsb));
     assert!(matches!(
@@ -1323,7 +1319,7 @@ fn usb_mutation_press_inhibit_handles_duplicate_swap_recovery_and_policy_change(
             return_to: ReturnScreen::MainWithUsb,
         }
     );
-    st_swap.handle_input_at(MenuInput::UsbInserted(Box::new(sample_usb("StickB"))), t1);
+    st_swap.handle_input_at(MenuInput::UsbInserted(vec![sample_usb("StickB")]), t1);
     assert_eq!(
         st_swap.screen,
         Screen::ConfirmInstall {
@@ -1339,7 +1335,7 @@ fn usb_mutation_press_inhibit_handles_duplicate_swap_recovery_and_policy_change(
 
     // 3. UsbInserted on Recovery does not change its rows or falsely inhibit OK.
     let mut rec = MenuState::new_recovery("v2.0.0", Some("Greenlight"), 5, true, true);
-    rec.handle_input_at(MenuInput::UsbInserted(Box::new(sample_usb("MyOS"))), t1);
+    rec.handle_input_at(MenuInput::UsbInserted(vec![sample_usb("MyOS")]), t1);
     assert!(!rec.is_usb_press_inhibited_at(t1));
     assert_eq!(
         rec.handle_input_at(MenuInput::OkPress, t1),
@@ -1395,7 +1391,7 @@ fn same_os_upgrade_first_time_and_os_swap_scenarios() {
     let mut usb_gl_dev = sample_usb("Greenlight");
     usb_gl_dev.id = Some("greenlight".to_string());
     usb_gl_dev.version = Some("2.0.0".to_string());
-    usb_gl_dev.rootfs_tar_sha256 = Some(sha_new);
+    usb_gl_dev.initramfs_sha256 = Some(sha_new);
 
     let mut st_first = MenuState::new_main("v2.0.0", None, Some(usb_gl_dev), true, false);
     st_first.is_first_time_install = true;
@@ -1425,7 +1421,7 @@ fn os_swap_distinct_id_and_unnamed_fallback_scenarios() {
     let mut usb_other = sample_usb("OtherOS");
     usb_other.id = Some("otheros".to_string());
     usb_other.version = Some("1.0.0".to_string());
-    usb_other.rootfs_tar_sha256 = Some(sha_new);
+    usb_other.initramfs_sha256 = Some(sha_new);
     let mut st_swap = MenuState::new_main(
         "v2.0.0",
         Some("Greenlight"),
@@ -1481,7 +1477,7 @@ fn same_os_release_and_non_release_dev_sha_transitions() {
     let mut usb_gl_dev = sample_usb("Greenlight");
     usb_gl_dev.id = Some("greenlight".to_string());
     usb_gl_dev.version = Some("2.0.0".to_string());
-    usb_gl_dev.rootfs_tar_sha256 = Some(sha_new.clone());
+    usb_gl_dev.initramfs_sha256 = Some(sha_new.clone());
 
     // 3. Release upgrade (Greenlight 2.0.0 -> 2.1.0) -> Upgrading, no SHA transition
     let mut usb_gl_rel = usb_gl_dev.clone();
@@ -1529,9 +1525,8 @@ fn same_os_release_and_non_release_dev_sha_transitions() {
     st_same_sha.installed_rootfs_sha256 = Some(sha_new.to_ascii_uppercase());
     assert_eq!(st_same_sha.upgrade_sha_transition(), None);
 
-    // Unified rootfs.tar-less USB bundle falls back cleanly to `initramfs_sha256`!
+    // Effective rootfs SHA-256 reads `initramfs_sha256` directly!
     let mut usb_unified = usb_gl_dev.clone();
-    usb_unified.rootfs_tar_sha256 = None;
     usb_unified.initramfs_sha256 = Some(sha_new.clone());
     assert_eq!(
         usb_unified.effective_rootfs_sha256(),
@@ -1573,4 +1568,97 @@ fn same_os_release_and_non_release_dev_sha_transitions() {
             ..
         }
     ));
+}
+
+#[test]
+fn multi_mzd_usb_picker_routes_try_install_back_and_hotplug_cleanly() {
+    let b1 = sample_usb("Greenlight");
+    let b2 = sample_usb("AlpineAuto");
+    let b3 = sample_usb("FedoraMzd");
+
+    // 1. MainWithUsb with 3 bundles -> TryUsb opens UsbPicker(Try), selecting #2 emits TryUsb(b2).
+    let mut st = MenuState::new_main_with_bundles(
+        "v0.6.0",
+        Some("Greenlight"),
+        vec![b1.clone(), b2.clone(), b3.clone()],
+        true,
+        true,
+    );
+    assert!(st.has_multiple_usb_bundles());
+    for _ in 0..3 {
+        st.handle_input(MenuInput::RotateCw);
+    }
+    assert_eq!(st.focused_main_item(), Some(MainMenuItem::TryUsb));
+    assert_eq!(st.handle_input(MenuInput::OkPress), MenuAction::None);
+    assert_eq!(
+        st.screen,
+        Screen::UsbPicker {
+            focus: 0,
+            intent: UsbPickerIntent::Try,
+            return_to: ReturnScreen::MainWithUsb,
+        }
+    );
+    st.handle_input(MenuInput::RotateCw);
+    assert_eq!(
+        st.handle_input(MenuInput::OkPress),
+        MenuAction::TryUsb(Box::new(b2.clone()))
+    );
+
+    // 2. InstallUsb -> UsbPicker(Install) -> pick #3 -> ConfirmInstall -> Back returns to UsbPicker!
+    st.screen = Screen::MainWithUsb { focus: 4 };
+    assert_eq!(st.handle_input(MenuInput::OkPress), MenuAction::None);
+    assert!(matches!(
+        st.screen,
+        Screen::UsbPicker {
+            intent: UsbPickerIntent::Install,
+            ..
+        }
+    ));
+    st.handle_input(MenuInput::RotateCw);
+    st.handle_input(MenuInput::RotateCw);
+    assert_eq!(st.handle_input(MenuInput::OkPress), MenuAction::None);
+    assert_eq!(st.selected_usb, 2);
+    assert_eq!(
+        st.screen,
+        Screen::ConfirmInstall {
+            focus: 0,
+            return_to: ReturnScreen::UsbPicker { from_caller: false },
+        }
+    );
+    assert_eq!(st.handle_input(MenuInput::Back), MenuAction::None);
+    assert_eq!(
+        st.screen,
+        Screen::UsbPicker {
+            focus: 2,
+            intent: UsbPickerIntent::Install,
+            return_to: ReturnScreen::MainWithUsb,
+        }
+    );
+
+    // 3. InitialScreen::ConfirmInstall with 2+ bundles opens UsbPicker(ExitToCaller); Back exits to caller.
+    let mut st_direct = MenuState::new_main_with_bundles(
+        "v0.6.0",
+        Some("Greenlight"),
+        vec![b1.clone(), b2.clone()],
+        true,
+        true,
+    );
+    st_direct.apply_initial_screen(InitialScreen::ConfirmInstall);
+    assert_eq!(
+        st_direct.screen,
+        Screen::UsbPicker {
+            focus: 0,
+            intent: UsbPickerIntent::Install,
+            return_to: ReturnScreen::ExitToCaller,
+        }
+    );
+    assert_eq!(
+        st_direct.handle_input(MenuInput::Back),
+        MenuAction::BootInstalled
+    );
+
+    // 4. USB removal from UsbPicker returns safely to Main { focus: 0 }.
+    st.handle_input(MenuInput::UsbRemoved);
+    assert_eq!(st.screen, Screen::Main { focus: 0 });
+    assert!(st.usb_bundles.is_empty());
 }
