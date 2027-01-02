@@ -131,13 +131,13 @@ mmcblk0p4 (512–1,968 MiB ext4, ONLY writable user-area partition under Patch 0
 ## 5. Safe Install, Update & 100% Factory Revert Flow
 
 1. **Read-Only Preflight (4 Storage Guards + `relrs` Dry-Run):** Run `classify_cmu_storage()`, verify `boot1` clean canvas, verify SPI-NOR allowlist, compute dynamic `Ffx00Layout` and `TwoStageInstallPlan` directly from `relrs::volume::Volume::open` + `inspect_report(false)`, run `relrs::resize::shrink_volume(..., dry_run: true, no_truncate: true)`, and confirm VIP ATOD `>= 11.0 V`. Refuse calmly with `CMU-*` code + instant `WDOG1` `[ Exit ]` if anything is unsafe (**0 bytes written**; USB remains strictly read-only!).
-2. **Pure-Stock-`3.0.35` Stage 2 Execution (With Compile-Time-Guarded VIP SPI Keepalive, `~30 s`):**
+2. **Pure-Stock-`3.0.35` Stage 2 Execution (With Compile-Time-Guarded VIP SPI Keepalive, `~1 min`):**
    - Run idempotent `relrs::resize::shrink_volume_with_progress("/dev/mmcblk0p1", target_p1_bytes, no_truncate: true)` (relocating tail extents via CoW before atomic Block 0 flip).
    - Write 4-partition MBR (`p1` = exact `new_blocks * 8` sectors, `p2` bit-identical, `p3` `16 MiB` + `p4` remainder) + `BLKPG` partition sync, and strictly verify `Volume::open("/dev/mmcblk0p1")` sees exact `backing_size_bytes == master.volume_bytes()`.
    - Format `p3` and `p4` as `ext4`, populate `p3:/mzd-boot/factory/*`, populate `p4:/mzd-boot/os/{boot,rootfs,meta.toml}`, and commit `MZB1 v2` (`InstallComplete` → `trial_pending = 1`) + write-once `MZF1` on `boot1`.
    - Flash `~77 KiB` Stage 1 (`MZD1 abi_ver=2`) into `/dev/ffx00` tail (`1.85–2.06 s`), run `fsync` + `ioctl(BLKFLSBUF)` SHA-256 readback, and flip Sector 0 **last**.
    - `Install Complete` auto-restarts into the newly installed OS after `3 s` (or immediately on Commander `OK`).
-3. **Zero-USB 100% Bone-Stock Restore Factory (`~5 s`, 0-Byte Diff, `INV-05`):**
+3. **Zero-USB 100% Bone-Stock Restore Factory (`~40 s`, 0-Byte Diff, `INV-05`):**
    - Load verified factory MBR (`p3:/mzd-boot/factory/mbr-factory.bin`, or deterministic fallback reconstruction matching immutable `p2`) + verified factory `/dev/ffx00` Sector 0 (preserving live valid `FactoryStock` if post-`.up`) into RAM; dry-run verify Stock hash and `Volume::open(p1)` clean; unmount `p3`/`p4`.
    - Restore `/dev/ffx00` Sector 0 **ONLY first** (`< 5 ms`, no-op if already `FactoryStock`) so IBC immediately boots native Stock Mazda Connect independent of `p3`/`p4`.
    - Restore exact `512 B` factory 2-part MBR (`p1` expanded, `p3`/`p4` removed, `p2` untouched) + `BLKPG` sync.

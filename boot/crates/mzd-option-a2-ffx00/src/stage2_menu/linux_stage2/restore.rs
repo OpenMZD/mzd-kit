@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Live Linux Stock `3.0.35` Zero-USB `~5 s` Restore Factory via `relrs` in-place CoW grow.
+//! Live Linux Stock `3.0.35` Zero-USB `~40 s` Restore Factory via `relrs` in-place CoW grow.
 
 use super::LinuxStage2Hardware;
 use crate::fb_progress::FbProgressKind;

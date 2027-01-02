@@ -300,13 +300,13 @@ pub enum ReturnScreen {
 /// Active calm monochrome progress screen (`Screen 8` / `Screen 9` / `Screen 10`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProgressKind {
-    /// First-time Two-Stage install (`~30 s` in-place `relrs` shrink + OS install).
+    /// First-time Two-Stage install (`~1 min` in-place `relrs` shrink + OS install).
     FirstTimeInstall,
     /// Fast thrash-free OS swap to a different OS (`~5–15 s`, zero `p1` touch).
     Installing,
     /// Fast thrash-free in-place upgrade of the same OS (`~5–15 s`, zero `p1` touch).
     Upgrading,
-    /// Zero-USB Restore Factory (`~5 s` in-place `relrs` grow + factory revert).
+    /// Zero-USB Restore Factory (`~40 s` in-place `relrs` grow + factory revert & tail scrub).
     Uninstalling,
 }
 

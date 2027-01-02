@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! True Zero-USB `~5 s` Restore Factory via `relrs` in-place Copy-on-Write RelFS grow (`INV-05`).
+//! True Zero-USB `~40 s` Restore Factory via `relrs` in-place Copy-on-Write RelFS grow (`INV-05`).
 //!
 //! Power-cut-safe sequence (`INV-05` + `fsck.relfs -V:3` exact `1:1` geometry):
 //! 0. Preflight (0 writes): Load & verify factory MBR (`p3:/mzd-boot/factory/mbr-factory.bin` or
@@ -179,7 +179,7 @@ fn grow_and_verify_p1_exact<O: PathAOps>(
         .saturating_add(u64::from(verified_report.live_metadata_blocks)))
 }
 
-/// Execute true Zero-USB `~5 s` Restore Factory via `relrs` in-place CoW grow (`INV-05`).
+/// Execute true Zero-USB `~40 s` Restore Factory via `relrs` in-place CoW grow (`INV-05`).
 pub fn execute_path_a_uninstall<O: PathAOps>(
     ops: &mut O,
     opts: &PathAUninstallOptions,

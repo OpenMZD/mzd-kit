@@ -55,7 +55,7 @@ pub(super) fn render_confirm_uninstall(c: &mut Canvas, state: &MenuState, focus:
         &fitted_sub,
     );
     y += sub_h + 4;
-    let fitted_meta = Canvas::fit_text(&INTER_REG_22, "No USB required  \u{00b7}  ~5 sec", max_w);
+    let fitted_meta = Canvas::fit_text(&INTER_REG_22, "No USB required  \u{00b7}  ~40 sec", max_w);
     c.draw_text_vcenter(
         &INTER_REG_22,
         PAD_X + ROW_TEXT_PAD,
@@ -185,7 +185,7 @@ pub(super) fn render_confirm_install(
 
     if state.is_first_time_install {
         // Minimalist first-time confirm: OS Title (`Greenlight  2.0.0`, fallback `Install`) +
-        // realistic in-place shrink duration line (`~30 sec` across NA/4A/EU) +
+        // realistic in-place shrink duration line (`~1 min` across NA/4A/EU) +
         // `Exit`/`Cancel` (safe default focus 0) / `Install`.
         let sub_h = 28;
         let title_gap = 8;
@@ -197,7 +197,7 @@ pub(super) fn render_confirm_install(
         y += title_h + title_gap;
         let fitted = Canvas::fit_text(
             &INTER_REG_22,
-            "First-time install  \u{00b7}  ~30 sec",
+            "First-time install  \u{00b7}  ~1 min",
             text_max_w,
         );
         c.draw_text_vcenter(&INTER_REG_22, text_x, y, sub_h, COL_MUTED, &fitted);

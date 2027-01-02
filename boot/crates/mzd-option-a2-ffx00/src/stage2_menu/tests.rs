@@ -1831,6 +1831,17 @@ fn prepare_installed_os_boot_transition_refuses_factory_stock_ffx00_with_zero_bo
         "FactoryStock /dev/ffx00 must NOT write BootCustomOnce to boot1"
     );
 
+    // Missing/unreadable `/dev/ffx00`: MUST fail closed immediately with ZERO boot1 writes!
+    let ffx_missing = tmp.path().join("ffx00-missing.img");
+    let err_missing = prepare_installed_os_boot_transition(&ffx_missing, &boot_dir, &mut store)
+        .expect_err("unreadable /dev/ffx00 must fail closed before touching boot1");
+    assert!(err_missing.contains("cannot verify Stage 1 bootloader in"));
+    assert_eq!(
+        Sha256::hash_bytes(&fs::read(&boot1).unwrap()),
+        boot1_before_sha,
+        "unreadable /dev/ffx00 must NOT write BootCustomOnce to boot1"
+    );
+
     // Normal Stage 1 /dev/ffx00: arms BootCustomOnce cleanly!
     prepare_installed_os_boot_transition(&ffx_stage1, &boot_dir, &mut store)
         .expect("Stage 1 /dev/ffx00 must arm BootCustomOnce");

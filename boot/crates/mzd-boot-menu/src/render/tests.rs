@@ -223,8 +223,8 @@ fn unified_confirm_install_variants_and_inline_versions_render_distinctly() {
 fn polish_single_line_confirm_subtitles_and_recovery_retry_version() {
     let callout_w = ROW_W - 2 * ROW_TEXT_PAD - 19; // 673 px inside 800x480
     for msg in [
-        "First-time install  \u{00b7}  ~30 sec",
-        "No USB required  \u{00b7}  ~5 sec",
+        "First-time install  \u{00b7}  ~1 min",
+        "No USB required  \u{00b7}  ~40 sec",
     ] {
         let lines = wrap_lines(&INTER_REG_22, msg, callout_w);
         assert_eq!(
@@ -340,8 +340,8 @@ fn notices_and_error_copy_use_supported_atlas_glyphs_and_fit_single_line() {
     let prompt_restore_plugged = CompleteKind::Restore.prompt_text(false, None);
     let prompt_restore_removed = CompleteKind::Restore.prompt_text(true, None);
     let single_line_notices = [
-        "First-time install  \u{00b7}  ~30 sec",
-        "No USB required  \u{00b7}  ~5 sec",
+        "First-time install  \u{00b7}  ~1 min",
+        "No USB required  \u{00b7}  ~40 sec",
         prompt_install_3s.as_str(),
         prompt_install_ok.as_str(),
         prompt_update_1s.as_str(),

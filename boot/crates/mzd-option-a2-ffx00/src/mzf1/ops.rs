@@ -131,14 +131,15 @@ fn detect_uniform_range_fill(
     })
 }
 
-fn read_mzb1_sector_validity(file: &File, path: &Path) -> (bool, bool) {
+fn read_mzb1_sector_validity(file: &File, path: &Path) -> Result<(bool, bool), OptionA2Error> {
     let mut s1 = [0u8; mzd_boot_layout::mzb1::MZB1_SIZE];
     let mut s5 = [0u8; mzd_boot_layout::mzb1::MZB1_SIZE];
-    let a_ok = read_exact_at(file, &mut s1, mzd_boot_layout::mzb1::MZB1_OFFSET_A, path).is_ok()
-        && mzd_boot_layout::mzb1::Mzb1ControlBlock::decode(&s1).is_ok();
-    let b_ok = read_exact_at(file, &mut s5, mzd_boot_layout::mzb1::MZB1_OFFSET_B, path).is_ok()
-        && mzd_boot_layout::mzb1::Mzb1ControlBlock::decode(&s5).is_ok();
-    (a_ok, b_ok)
+    read_exact_at(file, &mut s1, mzd_boot_layout::mzb1::MZB1_OFFSET_A, path)?;
+    read_exact_at(file, &mut s5, mzd_boot_layout::mzb1::MZB1_OFFSET_B, path)?;
+    Ok((
+        mzd_boot_layout::mzb1::Mzb1ControlBlock::decode(&s1).is_ok(),
+        mzd_boot_layout::mzb1::Mzb1ControlBlock::decode(&s5).is_ok(),
+    ))
 }
 
 /// Detect the clean-canvas factory fill byte (`0x00` or `0xFF`) of a `boot1` image/device that
@@ -154,7 +155,7 @@ fn detect_boot1_factory_fill(file: &File, size: u64, path: &Path) -> Result<u8, 
     // torn partial `MZF1` Slot A write prefixed with `MZF1_MAGIC` so Install retry heals cleanly!
     let mut first4 = [0u8; 4];
     read_exact_at(file, &mut first4, 0, path)?;
-    let (mzb1_a_ok, mzb1_b_ok) = read_mzb1_sector_validity(file, path);
+    let (mzb1_a_ok, mzb1_b_ok) = read_mzb1_sector_validity(file, path)?;
     if !mzb1_a_ok && !mzb1_b_ok {
         return Err(OptionA2Error::SafetyInterlock(format!(
             "refusing to write MZF1 onto unrecognized non-blank boot1 {} (first4={:02x?})",
@@ -661,7 +662,7 @@ pub fn scrub_boot1_to_factory_fill(
     let (fill_byte, sentinel, dry_run_sha) = {
         let ro_file = ro_file;
         let (slot_a, slot_b) = decode_mzf1_slots_from_file(&ro_file, boot1_path)?;
-        let (has_mzb1_a, has_mzb1_b) = read_mzb1_sector_validity(&ro_file, boot1_path);
+        let (has_mzb1_a, has_mzb1_b) = read_mzb1_sector_validity(&ro_file, boot1_path)?;
         let sentinel = if has_mzb1_b {
             Boot1ScrubSentinel::Mzb1B
         } else if has_mzb1_a {

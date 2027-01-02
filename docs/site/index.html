@@ -2369,12 +2369,12 @@ cargo run --release --bin mzd-pack -- pack \
           <p>Highlight <strong>Boot &lt;Name&gt;</strong> or <strong>Boot Mazda Connect</strong> and press the console <strong>&#9733; Favorites</strong> button (<code>Rotate &middot; OK &middot; &#9733; Default &middot; Back</code>) to choose which system boots automatically at power-on. Installing or updating always moves <strong>&#9733;</strong> default to the newly installed build.</p>
         </div>
         <div class="benefit-card">
-          <h3>Live USB hotplug: First Install (<code>~30 s</code>) &amp; ~10&ndash;25&nbsp;s Atomic Swaps</h3>
-          <p>First-time install passes all 4 read-only Storage Guards (<code>&ge; 11.0 V</code>) + a read-only <code>relrs</code> dry-run check, shrinks <code>p1</code> in place via CoW off a <strong>read-only</strong> USB stick, and creates <code>p3</code>/<code>p4</code> once in <strong><code>~30 s</code></strong> across NA/4A/EU (zero 3&nbsp;GB scratch). Later single-slot updates stage into <code>os.next/</code> and perform a power-cut-safe atomic swap in <strong>~10&ndash;25&nbsp;s</strong> with <strong>0 Mazda <code>p1</code> / NAND writes</strong>, auto-restarting into your new OS in <code>3 s</code>.</p>
+          <h3>Live USB hotplug: First Install (<code>~1 min</code>) &amp; ~10&ndash;25&nbsp;s Atomic Swaps</h3>
+          <p>First-time install passes all 4 read-only Storage Guards (<code>&ge; 11.0 V</code>) + a read-only <code>relrs</code> dry-run check, shrinks <code>p1</code> in place via CoW off a <strong>read-only</strong> USB stick, and creates <code>p3</code>/<code>p4</code> once in <strong><code>~1 min</code></strong> across NA/4A/EU (zero 3&nbsp;GB scratch). Later single-slot updates stage into <code>os.next/</code> and perform a power-cut-safe atomic swap in <strong>~10&ndash;25&nbsp;s</strong> with <strong>0 Mazda <code>p1</code> / NAND writes</strong>, auto-restarting into your new OS in <code>3 s</code>.</p>
         </div>
         <div class="benefit-card">
-          <h3>Zero-USB Restore Factory (<code>~5 s</code>, 0-byte diff)</h3>
-          <p><strong>Never use Restore Factory just to update or switch: just plug in the new USB drive. It swaps cleanly in seconds without touching Mazda&rsquo;s storage.</strong> When selling the car, select <strong>Restore Factory</strong> (<strong>no USB drive or laptop needed</strong>, <code>&ge; 11.0 V</code>): <code>mzd-boot</code> restores <code>/dev/ffx00</code> Sector&nbsp;0 first (<code>&lt; 5 ms</code>), restores the factory 2-part MBR, grows <code>p1</code> back in place via <code>relrs</code> CoW, scrubs tail &amp; <code>boot1</code> in <strong><code>~5 s</code></strong>, and restarts straight into 100% bone-stock Mazda Connect.</p>
+          <h3>Zero-USB Restore Factory (<code>~40 s</code>, 0-byte diff)</h3>
+          <p><strong>Never use Restore Factory just to update or switch: just plug in the new USB drive. It swaps cleanly in seconds without touching Mazda&rsquo;s storage.</strong> When selling the car, select <strong>Restore Factory</strong> (<strong>no USB drive or laptop needed</strong>, <code>&ge; 11.0 V</code>): <code>mzd-boot</code> restores <code>/dev/ffx00</code> Sector&nbsp;0 first (<code>&lt; 5 ms</code>), restores the factory 2-part MBR, grows <code>p1</code> back in place via <code>relrs</code> CoW, scrubs tail &amp; <code>boot1</code> in <strong><code>~40 s</code></strong>, and restarts straight into 100% bone-stock Mazda Connect.</p>
         </div>
       </div>
 
@@ -3583,7 +3583,7 @@ cargo run --release --bin mzd-pack -- pack \
                 <td><code>recover_interrupted_os_swap()</code> promotes complete <code>os.next</code> or restores intact <code>os.prev</code>; 3 failed trial boots fall back to Stage&nbsp;2 / Stock.</td>
               </tr>
               <tr>
-                <td><strong>Zero-USB Restore Factory (<code>~5 s</code>, <code>INV-05</code>)</strong><br><span style="color:var(--dim);font-size:12px;"><code>/dev/ffx00</code> Sector&nbsp;0 <strong>ONLY first</strong> (<code>&lt; 5 ms</code>) &rarr; 2-part MBR &rarr; <code>relrs</code> CoW grow &rarr; tail &amp; <code>boot1</code> scrub</span></td>
+                <td><strong>Zero-USB Restore Factory (<code>~40 s</code>, <code>INV-05</code>)</strong><br><span style="color:var(--dim);font-size:12px;"><code>/dev/ffx00</code> Sector&nbsp;0 <strong>ONLY first</strong> (<code>&lt; 5 ms</code>) &rarr; 2-part MBR &rarr; <code>relrs</code> CoW grow &rarr; tail &amp; <code>boot1</code> scrub</span></td>
                 <td>Car boots native Stock Mazda Connect from Step&nbsp;1 onward; never pairs Stage&nbsp;1 with a 2-part MBR</td>
                 <td>If interrupted mid-grow: boots Stock Mazda Connect; plugging in any USB opens Stage&nbsp;2 (<strong>Back</strong> &rarr; <strong>Restore Factory</strong>) to finish idempotently.</td>
               </tr>
@@ -4006,7 +4006,7 @@ cargo run --release --bin mzd-pack -- pack \
         <div class="grid-2" id="pillars">
           <div class="card">
             <h4><span class="badge b-green">LIVE</span> <code>boot/</code>: Two-Stage <code>MZB1 v2</code> Bootloader</h4>
-            <p>Bare-metal <code>~77 KiB</code> Stage&nbsp;1 in <code>/dev/ffx00</code> (<code>mzb_w = 0</code> steady-state) + kernel-RO <code>16 MiB</code> <code>p3</code> Stage&nbsp;2 + single-slot <code>p4:/mzd-boot/os/</code> with atomic <code>os.next &rarr; os</code> updates (<code>~3.15 s</code> cold boot), 4 upfront Storage Guards (<code>&ge; 11.0 V</code>), <code>~30 s</code> read-only-USB <code>relrs</code> CoW install, Commander-only menu with &#9733; default toggle, and Zero-USB <code>~5 s</code> 0-byte-diff Restore Factory.</p>
+            <p>Bare-metal <code>~77 KiB</code> Stage&nbsp;1 in <code>/dev/ffx00</code> (<code>mzb_w = 0</code> steady-state) + kernel-RO <code>16 MiB</code> <code>p3</code> Stage&nbsp;2 + single-slot <code>p4:/mzd-boot/os/</code> with atomic <code>os.next &rarr; os</code> updates (<code>~3.15 s</code> cold boot), 4 upfront Storage Guards (<code>&ge; 11.0 V</code>), <code>~1 min</code> read-only-USB <code>relrs</code> CoW install, Commander-only menu with &#9733; default toggle, and Zero-USB <code>~40 s</code> 0-byte-diff Restore Factory.</p>
           </div>
           <div class="card">
             <h4><span class="badge b-green">LIVE</span> <code>bsp/</code>: Mainline 7.3.7 Base OS</h4>
@@ -4609,7 +4609,7 @@ hal.send_cmd(<span class="c-num">3</span>, <span class="c-kw">true</span>, HalCo
           </div>
           <div class="card">
             <h4><span class="badge b-green">RECOVERY</span> Hold Back Menu, &#9733; Default &amp; Restore Factory</h4>
-            <p>Hold <strong>Back</strong> while booting (or after Mazda&rsquo;s 10&nbsp;s <code>Back + Nav + Mute</code> reset) to open standalone Commander-only Stage&nbsp;2 off RO <code>p3</code> with &#9733; default toggle, 3-strike trial recovery, instant <code>WDOG1</code> <strong>Exit</strong>, and Zero-USB <code>~5 s</code> 0-byte-diff <strong>Restore Factory</strong> (<a href="#mzd-boot"><code>#mzd-boot</code></a> &middot; <a href="https://github.com/OpenMZD/mzd-kit/blob/main/docs/MZD_BOOT_GUIDE.md" target="_blank" rel="noopener"><code>docs/MZD_BOOT_GUIDE.md</code></a>).</p>
+            <p>Hold <strong>Back</strong> while booting (or after Mazda&rsquo;s 10&nbsp;s <code>Back + Nav + Mute</code> reset) to open standalone Commander-only Stage&nbsp;2 off RO <code>p3</code> with &#9733; default toggle, 3-strike trial recovery, instant <code>WDOG1</code> <strong>Exit</strong>, and Zero-USB <code>~40 s</code> 0-byte-diff <strong>Restore Factory</strong> (<a href="#mzd-boot"><code>#mzd-boot</code></a> &middot; <a href="https://github.com/OpenMZD/mzd-kit/blob/main/docs/MZD_BOOT_GUIDE.md" target="_blank" rel="noopener"><code>docs/MZD_BOOT_GUIDE.md</code></a>).</p>
           </div>
           <div class="card">
             <h4><span class="badge b-red">FMVSS 111</span> Safe Reverse by Default, Zero-Interference Opt-Out</h4>

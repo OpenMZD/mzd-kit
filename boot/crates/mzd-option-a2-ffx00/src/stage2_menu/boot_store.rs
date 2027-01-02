@@ -444,22 +444,25 @@ pub(crate) fn prepare_installed_os_boot_transition(
     stage1_boot_dir: &Path,
     store: &mut dyn BootControlStore,
 ) -> Result<(), String> {
-    let ffx00_probe_err = match crate::probe_live_factory_stock_sector0(ffx00_path) {
+    match crate::probe_live_factory_stock_sector0(ffx00_path) {
         Ok(Some(_)) => {
             return Err(
                 "Mazda Connect replaced the mzd-boot Stage 1 bootloader in /dev/ffx00 — choose Install or Upgrade from USB to reinstall mzd-boot"
                     .to_string(),
             );
         }
-        Ok(None) => None,
+        Ok(None) => {}
         Err(e) => {
             mzd_boot_menu::diag_log::log_stderr(&format!(
-                "STAGE2_BOOT_OS_FFX00_PROBE_WARN: {}: {e}",
+                "STAGE2_BOOT_OS_FFX00_PROBE_ERR: {}: {e}",
                 ffx00_path.display()
             ));
-            Some(e)
+            return Err(format!(
+                "cannot verify Stage 1 bootloader in {}: {e}",
+                ffx00_path.display()
+            ));
         }
-    };
+    }
 
     let has_stage1_os_boot =
         stage1_boot_dir.join("zImage").is_file() && stage1_boot_dir.join("board.dtb").is_file();
@@ -467,13 +470,6 @@ pub(crate) fn prepare_installed_os_boot_transition(
         return Ok(());
     }
 
-    if let Some(probe_err) = ffx00_probe_err {
-        return Err(format!(
-            "installed OS boot files missing or bootloader state invalid under {}; {} probe failed: {probe_err}",
-            stage1_boot_dir.display(),
-            ffx00_path.display()
-        ));
-    }
     Err(format!(
         "installed OS boot files missing or bootloader state invalid under {}",
         stage1_boot_dir.display()

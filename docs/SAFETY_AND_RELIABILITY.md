@@ -71,7 +71,7 @@ flowchart LR
 ```text
 Operation & Exact Power-Cut Window         Internal State on Cut            Next Power-On Outcome & Recovery
 ------------------------------------------------------------------------------------------------------------------------
-FIRST-TIME INSTALL (~30 s across NA/4A/EU; read-only USB, zero USB scratch)
+FIRST-TIME INSTALL (~1 min across NA/4A/EU; read-only USB, zero USB scratch)
   [Preflight]  4 Storage Guards + >= 11.0V 0 bytes written to car           Unsupported storage / low battery / bad volume refused
                + relrs dry-run shrink                                       calmly with stable CMU-* code & [ Exit ] (WDOG1).
   [5% .. ~44%] relrs CoW tail relocation   Live RelFS Block 0 & active      Boots 100% bone-stock Mazda Connect; re-insert USB ->
@@ -98,7 +98,7 @@ SINGLE-SLOT OS UPDATE OR OS SWITCH (~10-25 s; 0 writes to p1, p2, p3, or /dev/ff
   [100%]       MZB1 v2 arm trial_pending=1 Dual-sector 1<->5 CRC-32 + seq;  New OS runs 3-strike trial; failing 3x drops straight
                (boot1 opposite sector)     previous sector stays intact     to Stage 2 Recovery (12 s auto-boot to Stock).
 
-RESTORE FACTORY (~5 s; ZERO USB REQUIRED; INV-05 0-byte-diff bone-stock)
+RESTORE FACTORY (~40 s; ZERO USB REQUIRED; INV-05 0-byte-diff bone-stock)
   [Phase 1]    Load factory MBR + S0 to    0 bytes changed on car           Stage 1 still active; retry Restore Factory anytime.
                RAM, dry-run verify, umount
   [Phase 2]    Restore Sector 0 -> Stock   Car already boots native Stock!  Boots native Stock Mazda Connect; plugging in any USB

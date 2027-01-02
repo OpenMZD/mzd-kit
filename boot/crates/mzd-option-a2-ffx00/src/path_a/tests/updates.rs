@@ -999,3 +999,70 @@ fn post_up_single_slot_update_refreshes_p3_and_mzf1_preserving_boot1_fill_and_fl
     assert!(mzb.trial_pending && mzb.default_os == DefaultOs::Custom);
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn stage2_overlay_sibling_coexistence_forces_refresh_and_cleans_stale_gz() {
+    let root = std::env::temp_dir().join(format!(
+        "mzd-a2-overlay-sibling-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    let p3_dir = root.join("p3");
+    let factory_dir = p3_dir.join("mzd-boot/factory");
+    fs::create_dir_all(&factory_dir).unwrap();
+
+    let ffx00 = root.join("ffx00.img");
+    let (factory_s0, stock_sha) = make_synthetic_ffx00(&ffx00);
+    let (s1_bytes, _) = make_synthetic_boot_pair("sibling", 2, 0x42);
+
+    // Simulate power cut between writing+syncing new raw `.cpio` and unlinking stale `.cpio.gz`.
+    let old_gz = [0x1f, 0x8b, 0x08, 0x00, 0xaa, 0xbb, 0xcc, 0xdd];
+    let new_cpio = build_newc_archive(&[CpioEntry {
+        name: "mzd-boot",
+        mode: CPIO_MODE_REG_EXEC,
+        data: b"new-raw-cpio-overlay",
+    }])
+    .unwrap();
+    let new_sha = Sha256::hash_bytes(&new_cpio);
+    fs::write(factory_dir.join("stage2-overlay.cpio.gz"), old_gz).unwrap();
+    fs::write(factory_dir.join("stage2-overlay.cpio"), &new_cpio).unwrap();
+
+    // Coexisting stale `.cpio.gz` + new `.cpio` MUST return `false` so retry cleans up the stale
+    // sibling rather than skipping refresh while Stage 1 loads the stale `.cpio.gz`!
+    assert!(
+        !p3_stage2_overlay_matches_sha256(&p3_dir, new_sha),
+        "coexisting .cpio.gz and .cpio siblings must force refresh"
+    );
+
+    let rep = update_stage1_bootloader(&Stage1UpdateOptions {
+        ffx00_target: &ffx00,
+        factory_sector0: &factory_s0,
+        stage1_bytes: &s1_bytes,
+        expected_stage1_sha256: None,
+        expected_stock_sha256: Some(stock_sha),
+        boot1_path: None,
+        p3_rw_overlay: Some(Stage2OverlayRefresh {
+            p3_rw_dir: &p3_dir,
+            overlay_bytes: &new_cpio,
+            expected_sha256: Some(new_sha),
+        }),
+        auth: WriteSafetyAuth {
+            allow_regular_file: true,
+            ..WriteSafetyAuth::default()
+        },
+    })
+    .expect("retry refresh must clean up stale sibling");
+    assert!(rep.stage2_overlay_updated);
+    assert!(!factory_dir.join("stage2-overlay.cpio.gz").exists());
+    assert_eq!(
+        fs::read(factory_dir.join("stage2-overlay.cpio")).unwrap(),
+        new_cpio
+    );
+    assert!(p3_stage2_overlay_matches_sha256(&p3_dir, new_sha));
+
+    let _ = fs::remove_dir_all(&root);
+}

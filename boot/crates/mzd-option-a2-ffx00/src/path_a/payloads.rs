@@ -384,19 +384,47 @@ fn validate_mzd_bundle_for_first_time_install(bundle_path: &Path) -> Result<Stri
     Ok(manifest.name)
 }
 
-/// Check if an existing `p3:/mzd-boot/factory/stage2-overlay.{cpio.gz,cpio}` already matches
-/// `expected_sha256` (strictly read-only — lets Recovery avoid unnecessary RW remount of `p3`).
+/// Check if `p3:/mzd-boot/factory/` contains **exactly one** `stage2-overlay.{cpio.gz,cpio}`
+/// file (no stale alternate-extension sibling left behind by an interrupted `.cpio.gz <-> .cpio`
+/// transition) and its SHA-256 matches `expected_sha256` (strictly read-only — lets Recovery
+/// avoid unnecessary RW remount of `p3`).
 pub fn p3_stage2_overlay_matches_sha256(p3_dir: &Path, expected_sha256: Digest) -> bool {
     let factory_dir = p3_dir.join("mzd-boot/factory");
-    for name in ["stage2-overlay.cpio.gz", "stage2-overlay.cpio"] {
-        let p = factory_dir.join(name);
-        if let Ok(bytes) = fs::read(&p)
-            && Sha256::hash_bytes(&bytes) == expected_sha256
-        {
-            return true;
-        }
+    let gz_path = factory_dir.join("stage2-overlay.cpio.gz");
+    let raw_path = factory_dir.join("stage2-overlay.cpio");
+    let gz_exists = fs::symlink_metadata(&gz_path).is_ok();
+    let raw_exists = fs::symlink_metadata(&raw_path).is_ok();
+    let only_path = match (gz_exists, raw_exists) {
+        (true, false) => &gz_path,
+        (false, true) => &raw_path,
+        // Missing OR both siblings coexist (e.g. power cut between write+sync and sibling unlink)
+        // -> force refresh so any stale sibling shadowing Stage 1 is cleaned up!
+        _ => return false,
+    };
+    fs::read(only_path).is_ok_and(|bytes| Sha256::hash_bytes(&bytes) == expected_sha256)
+}
+
+/// Remove the alternate-extension `stage2-overlay` sibling strictly AFTER the new overlay has
+/// been written and synced durably, ignoring only `NotFound` and failing loudly on any other I/O
+/// error so a stale `.cpio.gz` can never silently shadow a newer `.cpio`.
+pub(super) fn remove_stage2_overlay_sibling(
+    factory_dir: &Path,
+    target_name: &str,
+) -> Result<(), OptionA2Error> {
+    let sibling = if target_name == "stage2-overlay.cpio.gz" {
+        "stage2-overlay.cpio"
+    } else {
+        "stage2-overlay.cpio.gz"
+    };
+    let sibling_path = factory_dir.join(sibling);
+    match fs::remove_file(&sibling_path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(OptionA2Error::Io(format!(
+            "remove stale Stage 2 overlay sibling {}: {e}",
+            sibling_path.display()
+        ))),
     }
-    false
 }
 
 /// Planned `relrs` action computed strictly read-only during upfront install preflight.

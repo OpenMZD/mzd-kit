@@ -4,8 +4,8 @@
 //! Strictly matches the approved minimalist monochrome visual spec:
 //! - Standard `Cancel`-default 2-step confirmation screens (never accidental destructive clicks)
 //! - Mazda physical `★` Favorites button (`VIP 0x00a9`, legacy `0x00b6`) toggles power-on default OS (`Custom`/`Stock`)
-//! - Zero-USB `~5 sec` in-place Restore Factory confirmation
-//! - Clean 2-row `Cancel` / `Install` confirmation with `~30 sec` first-time install and quiet `mzd-boot` version transition note
+//! - Zero-USB `~40 sec` in-place Restore Factory confirmation
+//! - Clean 2-row `Cancel` / `Install` confirmation with `~1 min` first-time install and quiet `mzd-boot` version transition note
 //! - Live USB hotplug keeps `Restore Factory` visible
 //! - Calm monochrome progress screens lock all inputs
 

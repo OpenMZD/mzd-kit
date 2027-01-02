@@ -2,7 +2,7 @@
 //! First-time Two-Stage 4-partition Path A install via `relrs` in-place CoW RelFS shrink.
 //!
 //! Zero USB scratch space, zero `mkfs.relfs` / `fsck.relfs`, zero tar backup/restore — the USB
-//! installer stick stays strictly read-only throughout the entire `~30 s` install and every step
+//! installer stick stays strictly read-only throughout the entire `~1 min` install and every step
 //! is power-cut idempotent.
 
 use super::payloads::{

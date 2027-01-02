@@ -4,7 +4,7 @@
 //! engine powered by `relrs` in-place Copy-on-Write RelFS shrink/grow.
 //!
 //! Covers:
-//! 1. **First-time Install (`~30 s`, read-only USB, zero USB scratch):**
+//! 1. **First-time Install (`~1 min`, read-only USB, zero USB scratch):**
 //!    Measures `mmcblk0p1` directly via `relrs::volume::Volume::open` + `inspect_report(false)` ->
 //!    computes regional `74.x`-safe target size (`NA >= 920` / `4A >= 1,980` / `EU >= 2,415 MiB`) ->
 //!    dry-run preflights `relrs::resize::shrink_volume` (`0` writes to any partition!) -> shrinks
@@ -19,7 +19,7 @@
 //!    `rename(os.next -> os)` + dir `fsync` -> optionally updates Stage 1 (`0` NAND writes when
 //!    SHA-256 matches!) -> commits `MZB1 v2` (`trial_pending = true`, `default_os = custom`,
 //!    `next_action = InstallComplete`) -> cleans `os.prev`.
-//! 3. **Zero-USB Factory Restore (`~5 s`, zero USB required, `INV-05` power-cut safe):**
+//! 3. **Zero-USB Factory Restore (`~40 s`, zero USB required, `INV-05` power-cut safe):**
 //!    Loads verified factory MBR (`p3:/mzd-boot/factory/mbr-factory.bin` or deterministic fallback
 //!    reconstruction matching immutable `p2`) + verified factory `/dev/ffx00` Sector 0 (preserving
 //!    live valid `FactoryStock` Sector 0 if post-`.up`) into RAM -> verifies `Volume::open(p1)`
