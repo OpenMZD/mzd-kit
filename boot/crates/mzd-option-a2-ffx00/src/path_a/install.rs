@@ -311,8 +311,7 @@ fn stage_p3_p4_and_load_stage1<O: PathAOps>(
         Some(&stage1_ver),
         StageProgressRange {
             extract_start: 58,
-            extract_end: 82,
-            verify_end: 85,
+            extract_end: 85,
             boot_start: 85,
             boot_end: 90,
         },

@@ -1,15 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! IEEE CRC-32, binary wire encode/decode, dual-sector arbitration,
-//! and the pure-Rust Stage 1 boot-decision mirror for `MZB1 v2`.
+//! IEEE CRC-32, binary wire encode/decode, and dual-sector arbitration for `MZB1 v2`.
 
 #![forbid(unsafe_code)]
 
 use super::{
-    Mzb1Arbitration, Mzb1ControlBlock, Mzb1Error, Mzb1NextAction, Mzb1Stage1Decision,
-    Mzb1Stage1Target, MZB1_CRC_OFFSET, MZB1_MAGIC, MZB1_MAX_ATTEMPTS_CAP, MZB1_MAX_DATA_PART,
-    MZB1_MIN_ATTEMPTS, MZB1_MIN_DATA_PART, MZB1_RC_ABI_TOO_OLD, MZB1_RC_OK,
-    MZB1_RC_STRIKE_EXHAUSTED, MZB1_SCHEMA_VER, MZB1_SECTOR_A, MZB1_SECTOR_B, MZB1_SIZE,
-    MZB1_TRIAL_PENDING, MZB1_TRIAL_SETTLED,
+    Mzb1Arbitration, Mzb1ControlBlock, Mzb1Error, Mzb1NextAction, MZB1_CRC_OFFSET, MZB1_MAGIC,
+    MZB1_MAX_ATTEMPTS_CAP, MZB1_MAX_DATA_PART, MZB1_MIN_ATTEMPTS, MZB1_MIN_DATA_PART, MZB1_RC_OK,
+    MZB1_SCHEMA_VER, MZB1_SECTOR_A, MZB1_SECTOR_B, MZB1_SIZE, MZB1_TRIAL_PENDING,
+    MZB1_TRIAL_SETTLED,
 };
 use crate::os_meta::DefaultOs;
 
@@ -230,109 +228,6 @@ impl Mzb1ControlBlock {
             }),
             (None, None) => Err(Mzb1Error::NoValidCopy),
         }
-    }
-
-    /// Evaluate one Stage 1 boot cycle (exact mirror of `boot/stage1/board/mazda/cmu_gen1/mzb1.h::mzb1_plan_boot()`).
-    pub fn evaluate_stage1_boot(
-        &self,
-        stage1_abi: u32,
-        back_held: bool,
-    ) -> Result<Mzb1Stage1Decision, Mzb1Error> {
-        self.validate()?;
-
-        if back_held {
-            return Ok(Mzb1Stage1Decision {
-                target: Mzb1Stage1Target::Stage2 {
-                    reason_rc: MZB1_RC_OK,
-                },
-                next_block: None,
-            });
-        }
-
-        if self.min_stage1_abi > stage1_abi {
-            let mut next = self.clone();
-            next.last_stage1_rc = MZB1_RC_ABI_TOO_OLD;
-            return Ok(Mzb1Stage1Decision {
-                target: Mzb1Stage1Target::Stage2 {
-                    reason_rc: MZB1_RC_ABI_TOO_OLD,
-                },
-                next_block: Some(next),
-            });
-        }
-
-        if self.next_action == Mzb1NextAction::BootMenu {
-            let mut next = self.clone();
-            next.next_action = Mzb1NextAction::None;
-            next.last_stage1_rc = MZB1_RC_OK;
-            return Ok(Mzb1Stage1Decision {
-                target: Mzb1Stage1Target::Stage2 {
-                    reason_rc: MZB1_RC_OK,
-                },
-                next_block: Some(next),
-            });
-        }
-
-        if self.next_action == Mzb1NextAction::BootStock
-            || (self.default_os == DefaultOs::Stock
-                && self.next_action != Mzb1NextAction::BootCustomOnce
-                && self.next_action != Mzb1NextAction::InstallComplete)
-        {
-            let next_block = if self.next_action == Mzb1NextAction::BootStock {
-                let mut next = self.clone();
-                next.next_action = Mzb1NextAction::None;
-                next.last_stage1_rc = MZB1_RC_OK;
-                Some(next)
-            } else {
-                None
-            };
-            return Ok(Mzb1Stage1Decision {
-                target: Mzb1Stage1Target::Stock,
-                next_block,
-            });
-        }
-
-        let mut next = self.clone();
-        let had_install_complete = next.next_action == Mzb1NextAction::InstallComplete;
-        let had_action = next.next_action != Mzb1NextAction::None;
-        if had_install_complete {
-            next.next_action = Mzb1NextAction::None;
-            next.trial_pending = true;
-            next.boot_attempts = 0;
-        } else if next.next_action == Mzb1NextAction::BootCustomOnce {
-            next.next_action = Mzb1NextAction::None;
-        }
-
-        if !next.trial_pending && next.boot_attempts == 0 {
-            let next_block = if had_action || next.last_stage1_rc != MZB1_RC_OK {
-                next.last_stage1_rc = MZB1_RC_OK;
-                Some(next)
-            } else {
-                None
-            };
-            return Ok(Mzb1Stage1Decision {
-                target: Mzb1Stage1Target::CustomOs { attempt: 0 },
-                next_block,
-            });
-        }
-
-        if next.boot_attempts >= next.max_attempts {
-            next.last_stage1_rc = MZB1_RC_STRIKE_EXHAUSTED;
-            return Ok(Mzb1Stage1Decision {
-                target: Mzb1Stage1Target::Stage2 {
-                    reason_rc: MZB1_RC_STRIKE_EXHAUSTED,
-                },
-                next_block: Some(next),
-            });
-        }
-
-        next.boot_attempts = next.boot_attempts.saturating_add(1);
-        next.last_stage1_rc = MZB1_RC_OK;
-        Ok(Mzb1Stage1Decision {
-            target: Mzb1Stage1Target::CustomOs {
-                attempt: next.boot_attempts,
-            },
-            next_block: Some(next),
-        })
     }
 
     /// True when the custom OS is already settled in steady-state (`!trial_pending`,

@@ -14,9 +14,7 @@ use super::{
     PHYS_STOCK_INITRD, PHYS_STOCK_ZIMAGE,
 };
 use crate::sha256::{Digest, Sha256};
-use crate::toob::extract_stock_from_toob_image;
 use crate::zimage::{validate_zimage_header, MAX_ZIMAGE_BYTES, MIN_ZIMAGE_BYTES};
-use std::path::Path;
 
 /// Configurable Stock `3.0.35` inputs for [`plan_stock_kexec_with_inputs`].
 #[derive(Debug, Clone)]
@@ -343,11 +341,4 @@ pub fn plan_stock_kexec_with_inputs(inputs: StockKexecInputs) -> Result<KexecPla
         initrd_sha256,
         segments,
     })
-}
-
-/// Plan Stock Mazda 3.0.35 kexec directly from a preserved factory `ffx00` backup image.
-pub fn plan_stock_kexec_from_toob_file(toob_path: &Path) -> Result<KexecPlan, KexecError> {
-    let extracted = extract_stock_from_toob_image(toob_path)
-        .map_err(|e| KexecError::InvalidInput(format!("extract Stock TOOB: {e}")))?;
-    plan_stock_kexec(extracted.zimage, extracted.initrd, &extracted.cmdline)
 }

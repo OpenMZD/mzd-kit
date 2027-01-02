@@ -16,9 +16,9 @@ Every `Verified on car` and `Verified on bench` row is backed by a real trace re
 | Verification Tier | Count | Meaning |
 | --- | ---: | --- |
 | **Verified on car** | `22` | Proven on real Mazda Connect Gen-1 vehicle hardware with an in-repo trace or test receipt |
-| Verified on bench | `6` | Proven on real Gen-1 bench CMU silicon (no vehicle CAN/BCM) with an in-repo receipt |
+| Verified on bench | `5` | Proven on real Gen-1 bench CMU silicon (no vehicle CAN/BCM) with an in-repo receipt |
 | Simulator only | `17` | Implemented in `mzd-vm`; not yet confirmed on car or bench hardware |
-| **Known in stock, not yet decoded** | `1` | Known in Stock Mazda Connect firmware, not yet decoded or wired in `mzd-kit` |
+| **Known in stock, not yet decoded** | `2` | Known in Stock Mazda Connect firmware, not yet decoded or wired in `mzd-kit` |
 | Not possible on Gen-1 | `2` | Physically limited or permanently blocked by Gen-1 zero-brick safety invariants |
 | **Total cataloged capabilities** | **`48`** | Covers 100% of `PROTOCOL_V1` (83 HAL opcodes, 21 `state.shm` fields, 25 status flags) plus documented Gen-1 gaps |
 <!-- generated:capabilities-summary:end -->
@@ -42,8 +42,8 @@ The 7-inch dashboard display, automatic backup camera, and day/night screen brig
 | **Automatic backup camera** | Bidirectional | **Verified on car** | Even a minimal OS with zero camera code gets a working backup camera automatically in Reverse, and smoothly gets the screen back the moment you shift out. | [PROTOCOL_V1 §3 & §6.2 (0x0012, 0x0115/17)](PROTOCOL_V1.md#3-hard-timing-ceilings--safe-by-default-fmvss-111-model) |
 | **Reverse gear detection** | Bidirectional | **Verified on car** | Know the instant the car shifts into Reverse, with dual-sensor reliability and automatic camera warm-up. Apps that opt out to draw their own Reverse screen get full control with zero interference, even if the app crashes. | [PROTOCOL_V1 §3 & §4](PROTOCOL_V1.md#3-hard-timing-ceilings--safe-by-default-fmvss-111-model) |
 | **Live backup camera feed** | Car → OS (event) | **Verified on car** | Stream live progressive video straight from the rear bumper camera into your own UI if you want custom guidelines or overlays, plus live signal-lock status so you never display static. The Stock-matching CSI→RAM→mem2mem VDIC (MED_MOTION, ~29.97p) pipeline is proven on live car hardware for NTSC; PAL is untested. | [PROTOCOL_V1 §7.1 & §7.2](PROTOCOL_V1.md#7-zero-copy-media-endpoints-camerasock-camerashm-videosock-vpu-streamsock) |
-| **Camera test pattern** | OS → Car (write) | Verified on bench | Turn on a built-in diagnostic test card on the workbench when no physical camera is plugged in. Automatically blocked while driving or in Reverse. | [PROTOCOL_V1 §6.3 (0x0170)](PROTOCOL_V1.md#63-commands-guest--mzdd-0x01000x0170--0x0f00) |
 | **Laptop simulator screen** | OS → Car (write) | Simulator only | Render your OS directly into the laptop simulator window and capture pixel-exact screenshots without spare dashboard hardware. Exists only in the simulator. | [PROTOCOL_V1 §7.4](PROTOCOL_V1.md#74-simulator-only-display-shared-memory-mzd_sim_display_shm) |
+| **Camera test pattern** | OS → Car (write) | **Known in stock, not yet decoded** | Wire opcode reserved for an ADV7182 diagnostic test card on the workbench when no physical camera is plugged in; currently unimplemented and returns Unsupported while parked (and blocked while driving or in Reverse). | [PROTOCOL_V1 §6.3 (0x0170)](PROTOCOL_V1.md#63-commands-guest--mzdd-0x01000x0170--0x0f00) |
 
 ### 02. Controls & Touch
 
@@ -132,6 +132,7 @@ Some signals exist in Stock Mazda Connect firmware but haven't been decoded and 
 
 | Capability | Direction | Notes | Tracking |
 | --- | --- | --- | --- |
+| Camera test pattern | OS → Car (write) | Wire opcode reserved for an ADV7182 diagnostic test card on the workbench when no physical camera is plugged in; currently unimplemented and returns Unsupported while parked (and blocked while driving or in Reverse). | [PROTOCOL_V1 §6.3 (0x0170)](PROTOCOL_V1.md#63-commands-guest--mzdd-0x01000x0170--0x0f00) |
 | Forward laser range & niche frames | Car → OS (read) | Short-range forward city-safety laser target distance and closing rate, plus niche diagnostic and regional bus frames, are wire-documented in the atlas and queued for future IPC promotion. | [Issue #8](https://github.com/OpenMZD/mzd-kit/issues/8) |
 
 ### Not Possible / Hardware-Limited on Gen-1
@@ -178,7 +179,6 @@ A short index of sharp edges handled by `mzdd` (or owned by your Guest OS): see 
 | FM & AM radio tuning | Verified on bench | [`mzdd/crates/mzd-hal-mazda-gen1/src/vip/tests/core_and_traces.rs`](../mzdd/crates/mzd-hal-mazda-gen1/src/vip/tests/core_and_traces.rs) (`fn vip_frame_codec_command_encoder_and_switch_map`) | [`scenario_tuner_na_bounds_and_seek`](../sdk/crates/mzd-conformance/tests/contract_conformance.rs) |
 | Reverse gear detection | **Verified on car** | [`mzdd/crates/mzd-hal-mazda-gen1/src/vip/tests/core_and_traces.rs`](../mzdd/crates/mzd-hal-mazda-gen1/src/vip/tests/core_and_traces.rs) (`fn replay_sanitized_mazda3_gen1_golden_silicon_trace`) | [`scenario_reverse_drm_opt_out_zero_interference_across_crash_and_re_enable`](../sdk/crates/mzd-conformance/tests/contract_conformance.rs) |
 | Live backup camera feed | **Verified on car** | [`bsp/daemons/mzd-cam/tests/cam_tests.rs`](../bsp/daemons/mzd-cam/tests/cam_tests.rs) (`fn test_dmabuf_ring_vsync_headroom`) | - |
-| Camera test pattern | Verified on bench | [`mzdd/crates/mzdd-core/src/engine/commands.rs`](../mzdd/crates/mzdd-core/src/engine/commands.rs) (`fn handle_camera_test_pattern`) | - |
 | Vehicle speed | **Verified on car** | [`mzdd/crates/mzd-hal-mazda-gen1/src/vip/tests/core_and_traces.rs`](../mzdd/crates/mzd-hal-mazda-gen1/src/vip/tests/core_and_traces.rs) (`fn vip_0x0100_wheel_speed_decodes_real_car_standstill_moving_and_rejects_sna`) | - |
 | Headlights & dash dimmer | **Verified on car** | [`mzdd/crates/mzd-hal-mazda-gen1/src/vip/tests/core_and_traces.rs`](../mzdd/crates/mzd-hal-mazda-gen1/src/vip/tests/core_and_traces.rs) (`fn vip_0x0118_hec_illumination_never_emits_reverse_and_decodes_parking_brake_and_dimmer`) | - |
 | Gear & parking brake | **Verified on car** | [`mzdd/crates/mzd-hal-mazda-gen1/src/vip/tests/core_and_traces.rs`](../mzdd/crates/mzd-hal-mazda-gen1/src/vip/tests/core_and_traces.rs) (`fn vip_0x011a_trans_gear_decodes_at_lever_and_combined_pid_mask`) | - |
@@ -191,7 +191,7 @@ A short index of sharp edges handled by `mzdd` (or owned by your Guest OS): see 
 | Wireless CarPlay receiver | **Verified on car** | [`bsp/mazda-gen1/layers/cprxd/etc/mzd/services.d/cprxd.toml`](../bsp/mazda-gen1/layers/cprxd/etc/mzd/services.d/cprxd.toml) (`CPRX_RUN_DIR`) | - |
 | Startup capability discovery | **Verified on car** | [`mzdd/crates/mzd-hal-mazda-gen1/src/vip/tests/core_and_traces.rs`](../mzdd/crates/mzd-hal-mazda-gen1/src/vip/tests/core_and_traces.rs) (`fn replay_sanitized_mazda3_gen1_golden_silicon_trace`) | [`scenario_connect_burst_hello_capabilities_and_unknown_opcode`](../sdk/crates/mzd-conformance/tests/contract_conformance.rs) |
 | Crash-safe user settings | **Verified on car** | [`mzdd/crates/mzdd-core/src/server/tests.rs`](../mzdd/crates/mzdd-core/src/server/tests.rs) (`fn sync_guest_storage_command_flushes_before_ack_fails_loudly_on_symlink_and_honors_volatile_memory`) | - |
-| Safe Stock revert & USB OS install | Verified on bench | [`boot/crates/mzd-option-a2-ffx00/tests/option_a2_tests.rs`](../boot/crates/mzd-option-a2-ffx00/tests/option_a2_tests.rs) (`fn phase2b_pid1_flash_helper_uninstall_and_backup_stock_round_trip`) | [`scenario_usb_bundle_default_non_lethal_yield_cooperative_prompt_and_preemption`](../sdk/crates/mzd-conformance/tests/contract_conformance.rs) |
+| Safe Stock revert & USB OS install | Verified on bench | [`boot/crates/mzd-option-a2-ffx00/src/path_a/tests/lifecycle.rs`](../boot/crates/mzd-option-a2-ffx00/src/path_a/tests/lifecycle.rs) (`fn real_relfs_end_to_end_shrink_install_swap_and_zero_usb_grow_restore`) | [`scenario_usb_bundle_default_non_lethal_yield_cooperative_prompt_and_preemption`](../sdk/crates/mzd-conformance/tests/contract_conformance.rs) |
 | Drive flight recorder | Verified on bench | [`mzdd/crates/mzdd-core/src/flight.rs`](../mzdd/crates/mzdd-core/src/flight.rs) (`fn flight_recorder_enforces_64k_cap_and_chunks_cleanly`) | [`scenario_bluetooth_pairing_coex_override_and_unicast_flight_recorder`](../sdk/crates/mzd-conformance/tests/contract_conformance.rs) |
 <!-- generated:capabilities-evidence:end -->
 

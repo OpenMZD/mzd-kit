@@ -30,9 +30,8 @@ Two-Stage OS payloads live on internal eMMC (or FAT32 Live-USB), not `/dev/ffx00
 ## Mandatory Safety Gates Before Any Live Device Write
 
 1. Verified factory `MZF1` anchor in `mmcblk0boot1` + Stock `1..=7,788` SHA-256 verification before and after every write.
-2. Live bench RAM emulation pass (`mzd-carrier boot --ibc-emu --ibc-cold-gpio`).
-3. Live bench software undo proof (`mzd-carrier kexec-stock` reaching Stock 3.0.35 + `/dev/ffx00` readback).
-4. Independent Reviewer audit (`0` P0/P1) and explicit per-flash confirmation.
+2. Live bench software undo proof (`mzd-carrier kexec-stock` reaching Stock 3.0.35 + `/dev/ffx00` readback).
+3. Independent Reviewer audit (`0` P0/P1) and explicit per-flash confirmation.
 
 ## Offline Build & Test (Zero Flash Writes)
 

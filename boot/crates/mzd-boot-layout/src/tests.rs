@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Unit tests for `mzd-boot-layout` allowlist, slot budget, MBR validation, regional floors,
+//! Unit tests for `mzd-boot-layout` allowlist, MBR validation, regional floors,
 //! and slot initramfs format classification.
 #![forbid(unsafe_code)]
 
@@ -44,24 +44,6 @@ fn allowlist_matches_verified_multi_region_bootloaders() {
         BootloaderPartition::Mtd0Bootstrap,
         "0000000000000000000000000000000000000000000000000000000000000000"
     ));
-}
-
-#[test]
-fn compute_slot_budget_handles_u64_max_without_overflow() {
-    let policy = ShrinkPolicy::default();
-    let budget = compute_slot_budget(u64::MAX, &policy)
-        .expect("u64::MAX p3_total_mib must not panic or overflow");
-    assert_eq!(budget.p3_total_mib, u64::MAX);
-    assert_eq!(budget.slot_a_mib, budget.slot_b_mib);
-    assert_eq!(budget.persist_mib, policy.max_persist_mib);
-    let sum = budget
-        .ext4_overhead_mib
-        .checked_add(budget.slot_a_mib)
-        .and_then(|v| v.checked_add(budget.slot_b_mib))
-        .and_then(|v| v.checked_add(budget.persist_mib))
-        .and_then(|v| v.checked_add(budget.unallocated_slack_mib))
-        .expect("checked sum must not overflow");
-    assert_eq!(sum, u64::MAX);
 }
 
 #[test]

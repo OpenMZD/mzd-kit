@@ -27,7 +27,6 @@ pub(crate) use wifi_ap::*;
 
 use mzd_protocol::UsbUpdateMode;
 use mzdd_core::engine::UsbUpdateRequest;
-use mzdd_core::power::verify_stock_backup;
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -137,20 +136,14 @@ pub(crate) fn choose_boot_menu_plan(path_a_available: bool, live_usb: bool) -> B
     }
 }
 
-pub(crate) fn build_usb_try_args(bundle_path: &str, stock_backup: Option<&Path>) -> Vec<String> {
-    let mut args = vec![
+pub(crate) fn build_usb_try_args(bundle_path: &str) -> Vec<String> {
+    vec![
         "live-usb-boot".to_owned(),
         "--bundle".to_owned(),
         bundle_path.to_owned(),
-    ];
-    if let Some(backup) = stock_backup {
-        args.push("--stock-toob".to_owned());
-        args.push(backup.to_string_lossy().into_owned());
-    }
-    args.push("--cmdline-file".to_owned());
-    args.push("/dev/null".to_owned());
-    args.push("--no-evdev".to_owned());
-    args
+        "--cmdline-file".to_owned(),
+        "/dev/null".to_owned(),
+    ]
 }
 
 pub(crate) fn invoke_boot_menu<F: FnMut()>(
@@ -323,7 +316,6 @@ pub(crate) fn invoke_uninstall<F: FnMut()>(
 
 pub(crate) fn invoke_usb_update<F: FnMut()>(
     req: &UsbUpdateRequest,
-    stock_backup: &Path,
     flight: &mut mzdd_core::flight::FlightRecorder,
     now_ms: u64,
     before_reboot: F,
@@ -346,8 +338,7 @@ pub(crate) fn invoke_usb_update<F: FnMut()>(
     }
     match req.mode {
         UsbUpdateMode::Try => {
-            let backup_opt = verify_stock_backup(stock_backup).then_some(stock_backup);
-            let args = build_usb_try_args(&req.bundle.bundle_dir, backup_opt);
+            let args = build_usb_try_args(&req.bundle.bundle_dir);
             if let Err(e) = spawn_and_wait_logged(MZD_BOOT_BIN, &args) {
                 eprintln!("mzdd: WARNING: USB Try mzd-boot invocation failed: {e}");
                 flight.record(now_ms, "lifecycle", &format!("usb_try failed ({e})"));

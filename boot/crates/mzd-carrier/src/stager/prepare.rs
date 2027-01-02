@@ -3,7 +3,7 @@
 
 use super::{
     AlignedStagePayload, DTB_INPLACE_ZRELADDR_PROP, FNV1A_OFFSET_BASIS, FNV1A_PRIME,
-    GLK2_INITRD_HEADROOM_BYTES, GLKX_FLAG_STOCK_PID1, IbcEmuMode, MAX_STAGED_PAYLOAD_BYTES,
+    GLK2_INITRD_HEADROOM_BYTES, GLKX_FLAG_STOCK_PID1, MAX_STAGED_PAYLOAD_BYTES,
     MAX_STOCK_PID1_PAYLOAD_BYTES, MIN_STAGED_PAYLOAD_BYTES, PHYS_LEGACY_ZIMAGE, PHYS_STAGING,
     PreparedCachedPayload, SP1H_ATAGS_OFF, SP1H_MAGIC, SP1H_MAX_ATAGS_BYTES, SP1H_ZIMAGE_OFF,
     StageError, StagedPayloadPlan, align_up_32, align_up_4096, compute_sp1h_header_check,
@@ -168,7 +168,6 @@ pub fn prepare_cached_stage_payload_with_initramfs(
     dtb_bytes: &[u8],
     initramfs_bytes: Option<&[u8]>,
     extra_cmdline: Option<&str>,
-    ibc_emu: IbcEmuMode,
 ) -> Result<(StagedPayloadPlan, PreparedCachedPayload), StageError> {
     let extra_trimmed = extra_cmdline.map(str::trim).filter(|s| !s.is_empty());
     let extra_tokens: &[&str] = match extra_trimmed {
@@ -197,12 +196,6 @@ pub fn prepare_cached_stage_payload_with_initramfs(
         return Ok((plan, prepared));
     };
 
-    if ibc_emu.is_enabled() {
-        return Err(StageError::IntegrityMismatch(
-            "external manifest.initramfs is unsupported with --ibc-emu; use embedded-initrd zImage"
-                .to_string(),
-        ));
-    }
     if ir.is_empty() {
         return Err(StageError::IntegrityMismatch(
             "external initramfs payload must not be empty".to_string(),

@@ -47,7 +47,7 @@ pub struct OutputBuf {
 
 pub struct CaptureBuf {
     pub map: MmapRegion,
-    pub dmabuf: Option<OwnedFd>,
+    pub dmabuf: OwnedFd,
     pub in_display: bool,
 }
 
@@ -68,7 +68,6 @@ pub struct CodaDevice {
     pub cap_bufs: Vec<CaptureBuf>,
     pub out_streaming: bool,
     pub cap_streaming: bool,
-    pub cap_expbuf_ok: bool,
 }
 
 impl Drop for CodaDevice {
@@ -116,7 +115,6 @@ impl CodaDevice {
                 cap_bufs: Vec::new(),
                 out_streaming: false,
                 cap_streaming: false,
-                cap_expbuf_ok: false,
             },
             geom,
             zero_lag,
@@ -130,11 +128,17 @@ impl CodaDevice {
             type_: V4L2_BUF_TYPE_VIDEO_CAPTURE,
             ..Default::default()
         };
-        if unsafe { xioctl(raw, VIDIOC_G_FMT, &raw mut cap_fmt) }.is_ok() {
-            let pix = unsafe { cap_fmt.fmt.pix };
-            geom.width = pix.width as usize;
-            geom.height = pix.height as usize;
-            geom.stride = pix.bytesperline as usize;
+        match unsafe { xioctl(raw, VIDIOC_G_FMT, &raw mut cap_fmt) } {
+            Ok(()) => {
+                let pix = unsafe { cap_fmt.fmt.pix };
+                geom.width = pix.width as usize;
+                geom.height = pix.height as usize;
+                geom.stride = pix.bytesperline as usize;
+            }
+            Err(e) => {
+                vpu_log!("CODA G_FMT CAP failed: {e}");
+                return false;
+            }
         }
 
         let granted = match reqbufs_mmap(raw, V4L2_BUF_TYPE_VIDEO_CAPTURE, N_CAP as u32, None) {
@@ -151,15 +155,15 @@ impl CodaDevice {
         self.cap_bufs.clear();
         self.cap_bufs.reserve(count);
 
-        let mut all_expbuf_ok = true;
         for i in 0..count {
-            let Ok((cap_buf, exp_ok)) = alloc_and_queue_capture_buf(raw, i as u32) else {
-                return false;
-            };
-            all_expbuf_ok &= exp_ok;
-            self.cap_bufs.push(cap_buf);
+            match alloc_and_queue_capture_buf(raw, i as u32) {
+                Ok(cap_buf) => self.cap_bufs.push(cap_buf),
+                Err(e) => {
+                    vpu_log!("CODA capture buf {i} alloc/export/qbuf failed: {e}");
+                    return false;
+                }
+            }
         }
-        self.cap_expbuf_ok = all_expbuf_ok;
 
         if let Err(e) = v4l2::stream_on(raw, V4L2_BUF_TYPE_VIDEO_CAPTURE) {
             vpu_log!("CODA STREAMON CAP: {e}");
@@ -275,10 +279,9 @@ fn alloc_output_buffers(raw: RawFd) -> Option<Vec<OutputBuf>> {
     Some(bufs)
 }
 
-fn alloc_and_queue_capture_buf(raw: RawFd, index: u32) -> io::Result<(CaptureBuf, bool)> {
+fn alloc_and_queue_capture_buf(raw: RawFd, index: u32) -> io::Result<CaptureBuf> {
     let (mut b, map) = query_and_mmap_buf(raw, V4L2_BUF_TYPE_VIDEO_CAPTURE, index, 0, None)?;
-    let dmabuf = export_dmabuf(raw, V4L2_BUF_TYPE_VIDEO_CAPTURE, index, None).ok();
-    let exp_ok = dmabuf.is_some();
+    let dmabuf = export_dmabuf(raw, V4L2_BUF_TYPE_VIDEO_CAPTURE, index, None)?;
 
     // Wrap `dmabuf` in `CaptureBuf` BEFORE `VIDIOC_QBUF` so any failure automatically closes it.
     let cap_buf = CaptureBuf {
@@ -287,7 +290,7 @@ fn alloc_and_queue_capture_buf(raw: RawFd, index: u32) -> io::Result<(CaptureBuf
         in_display: false,
     };
     unsafe { xioctl(raw, VIDIOC_QBUF, &raw mut b) }?;
-    Ok((cap_buf, exp_ok))
+    Ok(cap_buf)
 }
 
 fn detect_kernel_zero_lag() -> ZeroLagMode {

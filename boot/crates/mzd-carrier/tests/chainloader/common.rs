@@ -7,9 +7,9 @@ use mzd_carrier::manifest::{BootManifest, EscapeHatch, SafetyPolicy};
 use mzd_carrier::platform::{ChainloadPlatform, KexecRequest, PlatformError};
 use mzd_carrier::sha256::{Digest, Sha256};
 use mzd_carrier::stager::{
-    AlignedStagePayload, GLKX_FLAG_STOCK_PID1, HDR_MAP_BYTES, HDR_WORD_OFF, IbcEmuMode,
-    PreparedCachedPayload, StagedPayloadPlan, StagedSummary, StagingRegion, align_up_32,
-    clear_handoff_header, resolve_glk2_flags, write_glk2_handoff_header_with_flags,
+    AlignedStagePayload, GLKX_FLAG_STOCK_PID1, HDR_MAP_BYTES, HDR_WORD_OFF, PreparedCachedPayload,
+    StagedPayloadPlan, StagedSummary, StagingRegion, align_up_32, clear_handoff_header,
+    resolve_glk2_flags, write_glk2_handoff_header_with_flags,
 };
 use mzd_carrier::verify::{ARM_ZIMAGE_MAGIC_LE, ARM_ZIMAGE_MAGIC_OFFSET, ELF_MAGIC, FDT_MAGIC};
 use std::collections::VecDeque;
@@ -95,7 +95,6 @@ pub(crate) struct MockPlatform {
     pub(crate) last_kexec_params: Option<String>,
     pub(crate) mock_pinned_v2_payload: Option<AlignedStagePayload>,
     pub(crate) v2_payload_live_at_kexec: bool,
-    pub(crate) ibc_emu_mode: IbcEmuMode,
     pub(crate) extra_cmdline: Option<String>,
 }
 
@@ -117,7 +116,6 @@ impl Default for MockPlatform {
             last_kexec_params: None,
             mock_pinned_v2_payload: None,
             v2_payload_live_at_kexec: false,
-            ibc_emu_mode: IbcEmuMode::Disabled,
             extra_cmdline: None,
         }
     }
@@ -168,15 +166,10 @@ impl ChainloadPlatform for MockPlatform {
         }
         let mut region = MockStagingRegion::for_header();
         let synthetic_vaddr: u32 = 0x1000_4000;
-        if prepared.stock_pid1 && self.ibc_emu_mode.is_enabled() {
-            return Err(PlatformError::KernelStaging(
-                "GLKX_FLAG_STOCK_PID1 is mutually exclusive with IBC emulation".to_string(),
-            ));
-        }
         let flags = if prepared.stock_pid1 {
             GLKX_FLAG_STOCK_PID1
         } else {
-            resolve_glk2_flags(prepared.in_place_boot, self.ibc_emu_mode)
+            resolve_glk2_flags(prepared.in_place_boot)
         };
         let summary = write_glk2_handoff_header_with_flags(
             &mut region,
@@ -217,10 +210,6 @@ impl ChainloadPlatform for MockPlatform {
         self.last_kexec_cmdline = req.cmdline.map(str::to_string);
         self.last_kexec_params = Some(req.module_params.to_string());
         self.kexec_result.clone()
-    }
-
-    fn ibc_emu_mode(&self) -> IbcEmuMode {
-        self.ibc_emu_mode
     }
 
     fn extra_cmdline(&self) -> Option<&str> {

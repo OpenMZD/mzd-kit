@@ -173,9 +173,6 @@ impl MzdCoreEngine {
                 self.activate_boot_menu_handover(now_ms, &mut out);
             }
         }
-        let eco_step = self.eco.tick(now_ms);
-        self.apply_eco_step(eco_step, now_ms, &mut out);
-
         self.evaluate_drm_failover(now_ms, &mut out);
         out
     }
@@ -267,9 +264,6 @@ impl MzdCoreEngine {
             let _ = self.drm.take_boot_menu_yield_if_ready();
             self.activate_boot_menu_handover(now_ms, &mut out);
         }
-
-        let eco_step = self.eco.tick(now_ms);
-        self.apply_eco_step(eco_step, now_ms, &mut out);
 
         self.evaluate_drm_failover(now_ms, &mut out);
         out

@@ -7,8 +7,8 @@
 //! - Dynamically calculate a conservative, sector-aligned shrink of `mmcblk0p1`
 //!   from live regional RelFS `resources` usage (NA / 4A ADR / EU) while keeping
 //!   `mmcblk0p2` bit-for-bit untouched in place.
-//! - Carve native `ext4` `mmcblk0p3` strictly inside sectors reclaimed from `mmcblk0p1`
-//!   and compute symmetric A/B OS slot + persistent state quotas.
+//! - Carve native `ext4` Stage 2 (`mmcblk0p3`) and writable OS sandbox (`mmcblk0p4`)
+//!   strictly inside sectors reclaimed from `mmcblk0p1`.
 //! - Verify 100% bit-exact factory MBR revert invariants.
 //! - Expose the verified read-only multi-region SPI-NOR bootloader SHA-256 allowlist
 //!   (never performs any block-device or MTD I/O).
@@ -290,7 +290,7 @@ impl RegionProfile {
     }
 }
 
-/// Conservative policy governing RelFS shrink headroom and `mmcblk0p3` A/B slot budgets.
+/// Conservative policy governing RelFS shrink headroom and `mmcblk0p4` minimum capacity.
 ///
 /// Calibrated against live-hardware Reliance Nitro v2.7.1 Build 2175BA measurements
 /// (`4096 B` logical block size matching Stock `/` & `/tmp/mnt/data`: `53 KiB` format overhead +
@@ -298,8 +298,8 @@ impl RegionProfile {
 /// Default `+5%` multiplier + `16 MiB` fixed metadata + `32 MiB` hard safety floor retains >10x
 /// headroom over measured RelFS overhead for transaction-point peaks, while the `256 MiB` target
 /// update cushion gives Stock `mmcblk0p1` generous room for OEM updates when space allows
-/// (gracefully clamping down toward the `32 MiB` floor only when needed so `mmcblk0p3` stays
-/// `>= min_p3_mib`, with zero artificial upper cap on `mmcblk0p3`).
+/// (gracefully clamping down toward the `32 MiB` floor only when needed so `mmcblk0p4` stays
+/// `>= min_p3_mib`, with zero artificial upper cap on `mmcblk0p4`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ShrinkPolicy {
     /// RelFS overhead multiplier numerator (e.g. `105` for `+5%`).
@@ -312,7 +312,7 @@ pub struct ShrinkPolicy {
     pub relfs_safety_margin_mib: u64,
     /// Target Stock update cushion above `used * overhead + fixed_metadata` in MiB when space
     /// allows, gracefully clamped down toward `relfs_safety_margin_mib` only if needed so
-    /// `mmcblk0p3` remains `>= min_p3_mib`.
+    /// `mmcblk0p4` remains `>= min_p3_mib`.
     pub relfs_target_cushion_mib: u64,
     /// Regional `74.x` `mmcblk0p1` floor in MiB (`0` disables floor; use
     /// [`ShrinkPolicy::for_region`] on live installs so `p1` never shrinks below the region's
@@ -320,20 +320,8 @@ pub struct ShrinkPolicy {
     pub min_p1_mib: u64,
     /// Alignment granularity in sectors (`2048` = `1 MiB`).
     pub align_sectors: u64,
-    /// Minimum acceptable `mmcblk0p3` total size in MiB (fail closed below this).
+    /// Minimum acceptable OS sandbox partition (`mmcblk0p4`) size in MiB (fail closed below this).
     pub min_p3_mib: u64,
-    /// Estimated `ext4` filesystem metadata overhead percentage (e.g. `6` for `6%`).
-    pub ext4_overhead_pct: u64,
-    /// Fixed `ext4` journal / factory-backup reserve in MiB.
-    pub ext4_fixed_reserve_mib: u64,
-    /// Target percentage of usable `mmcblk0p3` space allocated to shared persistent state.
-    pub persist_target_pct: u64,
-    /// Minimum shared persistent state quota in MiB.
-    pub min_persist_mib: u64,
-    /// Maximum shared persistent state quota in MiB.
-    pub max_persist_mib: u64,
-    /// Minimum per-slot OS quota (for each of Slot A and Slot B) in MiB.
-    pub min_slot_mib: u64,
 }
 
 impl Default for ShrinkPolicy {
@@ -347,12 +335,6 @@ impl Default for ShrinkPolicy {
             min_p1_mib: 0,
             align_sectors: DEFAULT_ALIGN_SECTORS,
             min_p3_mib: 512,
-            ext4_overhead_pct: 6,
-            ext4_fixed_reserve_mib: 8,
-            persist_target_pct: 20,
-            min_persist_mib: 64,
-            max_persist_mib: 256,
-            min_slot_mib: 192,
         }
     }
 }
@@ -387,38 +369,8 @@ impl ShrinkPolicy {
         if self.align_sectors == 0 {
             return Err(LayoutError::InvalidPolicy("align_sectors must be non-zero"));
         }
-        if self.ext4_overhead_pct >= 50 {
-            return Err(LayoutError::InvalidPolicy(
-                "ext4_overhead_pct must be < 50%",
-            ));
-        }
-        if self.persist_target_pct == 0 || self.persist_target_pct >= 80 {
-            return Err(LayoutError::InvalidPolicy(
-                "persist_target_pct must be in 1..80",
-            ));
-        }
-        if self.min_persist_mib == 0 || self.min_persist_mib > self.max_persist_mib {
-            return Err(LayoutError::InvalidPolicy(
-                "min_persist_mib must be in 1..=max_persist_mib",
-            ));
-        }
-        if self.min_slot_mib == 0 {
-            return Err(LayoutError::InvalidPolicy("min_slot_mib must be non-zero"));
-        }
         Ok(())
     }
-}
-
-/// Deterministic A/B slot + shared persistent state budget inside `mmcblk0p3` (`ext4`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SlotBudget {
-    pub p3_total_mib: u64,
-    pub ext4_overhead_mib: u64,
-    pub usable_mib: u64,
-    pub slot_a_mib: u64,
-    pub slot_b_mib: u64,
-    pub persist_mib: u64,
-    pub unallocated_slack_mib: u64,
 }
 
 /// Fail-closed layout planning or invariant verification error.
@@ -439,21 +391,13 @@ pub enum LayoutError {
     #[error("checked arithmetic overflow in {0}")]
     ArithmeticOverflow(&'static str),
     #[error(
-        "insufficient eMMC slack: required p1={required_p1_mib} MiB of {available_p1_mib} MiB leaves p3={reclaimed_p3_mib} MiB (< minimum {min_p3_mib} MiB)"
+        "insufficient eMMC slack: required p1={required_p1_mib} MiB of {available_p1_mib} MiB leaves p4={reclaimed_p3_mib} MiB (< minimum {min_p3_mib} MiB)"
     )]
     InsufficientSpace {
         required_p1_mib: u64,
         available_p1_mib: u64,
         reclaimed_p3_mib: u64,
         min_p3_mib: u64,
-    },
-    #[error(
-        "insufficient p3 A/B slot budget: p3={p3_mib} MiB yields usable={usable_mib} MiB (< minimum {min_required_mib} MiB for 2 symmetric slots + persist)"
-    )]
-    InsufficientSlotBudget {
-        p3_mib: u64,
-        usable_mib: u64,
-        min_required_mib: u64,
     },
     #[error("safety invariant violated: {0}")]
     InvariantViolation(&'static str),
@@ -503,65 +447,6 @@ fn relfs_p1_bytes_with_margin(
         .ok_or(LayoutError::ArithmeticOverflow("min_p1_mib"))?;
     let total = total.max(floor_bytes);
     u64::try_from(total).map_err(|_| LayoutError::ArithmeticOverflow("required_p1_bytes u64"))
-}
-
-/// Compute symmetric A/B OS slot and shared persistent state quotas inside `mmcblk0p3`.
-pub fn compute_slot_budget(
-    p3_total_mib: u64,
-    policy: &ShrinkPolicy,
-) -> Result<SlotBudget, LayoutError> {
-    policy.validate()?;
-    let pct_overhead = ceil_div_u128(
-        u128::from(p3_total_mib) * u128::from(policy.ext4_overhead_pct),
-        100,
-    ) as u64;
-    let ext4_overhead_mib = pct_overhead
-        .checked_add(policy.ext4_fixed_reserve_mib)
-        .ok_or(LayoutError::ArithmeticOverflow("ext4_overhead_mib"))?;
-    let usable_mib = p3_total_mib.saturating_sub(ext4_overhead_mib);
-
-    let min_required_mib = policy
-        .min_slot_mib
-        .checked_mul(2)
-        .and_then(|s| s.checked_add(policy.min_persist_mib))
-        .ok_or(LayoutError::ArithmeticOverflow("min_required_mib"))?;
-
-    if usable_mib < min_required_mib {
-        return Err(LayoutError::InsufficientSlotBudget {
-            p3_mib: p3_total_mib,
-            usable_mib,
-            min_required_mib,
-        });
-    }
-
-    let desired_persist =
-        ((u128::from(usable_mib) * u128::from(policy.persist_target_pct)) / 100) as u64;
-    let max_persist_allowing_min_slots = usable_mib - (policy.min_slot_mib * 2);
-    let persist_mib = desired_persist
-        .clamp(policy.min_persist_mib, policy.max_persist_mib)
-        .min(max_persist_allowing_min_slots);
-
-    let remaining_for_slots = usable_mib - persist_mib;
-    let slot_mib = remaining_for_slots / 2;
-    let unallocated_slack_mib = remaining_for_slots - (slot_mib * 2);
-
-    if slot_mib < policy.min_slot_mib || persist_mib < policy.min_persist_mib {
-        return Err(LayoutError::InsufficientSlotBudget {
-            p3_mib: p3_total_mib,
-            usable_mib,
-            min_required_mib,
-        });
-    }
-
-    Ok(SlotBudget {
-        p3_total_mib,
-        ext4_overhead_mib,
-        usable_mib,
-        slot_a_mib: slot_mib,
-        slot_b_mib: slot_mib,
-        persist_mib,
-        unallocated_slack_mib,
-    })
 }
 
 #[cfg(test)]

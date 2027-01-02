@@ -5,7 +5,6 @@ use crate::coda_dev::{CaptureGeom, CapturePixFmt, CodaDevice, ZeroLagMode};
 use crate::ipc::VideoIpcServer;
 use crate::prewarm::{FILLER_BYTES, PREWARM_800X480_H264, extract_nal_payload, make_filler_nal};
 use crate::sps_policy::ActiveSpsOrigin;
-use crate::telemetry::FlightVpuEmitter;
 use crate::{DST_H, DST_W, PREWARM_TAG_SEQ, now_ms, now_us, stop_requested, vpu_log};
 use mzd_media_sys::v4l2::{
     self, V4L2_BUF_TYPE_VIDEO_CAPTURE, V4L2_BUF_TYPE_VIDEO_OUTPUT, V4L2_EVENT_SOURCE_CHANGE,
@@ -28,14 +27,6 @@ pub enum SubmitOutcome {
     Busy,
     DroppedOversized,
     HardwareError,
-}
-
-#[derive(Clone, Copy, Default)]
-pub(crate) struct SubmitSlot {
-    pub(crate) ms: f64,
-    pub(crate) bytes: u32,
-    pub(crate) gap_us: u32,
-    pub(crate) idr: bool,
 }
 
 /// Session and FPS metrics shared across the decode/present loop.
@@ -84,8 +75,7 @@ pub struct Coda960AsyncDecoder {
     pub(crate) last_sps_pps: Vec<u8>,
     pub(crate) active_sps: Vec<u8>,
     pub(crate) filler_nal: [u8; FILLER_BYTES],
-    pub(crate) ts_ring: [SubmitSlot; TS_RING],
-    pub(crate) last_submit_us: u64,
+    pub(crate) submit_ms: [f64; TS_RING],
     pub(crate) in_seq: u32,
     pub metrics: CaptureMetrics,
 }
@@ -115,8 +105,7 @@ impl Coda960AsyncDecoder {
             last_sps_pps: Vec::with_capacity(256),
             active_sps: Vec::with_capacity(64),
             filler_nal: make_filler_nal(),
-            ts_ring: [SubmitSlot::default(); TS_RING],
-            last_submit_us: 0,
+            submit_ms: [0.0; TS_RING],
             in_seq: 0,
             metrics: CaptureMetrics::new(),
         }
@@ -144,9 +133,7 @@ impl Coda960AsyncDecoder {
 
     #[inline]
     pub fn can_eager_register(&self) -> bool {
-        self.dev
-            .as_ref()
-            .is_some_and(|d| d.cap_streaming && d.cap_expbuf_ok)
+        self.dev.as_ref().is_some_and(|d| d.cap_streaming)
     }
 
     #[inline]
@@ -225,16 +212,13 @@ impl Coda960AsyncDecoder {
         let Some(ref dev) = self.dev else {
             return false;
         };
-        if !dev.cap_expbuf_ok || dev.cap_bufs.is_empty() || !ipc.has_client() {
+        if dev.cap_bufs.is_empty() || !ipc.has_client() {
             return false;
         }
         let mut fds = [0 as RawFd; MAX_DMABUF_FDS];
         let count = dev.cap_bufs.len().min(MAX_DMABUF_FDS);
         for (slot, buf) in fds[..count].iter_mut().zip(&dev.cap_bufs[..count]) {
-            let Some(ref fd) = buf.dmabuf else {
-                return false;
-            };
-            *slot = fd.as_raw_fd();
+            *slot = buf.dmabuf.as_raw_fd();
         }
 
         let y_size = (self.geom.stride * self.geom.height) as u32;
@@ -267,16 +251,15 @@ impl Coda960AsyncDecoder {
         if !dev.start_capture_queue(&mut self.geom) {
             return false;
         }
-        let (count, exp_ok) = (dev.cap_bufs.len(), dev.cap_expbuf_ok);
-        if register_ipc && exp_ok {
+        let count = dev.cap_bufs.len();
+        if register_ipc {
             self.register_dmabufs_with_ipc(ipc);
         }
         vpu_log!(
-            "CODA960_CAPTURE_STREAMON_OK: {}x{} stride={} bufs={count} expbuf={} zero_copy_dmabuf={}",
+            "CODA960_CAPTURE_STREAMON_OK: {}x{} stride={} bufs={count} zero_copy_dmabuf={}",
             self.geom.width,
             self.geom.height,
             self.geom.stride,
-            usize::from(exp_ok),
             usize::from(self.dmabuf_registered)
         );
         true
@@ -300,8 +283,9 @@ impl Coda960AsyncDecoder {
             return;
         }
         let mut b = mmap_buffer(V4L2_BUF_TYPE_VIDEO_CAPTURE, idx);
-        if unsafe { xioctl(dev.fd.as_raw_fd(), VIDIOC_QBUF, &raw mut b) }.is_ok() {
-            dev.cap_bufs[i].in_display = false;
+        match unsafe { xioctl(dev.fd.as_raw_fd(), VIDIOC_QBUF, &raw mut b) } {
+            Ok(()) => dev.cap_bufs[i].in_display = false,
+            Err(e) => vpu_log!("CODA QBUF CAP idx={idx} failed: {e}"),
         }
     }
 
@@ -357,7 +341,6 @@ impl Coda960AsyncDecoder {
     pub fn prewarm(
         &mut self,
         ipc: &mut VideoIpcServer,
-        flight_rec: &FlightVpuEmitter,
         eager_drm_register: bool,
         wait_ms: u64,
     ) -> bool {
@@ -366,7 +349,6 @@ impl Coda960AsyncDecoder {
         }
         let t0_us = now_us();
         eprintln!("BOOT_STAGE stage=vpu_prewarm_start ts_us={t0_us}");
-        flight_rec.emit_boot_stage("vpu_prewarm_start", t0_us, None, None);
 
         if !self.queue_prewarm_frame() {
             return false;
@@ -404,26 +386,12 @@ impl Coda960AsyncDecoder {
 
         let t1_us = now_us();
         let elapsed_ms = ((t1_us - t0_us) as f64) / 1000.0;
-        let (cap_count, exp_ok) = self
-            .dev
-            .as_ref()
-            .map_or((0, false), |d| (d.cap_bufs.len(), d.cap_expbuf_ok));
+        let cap_count = self.dev.as_ref().map_or(0, |d| d.cap_bufs.len());
         eprintln!(
             "BOOT_STAGE stage=vpu_prewarm_ready ts_us={t1_us} elapsed_ms={elapsed_ms:.2} bufs={cap_count} \
-             dmabuf_exported={} drm_registered={} synthetic_recycled={}",
-            usize::from(exp_ok),
+             dmabuf_exported=1 drm_registered={} synthetic_recycled={}",
             usize::from(self.dmabuf_registered),
             usize::from(recycled)
-        );
-        flight_rec.emit_boot_stage(
-            "vpu_prewarm_ready",
-            t1_us,
-            Some(elapsed_ms),
-            Some(if self.dmabuf_registered {
-                "drm_registered"
-            } else {
-                "dmabuf_exported"
-            }),
         );
         true
     }

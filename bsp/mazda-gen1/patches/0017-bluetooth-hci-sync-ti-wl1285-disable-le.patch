@@ -3,32 +3,18 @@ Subject: [PATCH] Bluetooth: hci_sync: disable LE stage-2 init on TI WL1285Q BR/E
 
 The Mazda Gen-1 TI WL1285Q Bluetooth controller (manufacturer ID 13, Texas
 Instruments) operates as a Classic BR/EDR controller with Stock TI128x_INIT.bts
-and rejects mainline Linux 7.x LE stage-2 setup commands (including
-HCI_OP_LE_READ_SUPPORTED_STATES returning -ENOSYS or -EILSEQ), aborting hci0
+and rejects mainline Linux 7.x LE stage-2 setup commands, aborting hci0
 initialization before BlueZ can bind.
 
 Clear LMP_LE and LMP_HOST_LE on TI BR/EDR-capable controllers in
-hci_init2_sync() and tolerate -ENOSYS/-EILSEQ from
-HCI_OP_LE_READ_SUPPORTED_STATES so hci0 initializes cleanly in BR/EDR mode.
+hci_init2_sync() right before the lmp_le_capable() gate so hci0 skips
+le_init2 and initializes cleanly in BR/EDR mode without altering LE error
+handling for other controllers.
 ---
 diff --git a/net/bluetooth/hci_sync.c b/net/bluetooth/hci_sync.c
 --- a/net/bluetooth/hci_sync.c
 +++ b/net/bluetooth/hci_sync.c
-@@ -4300,8 +4300,11 @@
- /* Read LE Supported States */
- static int hci_le_read_supported_states_sync(struct hci_dev *hdev)
- {
--	return __hci_cmd_sync_status(hdev, HCI_OP_LE_READ_SUPPORTED_STATES,
--				     0, NULL, HCI_CMD_TIMEOUT);
-+	int err = __hci_cmd_sync_status(hdev, HCI_OP_LE_READ_SUPPORTED_STATES,
-+					0, NULL, HCI_CMD_TIMEOUT);
-+	if (err == -ENOSYS || err == -EILSEQ)
-+		return 0;
-+	return err;
- }
- 
- /* LE Controller init stage 2 command sequence */
-@@ -4333,6 +4336,11 @@
+@@ -4333,6 +4333,11 @@
  		hci_dev_clear_flag(hdev, HCI_BREDR_ENABLED);
  	}
  

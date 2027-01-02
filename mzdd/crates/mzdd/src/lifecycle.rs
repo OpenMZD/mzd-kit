@@ -341,7 +341,6 @@ impl ReactorCtx {
             LifecycleRequest::UsbUpdate(ref usb_req) => {
                 invoke_usb_update(
                     usb_req,
-                    &self.cli.stock_backup,
                     &mut self.server.engine.flight,
                     ts_ms,
                     &mut sleep_lvds_before_reboot,

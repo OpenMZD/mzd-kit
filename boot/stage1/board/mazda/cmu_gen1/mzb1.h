@@ -196,8 +196,8 @@ static inline bool mzb1_is_settled(const struct mzb1_block *blk)
 }
 
 /*
- * Pure C11 single-slot Stage 1 boot state machine (exact mirror of
- * boot/crates/mzd-boot-layout/src/mzb1.rs::evaluate_stage1_boot()).
+ * Pure C11 single-slot Stage 1 boot state machine (verified by
+ * boot/stage1/tests/mzb1_v2_test.c).
  *
  * Priority order:
  *   1. Hardware Back key held -> Stage 2 (RC_OK, zero boot1 writes)

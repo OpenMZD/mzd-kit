@@ -38,28 +38,34 @@ pub const RAM_STAGE_FILES: &[&str] = &[
     "drive-diag-hw-prefs.cfg",
 ];
 
+/// Allowlisted non-PII hardware preference keys written by `mzdd-core::prefs::HwPrefs::encode()`.
 const HW_PREFS_ALLOWLIST: &[&str] = &[
-    "display_brightness",
-    "display_brightness_day",
-    "display_brightness_night",
-    "night_mode_policy",
-    "camera_guide_lines",
-    "boot_splash_enabled",
-    "audio_balance",
-    "audio_fade",
-    "audio_bass",
-    "audio_treble",
-    "audio_alc",
-    "audio_centerpoint",
-    "audio_audiopilot",
-    "beep_enabled",
-    "clock_24h",
-    "speed_unit_kmh",
-    "temp_unit_celsius",
-    "steering_track_inverted",
-    "nav_volume_offset",
-    "phone_volume_offset",
-    "tts_volume_offset",
+    "version",
+    "night_mode",
+    "day_pct",
+    "night_pct",
+    "night_trim",
+    "screen_off_timeout",
+    "wake_for_nav",
+    "media_vol",
+    "nav_vol",
+    "call_vol",
+    "music_muted",
+    "camera_ever_detected",
+    "hud_equipped",
+    "ieloop_equipped",
+    "hud_active",
+    "hud_auto_brightness",
+    "hud_brightness",
+    "hud_calibration",
+    "hud_height",
+    "eq_bass",
+    "eq_treble",
+    "eq_fade",
+    "eq_balance",
+    "eq_speed_volume",
+    "eq_centerpoint",
+    "eq_audiopilot",
 ];
 
 #[derive(Deserialize)]
@@ -476,10 +482,6 @@ pub fn sample_wifi_1hz_with_raw(ts_s: u64, event: &'static str) -> (WifiSample, 
     (s, raw_iw)
 }
 
-pub fn sample_wifi_1hz(ts_s: u64, event: &'static str) -> WifiSample {
-    sample_wifi_1hz_with_raw(ts_s, event).0
-}
-
 pub fn sample_telemetry(ts_s: u64) -> TelemetrySample {
     let load1 = fs::read_to_string("/proc/loadavg")
         .ok()
@@ -705,7 +707,7 @@ pub fn format_wlcore_full_dump(wlcore_dir: &Path) -> String {
             String::from_utf8_lossy(&bytes)
         ));
     }
-    for sub in ["fw_stats", "wl12xx/fw_stats", "wl18xx/fw_stats"] {
+    for sub in ["fw_stats", "wl12xx/fw_stats"] {
         let dir = wlcore_dir.join(sub);
         let Ok(meta) = fs::symlink_metadata(&dir) else {
             continue;

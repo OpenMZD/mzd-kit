@@ -408,10 +408,11 @@ impl MzdCoreEngine {
             err_ack(AckStatus::InhibitedByReverse, "blocked in reverse")
         } else if self.telem.speed_kph_x10() > 0 {
             err_ack(AckStatus::BlockedByInterlock, "blocked while moving")
-        } else if !self.cfg.allow_sim_inject {
-            err_ack(AckStatus::DisabledByPolicy, "bench diagnostic only")
         } else {
-            ok_ack("test pattern toggled", false)
+            err_ack(
+                AckStatus::Unsupported,
+                "camera test pattern not implemented",
+            )
         }
     }
 

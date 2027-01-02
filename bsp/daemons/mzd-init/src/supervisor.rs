@@ -5,7 +5,7 @@
 //! immediately to `SIGCHLD`, `SIGTERM`, `SupervisorCmd`, and exact restart backoff deadlines.
 
 use crate::hardware::promote_pid_nice0;
-use crate::util::{init_log, is_exec, is_regular, is_symlink, reboot_system, sync_all_fs};
+use crate::util::{init_log, is_regular, is_symlink, reboot_system, sync_all_fs};
 use std::fs::{self, OpenOptions};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::RawFd;
@@ -54,7 +54,6 @@ pub struct ServiceSpec {
     pub max_log_bytes: u64,
     pub restart: RestartPolicy,
     pub nice: i32,
-    pub crash_rescue_stock: Option<PathBuf>,
     pub console_tty: Option<PathBuf>,
 }
 
@@ -86,7 +85,6 @@ struct ManagedService {
     started_at: Option<Instant>,
     next_start_at: Option<Instant>,
     backoff_secs: u64,
-    recent_crashes: Vec<Instant>,
     stopped: bool,
 }
 
@@ -96,12 +94,6 @@ pub fn next_backoff_secs(current: u64, uptime: Duration) -> u64 {
     } else {
         current.saturating_mul(2).min(15)
     }
-}
-
-pub fn record_crash_and_check_rescue(recent: &mut Vec<Instant>, now: Instant) -> bool {
-    recent.retain(|&ts| now.saturating_duration_since(ts) <= Duration::from_secs(30));
-    recent.push(now);
-    recent.len() >= 3
 }
 
 pub fn rotate_log_if_needed(log_file: &Path, max_bytes: u64) {
@@ -147,15 +139,13 @@ pub fn create_wakeup_channel() -> (SupervisorHandle, Receiver<SupervisorCmd>, Ra
 pub struct Supervisor {
     services: Vec<ManagedService>,
     proc_dir: PathBuf,
-    boot_bin: PathBuf,
 }
 
 impl Supervisor {
-    pub fn new(proc_dir: PathBuf, boot_bin: PathBuf) -> Self {
+    pub fn new(proc_dir: PathBuf) -> Self {
         Self {
             services: Vec::new(),
             proc_dir,
-            boot_bin,
         }
     }
 
@@ -174,7 +164,6 @@ impl Supervisor {
             started_at: None,
             next_start_at: Some(Instant::now()),
             backoff_secs: 1,
-            recent_crashes: Vec::new(),
             stopped: false,
         };
         Self::try_spawn(&mut svc);
@@ -275,25 +264,6 @@ impl Supervisor {
                 "SUPERVISOR_EXIT: service={} pid={pid}",
                 svc.spec.name
             ));
-            if let Some(ref stock) = svc.spec.crash_rescue_stock
-                && record_crash_and_check_rescue(&mut svc.recent_crashes, now)
-                && is_regular(stock)
-                && is_exec(&self.boot_bin)
-            {
-                svc.recent_crashes.clear();
-                svc.stopped = true;
-                svc.next_start_at = None;
-                init_log(&format!(
-                    "CRASH_RESCUE: service={} -> mzd-boot reboot-stock {}",
-                    svc.spec.name,
-                    stock.display()
-                ));
-                let _ = Command::new(&self.boot_bin)
-                    .args(["reboot-stock", "--stock-toob", &stock.to_string_lossy()])
-                    .stdin(Stdio::null())
-                    .spawn();
-                continue;
-            }
             svc.backoff_secs = next_backoff_secs(svc.backoff_secs, uptime);
             svc.next_start_at = Some(now + Duration::from_secs(svc.backoff_secs));
         }

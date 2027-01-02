@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! `mzd-boot` CLI: read-only preflight, dry-run eMMC layout planner, factory revert
-//! verifier, Fast USB Live-CD Dev Boot override, and Stock Mazda 3.0.35 escape.
+//! verifier, `.mzd` bundle verifier, `MZB1` control-block manager, hosted USB prompt,
+//! and Fast USB Live-CD Dev Boot override.
 //!
-//! Strictly `#![forbid(unsafe_code)]`; performs ZERO internal flash writes.
+//! Strictly `#![forbid(unsafe_code)]`; `mzb1` subcommands update `/dev/mmcblk0boot1`, while
+//! all other subcommands perform zero internal flash writes.
 
 #![forbid(unsafe_code)]
 
@@ -15,23 +17,19 @@ mod usb_prompt;
 #[cfg(test)]
 mod tests;
 
-use mzd_boot_kexec::kexec::DEFAULT_STOCK_TOOB_PATH;
 use mzd_boot_menu::state::{
     sanitize_os_label, sanitize_os_version, split_os_name_version, DEFAULT_INSTALLED_NAME,
 };
 use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 /// Exit code matching FMVSS 111 Reverse-gear kexec deferral.
 pub(crate) const EXIT_DEFERRED_ON_REVERSE: u8 = 13;
 
-pub(crate) const POST_SWITCH_ROOT_STOCK_TOOB_PATH: &str = "/run/mzd-boot/ffx00-stock.bin";
-
 pub(crate) fn print_usage() {
     eprintln!(
-        "mzd-boot {} (ZERO internal flash writes)\n\
+        "mzd-boot {}\n\
          \n\
          Usage:\n\
            mzd-boot preflight [--mtd0 <PATH>] [--mtd1 <PATH>] [--mtd2 <PATH>] [--mtd3 <PATH>] [--mbr <PATH>] [--total-sectors <N>] [--json]\n\
@@ -48,12 +46,11 @@ pub(crate) fn print_usage() {
                          [--status-notice <TEXT>] [--error-code <CODE>] [--error-detail <TEXT>]\n\
                          [--focus <N>] [--step <N>] [--pct <N>] [--eta-secs <N>] [--countdown <S>] [--paused] [--media-removed]\n\
            mzd-boot usb-prompt --stdin-keys --no-hw-io --bundle <FILE.mzd> [--os-name <NAME>] [--os-version <VER>]\n\
-                               [--installed-name <NAME>] [--installed-version <VER>] [--stock-toob <PATH>] [--drm-device <PATH>]\n\
+                               [--installed-name <NAME>] [--installed-version <VER>] [--drm-device <PATH>]\n\
                                [--allow-install | --no-install] [--headless] [--dump-png <PATH>]\n\
-           mzd-boot live-usb-boot (--bundle <FILE.mzd> | --usb-dir <DIR> | --scan-dev) [--poll-ms <MS>] [--cmdline-file <PATH>]\n\
-                                  [--stock-toob <PATH>] [--reverse-gpio <PATH>] [--reverse-active-low|--reverse-active-high]\n\
-                                  [--escape-flag <PATH>] [--no-evdev] [--dry-run] [--load-only] [--json]\n\
-           mzd-boot reboot-stock [--stock-toob <PATH>] [--dry-run] [--load-only] [--json]\n\
+           mzd-boot live-usb-boot --bundle <FILE.mzd> [--cmdline-file <PATH>]\n\
+                                  [--reverse-gpio <PATH>] [--reverse-active-low|--reverse-active-high]\n\
+                                  [--dry-run] [--load-only] [--json]\n\
            mzd-boot --help",
         env!("CARGO_PKG_VERSION")
     );
@@ -97,16 +94,6 @@ pub(crate) fn json_escape(s: &str) -> String {
         }
     }
     out
-}
-
-pub(crate) fn resolve_stock_toob_default(configured: &Path) -> PathBuf {
-    if configured == Path::new(DEFAULT_STOCK_TOOB_PATH) && !configured.exists() {
-        let post_sr = Path::new(POST_SWITCH_ROOT_STOCK_TOOB_PATH);
-        if post_sr.exists() {
-            return post_sr.to_path_buf();
-        }
-    }
-    configured.to_path_buf()
 }
 
 pub(crate) fn read_installed_os_name_and_version(
@@ -156,9 +143,8 @@ pub(crate) fn run(args: &[String]) -> Result<CmdResult, String> {
         "usb-prompt" => usb_prompt::run_usb_prompt(&args[2..]),
         "preflight" => plan::run_preflight(&args[2..]),
         "live-usb-boot" => bundle_kexec::run_live_usb_boot(&args[2..]),
-        "reboot-stock" => bundle_kexec::run_reboot_stock(&args[2..]),
         other => Err(format!(
-            "unknown subcommand '{other}' (expected preflight, plan, verify-revert, verify-bundle, mzb1, menu, usb-prompt, live-usb-boot, or reboot-stock)"
+            "unknown subcommand '{other}' (expected preflight, plan, verify-revert, verify-bundle, mzb1, menu, usb-prompt, or live-usb-boot)"
         )),
     }
 }

@@ -12,7 +12,6 @@ use super::{PathAProgressPhase, lerp_pct};
 use crate::sha256::{Digest, Sha256};
 use crate::tar_stream::{
     MAX_CPIO_ZST_COMPRESSED_BYTES, TarWritebackMode, extract_cpio_zst_reader_to_dir_with_writeback,
-    hash_os_rootfs_tree,
 };
 use crate::{
     ExtractedStockComponents, OptionA2Error, SECTOR_SIZE, extract_stock_components_from_ffx00,
@@ -32,29 +31,6 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
-
-/// Populate `p3:/mzd-boot/factory/` with this vehicle's own extracted Stock `3.0.35` boot images
-/// (`stock-zimage`, `stock-initrd`, `stock-cmdline` from `/dev/ffx00` `1..=7,788` — zero
-/// redistribution!), factory backups (`mbr-factory.bin`, `ffx00-sector0.bin`), and the verified
-/// Boot Menu / Recovery image (`stage2-overlay.cpio.gz` or `stage2-overlay.cpio`).
-pub fn stage_two_stage_p3_factory_files(
-    p3_dir: &Path,
-    raw_mbr: &[u8; SECTOR_SIZE],
-    raw_s0: &[u8; SECTOR_SIZE],
-    ffx00_path: &Path,
-    stage2_overlay_bytes: &[u8],
-    expected_stage2_overlay_sha256: Option<Digest>,
-) -> Result<(), OptionA2Error> {
-    stage_two_stage_p3_factory_files_with_progress(
-        p3_dir,
-        raw_mbr,
-        raw_s0,
-        ffx00_path,
-        stage2_overlay_bytes,
-        expected_stage2_overlay_sha256,
-        |_, _| {},
-    )
-}
 
 /// Refresh `p3:/mzd-boot/factory/{ffx00-sector0.bin,stock-zimage,stock-initrd,stock-cmdline}`
 /// atomically from live `/dev/ffx00` `FactoryStock` during post-`.up` self-repair, preserving
@@ -82,9 +58,8 @@ pub(super) fn refresh_p3_stock_factory_files_from_live_ffx00(
     Ok(stock)
 }
 
-/// Progress-reporting variant of [`stage_two_stage_p3_factory_files`] using incremental
-/// double-buffered `sync_file_range` writeback for `stock-zimage`, `stock-initrd`, and
-/// `stage2-overlay`.
+/// Populate `p3:/mzd-boot/factory/` with this vehicle's own extracted Stock `3.0.35` boot images,
+/// factory backups, and verified Boot Menu / Recovery image using incremental writeback.
 pub(super) fn stage_two_stage_p3_factory_files_with_progress<F>(
     p3_dir: &Path,
     raw_mbr: &[u8; SECTOR_SIZE],
@@ -368,7 +343,6 @@ where
 pub(super) struct StageProgressRange {
     pub(super) extract_start: u8,
     pub(super) extract_end: u8,
-    pub(super) verify_end: u8,
     pub(super) boot_start: u8,
     pub(super) boot_end: u8,
 }
@@ -424,13 +398,6 @@ pub(super) fn stage_os_from_mzd_with_progress(
             ir_rel.as_str()
         )));
     }
-    on_progress(PathAProgressPhase::Verifying, range.extract_end);
-    let verify = hash_os_rootfs_tree(&rootfs_dst, |done, total| {
-        on_progress(
-            PathAProgressPhase::Verifying,
-            lerp_pct(range.extract_end, range.verify_end, done, total),
-        );
-    })?;
 
     on_progress(PathAProgressPhase::InstallingOs, range.boot_start);
     stage_os_boot_files_from_mzd_with_progress(reader, os_dir.as_path(), |done, total| {
@@ -452,5 +419,5 @@ pub(super) fn stage_os_from_mzd_with_progress(
     sync_dir_durable(&os_dir);
     on_progress(PathAProgressPhase::InstallingOs, range.boot_end);
 
-    Ok((meta, verify.tree_sha256))
+    Ok((meta, ext.archive_sha256))
 }

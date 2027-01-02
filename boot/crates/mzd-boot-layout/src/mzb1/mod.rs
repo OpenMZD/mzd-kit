@@ -17,9 +17,9 @@
 //! - Dual-sector arbitration always picks the CRC-32-valid v2 copy with the highest monotonic
 //!   `seq: u64`; a power cut mid-write can corrupt at most one copy while the opposite sector
 //!   remains intact.
-//! - Binary wire layout and state machine match `boot/stage1/board/mazda/cmu_gen1/mzb1.h`
-//!   byte-for-byte (enforced by compile-time `size_of`/`offset_of!` assertions, golden IEEE
-//!   CRC-32 `0xDCDC286A`, and the shared 12-case truth-table tests).
+//! - Binary wire layout matches `boot/stage1/board/mazda/cmu_gen1/mzb1.h` byte-for-byte
+//!   (enforced by C11 `_Static_assert` + `mzb1_v2_test.c`, golden IEEE CRC-32 `0xDCDC286A`,
+//!   and the `mzb1.h` ABI contract test).
 
 #![forbid(unsafe_code)]
 
@@ -181,57 +181,6 @@ pub enum Mzb1Error {
     NoValidCopy,
 }
 
-/// Exact C-ABI `#[repr(C)]` layout mirroring `struct mzb1_block` in
-/// `boot/stage1/board/mazda/cmu_gen1/mzb1.h` (512 bytes, zero implicit padding).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(C)]
-pub struct Mzb1Raw {
-    pub magic: [u8; 4],
-    pub schema_ver: u16,
-    pub flags: u16,
-    pub seq: u64,
-    pub trial_pending: u8,
-    pub reserved0: u8,
-    pub default_os: u8,
-    pub boot_attempts: u8,
-    pub max_attempts: u8,
-    pub next_action: u8,
-    pub stage2_part_num: u8,
-    pub os_part_num: u8,
-    pub last_stage1_rc: u32,
-    pub min_stage1_abi: u32,
-    pub p3_start_lba: u64,
-    pub p3_sectors: u64,
-    pub p4_start_lba: u64,
-    pub p4_sectors: u64,
-    pub reserved: [u8; 444],
-    pub crc32: u32,
-}
-
-const _: () = {
-    assert!(std::mem::size_of::<Mzb1Raw>() == MZB1_SIZE);
-    assert!(std::mem::offset_of!(Mzb1Raw, magic) == 0x000);
-    assert!(std::mem::offset_of!(Mzb1Raw, schema_ver) == 0x004);
-    assert!(std::mem::offset_of!(Mzb1Raw, flags) == 0x006);
-    assert!(std::mem::offset_of!(Mzb1Raw, seq) == 0x008);
-    assert!(std::mem::offset_of!(Mzb1Raw, trial_pending) == 0x010);
-    assert!(std::mem::offset_of!(Mzb1Raw, reserved0) == 0x011);
-    assert!(std::mem::offset_of!(Mzb1Raw, default_os) == 0x012);
-    assert!(std::mem::offset_of!(Mzb1Raw, boot_attempts) == 0x013);
-    assert!(std::mem::offset_of!(Mzb1Raw, max_attempts) == 0x014);
-    assert!(std::mem::offset_of!(Mzb1Raw, next_action) == 0x015);
-    assert!(std::mem::offset_of!(Mzb1Raw, stage2_part_num) == 0x016);
-    assert!(std::mem::offset_of!(Mzb1Raw, os_part_num) == 0x017);
-    assert!(std::mem::offset_of!(Mzb1Raw, last_stage1_rc) == 0x018);
-    assert!(std::mem::offset_of!(Mzb1Raw, min_stage1_abi) == 0x01C);
-    assert!(std::mem::offset_of!(Mzb1Raw, p3_start_lba) == 0x020);
-    assert!(std::mem::offset_of!(Mzb1Raw, p3_sectors) == 0x028);
-    assert!(std::mem::offset_of!(Mzb1Raw, p4_start_lba) == 0x030);
-    assert!(std::mem::offset_of!(Mzb1Raw, p4_sectors) == 0x038);
-    assert!(std::mem::offset_of!(Mzb1Raw, reserved) == 0x040);
-    assert!(std::mem::offset_of!(Mzb1Raw, crc32) == MZB1_CRC_OFFSET);
-};
-
 /// Validated high-level single-slot `MZB1 v2` boot-control block.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mzb1ControlBlock {
@@ -313,24 +262,4 @@ impl Mzb1Arbitration {
         let bytes = updated.encode()?;
         Ok((self.next_write_sector, bytes))
     }
-}
-
-/// Pure-Rust mirror of Stage 1's single-slot boot decision state machine (`mzb1.h::mzb1_plan_boot`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Mzb1Stage1Target {
-    /// Boot the single custom OS on `os_part_num:/mzd-boot/os/boot/`, with `attempt` (`0` on
-    /// settled steady-state zero-write boot, or `1..=max_attempts` during an active 3-strike trial).
-    CustomOs { attempt: u8 },
-    /// Enter Stage 2 Boot Menu / Recovery on `stage2_part_num`.
-    Stage2 { reason_rc: u32 },
-    /// Boot preserved factory Mazda Connect from `stage2_part_num:/mzd-boot/factory/`.
-    Stock,
-}
-
-/// Outcome of evaluating a single Stage 1 boot cycle against an `Mzb1ControlBlock`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Mzb1Stage1Decision {
-    pub target: Mzb1Stage1Target,
-    /// Updated `MZB1 v2` block to commit atomically to `next_write_sector` (if `Some`).
-    pub next_block: Option<Mzb1ControlBlock>,
 }

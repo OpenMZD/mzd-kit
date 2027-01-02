@@ -331,7 +331,7 @@ fn path_a_unified_cpio_rootfs_swap_preserves_symlinks_and_verifies_sha256() {
         &base.join("initial.mzd"),
         &TestMzdBundleSpec::os_only("initial-os", "InitialOS", "0.1.0", cpio_bytes.clone()),
     );
-    let (init_meta, init_tree_sha) =
+    let (init_meta, init_archive_sha) =
         seed_staged_os_from_mzd(&p4_dir, OS_DIR_REL_PATH, &init_bundle, Some("2.0.0"));
     assert_eq!(init_meta.name, "InitialOS");
 
@@ -372,7 +372,7 @@ fn path_a_unified_cpio_rootfs_swap_preserves_symlinks_and_verifies_sha256() {
     // 2. Matching SHA-256 succeeds and preserves POSIX permissions & symlinks!
     let swap = execute_single_slot_update(&make_cpio_opts(good_bundle))
         .expect("single-slot update from unified CPIO initramfs");
-    assert_eq!(swap.rootfs_sha256, init_tree_sha.to_string());
+    assert_eq!(swap.rootfs_sha256, init_archive_sha.to_string());
     let meta_after = load_os_meta(&p4_dir.join(OS_META_REL_PATH)).unwrap();
     assert_eq!(meta_after.id.as_deref(), Some("fat32-os"));
     assert_eq!(
@@ -826,24 +826,24 @@ fn single_slot_update_with_progress_emits_smooth_monotonic_zero_to_hundred() {
     assert_eq!(events.last(), Some(&(PathAProgressPhase::Done, 100)));
     let mut prev = 0u8;
     let mut distinct_extract = std::collections::BTreeSet::new();
-    let mut distinct_verify = std::collections::BTreeSet::new();
     let mut distinct_boot = std::collections::BTreeSet::new();
     for &(phase, pct) in &events {
         assert!(pct >= prev, "progress regressed: {pct} < {prev}");
         prev = pct;
-        if phase == PathAProgressPhase::InstallingOs && pct > 2 && pct < 72 {
+        if phase == PathAProgressPhase::InstallingOs && pct > 2 && pct < 80 {
             distinct_extract.insert(pct);
-        }
-        if phase == PathAProgressPhase::Verifying && (72..=80).contains(&pct) {
-            distinct_verify.insert(pct);
         }
         if phase == PathAProgressPhase::InstallingOs && pct > 80 && pct < 91 {
             distinct_boot.insert(pct);
         }
     }
     assert!(distinct_extract.len() >= 4);
-    assert!(distinct_verify.len() >= 3);
     assert!(distinct_boot.len() >= 2);
+    assert!(
+        events
+            .iter()
+            .any(|(p, _)| *p == PathAProgressPhase::Verifying)
+    );
     assert!(
         events
             .iter()

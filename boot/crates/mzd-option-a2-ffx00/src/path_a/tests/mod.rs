@@ -75,12 +75,6 @@ pub(super) fn compact_test_shrink_policy() -> ShrinkPolicy {
         min_p1_mib: 24,
         align_sectors: 2048,
         min_p3_mib: 16,
-        ext4_overhead_pct: 6,
-        ext4_fixed_reserve_mib: 2,
-        persist_target_pct: 20,
-        min_persist_mib: 2,
-        max_persist_mib: 8,
-        min_slot_mib: 4,
     }
 }
 
@@ -745,8 +739,7 @@ pub(super) fn seed_staged_os_from_mzd(
         mzd_boot_version,
         StageProgressRange {
             extract_start: 0,
-            extract_end: 70,
-            verify_end: 80,
+            extract_end: 80,
             boot_start: 80,
             boot_end: 95,
         },

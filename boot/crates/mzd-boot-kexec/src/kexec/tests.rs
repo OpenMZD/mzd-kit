@@ -3,7 +3,6 @@
 #![forbid(unsafe_code)]
 
 use super::bundle::has_valid_initramfs_magic;
-use super::live_usb::{inspect_and_verify_usb_dir, select_best_usb_in_pass, InspectedUsb};
 use super::shim::ARM_SHIM_BODY_WORDS;
 use super::*;
 use crate::fdt::{read_chosen_bootargs, FDT_MAGIC};
@@ -131,11 +130,6 @@ fn write_sample_mzd(out: &Path, tamper_kernel: bool) {
     );
 }
 
-fn write_sample_usb(dir: &Path) {
-    fs::create_dir_all(dir).unwrap();
-    write_sample_mzd(&dir.join("test-live-os.mzd"), false);
-}
-
 #[test]
 fn shim_length_and_tail_words_match_verified_contract() {
     assert_eq!((ARM_SHIM_BODY_WORDS.len() + 3) * 4, ARM_SHIM_BYTES);
@@ -155,44 +149,20 @@ fn shim_length_and_tail_words_match_verified_contract() {
 }
 
 #[test]
-fn removable_usb_filter_rejects_internal_flash_devices() {
-    for ok in ["sda", "sda1", "sdb2", "sdc10"] {
-        assert!(is_removable_usb_block_name(ok), "{ok} should be accepted");
-    }
-    for bad in [
-        "mmcblk0",
-        "mmcblk0p1",
-        "mmcblk0p2",
-        "mtd0",
-        "mtd2",
-        "ubi0",
-        "ffx00",
-        "loop0",
-        "zram0",
-        "sd",
-        "sd1",
-        "../sda1",
-    ] {
-        assert!(!is_removable_usb_block_name(bad), "{bad} must be rejected");
-    }
-}
-
-#[test]
 fn live_usb_end_to_end_patches_loop_guard_and_executes_kexec_order() {
     let dir = temp_dir("e2e");
-    write_sample_usb(&dir);
+    let bundle = dir.join("test-live-os.mzd");
+    write_sample_mzd(&bundle, false);
     let cmdline = dir.join("cmdline");
     fs::write(&cmdline, "console=ttymxc1,115200 direct_ibc=1\n").unwrap();
     let rev_gpio = dir.join("rev-val");
     fs::write(&rev_gpio, "0\n").unwrap(); // raw active-HIGH: 0 = Park
 
     let opts = LiveUsbOptions {
-        usb_dir: Some(dir.clone()),
+        bundle: Some(bundle),
         cmdline_path: cmdline,
-        stock_toob_path: dir.join("no-stock.bin"),
         reverse_gpio_path: Some(rev_gpio),
         reverse_active_low: Some(false),
-        probe_evdev: false,
         ..LiveUsbOptions::default()
     };
     let mut transport = MockKexecTransport::default();
@@ -223,9 +193,10 @@ fn live_usb_end_to_end_patches_loop_guard_and_executes_kexec_order() {
 }
 
 #[test]
-fn loop_guard_reverse_defer_tamper_and_boot_stock_priority() {
+fn loop_guard_reverse_defer_and_tamper_fail_closed() {
     let dir = temp_dir("guards");
-    write_sample_usb(&dir);
+    let bundle = dir.join("test-live-os.mzd");
+    write_sample_mzd(&bundle, false);
     let cmdline = dir.join("cmdline");
     let rev_dir = dir.join("gpio_rev");
     fs::create_dir_all(&rev_dir).unwrap();
@@ -236,12 +207,10 @@ fn loop_guard_reverse_defer_tamper_and_boot_stock_priority() {
     // 1. Loop guard suppresses re-kexec when already running Live USB.
     fs::write(&cmdline, "console=ttymxc1,115200 mzd_boot.live_usb=1\n").unwrap();
     let mut transport = MockKexecTransport::default();
-    let mut opts = LiveUsbOptions {
-        usb_dir: Some(dir.clone()),
+    let opts = LiveUsbOptions {
+        bundle: Some(bundle.clone()),
         cmdline_path: cmdline.clone(),
-        stock_toob_path: dir.join("no-stock.bin"),
         reverse_gpio_path: Some(rev_val.clone()),
-        probe_evdev: false,
         ..LiveUsbOptions::default()
     };
     assert!(matches!(
@@ -260,38 +229,14 @@ fn loop_guard_reverse_defer_tamper_and_boot_stock_priority() {
 
     // 3. Clear Reverse + tamper kernel -> fail closed!
     fs::write(&rev_val, "1\n").unwrap(); // active_low=1 + value=1 => Park
-    write_sample_mzd(&dir.join("test-live-os.mzd"), true);
+    write_sample_mzd(&bundle, true);
     assert!(matches!(
         run_live_usb_override(&opts, &mut transport),
         Err(KexecError::IntegrityMismatch(_))
     ));
     assert!(transport.calls.is_empty());
 
-    // 4. boot-stock marker overrides even a tampered .mzd bundle!
-    fs::write(dir.join("boot-stock"), b"").unwrap();
-    assert!(matches!(
-        run_live_usb_override(&opts, &mut transport).unwrap(),
-        LiveUsbOutcome::EscapeWithoutStock { .. }
-    ));
-
-    // 5. Direct --bundle <FILE.mzd> mode boots cleanly without scanning usb_dir.
-    let direct_mzd = dir.join("direct.mzd");
-    write_sample_mzd(&direct_mzd, false);
-    let direct_opts = LiveUsbOptions {
-        bundle: Some(direct_mzd),
-        cmdline_path: cmdline,
-        stock_toob_path: dir.join("no-stock.bin"),
-        reverse_gpio_path: Some(rev_val),
-        probe_evdev: false,
-        dry_run: true,
-        ..LiveUsbOptions::default()
-    };
-    assert!(matches!(
-        run_live_usb_override(&direct_opts, &mut transport).unwrap(),
-        LiveUsbOutcome::LiveUsbReady { .. }
-    ));
-
-    // 5. Rejects segment overlap with lvds_fb0 carveout.
+    // 4. Rejects segment overlap with lvds_fb0 carveout.
     let bad_seg = vec![KexecSegmentSpec {
         name: "overlap-fb0",
         phys_addr: PHYS_LVDS_FB0_START,
@@ -300,20 +245,7 @@ fn loop_guard_reverse_defer_tamper_and_boot_stock_priority() {
     }];
     assert!(validate_kexec_segments(&bad_seg).is_err());
 
-    opts.dry_run = true;
     let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn unescapes_proc_mounts_octal_spaces() {
-    assert_eq!(
-        unescape_proc_mounts_field("/tmp/mnt/NO\\040NAME"),
-        "/tmp/mnt/NO NAME"
-    );
-    assert_eq!(
-        unescape_proc_mounts_field("/mnt/a\\011b\\134c"),
-        "/mnt/a\tb\\c"
-    );
 }
 
 #[test]
@@ -341,42 +273,6 @@ fn corrupt_active_low_fails_closed_and_ddr_bounds_enforced() {
         data: vec![0u8; 64],
     }];
     assert!(validate_kexec_segments(&high_seg).is_err());
-
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn multi_usb_boot_stock_preempts_live_usb_and_integrity_error() {
-    let dir = temp_dir("multi-usb");
-    let usb_a = dir.join("sda1");
-    let usb_b = dir.join("sdb1");
-    write_sample_usb(&usb_a);
-    fs::create_dir_all(&usb_b).unwrap();
-    fs::write(usb_b.join("boot-stock"), b"").unwrap();
-
-    let pass = vec![
-        ("/dev/sda1".to_string(), inspect_and_verify_usb_dir(&usb_a)),
-        ("/dev/sdb1".to_string(), inspect_and_verify_usb_dir(&usb_b)),
-    ];
-    let (selected, err) = select_best_usb_in_pass(pass);
-    assert!(err.is_none());
-    assert!(matches!(
-        selected,
-        Some((ref dev, InspectedUsb::BootStockMarker)) if dev == "/dev/sdb1"
-    ));
-
-    // Even when sda1 fails SHA-256 verification, sdb1 boot-stock rescue stick still wins!
-    write_sample_mzd(&usb_a.join("test-live-os.mzd"), true);
-    let pass2 = vec![
-        ("/dev/sda1".to_string(), inspect_and_verify_usb_dir(&usb_a)),
-        ("/dev/sdb1".to_string(), inspect_and_verify_usb_dir(&usb_b)),
-    ];
-    let (selected2, err2) = select_best_usb_in_pass(pass2);
-    assert!(err2.is_none());
-    assert!(matches!(
-        selected2,
-        Some((ref dev, InspectedUsb::BootStockMarker)) if dev == "/dev/sdb1"
-    ));
 
     let _ = fs::remove_dir_all(&dir);
 }

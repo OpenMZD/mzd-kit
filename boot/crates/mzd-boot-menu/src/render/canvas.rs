@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 use super::{COL_BG, SCREEN_H, SCREEN_PIXELS, SCREEN_W};
-use crate::font_inter::{glyph_index, FontStrike, ATLAS_ALPHA4};
+use crate::font_inter::{atlas_alpha4, FontStrike};
 
 /// Axis-aligned pixel rectangle on the 800×480 software framebuffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -216,8 +216,7 @@ impl Canvas {
     pub fn measure_text(font: &FontStrike, text: &str) -> i32 {
         let mut w = 0i32;
         for ch in text.chars() {
-            let g = &font.glyphs[glyph_index(ch)];
-            w += i32::from(g.advance_x);
+            w += i32::from(font.glyph(ch).advance_x);
         }
         w
     }
@@ -232,7 +231,7 @@ impl Canvas {
         let mut out = String::new();
         let mut acc = 0i32;
         for ch in text.chars() {
-            let adv = i32::from(font.glyphs[glyph_index(ch)].advance_x);
+            let adv = i32::from(font.glyph(ch).advance_x);
             if acc + adv > budget {
                 break;
             }
@@ -252,9 +251,10 @@ impl Canvas {
         color: u32,
         text: &str,
     ) {
+        let alpha_atlas = atlas_alpha4();
         let mut pen_x = x;
         for ch in text.chars() {
-            let g = &font.glyphs[glyph_index(ch)];
+            let g = font.glyph(ch);
             let gw = usize::from(g.width);
             let gh = usize::from(g.height);
             let gx0 = pen_x + i32::from(g.bearing_x);
@@ -263,7 +263,7 @@ impl Canvas {
             let mut p_idx = 0usize;
             for py in 0..gh {
                 for px in 0..gw {
-                    let byte = ATLAS_ALPHA4[base + (p_idx >> 1)];
+                    let byte = alpha_atlas[base + (p_idx >> 1)];
                     let a4 = if (p_idx & 1) == 0 {
                         byte >> 4
                     } else {

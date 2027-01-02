@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Linux syscall / ioctl FFI boundary for `SYS_kexec_load`, `SYS_reboot(KEXEC)`,
-//! eMMC `PARTITION_ACCESS=0` switch, LVDS PWM=0 blanking, and Commander Back key probing.
+//! and eMMC `PARTITION_ACCESS=0` switch.
 
 use super::{KexecError, KexecPlan, KexecTransport};
 #[cfg(target_os = "linux")]
@@ -33,13 +33,6 @@ pub(super) mod sys {
     #[cfg(target_arch = "x86_64")]
     pub const SYS_REBOOT: isize = 169;
 
-    pub const MS_RDONLY: usize = 0x1;
-    pub const MS_NOSUID: usize = 0x2;
-    pub const MS_NODEV: usize = 0x4;
-    pub const MS_NOEXEC: usize = 0x8;
-    pub const MNT_DETACH: i32 = 0x2;
-    pub const EVIOCGKEY_96: usize = 0x8060_4518;
-
     #[repr(C)]
     pub struct RawKexecSegment {
         pub buf: *const c_void,
@@ -52,14 +45,6 @@ pub(super) mod sys {
         pub fn syscall(num: isize, ...) -> isize;
         pub fn sync();
         pub fn ioctl(fd: i32, request: usize, ...) -> i32;
-        pub fn mount(
-            source: *const u8,
-            target: *const u8,
-            fstype: *const u8,
-            flags: usize,
-            data: *const c_void,
-        ) -> i32;
-        pub fn umount2(target: *const u8, flags: i32) -> i32;
     }
 }
 
@@ -132,53 +117,6 @@ pub fn switch_emmc_to_user_area(dev_path: &Path) -> Result<bool, KexecError> {
         ))
     })?;
     Ok(true)
-}
-
-#[cfg(target_os = "linux")]
-pub(super) fn linux_evdev_back_pressed() -> bool {
-    use std::os::unix::fs::OpenOptionsExt;
-    use std::os::unix::io::AsRawFd;
-
-    let entries = match fs::read_dir("/dev/input") {
-        Ok(rd) => rd,
-        Err(_) => return false,
-    };
-    const BACK_KEYCODES: [usize; 3] = [158, 14, 1]; // KEY_BACK, KEY_BACKSPACE, KEY_ESC
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
-            continue;
-        };
-        if !name_str.starts_with("event") {
-            continue;
-        }
-        let path = entry.path();
-        let Ok(file) = OpenOptions::new()
-            .read(true)
-            .custom_flags(O_NOFOLLOW_FLAG | O_CLOEXEC_FLAG | crate::toob::O_NONBLOCK_FLAG)
-            .open(&path)
-        else {
-            continue;
-        };
-        let mut key_bits = [0u8; 96];
-        // SAFETY: Valid open evdev fd and 96-byte writable buffer matching `EVIOCGKEY_96`.
-        let rc = unsafe { sys::ioctl(file.as_raw_fd(), sys::EVIOCGKEY_96, key_bits.as_mut_ptr()) };
-        if rc >= 0 {
-            for &code in &BACK_KEYCODES {
-                let byte_idx = code / 8;
-                let bit_mask = 1u8 << (code % 8);
-                if byte_idx < key_bits.len() && (key_bits[byte_idx] & bit_mask) != 0 {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-#[cfg(not(target_os = "linux"))]
-pub(super) fn linux_evdev_back_pressed() -> bool {
-    false
 }
 
 /// Native Linux `SYS_kexec_load` + `SYS_reboot(LINUX_REBOOT_CMD_KEXEC)` transport.

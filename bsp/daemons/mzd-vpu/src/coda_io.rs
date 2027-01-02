@@ -1,17 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Hot-path CODA960 frame submission (`try_submit`) and capture presentation (`drain_captures`).
+//! Hot-path CODA960 frame submission (`try_submit`) and DMABUF capture presentation (`drain_captures`).
 
-use crate::coda::{Coda960AsyncDecoder, SubmitOutcome, SubmitSlot, TS_RING};
-use crate::coda_dev::{CapturePixFmt, ZeroLagMode};
+use crate::coda::{Coda960AsyncDecoder, SubmitOutcome, TS_RING};
+use crate::coda_dev::ZeroLagMode;
 use crate::ipc::VideoIpcServer;
-use crate::mmap::{H264RingWriter, ShmSurface};
-use crate::pixel::{nv12_to_bgra, sample_nv12_right_edge_luma, yuv420_to_bgra};
+use crate::pixel::sample_nv12_right_edge_luma;
 use crate::prewarm::{
     FILLER_BYTES, extract_nal_payload, format_sps_hex, has_nal_type, has_vcl_slice,
 };
 use crate::sps_policy::{ActiveSpsOrigin, parse_h264_sps, should_cold_reconfigure_vpu};
-use crate::telemetry::{FlightVpuEmitter, FrameTelemetry};
-use crate::{DST_H, DST_W, PREWARM_TAG_SEQ, now_ms, now_us, vpu_log};
+use crate::{PREWARM_TAG_SEQ, now_ms, now_us, vpu_log};
 use mzd_media_sys::v4l2::{
     self, V4L2_BUF_FLAG_ERROR, V4L2_BUF_TYPE_VIDEO_OUTPUT, V4L2_FIELD_NONE, VIDIOC_QBUF,
     mmap_buffer, xioctl,
@@ -22,15 +20,9 @@ const MAX_PENDING_HDR_BYTES: usize = 64 * 1024;
 
 impl Coda960AsyncDecoder {
     /// Non-blocking submission of one H.264 Annex-B unit.
-    pub fn try_submit(
-        &mut self,
-        data: &[u8],
-        ipc: &mut VideoIpcServer,
-        flight_rec: &FlightVpuEmitter,
-        h264_ring: &mut H264RingWriter,
-    ) -> SubmitOutcome {
+    pub fn try_submit(&mut self, data: &[u8], ipc: &mut VideoIpcServer) -> SubmitOutcome {
         if !has_vcl_slice(data) {
-            return self.buffer_non_vcl_header(data, flight_rec, h264_ring);
+            return self.buffer_non_vcl_header(data);
         }
         if !self.check_sps_reconfigure(data, ipc) {
             return SubmitOutcome::HardwareError;
@@ -56,21 +48,18 @@ impl Coda960AsyncDecoder {
         let total = hdr_len + data.len() + pad_bytes;
         let out_cap = self.dev.as_ref().map_or(0, |d| d.out_bufs[slot].map.len());
         if total > out_cap {
-            flight_rec.emit_err("frame_exceeds_out_buf");
             vpu_log!("CODA960_VPU_DROP_OVERSIZED_FRAME: bytes={total} cap={out_cap}");
             return SubmitOutcome::DroppedOversized;
         }
-        self.write_and_queue_output(slot, data, prepend_cached, pad_bytes, ipc, h264_ring)
+        self.write_and_queue_output(slot, data, prepend_cached, pad_bytes, ipc)
     }
 
-    fn buffer_non_vcl_header(
-        &mut self,
-        data: &[u8],
-        flight_rec: &FlightVpuEmitter,
-        h264_ring: &mut H264RingWriter,
-    ) -> SubmitOutcome {
+    fn buffer_non_vcl_header(&mut self, data: &[u8]) -> SubmitOutcome {
         if data.len() > MAX_PENDING_HDR_BYTES {
-            flight_rec.emit_err("hdr_exceeds_64k_cap");
+            vpu_log!(
+                "CODA960_VPU_DROP_OVERSIZED_HDR: bytes={} cap={MAX_PENDING_HDR_BYTES}",
+                data.len()
+            );
             return SubmitOutcome::DroppedOversized;
         }
         if has_nal_type(data, 7) || self.pending_hdr.len() + data.len() > MAX_PENDING_HDR_BYTES {
@@ -81,8 +70,6 @@ impl Coda960AsyncDecoder {
             self.last_sps_pps.clear();
             self.last_sps_pps.extend_from_slice(&self.pending_hdr);
         }
-        h264_ring.update_sps(&self.pending_hdr);
-        flight_rec.emit_sps(data.len() as u32, DST_W as u16, DST_H as u16);
         SubmitOutcome::HeaderBuffered
     }
 
@@ -142,7 +129,6 @@ impl Coda960AsyncDecoder {
         prepend_cached: bool,
         pad_bytes: usize,
         ipc: &mut VideoIpcServer,
-        h264_ring: &mut H264RingWriter,
     ) -> SubmitOutcome {
         let mut inc_sps = [0u8; 256];
         let inc_sps_len = extract_nal_payload(&self.pending_hdr, 7)
@@ -153,16 +139,12 @@ impl Coda960AsyncDecoder {
                 s.len()
             });
 
-        let is_idr = has_nal_type(data, 5);
         let tag_seq = self.next_tag_seq();
         let hdr_slice: &[u8] = if prepend_cached {
             &self.last_sps_pps
         } else {
             &self.pending_hdr
         };
-        let has_sps = !hdr_slice.is_empty() || has_nal_type(data, 7);
-        let rflags = u32::from(is_idr) | (u32::from(has_sps) << 1);
-        h264_ring.push_frame(self.in_seq, rflags, hdr_slice, data);
 
         let Some(ref mut dev) = self.dev else {
             return SubmitOutcome::HardwareError;
@@ -188,7 +170,7 @@ impl Coda960AsyncDecoder {
             self.pending_hdr.clear();
         }
 
-        self.record_submit_telemetry(tag_seq, data.len() as u32, is_idr);
+        self.submit_ms[(tag_seq as usize) % TS_RING] = (now_us() as f64) / 1000.0;
         if self.can_eager_register() && !self.dmabuf_registered && ipc.has_client() {
             self.register_dmabufs_with_ipc(ipc);
         }
@@ -216,22 +198,6 @@ impl Coda960AsyncDecoder {
             tag_seq = self.in_seq & 0x7FFF_FFFF;
         }
         tag_seq
-    }
-
-    fn record_submit_telemetry(&mut self, tag_seq: u32, bytes: u32, idr: bool) {
-        let t_now_us = now_us();
-        let gap_us = if self.last_submit_us > 0 && t_now_us >= self.last_submit_us {
-            (t_now_us - self.last_submit_us).min(60_000_000) as u32
-        } else {
-            0
-        };
-        self.last_submit_us = t_now_us;
-        self.ts_ring[(tag_seq as usize) % TS_RING] = SubmitSlot {
-            ms: (t_now_us as f64) / 1000.0,
-            bytes,
-            gap_us,
-            idr,
-        };
     }
 
     fn update_active_sps_and_streamon(
@@ -282,14 +248,8 @@ impl Coda960AsyncDecoder {
     }
 
     /// Drain every ready decoded capture buffer immediately and hand off via zero-copy DMABUF IPC
-    /// (or BGRA8888 SHM fallback when no DMABUF consumer is active).
-    pub fn drain_captures(
-        &mut self,
-        ipc: &mut VideoIpcServer,
-        shm: &mut ShmSurface,
-        flight_rec: &FlightVpuEmitter,
-        allow_present: bool,
-    ) -> usize {
+    /// (re-queueing immediately with zero CPU conversion when no DMABUF consumer is attached).
+    pub fn drain_captures(&mut self, ipc: &mut VideoIpcServer, allow_present: bool) -> usize {
         let mut presented = 0usize;
         while let Some(cb) = self.dqbuf_capture_full() {
             let idx = cb.index;
@@ -316,25 +276,18 @@ impl Coda960AsyncDecoder {
                 continue;
             }
             self.metrics.decode_error_streak = 0;
-            self.present_one_frame(idx, tag_seq, ipc, shm, flight_rec);
+            self.present_one_frame(idx, tag_seq, ipc);
             presented += 1;
         }
         presented
     }
 
-    fn present_one_frame(
-        &mut self,
-        idx: u32,
-        tag_seq: u32,
-        ipc: &mut VideoIpcServer,
-        shm: &mut ShmSurface,
-        flight_rec: &FlightVpuEmitter,
-    ) {
+    fn present_one_frame(&mut self, idx: u32, tag_seq: u32, ipc: &mut VideoIpcServer) {
         let t_done_us = now_us();
         let t_done = (t_done_us as f64) / 1000.0;
-        let slot = self.ts_ring[(tag_seq as usize) % TS_RING];
+        let submit_ms = self.submit_ms[(tag_seq as usize) % TS_RING];
         let vpu_ms = if tag_seq > 0 && tag_seq <= self.in_seq {
-            t_done - slot.ms
+            t_done - submit_ms
         } else {
             0.0
         };
@@ -345,7 +298,6 @@ impl Coda960AsyncDecoder {
         if dt_fps >= 1.0 {
             let fps = (((self.metrics.fps_frames as f64) / dt_fps) * 10.0) as u32;
             self.metrics.fps_x10 = fps.min(600);
-            shm.set_fps_x10(self.metrics.fps_x10);
             self.metrics.fps_t0_ms = t_done;
             self.metrics.fps_frames = 0;
         }
@@ -366,62 +318,14 @@ impl Coda960AsyncDecoder {
                 self.qbuf_capture(idx);
             }
         } else {
-            self.present_shm_fallback(idx, shm);
             self.qbuf_capture(idx);
         }
 
         let present_ms = now_ms() - t_done;
-        self.emit_frame_logs(t_done_us, tag_seq, slot, vpu_ms, present_ms, flight_rec);
+        self.emit_frame_logs(t_done_us, tag_seq, vpu_ms, present_ms);
     }
 
-    fn present_shm_fallback(&self, idx: u32, shm: &mut ShmSurface) {
-        if self.geom.width < DST_W || self.geom.height < DST_H || self.geom.stride < DST_W {
-            return;
-        }
-        let Some(ref dev) = self.dev else {
-            return;
-        };
-        let src = dev.cap_bufs[idx as usize].map.as_slice();
-        let y_size = self.geom.stride * self.geom.height;
-        if src.len() < y_size {
-            return;
-        }
-        let dst = shm.pixels_mut();
-        match self.geom.pixfmt {
-            CapturePixFmt::Nv12 => nv12_to_bgra(
-                &src[..y_size],
-                &src[y_size..],
-                self.geom.stride,
-                self.geom.stride,
-                dst,
-            ),
-            CapturePixFmt::Yu12 => {
-                let uv_stride = self.geom.stride >> 1;
-                let uv_size = uv_stride * (self.geom.height >> 1);
-                if src.len() >= y_size + uv_size * 2 {
-                    yuv420_to_bgra(
-                        &src[..y_size],
-                        &src[y_size..y_size + uv_size],
-                        &src[y_size + uv_size..],
-                        self.geom.stride,
-                        uv_stride,
-                        dst,
-                    );
-                }
-            }
-        }
-        shm.publish_frame(self.metrics.out_seq);
-    }
-
-    fn emit_frame_logs(
-        &mut self,
-        t_done_us: u64,
-        tag_seq: u32,
-        slot: SubmitSlot,
-        vpu_ms: f64,
-        present_ms: f64,
-        flight_rec: &FlightVpuEmitter,
-    ) {
+    fn emit_frame_logs(&mut self, t_done_us: u64, tag_seq: u32, vpu_ms: f64, present_ms: f64) {
         if !self.metrics.session_first_presented {
             self.metrics.session_first_presented = true;
             eprintln!(
@@ -430,26 +334,9 @@ impl Coda960AsyncDecoder {
                 usize::from(self.dmabuf_registered),
                 usize::from(self.prewarmed)
             );
-            flight_rec.emit_boot_stage(
-                "vpu_first_idr_presented",
-                t_done_us,
-                Some(vpu_ms),
-                Some(if self.prewarmed { "prewarmed" } else { "cold" }),
-            );
         }
 
         let lag = self.in_seq.wrapping_sub(tag_seq) as i32;
-        flight_rec.emit_frame(FrameTelemetry {
-            seq: self.metrics.out_seq,
-            in_seq: self.in_seq,
-            lag,
-            bytes: if tag_seq > 0 { slot.bytes } else { 0 },
-            idr: tag_seq > 0 && slot.idr,
-            read_gap_us: if tag_seq > 0 { slot.gap_us } else { 0 },
-            vpu_us: (vpu_ms.max(0.0) * 1000.0) as u32,
-            present_us: (present_ms.max(0.0) * 1000.0) as u32,
-        });
-
         let is_anomaly = vpu_ms > 20.0 || lag > 1;
         let is_summary = self.metrics.out_seq == 1
             || self

@@ -205,12 +205,7 @@ fn run_pid1() {
     let _ = thread::Builder::new()
         .name("mzd-boot".into())
         .spawn(move || orchestrate(handle, plan));
-    Supervisor::new(PathBuf::from("/proc"), PathBuf::from("/bin/mzd-boot")).run_loop(
-        rx,
-        wake_rd,
-        wake_wr,
-        std::process::id() == 1,
-    );
+    Supervisor::new(PathBuf::from("/proc")).run_loop(rx, wake_rd, wake_wr, std::process::id() == 1);
 }
 
 struct BootPlan {
@@ -246,7 +241,6 @@ impl BootPlan {
             max_log_bytes: 4 * 1024 * 1024,
             restart: RestartPolicy::Always,
             nice,
-            crash_rescue_stock: (name == "mzdd").then(|| self.stock.clone()).flatten(),
             console_tty: None,
         }));
     }
@@ -271,7 +265,6 @@ impl BootPlan {
             max_log_bytes: 4 * 1024 * 1024,
             restart: RestartPolicy::OneShot,
             nice: 0,
-            crash_rescue_stock: None,
             console_tty: None,
         }));
     }
@@ -324,7 +317,6 @@ fn orchestrate(sup: SupervisorHandle, p: BootPlan) {
                     max_log_bytes: 4 * 1024 * 1024,
                     restart: RestartPolicy::Always,
                     nice: 10,
-                    crash_rescue_stock: None,
                     console_tty: None,
                 }));
             }
@@ -446,7 +438,6 @@ fn start_post_frame1(sup: &SupervisorHandle, p: BootPlan) {
             max_log_bytes: 0,
             restart: RestartPolicy::Always,
             nice: 0,
-            crash_rescue_stock: None,
             console_tty: Some(PathBuf::from("/dev/console")),
         }));
     }
@@ -484,7 +475,6 @@ fn spawn_declarative_services(sup: &SupervisorHandle, p: &BootPlan) {
                     RestartPolicy::Always
                 },
                 nice: svc.service.nice.unwrap_or(0),
-                crash_rescue_stock: None,
                 console_tty: None,
             }));
         }
@@ -526,7 +516,6 @@ fn spawn_guest(sup: &SupervisorHandle, p: &BootPlan) {
         max_log_bytes: 4 * 1024 * 1024,
         restart: RestartPolicy::Always,
         nice: -5,
-        crash_rescue_stock: (!p.launch_mzdd).then(|| p.stock.clone()).flatten(),
         console_tty: None,
     }));
 }

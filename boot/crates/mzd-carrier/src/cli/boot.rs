@@ -5,7 +5,6 @@ use super::next_val;
 use mzd_carrier::platform::{
     PlatformConfig, ReversePolarity, native_platform, trigger_imx6q_wdog1_warm_reset,
 };
-use mzd_carrier::stager::{GLKX_FLAG_IBC_COLD_GPIO, GLKX_FLAG_IBC_EMU, IbcEmuMode};
 use mzd_carrier::{
     BootOutcome, DryRunOutcome, VerifyError, dry_run, execute_boot, verify_mzd_streaming,
 };
@@ -40,8 +39,6 @@ fn parse_common_boot_args(
         platform_cfg.reverse_polarity = ReversePolarity::ActiveHigh;
     }
 
-    let mut ibc_emu = false;
-    let mut ibc_cold_gpio = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -68,12 +65,6 @@ fn parse_common_boot_args(
                 let p = PathBuf::from(next_val(args, &mut i, "--quiesce-mount")?);
                 platform_cfg.quiesce_mount_path = p;
             }
-            "--ibc-emu" if allow_platform => {
-                ibc_emu = true;
-            }
-            "--ibc-cold-gpio" if allow_platform => {
-                ibc_cold_gpio = true;
-            }
             "--extra-cmdline" if allow_platform => {
                 let extra = next_val(args, &mut i, "--extra-cmdline")?;
                 if extra.is_empty()
@@ -93,16 +84,6 @@ fn parse_common_boot_args(
         }
         i += 1;
     }
-
-    if ibc_cold_gpio && !ibc_emu {
-        return Err("`--ibc-cold-gpio` requires `--ibc-emu`".to_string());
-    }
-    platform_cfg.ibc_emu_mode = match (ibc_emu, ibc_cold_gpio) {
-        (false, false) => IbcEmuMode::Disabled,
-        (true, false) => IbcEmuMode::Standard,
-        (true, true) => IbcEmuMode::ColdGpio,
-        (false, true) => unreachable!(),
-    };
 
     let bundle_path =
         bundle_path.ok_or_else(|| "missing required `--bundle <FILE.mzd>`".to_string())?;
@@ -223,7 +204,7 @@ pub(crate) fn cmd_boot(args: &[String]) -> i32 {
         } => {
             if let Some(st) = staged_summary {
                 println!(
-                    "BOOT_HANDOFF_COMPLETE: name={:?} kexec_mode={} staged_phys=0x{:08x} staged_bytes={} fnv1a=0x{:08x} cached_v2={} inplace={} ibc_emu={} ibc_cold_gpio={}",
+                    "BOOT_HANDOFF_COMPLETE: name={:?} kexec_mode={} staged_phys=0x{:08x} staged_bytes={} fnv1a=0x{:08x} cached_v2={} inplace={}",
                     manifest.name,
                     manifest.kexec_mode,
                     st.phys_addr,
@@ -231,8 +212,6 @@ pub(crate) fn cmd_boot(args: &[String]) -> i32 {
                     st.fnv1a,
                     usize::from(st.cached_v2),
                     usize::from(st.in_place_boot),
-                    usize::from((st.flags & GLKX_FLAG_IBC_EMU) != 0),
-                    usize::from((st.flags & GLKX_FLAG_IBC_COLD_GPIO) != 0),
                 );
             } else {
                 println!(

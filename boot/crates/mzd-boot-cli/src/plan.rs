@@ -33,8 +33,7 @@ fn format_plan_json(label: &str, plan: &TwoStageInstallPlan) -> String {
          \x20 \"shrunk_p1\": {{\"start_sector\": {}, \"sectors\": {}, \"mib\": {}, \"headroom_mib\": {}}},\n\
          \x20 \"preserved_p2\": {{\"start_sector\": {}, \"sectors\": {}, \"mib\": {}, \"untouched\": true}},\n\
          \x20 \"carved_p3\": {{\"start_sector\": {}, \"sectors\": {}, \"mib\": {}, \"type\": \"0x83\", \"role\": \"stage2_ro\"}},\n\
-         \x20 \"carved_p4\": {{\"start_sector\": {}, \"sectors\": {}, \"mib\": {}, \"type\": \"0x83\", \"role\": \"os_sandbox\"}},\n\
-         \x20 \"slots\": {{\"usable_mib\": {}, \"slot_a_mib\": {}, \"slot_b_mib\": {}, \"persist_mib\": {}, \"ext4_overhead_mib\": {}, \"slack_mib\": {}}}\n\
+         \x20 \"carved_p4\": {{\"start_sector\": {}, \"sectors\": {}, \"mib\": {}, \"type\": \"0x83\", \"role\": \"os_sandbox\"}}\n\
          }}",
         plan.used_p1_bytes,
         plan.required_p1_bytes,
@@ -54,12 +53,6 @@ fn format_plan_json(label: &str, plan: &TwoStageInstallPlan) -> String {
         plan.installed.p4.start_sector,
         plan.installed.p4.sector_count,
         p4_mib,
-        plan.slot_budget.usable_mib,
-        plan.slot_budget.slot_a_mib,
-        plan.slot_budget.slot_b_mib,
-        plan.slot_budget.persist_mib,
-        plan.slot_budget.ext4_overhead_mib,
-        plan.slot_budget.unallocated_slack_mib,
     )
 }
 
@@ -77,8 +70,7 @@ fn format_plan_human(label: &str, plan: &TwoStageInstallPlan) -> String {
          Shrunk  mmcblk0p1 : start={:<9} sectors={:<9} ({new_p1_mib} MiB, +{} MiB RelFS headroom)\n\
          Untouched mmcblk0p2: start={:<9} sectors={:<9} ({p2_mib} MiB, BIT-IDENTICAL)\n\
          Carved  mmcblk0p3 : start={:<9} sectors={:<9} ({p3_mib} MiB, Stage 2 RO ext4 0x83)\n\
-         Carved  mmcblk0p4 : start={:<9} sectors={:<9} ({p4_mib} MiB, OS sandbox ext4 0x83)\n\
-         p4 Slot Budget    : Slot A={} MiB | Slot B={} MiB | Persist={} MiB | ext4 overhead={} MiB",
+         Carved  mmcblk0p4 : start={:<9} sectors={:<9} ({p4_mib} MiB, OS sandbox ext4 0x83)",
         plan.factory.p1.start_sector,
         plan.factory.p1.sector_count,
         (plan.used_p1_bytes as f64) / (MIB as f64),
@@ -92,10 +84,6 @@ fn format_plan_human(label: &str, plan: &TwoStageInstallPlan) -> String {
         plan.installed.p3.sector_count,
         plan.installed.p4.start_sector,
         plan.installed.p4.sector_count,
-        plan.slot_budget.slot_a_mib,
-        plan.slot_budget.slot_b_mib,
-        plan.slot_budget.persist_mib,
-        plan.slot_budget.ext4_overhead_mib,
     )
 }
 

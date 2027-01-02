@@ -1,16 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! OS bundle verification, Live-USB kexec override, and Stock Mazda 3.0.35 kexec subcommands.
+//! OS bundle verification and Live-USB kexec override subcommands.
 
 #![forbid(unsafe_code)]
 
-use crate::{
-    json_escape, parse_u64_flag, print_usage, require_str, resolve_stock_toob_default, CmdResult,
-    EXIT_DEFERRED_ON_REVERSE,
-};
+use crate::{json_escape, print_usage, require_str, CmdResult, EXIT_DEFERRED_ON_REVERSE};
 use mzd_boot_kexec::kexec::{
-    execute_kexec_plan, native_kexec_transport, plan_stock_kexec_from_toob_file,
-    run_live_usb_override, verify_mzd_bundle, KexecPlan, LiveUsbOptions, LiveUsbOutcome,
-    VerifiedBundleReport, DEFAULT_STOCK_TOOB_PATH,
+    native_kexec_transport, run_live_usb_override, verify_mzd_bundle, KexecPlan, LiveUsbOptions,
+    LiveUsbOutcome, VerifiedBundleReport,
 };
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -308,24 +304,8 @@ fn parse_live_usb_args(args: &[String]) -> Result<LiveUsbCliArgs, String> {
                 opts.bundle = Some(PathBuf::from(require_str("--bundle", args.get(i + 1))?));
                 i += 2;
             }
-            "--usb-dir" => {
-                opts.usb_dir = Some(PathBuf::from(require_str("--usb-dir", args.get(i + 1))?));
-                i += 2;
-            }
-            "--scan-dev" => {
-                opts.scan_dev = true;
-                i += 1;
-            }
-            "--poll-ms" => {
-                opts.poll_ms = parse_u64_flag("--poll-ms", args.get(i + 1))?;
-                i += 2;
-            }
             "--cmdline-file" => {
                 opts.cmdline_path = PathBuf::from(require_str("--cmdline-file", args.get(i + 1))?);
-                i += 2;
-            }
-            "--stock-toob" => {
-                opts.stock_toob_path = PathBuf::from(require_str("--stock-toob", args.get(i + 1))?);
                 i += 2;
             }
             "--reverse-gpio" => {
@@ -341,17 +321,6 @@ fn parse_live_usb_args(args: &[String]) -> Result<LiveUsbCliArgs, String> {
             }
             "--reverse-active-high" => {
                 opts.reverse_active_low = Some(false);
-                i += 1;
-            }
-            "--escape-flag" => {
-                opts.extra_escape_flags.push(PathBuf::from(require_str(
-                    "--escape-flag",
-                    args.get(i + 1),
-                )?));
-                i += 2;
-            }
-            "--no-evdev" => {
-                opts.probe_evdev = false;
                 i += 1;
             }
             "--dry-run" => {
@@ -394,19 +363,6 @@ fn format_live_usb_outcome(
         } else {
             "LIVE_USB_ALREADY_ACTIVE (mzd_boot.live_usb=1 set; skipping re-kexec)".to_string()
         }),
-        LiveUsbOutcome::NoUsbFound => CmdResult::ok(if json {
-            "{\"status\": \"no_live_usb\"}".to_string()
-        } else {
-            "NO_LIVE_USB_FOUND (continuing normal internal boot)".to_string()
-        }),
-        LiveUsbOutcome::SkippedOnce { source } => CmdResult::ok(if json {
-            format!(
-                "{{\"status\": \"skipped_once\", \"source\": \"{}\"}}",
-                json_escape(&source)
-            )
-        } else {
-            format!("LIVE_USB_SKIPPED_ONCE ({source})")
-        }),
         LiveUsbOutcome::DeferredOnReverse { source } => CmdResult {
             code: ExitCode::from(EXIT_DEFERRED_ON_REVERSE),
             output: if json {
@@ -420,19 +376,6 @@ fn format_live_usb_outcome(
                 )
             },
         },
-        LiveUsbOutcome::EscapeWithoutStock { reason } => CmdResult::ok(if json {
-            format!(
-                "{{\"status\": \"escape_without_stock\", \"reason\": \"{}\"}}",
-                json_escape(&reason)
-            )
-        } else {
-            format!("ESCAPE_TRIGGERED_NO_STOCK ({reason})")
-        }),
-        LiveUsbOutcome::StockEscape { reason, plan } => CmdResult::ok(format_kexec_plan(
-            &format!("STOCK_ESCAPE ({reason})"),
-            &plan,
-            json,
-        )),
         LiveUsbOutcome::LiveUsbReady {
             source,
             manifest,
@@ -451,63 +394,13 @@ fn format_live_usb_outcome(
 }
 
 pub(crate) fn run_live_usb_boot(args: &[String]) -> Result<CmdResult, String> {
-    let mut parsed = parse_live_usb_args(args)?;
+    let parsed = parse_live_usb_args(args)?;
     if parsed.show_help {
         print_usage();
         return Ok(CmdResult::ok(String::new()));
     }
-    parsed.opts.stock_toob_path = resolve_stock_toob_default(&parsed.opts.stock_toob_path);
     let mut transport = native_kexec_transport();
     let outcome =
         run_live_usb_override(&parsed.opts, transport.as_mut()).map_err(|e| e.to_string())?;
     Ok(format_live_usb_outcome(outcome, &parsed.opts, parsed.json))
-}
-
-pub(crate) fn run_reboot_stock(args: &[String]) -> Result<CmdResult, String> {
-    let mut stock_toob = PathBuf::from(DEFAULT_STOCK_TOOB_PATH);
-    let mut dry_run = false;
-    let mut load_only = false;
-    let mut json = false;
-
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--stock-toob" => {
-                stock_toob = PathBuf::from(require_str("--stock-toob", args.get(i + 1))?);
-                i += 2;
-            }
-            "--dry-run" => {
-                dry_run = true;
-                i += 1;
-            }
-            "--load-only" => {
-                load_only = true;
-                i += 1;
-            }
-            "--json" => {
-                json = true;
-                i += 1;
-            }
-            "-h" | "--help" => {
-                print_usage();
-                return Ok(CmdResult::ok(String::new()));
-            }
-            other => return Err(format!("unknown flag '{other}'")),
-        }
-    }
-
-    let stock_toob = resolve_stock_toob_default(&stock_toob);
-    let plan = plan_stock_kexec_from_toob_file(&stock_toob).map_err(|e| e.to_string())?;
-    if !dry_run {
-        let mut transport = native_kexec_transport();
-        execute_kexec_plan(&plan, transport.as_mut(), load_only).map_err(|e| e.to_string())?;
-    }
-    let tag = if dry_run {
-        "REBOOT_STOCK_DRY_RUN_OK"
-    } else if load_only {
-        "REBOOT_STOCK_LOADED"
-    } else {
-        "REBOOT_STOCK_KEXEC"
-    };
-    Ok(CmdResult::ok(format_kexec_plan(tag, &plan, json)))
 }

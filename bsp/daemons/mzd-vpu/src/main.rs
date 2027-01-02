@@ -3,11 +3,9 @@
 
 use mzd_vpu::coda::{Coda960AsyncDecoder, SubmitOutcome};
 use mzd_vpu::ipc::{StreamFrameReader, StreamListener, VideoIpcServer};
-use mzd_vpu::mmap::{H264RingWriter, ShmSurface};
-use mzd_vpu::telemetry::FlightVpuEmitter;
 use mzd_vpu::{
-    DEFAULT_SHM_PATH, DST_H, DST_W, STOP_REQUESTED, STREAM_SOCK_PATH, VIDEO_SOCK_PATH, now_us,
-    stop_requested, vpu_log,
+    DST_H, DST_W, STOP_REQUESTED, STREAM_SOCK_PATH, VIDEO_SOCK_PATH, now_us, stop_requested,
+    vpu_log,
 };
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -19,7 +17,6 @@ extern "C" fn handle_stop_signal(_: libc::c_int) {
 }
 
 struct CliConfig {
-    shm_path: String,
     stream_sock_path: String,
     video_sock_path: String,
     eager_drm_register: bool,
@@ -28,8 +25,7 @@ struct CliConfig {
 
 fn print_usage(argv0: &str) {
     eprintln!(
-        "Usage: {argv0} [options] [shm_path]\n\
-         \x20 --daemon               Run persistent pre-warmed CODA960 VPU daemon (default)\n\
+        "Usage: {argv0} [options]\n\
          \x20 --eager-drm-register   Send CMD_REGISTER_BUFFERS at boot pre-warm (requires Present-gated UI)\n\
          \x20 --no-prewarm           Skip boot synthetic 800x480 IDR pre-warm\n\
          \x20 --stream-sock <path>   Unix stream socket path (default: {STREAM_SOCK_PATH})\n\
@@ -55,7 +51,6 @@ fn parse_cli() -> ParseOutcome {
     let args: Vec<String> = std::env::args().collect();
     let argv0 = args.first().map_or("mzd-vpu", String::as_str);
     let mut cfg = CliConfig {
-        shm_path: DEFAULT_SHM_PATH.to_string(),
         stream_sock_path: env_or("MZD_VPU_STREAM_SOCK", STREAM_SOCK_PATH),
         video_sock_path: env_or("MZD_VPU_VIDEO_SOCK", VIDEO_SOCK_PATH),
         eager_drm_register: false,
@@ -65,7 +60,6 @@ fn parse_cli() -> ParseOutcome {
     let mut i = 1usize;
     while i < args.len() {
         match args[i].as_str() {
-            "--daemon" => {}
             "--eager-drm-register" => cfg.eager_drm_register = true,
             "--no-prewarm" => cfg.do_prewarm = false,
             flag @ ("--stream-sock" | "--video-sock") => {
@@ -85,7 +79,6 @@ fn parse_cli() -> ParseOutcome {
                 print_usage(argv0);
                 return ParseOutcome::Help;
             }
-            arg if !arg.starts_with('-') => cfg.shm_path = arg.to_string(),
             other => {
                 eprintln!("Unknown option: {other}");
                 print_usage(argv0);
@@ -105,16 +98,13 @@ fn set_process_nice(prio: libc::c_int) {
 }
 
 struct DaemonState {
-    shm: ShmSurface,
     ipc: VideoIpcServer,
-    flight_rec: FlightVpuEmitter,
-    h264_ring: H264RingWriter,
     vpu: Coda960AsyncDecoder,
     listener: StreamListener,
     stream_fd: Option<OwnedFd>,
     reader: StreamFrameReader,
-    use_vpu: bool,
     session_vpu_retried: bool,
+    fatal_hw_error: bool,
 }
 
 impl DaemonState {
@@ -122,12 +112,7 @@ impl DaemonState {
         self.stream_fd = None;
         self.reader.reset();
         self.session_vpu_retried = false;
-        if self.use_vpu {
-            self.vpu.on_stream_disconnect(&mut self.ipc);
-        } else {
-            let _ = self.ipc.send_stop();
-        }
-        self.shm.set_inactive();
+        self.vpu.on_stream_disconnect(&mut self.ipc);
         set_process_nice(0);
         vpu_log!("MZD_VPU_CLIENT_DISCONNECTED");
     }
@@ -138,10 +123,6 @@ impl DaemonState {
         };
         if self.stream_fd.is_some() {
             self.disconnect_client();
-        }
-        if !self.use_vpu && std::env::var_os("MZD_DISABLE_VPU").is_none() && self.vpu.init() {
-            self.use_vpu = true;
-            vpu_log!("CODA960_VPU_RECOVERED_FOR_NEW_SESSION");
         }
         set_process_nice(-15);
         let raw = cfd.as_raw_fd();
@@ -158,31 +139,14 @@ impl DaemonState {
         eprintln!(
             "BOOT_STAGE stage=vpu_client_attach ts_us={t_attach} mode=daemon prewarmed={prewarmed}"
         );
-        self.flight_rec.emit_boot_stage(
-            "vpu_client_attach",
-            t_attach,
-            None,
-            Some(if prewarmed == 1 {
-                "daemon_prewarmed"
-            } else {
-                "daemon_cold"
-            }),
-        );
-        if self.use_vpu && self.vpu.should_register_on_attach() && self.ipc.has_client() {
+        if self.vpu.should_register_on_attach() && self.ipc.has_client() {
             let _ = self.vpu.register_dmabufs_with_ipc(&mut self.ipc);
         }
     }
 
     fn submit_ready_frames(&mut self) {
         while let Some(pkt) = self.reader.front() {
-            if !self.use_vpu {
-                self.reader.pop_and_recycle();
-                continue;
-            }
-            match self
-                .vpu
-                .try_submit(pkt, &mut self.ipc, &self.flight_rec, &mut self.h264_ring)
-            {
+            match self.vpu.try_submit(pkt, &mut self.ipc) {
                 SubmitOutcome::Busy => break,
                 SubmitOutcome::Queued
                 | SubmitOutcome::HeaderBuffered
@@ -195,31 +159,27 @@ impl DaemonState {
                             continue;
                         }
                     }
-                    vpu_log!("CODA960_VPU_ERR_FALLBACK_TO_SW");
-                    self.use_vpu = false;
+                    vpu_log!("CODA960_VPU_FATAL_HW_ERROR: exiting for supervisor restart");
                     self.ipc.close_client();
                     self.vpu.close_dev();
-                    vpu_log!("SW_FALLBACK_INIT_FAILED: dropping frame");
-                    self.reader.pop_and_recycle();
+                    self.fatal_hw_error = true;
+                    break;
                 }
             }
         }
     }
 
     fn run_event_loop(&mut self) {
-        while !stop_requested() {
-            if self.use_vpu {
-                self.vpu.poll_events();
-                self.vpu.reclaim_released_buffers(&mut self.ipc);
-                self.vpu.drain_output();
-                self.vpu.drain_captures(
-                    &mut self.ipc,
-                    &mut self.shm,
-                    &self.flight_rec,
-                    self.stream_fd.is_some(),
-                );
-            }
+        while !stop_requested() && !self.fatal_hw_error {
+            self.vpu.poll_events();
+            self.vpu.reclaim_released_buffers(&mut self.ipc);
+            self.vpu.drain_output();
+            self.vpu
+                .drain_captures(&mut self.ipc, self.stream_fd.is_some());
             self.submit_ready_frames();
+            if self.fatal_hw_error {
+                break;
+            }
             if self.stream_fd.is_some() && self.reader.is_eof() && self.reader.is_empty() {
                 self.disconnect_client();
             }
@@ -237,11 +197,7 @@ impl DaemonState {
                 !self.reader.is_eof() && self.reader.ready_len() < StreamFrameReader::MAX_QUEUED
             })
             .map_or(-1, AsRawFd::as_raw_fd);
-        let vpu_fd = self
-            .use_vpu
-            .then(|| self.vpu.raw_fd())
-            .flatten()
-            .unwrap_or(-1);
+        let vpu_fd = self.vpu.raw_fd().unwrap_or(-1);
         let vpu_events = libc::POLLIN
             | libc::POLLPRI
             | if self.reader.is_empty() {
@@ -250,11 +206,7 @@ impl DaemonState {
                 libc::POLLOUT
             };
         let ipc_listen_fd = self.ipc.listen_raw_fd().unwrap_or(-1);
-        let ipc_client_fd = self
-            .use_vpu
-            .then(|| self.ipc.client_raw_fd())
-            .flatten()
-            .unwrap_or(-1);
+        let ipc_client_fd = self.ipc.client_raw_fd().unwrap_or(-1);
 
         let mut pfds = [
             libc::pollfd {
@@ -301,14 +253,11 @@ impl DaemonState {
             self.vpu.reclaim_released_buffers(&mut self.ipc);
         }
         if (pfds[3].revents & libc::POLLIN) != 0 {
-            let use_vpu = self.use_vpu;
             let vpu = &mut self.vpu;
             let accepted = self.ipc.accept_pending(|ipc_ref| {
-                if use_vpu {
-                    vpu.reclaim_released_buffers(ipc_ref);
-                }
+                vpu.reclaim_released_buffers(ipc_ref);
             });
-            if accepted && self.use_vpu {
+            if accepted {
                 self.vpu.clear_dmabuf_registered();
                 if self.vpu.can_eager_register() {
                     self.vpu.register_dmabufs_with_ipc(&mut self.ipc);
@@ -320,12 +269,8 @@ impl DaemonState {
                 self.vpu.poll_events();
             }
             self.vpu.drain_output();
-            self.vpu.drain_captures(
-                &mut self.ipc,
-                &mut self.shm,
-                &self.flight_rec,
-                self.stream_fd.is_some(),
-            );
+            self.vpu
+                .drain_captures(&mut self.ipc, self.stream_fd.is_some());
         }
         true
     }
@@ -339,34 +284,19 @@ fn main() -> ExitCode {
         ParseOutcome::Error => return ExitCode::from(64),
     };
 
-    let shm = match ShmSurface::open(&cfg.shm_path) {
-        Ok(s) => s,
-        Err(e) => {
-            vpu_log!("open shm failed: {e}");
-            return ExitCode::from(1);
-        }
-    };
-
     let mut ipc = VideoIpcServer::new(cfg.video_sock_path.clone());
     if !ipc.bind_listener() {
-        vpu_log!(
-            "CODA960_VPU_IPC_WARN: failed to bind {}; SHM fallback only",
-            cfg.video_sock_path
-        );
+        vpu_log!("bind video IPC listener failed: {}", cfg.video_sock_path);
+        return ExitCode::from(1);
     }
 
-    let flight_rec = FlightVpuEmitter::new();
-    let mut h264_ring = H264RingWriter::new();
-    h264_ring.open_from_env();
-
     let mut vpu = Coda960AsyncDecoder::new();
-    let use_vpu = std::env::var_os("MZD_DISABLE_VPU").is_none() && vpu.init();
-    if !use_vpu {
+    if !vpu.init() {
         vpu_log!("Failed to initialize CODA960 VPU");
         return ExitCode::from(2);
     }
 
-    if cfg.do_prewarm && !vpu.prewarm(&mut ipc, &flight_rec, cfg.eager_drm_register, 250) {
+    if cfg.do_prewarm && !vpu.prewarm(&mut ipc, cfg.eager_drm_register, 250) {
         vpu_log!("CODA960_VPU_PREWARM_WARN: falling back to lazy init");
         vpu.close_dev();
         if !vpu.init() {
@@ -384,25 +314,25 @@ fn main() -> ExitCode {
     };
 
     vpu_log!(
-        "MZD_VPU_DAEMON_READY: sock={} shm={} ipc={} dst={DST_W}x{DST_H} backend=CODA960_ASYNC_DMABUF prewarmed={}",
+        "MZD_VPU_DAEMON_READY: sock={} ipc={} dst={DST_W}x{DST_H} backend=CODA960_ASYNC_DMABUF prewarmed={}",
         cfg.stream_sock_path,
-        cfg.shm_path,
         cfg.video_sock_path,
         usize::from(vpu.is_prewarmed())
     );
 
     let mut state = DaemonState {
-        shm,
         ipc,
-        flight_rec,
-        h264_ring,
         vpu,
         listener,
         stream_fd: None,
         reader: StreamFrameReader::new(),
-        use_vpu,
         session_vpu_retried: false,
+        fatal_hw_error: false,
     };
     state.run_event_loop();
-    ExitCode::SUCCESS
+    if state.fatal_hw_error {
+        ExitCode::from(2)
+    } else {
+        ExitCode::SUCCESS
+    }
 }

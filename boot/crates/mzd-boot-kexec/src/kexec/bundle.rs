@@ -100,35 +100,6 @@ pub struct VerifiedBundleReport {
     pub escape_hatch: String,
 }
 
-/// Normalize target `/dev/ffx00` `type=2` internal Fast-Boot cmdline:
-/// strips transient Live-USB/PID-1 flags and guarantees `mzd.direct_ibc=1` or
-/// `greenlight.direct_ibc=1` so internal cold boots keep 0 ms USB polling overhead.
-pub fn ensure_internal_fastboot_cmdline(raw: Option<&str>) -> String {
-    let mut tokens: Vec<&str> = raw
-        .unwrap_or("")
-        .split_whitespace()
-        .filter(|t| {
-            !matches!(
-                *t,
-                "mzd_boot.live_usb=1"
-                    | "mzd_boot.stock_pid1=1"
-                    | "mzd_boot.skip_p3=1"
-                    | "mzd_boot.confirm_install=1"
-            )
-        })
-        .collect();
-    if tokens.is_empty() {
-        return "mzd.direct_ibc=1".to_string();
-    }
-    let has_direct_ibc = tokens
-        .iter()
-        .any(|t| matches!(*t, "mzd.direct_ibc=1" | "greenlight.direct_ibc=1"));
-    if !has_direct_ibc {
-        tokens.push("mzd.direct_ibc=1");
-    }
-    tokens.join(" ")
-}
-
 #[derive(Clone, Copy)]
 enum InitramfsMagicCheck {
     None,

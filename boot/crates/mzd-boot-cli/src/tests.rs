@@ -8,7 +8,6 @@ use crate::{run, EXIT_DEFERRED_ON_REVERSE};
 use mzd_boot_kexec::fdt::FDT_MAGIC;
 use mzd_boot_kexec::kexec::BUNDLE_README_TEXT;
 use mzd_boot_kexec::sha256::Sha256;
-use mzd_boot_kexec::toob::{TOOB_MAGIC, TOOB_SECTOR_SIZE};
 use mzd_boot_kexec::zimage::ARM_ZIMAGE_MAGIC_LE;
 use mzd_boot_layout::mzb1::{crc32_ieee, Mzb1ControlBlock, Mzb1NextAction};
 use mzd_boot_layout::mzb1_io::write_mzb1_atomic_to_boot1;
@@ -188,26 +187,24 @@ fn cli_live_usb_dry_run_and_reverse_exit_13() {
     let rev = dir.join("rev");
     fs::write(&rev, "0\n").unwrap();
 
-    // 1. Directory discovery (`--usb-dir`) finds `greenlight-dev.mzd`.
+    // 1. Direct `--bundle <FILE.mzd>` JSON + human dry-run succeed.
     let res = run(&s(&[
         "mzd-boot",
         "live-usb-boot",
-        "--usb-dir",
-        dir.to_str().unwrap(),
+        "--bundle",
+        bundle.to_str().unwrap(),
         "--cmdline-file",
         cmdline.to_str().unwrap(),
         "--reverse-gpio",
         rev.to_str().unwrap(),
         "--reverse-active-high",
-        "--no-evdev",
         "--dry-run",
         "--json",
     ]))
-    .expect("dry-run ok");
+    .expect("dry-run json ok");
     assert_eq!(res.code, ExitCode::SUCCESS);
     assert!(res.output.contains("LIVE_USB_DRY_RUN_OK"));
 
-    // 2. Direct `--bundle <FILE.mzd>` also succeeds.
     let res_direct = run(&s(&[
         "mzd-boot",
         "live-usb-boot",
@@ -218,14 +215,13 @@ fn cli_live_usb_dry_run_and_reverse_exit_13() {
         "--reverse-gpio",
         rev.to_str().unwrap(),
         "--reverse-active-high",
-        "--no-evdev",
         "--dry-run",
     ]))
     .expect("direct --bundle dry-run ok");
     assert_eq!(res_direct.code, ExitCode::SUCCESS);
     assert!(res_direct.output.contains("LIVE_USB_DRY_RUN_OK"));
 
-    // 3. Reverse = 1 (active-HIGH) => exit code 13!
+    // 2. Reverse = 1 (active-HIGH) => exit code 13!
     fs::write(&rev, "1\n").unwrap();
     let rev_res = run(&s(&[
         "mzd-boot",
@@ -237,7 +233,6 @@ fn cli_live_usb_dry_run_and_reverse_exit_13() {
         "--reverse-gpio",
         rev.to_str().unwrap(),
         "--reverse-active-high",
-        "--no-evdev",
         "--dry-run",
     ]))
     .expect("reverse defer ok");
@@ -248,31 +243,9 @@ fn cli_live_usb_dry_run_and_reverse_exit_13() {
 }
 
 #[test]
-fn cli_reboot_stock_dry_run_and_preflight_fail_closed() {
-    let dir = mktemp("stock");
-    let mut toob = vec![0u8; 2 * TOOB_SECTOR_SIZE];
-    toob[0..4].copy_from_slice(&TOOB_MAGIC.to_le_bytes());
-    toob[4..8].copy_from_slice(&1u32.to_le_bytes());
-    let mut z = vec![0u8; 64];
-    z[0x24..0x28].copy_from_slice(&ARM_ZIMAGE_MAGIC_LE);
-    toob[0x40..0x44].copy_from_slice(&0u32.to_le_bytes());
-    toob[0x44..0x48].copy_from_slice(&20u32.to_le_bytes());
-    toob[0x48..0x4c].copy_from_slice(&64u32.to_le_bytes());
-    toob[0x4c..0x50].copy_from_slice(&1u32.to_le_bytes());
-    toob[0x50..0x54].copy_from_slice(&1u32.to_le_bytes());
-    toob[512..512 + 64].copy_from_slice(&z);
-    let toob_path = dir.join("ffx00-stock.bin");
-    fs::write(&toob_path, &toob).unwrap();
-
-    let res = run(&s(&[
-        "mzd-boot",
-        "reboot-stock",
-        "--stock-toob",
-        toob_path.to_str().unwrap(),
-        "--dry-run",
-    ]))
-    .expect("reboot-stock dry-run ok");
-    assert!(res.output.contains("REBOOT_STOCK_DRY_RUN_OK"));
+fn cli_preflight_fail_closed_and_retired_reboot_stock_rejected() {
+    let dir = mktemp("preflight");
+    assert!(run(&s(&["mzd-boot", "reboot-stock"])).is_err());
 
     // Unrecognized SPI-NOR dumps must fail closed!
     let m0 = dir.join("m0");
@@ -695,6 +668,72 @@ fn cli_menu_dump_png_all_screens_and_usb_prompt_contract() {
     assert!(fs::read(&pop_png).unwrap().len() > 1000);
 
     assert!(run(&s(&["mzd-boot", "usb-prompt", "--bundle", b_named_s])).is_err());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_usb_prompt_opens_manifest_without_hashing_payloads() {
+    let dir = mktemp("usb-prompt-fast");
+    let z = minimal_zimage(0x00);
+    let dtb = minimal_dtb();
+    let k_sha = Sha256::hash_bytes(&z);
+    let d_sha = Sha256::hash_bytes(&dtb);
+    let manifest = format!(
+        "schema = 2\nname = \"Greenlight\"\nversion = \"0.5.0\"\nboard = \"mazda-gen1-imx6q\"\n\
+         [files]\n\"os/zImage\" = \"{k_sha}\"\n\"os/board.dtb\" = \"{d_sha}\"\n"
+    );
+
+    // `usb-prompt` reads ONLY the ZIP central directory + `manifest.toml` (< 1 ms) and never
+    // re-hashes multi-MiB payloads over USB 2.0 before painting Frame 1 (`verify-bundle` and
+    // `live-usb-boot` remain strict cryptographic verifiers).
+    let mut bad_z = z;
+    bad_z[0] ^= 0xff;
+    let b_unhashed = dir.join("unhashed-payload.mzd");
+    write_stored_zip(
+        &b_unhashed,
+        &[
+            ("README.txt", BUNDLE_README_TEXT.as_bytes()),
+            ("manifest.toml", manifest.as_bytes()),
+            ("os/zImage", &bad_z),
+            ("os/board.dtb", &dtb),
+        ],
+    );
+    let fast_png = dir.join("usb-prompt-fast.png");
+    assert!(run(&s(&[
+        "mzd-boot",
+        "verify-bundle",
+        "--bundle",
+        b_unhashed.to_str().unwrap(),
+    ]))
+    .is_err());
+    let fast_res = run(&s(&[
+        "mzd-boot",
+        "usb-prompt",
+        "--bundle",
+        b_unhashed.to_str().unwrap(),
+        "--dump-png",
+        fast_png.to_str().unwrap(),
+        "--installed-name",
+        "Greenlight",
+        "--no-install",
+    ]))
+    .expect("usb-prompt must open manifest without hashing multi-MiB payloads");
+    assert_eq!(fast_res.code, ExitCode::SUCCESS);
+    assert!(fs::read(&fast_png).unwrap().len() > 1000);
+
+    // Malformed `.mzd` without manifest.toml still fails closed in `usb-prompt`.
+    let b_bad_zip = dir.join("no-manifest.mzd");
+    write_stored_zip(&b_bad_zip, &[("README.txt", b"missing manifest")]);
+    assert!(run(&s(&[
+        "mzd-boot",
+        "usb-prompt",
+        "--bundle",
+        b_bad_zip.to_str().unwrap(),
+        "--dump-png",
+        fast_png.to_str().unwrap(),
+    ]))
+    .is_err());
 
     let _ = fs::remove_dir_all(&dir);
 }

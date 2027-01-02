@@ -16,7 +16,7 @@ use crate::manifest::{BootManifest, EscapeHatch, PayloadKind};
 use crate::platform::{ChainloadPlatform, KexecRequest};
 use crate::stager::{
     StagedSummary, module_supports_glk2_cached, module_supports_glk2_dtb_r2,
-    module_supports_ibc_emu, prepare_cached_stage_payload_with_initramfs,
+    prepare_cached_stage_payload_with_initramfs,
 };
 use crate::verify::{self, VerificationReport, VerifiedBootPayloads, VerifyError};
 use mzd_boot_kexec::kexec::{KexecError, MzdBundleReader};
@@ -203,14 +203,8 @@ fn finish_boot_handoff(
     let staged_buffers = loaded.staged_buffers;
     let initramfs_path = loaded.initramfs_path;
 
-    // 4a. Fail closed BEFORE quiescing storage if --ibc-emu was requested with an incompatible
-    //     module or external initramfs.
-    if let Err(reason) = validate_ibc_emu_preconditions(&module_bytes, &staged_buffers, platform) {
-        return BootOutcome::FallthroughToStock { reason };
-    }
-
-    // 4b. Re-check Reverse + Escape Hatch AFTER multi-second payload hashing
-    //     (closes FMVSS 111 Reverse TOCTOU race!).
+    // 4. Re-check Reverse + Escape Hatch AFTER multi-second payload hashing
+    //    (closes FMVSS 111 Reverse TOCTOU race!).
     if let Some(reason) = check_safety_interlocks(&manifest, platform) {
         return BootOutcome::FallthroughToStock { reason };
     }
@@ -259,25 +253,6 @@ fn finish_boot_handoff(
     }
 }
 
-fn validate_ibc_emu_preconditions(
-    module_bytes: &[u8],
-    staged_buffers: &verify::StagedBootBuffers,
-    platform: &dyn ChainloadPlatform,
-) -> Result<(), FallthroughReason> {
-    if platform.ibc_emu_mode().is_enabled() && !module_supports_ibc_emu(module_bytes) {
-        return Err(FallthroughReason::KernelStagingFailed(
-            "kexec_module does not advertise glkx_ibc_emu=1; refusing --ibc-emu boot".to_string(),
-        ));
-    }
-    if platform.ibc_emu_mode().is_enabled() && staged_buffers.initramfs_bytes.is_some() {
-        return Err(FallthroughReason::KernelStagingFailed(
-            "external manifest.initramfs is unsupported with --ibc-emu; use embedded-initrd zImage"
-                .to_string(),
-        ));
-    }
-    Ok(())
-}
-
 fn stage_for_glk2(
     module_bytes: &[u8],
     staged_buffers: verify::StagedBootBuffers,
@@ -299,7 +274,6 @@ fn stage_for_glk2(
         &staged_buffers.dtb_bytes,
         staged_buffers.initramfs_bytes.as_deref(),
         platform.extra_cmdline(),
-        platform.ibc_emu_mode(),
     )
     .map_err(|e| e.to_string())
     .and_then(|(stage_plan, prepared)| {
