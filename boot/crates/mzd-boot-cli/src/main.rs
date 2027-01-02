@@ -11,6 +11,7 @@
 mod bundle_kexec;
 mod menu_dump;
 mod mzb1_cmd;
+mod p4_cmd;
 mod plan;
 mod usb_prompt;
 
@@ -21,6 +22,7 @@ use mzd_boot_menu::state::{
     sanitize_os_label, sanitize_os_version, split_os_name_version, DEFAULT_INSTALLED_NAME,
 };
 use std::env;
+use std::fmt::Write as _;
 use std::fs;
 use std::process::ExitCode;
 
@@ -36,6 +38,8 @@ pub(crate) fn print_usage() {
            mzd-boot plan [--region na|4a|eu | --used-mib <MiB>] [--p1-mib <MiB>] [--min-p3-mib <MiB>] [--json]\n\
            mzd-boot verify-revert [--region na|4a|eu | --used-mib <MiB>] [--p1-mib <MiB>] [--json]\n\
            mzd-boot verify-bundle --bundle <FILE.mzd> [--json]\n\
+           mzd-boot stage-preflight --bytes <N> [--p4-mount <DIR>] [--json]\n\
+           mzd-boot last-boot-error <read|clear> [--p4-mount <DIR>] [--json]\n\
            mzd-boot mzb1 <read|settle|set-next-action|set-default> [--boot1 <PATH>] [--allow-regular-file]\n\
                          [--action none|boot-menu|boot-stock|boot-custom-once|install-complete] [--default custom|stock] [--dry-run] [--json]\n\
            mzd-boot menu --dump-png <PATH> --screen <main|recovery|usb|usb-picker|confirm-uninstall|confirm-install|popup|first-install|installing|upgrading|uninstalling|complete-install|complete-update|complete-restore|error-install|error-update|error-restore|error-interrupted|error-battery>\n\
@@ -90,6 +94,9 @@ pub(crate) fn json_escape(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
             c => out.push(c),
         }
     }
@@ -138,13 +145,15 @@ pub(crate) fn run(args: &[String]) -> Result<CmdResult, String> {
         }
         "plan" | "verify-revert" => plan::run_plan_or_revert(&args[1], &args[2..]),
         "verify-bundle" => bundle_kexec::run_verify_bundle(&args[2..]),
+        "stage-preflight" => p4_cmd::run_stage_preflight_cli(&args[2..]),
+        "last-boot-error" => p4_cmd::run_last_boot_error_cli(&args[2..]),
         "mzb1" => mzb1_cmd::run_mzb1(&args[2..]),
         "menu" => menu_dump::run_menu_dump_png_cli(&args[2..]),
         "usb-prompt" => usb_prompt::run_usb_prompt(&args[2..]),
         "preflight" => plan::run_preflight(&args[2..]),
         "live-usb-boot" => bundle_kexec::run_live_usb_boot(&args[2..]),
         other => Err(format!(
-            "unknown subcommand '{other}' (expected preflight, plan, verify-revert, verify-bundle, mzb1, menu, usb-prompt, or live-usb-boot)"
+            "unknown subcommand '{other}' (expected preflight, plan, verify-revert, verify-bundle, stage-preflight, last-boot-error, mzb1, menu, usb-prompt, or live-usb-boot)"
         )),
     }
 }

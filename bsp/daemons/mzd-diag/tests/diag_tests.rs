@@ -13,8 +13,12 @@ use mzd_diag::probes::{
     is_sd_partition_of, parse_iw_station_dump, parse_wlcore_driver_state, probe_fat_boot_sector,
     read_wlcore_dir_fields, sanitize_hw_prefs, tail_bytes_line_aligned,
 };
-use std::collections::HashSet;
+use mzd_diag::raw_bundle::{RawBundleConfig, run_bounded_snapshot_cmd, write_raw_bundle};
+use std::collections::{BTreeMap, HashSet};
+use std::ffi::CString;
 use std::fs;
+use std::io::Read;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::symlink;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -781,4 +785,179 @@ fn flush_cadence_fires_immediately_on_detect_on_events_and_every_5s() {
         t0 + Duration::from_millis(100)
     ));
     assert!(should_flush_now(true, false, false, Some(t0), t0));
+}
+
+fn read_tar_entries(tar_path: &std::path::Path) -> BTreeMap<String, String> {
+    let mut archive = tar::Archive::new(fs::File::open(tar_path).unwrap());
+    let mut contents = BTreeMap::new();
+    for entry in archive.entries().unwrap() {
+        let mut e = entry.unwrap();
+        let path = e.path().unwrap().to_string_lossy().into_owned();
+        let mut s = String::new();
+        e.read_to_string(&mut s).unwrap();
+        contents.insert(path, s);
+    }
+    contents
+}
+
+#[test]
+fn raw_bundle_tar_collects_allowlisted_sidecars_dmesg_and_shutdown() {
+    let d = tmp_dir("raw-bundle-ok");
+    let (tmp, svcs, shutdown) = (d.join("tmp"), d.join("services.d"), d.join("last-shutdown"));
+    for dir in [&tmp, &svcs, &shutdown] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    fs::write(tmp.join("mzdd.log"), "mzdd line 1\nmzdd line 2\n").unwrap();
+    fs::write(tmp.join("mzdd.log.prev"), "mzdd prev\n").unwrap();
+    fs::write(tmp.join("mzdd-flight-recorder.txt"), "FR entry 1\n").unwrap();
+    fs::write(tmp.join("crash-001.txt"), "backtrace\n").unwrap();
+    let long_guest = format!(
+        "OLD_HEADER_LINE\n{}",
+        (0..20)
+            .map(|i| format!("guest_line_{i:02}\n"))
+            .collect::<String>()
+    );
+    fs::write(tmp.join("mzd-guest.log"), &long_guest).unwrap();
+
+    fs::write(
+        svcs.join("cprxd.toml"),
+        "[service]\nlog_file = \"/tmp/cprxd.log\"\n",
+    )
+    .unwrap();
+    fs::write(tmp.join("cprxd.log"), "cprxd ok\n").unwrap();
+    fs::write(shutdown.join("meta.txt"), "reason=acc_off\n").unwrap();
+    fs::write(shutdown.join("cprxd.log"), "cprxd shutdown\n").unwrap();
+
+    let dmesg = d.join("dmesg.raw");
+    fs::write(&dmesg, "[  1.000] imx-drm ready\n").unwrap();
+
+    let out_tar = d.join("out.tar");
+    let cfg = RawBundleConfig {
+        tmp_dir: tmp,
+        services_dir: svcs,
+        last_shutdown_dir: shutdown,
+        max_file_bytes: 120,
+        mzdctl_bin: d.join("missing-mzdctl"),
+        dmesg_file: Some(dmesg),
+        include_live: false,
+    };
+    let rep = write_raw_bundle(&out_tar, &cfg).unwrap();
+    assert!(!rep.entries.is_empty());
+
+    let contents = read_tar_entries(&out_tar);
+    for (k, v) in [
+        ("logs/mzdd.log", "mzdd line 1\nmzdd line 2\n"),
+        ("logs/mzdd.log.prev", "mzdd prev\n"),
+        ("logs/mzdd-flight-recorder.txt", "FR entry 1\n"),
+        ("logs/cprxd.log", "cprxd ok\n"),
+        ("logs/crash-001.txt", "backtrace\n"),
+        ("prev-shutdown/meta.txt", "reason=acc_off\n"),
+        ("prev-shutdown/cprxd.log", "cprxd shutdown\n"),
+        ("snapshots/dmesg.txt", "[  1.000] imx-drm ready\n"),
+    ] {
+        assert_eq!(contents.get(k).map(String::as_str), Some(v), "key={k}");
+    }
+    let guest_out = contents.get("logs/mzd-guest.log").unwrap();
+    assert!(guest_out.len() <= 120);
+    assert!(guest_out.contains("guest_line_19\n"));
+    assert!(!guest_out.contains("OLD_HEADER_LINE"));
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn raw_bundle_tar_blocks_secrets_symlinks_fifos_and_symlink_dest() {
+    let d = tmp_dir("raw-bundle-sec");
+    let (tmp, svcs, shutdown) = (d.join("tmp"), d.join("services.d"), d.join("last-shutdown"));
+    for dir in [&tmp, &svcs, &shutdown] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    fs::write(
+        svcs.join("evil.toml"),
+        "[service]\nlog_file = \"/tmp/wifi-psk.log\"\n",
+    )
+    .unwrap();
+    fs::write(
+        svcs.join("escape.toml"),
+        "[service]\nlog_file = \"/etc/shadow\"\n",
+    )
+    .unwrap();
+    fs::write(tmp.join("wifi-psk.log"), "SUPER_SECRET_PSK\n").unwrap();
+    fs::write(tmp.join("id_ed25519"), "PRIVATE_SSH_KEY\n").unwrap();
+    fs::write(tmp.join("homekit.bin"), "HAP_PAIRING_SECRET\n").unwrap();
+    fs::write(shutdown.join("homekit-secret.key"), "NOPE\n").unwrap();
+
+    // Plant a symlink and a FIFO at allowlisted log names: both must be skipped non-blockingly!
+    let outside_secret = d.join("secret.txt");
+    fs::write(&outside_secret, "DO_NOT_LEAK\n").unwrap();
+    symlink(&outside_secret, tmp.join("init.log")).unwrap();
+    let fifo_path = tmp.join("hostapd.log");
+    let c_fifo = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: Valid NUL-terminated path for mkfifo.
+    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+
+    let out_tar = d.join("out.tar");
+    let cfg = RawBundleConfig {
+        tmp_dir: tmp,
+        services_dir: svcs,
+        last_shutdown_dir: shutdown,
+        max_file_bytes: 4096,
+        mzdctl_bin: d.join("missing-mzdctl"),
+        dmesg_file: None,
+        include_live: false,
+    };
+    write_raw_bundle(&out_tar, &cfg).unwrap();
+    let contents = read_tar_entries(&out_tar);
+    for forbidden in [
+        "logs/init.log",
+        "logs/hostapd.log",
+        "logs/wifi-psk.log",
+        "logs/id_ed25519",
+        "logs/homekit.bin",
+        "prev-shutdown/homekit-secret.key",
+    ] {
+        assert!(
+            !contents.contains_key(forbidden),
+            "forbidden entry `{forbidden}` leaked into raw tar bundle"
+        );
+    }
+
+    // Refuse symlinked out.tar destination without overwriting target.
+    let sym_out = d.join("sym.tar");
+    symlink(&outside_secret, &sym_out).unwrap();
+    assert!(write_raw_bundle(&sym_out, &cfg).is_err());
+    assert_eq!(
+        fs::read_to_string(&outside_secret).unwrap(),
+        "DO_NOT_LEAK\n"
+    );
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn bounded_snapshot_cmd_captures_output_caps_bytes_and_reaps_timeouts() {
+    let out = run_bounded_snapshot_cmd(
+        std::path::Path::new("echo"),
+        &["hello-flight-recorder"],
+        Duration::from_secs(2),
+        10,
+    )
+    .expect("echo succeeds");
+    assert_eq!(out, b"hello-flig");
+
+    let missing = run_bounded_snapshot_cmd(
+        std::path::Path::new("/nonexistent/mzdctl"),
+        &["diag"],
+        Duration::from_secs(1),
+        1024,
+    );
+    assert_eq!(missing, None);
+
+    let t0 = Instant::now();
+    let timed_out = run_bounded_snapshot_cmd(
+        std::path::Path::new("sleep"),
+        &["5"],
+        Duration::from_millis(80),
+        1024,
+    );
+    assert_eq!(timed_out, None);
+    assert!(t0.elapsed() < Duration::from_secs(2));
 }

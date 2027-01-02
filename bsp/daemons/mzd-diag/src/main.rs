@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Standalone `mzd-diag` CLI entrypoint (`--auto-scan`, `--dir <DIR>`, `--once`).
+//! Standalone `mzd-diag` CLI entrypoint (`--auto-scan`, `--dir <DIR>`, `--once`,
+//! `--bundle-raw <OUT.tar>`).
 
 use mzd_diag::collector::{
     FLUSH_REQ, STOP_REQ, WAKE_WR_FD, create_signal_pipe, notify_signal_wake, run_collector,
 };
+use mzd_diag::raw_bundle::{RawBundleConfig, write_raw_bundle};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::Ordering;
@@ -37,32 +39,155 @@ fn install_signals() {
     }
 }
 
-fn main() -> ExitCode {
-    let (wake_rd, wake_wr) = create_signal_pipe();
-    WAKE_WR_FD.store(wake_wr, Ordering::Release);
-    install_signals();
-    let args: Vec<String> = std::env::args().skip(1).collect();
+fn require_arg<'a>(flag: &str, val: Option<&'a String>) -> Result<&'a str, String> {
+    val.map(String::as_str)
+        .ok_or_else(|| format!("{flag} requires an argument"))
+}
+
+fn print_usage() {
+    eprintln!(
+        "usage:\n  \
+         mzd-diag [--auto-scan] [--dir <DIR>] [--once]\n  \
+         mzd-diag --bundle-raw <OUT.tar> [--tmp-dir <DIR>] [--services-dir <DIR>] \
+         [--last-shutdown-dir <DIR>] [--max-file-bytes <N>] [--mzdctl-bin <PATH>] \
+         [--dmesg-file <PATH>] [--no-live]"
+    );
+}
+
+enum CliAction {
+    Version,
+    Help,
+    BundleRaw {
+        out_tar: PathBuf,
+        cfg: RawBundleConfig,
+    },
+    Collect {
+        auto_scan: bool,
+        once: bool,
+        dir: Option<PathBuf>,
+    },
+}
+
+fn parse_cli(args: &[String]) -> Result<CliAction, String> {
     let (mut auto_scan, mut once, mut dir) = (false, false, None);
+    let mut bundle_raw: Option<PathBuf> = None;
+    let mut bundle_cfg = RawBundleConfig::default();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--auto-scan" => auto_scan = true,
-            "--once" => once = true,
+            "--auto-scan" => {
+                auto_scan = true;
+                i += 1;
+            }
+            "--once" => {
+                once = true;
+                i += 1;
+            }
             "--dir" => {
-                if let Some(v) = args.get(i + 1) {
-                    dir = Some(PathBuf::from(v));
-                    i += 2;
-                    continue;
-                }
+                dir = Some(PathBuf::from(require_arg("--dir", args.get(i + 1))?));
+                i += 2;
             }
-            "--version" | "-V" => {
-                println!("mzd-diag {}", env!("CARGO_PKG_VERSION"));
-                return ExitCode::SUCCESS;
+            "--bundle-raw" => {
+                bundle_raw = Some(PathBuf::from(require_arg("--bundle-raw", args.get(i + 1))?));
+                i += 2;
             }
-            _ => {}
+            "--tmp-dir" => {
+                bundle_cfg.tmp_dir = PathBuf::from(require_arg("--tmp-dir", args.get(i + 1))?);
+                i += 2;
+            }
+            "--services-dir" => {
+                bundle_cfg.services_dir =
+                    PathBuf::from(require_arg("--services-dir", args.get(i + 1))?);
+                i += 2;
+            }
+            "--last-shutdown-dir" => {
+                bundle_cfg.last_shutdown_dir =
+                    PathBuf::from(require_arg("--last-shutdown-dir", args.get(i + 1))?);
+                i += 2;
+            }
+            "--max-file-bytes" => {
+                let raw = require_arg("--max-file-bytes", args.get(i + 1))?;
+                bundle_cfg.max_file_bytes = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --max-file-bytes `{raw}`"))?;
+                i += 2;
+            }
+            "--mzdctl-bin" => {
+                bundle_cfg.mzdctl_bin =
+                    PathBuf::from(require_arg("--mzdctl-bin", args.get(i + 1))?);
+                i += 2;
+            }
+            "--dmesg-file" => {
+                bundle_cfg.dmesg_file =
+                    Some(PathBuf::from(require_arg("--dmesg-file", args.get(i + 1))?));
+                i += 2;
+            }
+            "--no-live" => {
+                bundle_cfg.include_live = false;
+                i += 1;
+            }
+            "--version" | "-V" => return Ok(CliAction::Version),
+            "--help" | "-h" => return Ok(CliAction::Help),
+            other => return Err(format!("unknown argument `{other}`")),
         }
-        i += 1;
     }
+    if let Some(out_tar) = bundle_raw {
+        if auto_scan || once || dir.is_some() {
+            return Err(
+                "--bundle-raw cannot be combined with --auto-scan, --once, or --dir".to_owned(),
+            );
+        }
+        Ok(CliAction::BundleRaw {
+            out_tar,
+            cfg: bundle_cfg,
+        })
+    } else {
+        Ok(CliAction::Collect {
+            auto_scan,
+            once,
+            dir,
+        })
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let act = match parse_cli(&args) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("mzd-diag: {e}");
+            print_usage();
+            return ExitCode::FAILURE;
+        }
+    };
+    let (auto_scan, once, dir) = match act {
+        CliAction::Version => {
+            println!("mzd-diag {}", env!("CARGO_PKG_VERSION"));
+            return ExitCode::SUCCESS;
+        }
+        CliAction::Help => {
+            print_usage();
+            return ExitCode::SUCCESS;
+        }
+        CliAction::BundleRaw { out_tar, cfg } => {
+            return match write_raw_bundle(&out_tar, &cfg) {
+                Ok(_) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("mzd-diag --bundle-raw: {e}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        CliAction::Collect {
+            auto_scan,
+            once,
+            dir,
+        } => (auto_scan, once, dir),
+    };
+
+    let (wake_rd, wake_wr) = create_signal_pipe();
+    WAKE_WR_FD.store(wake_wr, Ordering::Release);
+    install_signals();
     let res = run_collector(dir, auto_scan, once, wake_rd);
     WAKE_WR_FD.store(-1, Ordering::Release);
     if wake_rd >= 0 {

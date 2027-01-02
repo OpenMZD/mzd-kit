@@ -200,8 +200,8 @@ pub struct TelemetrySample {
     pub alsa_running: bool,
 }
 
-/// Open `path` with `O_NOFOLLOW | O_CLOEXEC`, verify it is a regular file, seek to `offset`,
-/// and read at most `max_bytes`. Returns `(bytes, total_file_len)`.
+/// Open `path` with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, verify it is a regular file,
+/// seek to `offset`, and read at most `max_bytes`. Returns `(bytes, total_file_len)`.
 pub fn read_file_bounded_nofollow(
     path: &Path,
     offset: u64,
@@ -209,7 +209,7 @@ pub fn read_file_bounded_nofollow(
 ) -> std::io::Result<(Vec<u8>, u64)> {
     let mut f = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
         .open(path)?;
     let meta = f.metadata()?;
     if !meta.file_type().is_file() {
@@ -223,6 +223,43 @@ pub fn read_file_bounded_nofollow(
     let mut buf = Vec::new();
     f.take(max_bytes as u64).read_to_end(&mut buf)?;
     Ok((buf, len))
+}
+
+/// Open `path` with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, verify it is a regular file,
+/// and return at most `max_bytes` from the newest tail (line-aligned when truncated).
+pub fn read_file_tail_bounded_nofollow(
+    path: &Path,
+    max_bytes: usize,
+) -> std::io::Result<(Vec<u8>, u64)> {
+    let mut f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)?;
+    let meta = f.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+    }
+    let len = meta.len();
+    if len == 0 || max_bytes == 0 {
+        return Ok((Vec::new(), len));
+    }
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs());
+    let cap = max_bytes as u64;
+    if len <= cap {
+        let mut buf = Vec::with_capacity(len as usize);
+        f.take(cap).read_to_end(&mut buf)?;
+        return Ok((buf, mtime));
+    }
+    // Read 1 extra leading byte so `tail_bytes_line_aligned` knows if the cut fell cleanly on `\n`.
+    let read_start = len - cap - 1;
+    f.seek(SeekFrom::Start(read_start))?;
+    let mut buf = Vec::with_capacity(max_bytes + 1);
+    f.take(cap + 1).read_to_end(&mut buf)?;
+    Ok((tail_bytes_line_aligned(&buf, max_bytes).to_vec(), mtime))
 }
 
 /// Discover safe sidecar log files declaratively from `/etc/mzd/services.d/*.toml`

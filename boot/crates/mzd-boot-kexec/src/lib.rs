@@ -8,6 +8,7 @@ pub use mzd_boot_layout::{cpio, sha256, toob as toob_table};
 pub mod fdt;
 pub mod kexec;
 pub mod manifest;
+pub mod p4_ota;
 pub mod proc_mounts;
 pub mod toob;
 pub mod vip;

@@ -38,7 +38,7 @@ pub const MAX_BOOT_DIRS: usize = 50;
 const WIFI_JSONL_CAP: u64 = 4 * 1024 * 1024;
 const TELEM_JSONL_CAP: u64 = 16 * 1024 * 1024;
 
-const ALLOWLIST_LOGS: &[(&str, &str)] = &[
+pub const ALLOWLIST_LOGS: &[(&str, &str)] = &[
     ("/tmp/init.log", "init.log"),
     ("/tmp/boot-stages.log", "boot-stages.log"),
     ("/tmp/mzdd.log", "mzdd.log"),
@@ -55,7 +55,7 @@ const ALLOWLIST_LOGS: &[(&str, &str)] = &[
     ("/tmp/mzdd-flight-recorder.txt", "mzdd-flight-recorder.txt"),
 ];
 
-const SHUTDOWN_TAIL_BASE_ALLOWLIST: &[&str] = &[
+pub const SHUTDOWN_TAIL_BASE_ALLOWLIST: &[&str] = &[
     "meta.txt",
     "mzdd-flight-recorder.txt",
     "mzdd.log",

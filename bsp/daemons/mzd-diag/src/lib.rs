@@ -3,3 +3,4 @@
 
 pub mod collector;
 pub mod probes;
+pub mod raw_bundle;
