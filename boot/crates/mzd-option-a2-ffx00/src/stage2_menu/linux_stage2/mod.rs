@@ -213,7 +213,13 @@ impl LinuxStage2Hardware {
     }
 
     pub(super) fn ensure_fb0_presenter(&mut self) -> Fb0ProgressPresenter {
-        let disp = self.fb0.take().unwrap_or_else(Fb0Display::open_best_effort);
+        let disp = self.fb0.take().unwrap_or_else(|| {
+            if self.lvds_awake {
+                Fb0Display::attach_active_best_effort()
+            } else {
+                Fb0Display::open_best_effort()
+            }
+        });
         Fb0ProgressPresenter::from_display(disp)
     }
 

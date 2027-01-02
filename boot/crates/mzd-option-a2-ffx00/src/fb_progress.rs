@@ -232,6 +232,14 @@ impl Fb0ProgressPresenter {
         }
     }
 
+    /// Re-attach to an already-active `/dev/fb0` scanout buffer without modeset, blanking, or
+    /// clearing live framebuffer pixels (used after Stage 2 PID-1 self-reexec while LVDS is lit).
+    pub fn attach_active_best_effort() -> Self {
+        Self {
+            display: Fb0Display::attach_active_best_effort(),
+        }
+    }
+
     /// Wrap an already-open [`Fb0Display`] (used by Stage 2 interactive menu to transition
     /// directly from Confirm -> Progress -> Complete/Error on the exact same `/dev/fb0` handle
     /// with zero reopen or flicker).

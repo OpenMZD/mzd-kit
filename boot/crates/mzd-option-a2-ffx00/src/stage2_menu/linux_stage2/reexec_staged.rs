@@ -311,10 +311,11 @@ fn build_reexec_resume_plan(
             .scratch_dev
             .and_then(|p| p.to_str())
             .map(ToString::to_string),
-        // Always blank LVDS cleanly dark before `execve` so the new PID 1 opens `/dev/fb0`
-        // dark (zero MAX9259 GMSL desync on FBIOBLANK POWERDOWN -> UNBLANK) and wakes LVDS
-        // cleanly on 0% progress or `Screen::Error`.
-        lvds_awake: false,
+        // Preserve live LVDS state across `execve`: when the interactive menu already painted the
+        // 0% progress screen (`hw.lvds_awake == true`), keep `/dev/fb0` + LVDS lit seamlessly and
+        // re-attach post-reexec via `Fb0Display::attach_active_best_effort()`. Headless staged
+        // updates (`hw.lvds_awake == false`) stay dark until the new PID 1 wakes LVDS on 0%.
+        lvds_awake: hw.lvds_awake,
     })
 }
 
@@ -358,9 +359,9 @@ fn rollback_after_execve_failure(
 /// Event-driven self-reexec: when an already-verified USB `.mzd` bundle or
 /// `p4:/mzd-boot/staged-update.mzd` carries a `boot/recovery.cpio.*` whose `/mzd-boot` SHA-256
 /// differs from `/proc/self/exe`, hold VIP keepalive across recovery TOCTOU verify + staging,
-/// persist the RAM diag ring + `/run/mzd-boot-resume.toml` to tmpfs, blank LVDS cleanly dark,
-/// unmount filesystems, stop VIP keepalive right after a fresh heartbeat, and `execve` in place
-/// as PID 1.
+/// persist the RAM diag ring + `/run/mzd-boot-resume.toml` to tmpfs, keep `/dev/fb0` + LVDS lit
+/// when `hw.lvds_awake` is true (blanking dark only for headless re-execs), unmount filesystems,
+/// stop VIP keepalive right after a fresh heartbeat, and `execve` in place as PID 1.
 pub(super) fn maybe_reexec_from_bundle(
     hw: &mut LinuxStage2Hardware,
     req: &SelfReexecRequest<'_>,
@@ -467,9 +468,10 @@ pub(super) fn maybe_reexec_from_bundle(
         )));
     }
 
-    // Blank LVDS cleanly dark before `execve` so the new PID 1 runs `Fb0Handle::open()` while
-    // MAX9259 LVDS is dark (zero GMSL desync risk) and wakes cleanly on 0% progress / Error.
-    if hw.lvds_awake || hw.fb0.is_some() {
+    // Keep LVDS & `/dev/fb0` rock-solid lit across `execve` when the interactive menu already
+    // painted 0% progress (`hw.lvds_awake == true`); only blank `/dev/fb0` + LVDS on headless
+    // re-execs (`!hw.lvds_awake`) so the new PID 1 cold-opens `/dev/fb0` while dark.
+    if !hw.lvds_awake && hw.fb0.is_some() {
         hw.blank_display_before_reboot();
         blank_lvds_display_best_effort();
     }

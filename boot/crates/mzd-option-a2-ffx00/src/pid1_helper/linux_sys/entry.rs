@@ -119,10 +119,20 @@ fn init_pid1_early_hardware_and_fb(
         10,
         Duration::from_millis(50),
     );
-    let mut fb_prog = Fb0ProgressPresenter::open_best_effort();
+    let attach_active_fb = is_usb_reexec && lvds_already_awake;
+    let mut fb_prog = if attach_active_fb {
+        Fb0ProgressPresenter::attach_active_best_effort()
+    } else {
+        Fb0ProgressPresenter::open_best_effort()
+    };
     mzd_boot_menu::diag_log::log_stdout(&format!(
-        "GL_FLASH_HELPER_FB0: {}",
-        if fb_prog.is_active() { "ok" } else { "none" }
+        "GL_FLASH_HELPER_FB0: {}{}",
+        if fb_prog.is_active() { "ok" } else { "none" },
+        if attach_active_fb {
+            " (attached-active)"
+        } else {
+            ""
+        }
     ));
     if !is_stage2_menu {
         fb_prog.present_detailed(&crate::fb_progress::FbProgressSpec {
@@ -136,10 +146,12 @@ fn init_pid1_early_hardware_and_fb(
             done: false,
             tip: None,
         });
-        if fb_prog.is_active() {
-            std::thread::sleep(Duration::from_millis(120));
+        if !lvds_already_awake {
+            if fb_prog.is_active() {
+                std::thread::sleep(Duration::from_millis(120));
+            }
+            wake_lvds_display_best_effort(LVDS_BRIGHTNESS_WAKE_SAFE);
         }
-        wake_lvds_display_best_effort(LVDS_BRIGHTNESS_WAKE_SAFE);
     }
     fb_prog
 }

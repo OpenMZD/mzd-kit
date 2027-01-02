@@ -436,6 +436,9 @@ impl StandaloneDisplay {
             MenuDisplayBackend::Fb0 => {
                 let disp = match existing_fb0 {
                     Some(d) if d.is_active() => d,
+                    _ if cfg.lvds_already_awake => {
+                        crate::fbdev::Fb0Display::attach_active_best_effort()
+                    }
                     _ => crate::fbdev::Fb0Display::open_best_effort(),
                 };
                 if !disp.is_active() {
