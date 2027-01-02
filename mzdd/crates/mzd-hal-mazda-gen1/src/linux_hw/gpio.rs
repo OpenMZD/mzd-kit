@@ -34,6 +34,7 @@ struct SysfsGpioInput {
     file: Option<File>,
     reopen_backoff_ticks: u8,
     reopen_countdown: u8,
+    pread_err_logged: bool,
 }
 
 impl SysfsGpioInput {
@@ -51,6 +52,7 @@ impl SysfsGpioInput {
             } else {
                 reopen_backoff_ticks
             },
+            pread_err_logged: false,
             file,
         }
     }
@@ -63,6 +65,7 @@ impl SysfsGpioInput {
             file: Some(file),
             reopen_backoff_ticks,
             reopen_countdown: 0,
+            pread_err_logged: false,
         }
     }
 
@@ -80,32 +83,55 @@ impl SysfsGpioInput {
 
     #[inline]
     fn sample(&mut self) -> Result<bool, ()> {
+        self.sample_with(open_gpio_input_file)
+    }
+
+    #[inline]
+    fn sample_with(&mut self, open_fn: impl FnOnce(u32) -> Option<File>) -> Result<bool, ()> {
+        let mut reopened_this_tick = false;
         if self.file.is_none() {
             if self.reopen_countdown > 0 {
                 self.reopen_countdown -= 1;
                 return Err(());
             }
-            self.file = open_gpio_input_file(self.gpio);
-            if self.file.is_some() {
-                eprintln!(
-                    "{}: recovered /sys/class/gpio/gpio{}/value",
-                    self.log_tag, self.gpio
-                );
-            } else {
+            self.file = open_fn(self.gpio);
+            if self.file.is_none() {
                 self.reopen_countdown = self.reopen_backoff_ticks;
                 return Err(());
             }
+            reopened_this_tick = true;
         }
-        let reading = self.read_once().ok_or(());
-        if reading.is_err() {
-            eprintln!(
-                "{}: pread failed on gpio{}; reopening on next tick",
-                self.log_tag, self.gpio
-            );
-            self.file = None;
-            self.reopen_countdown = 0;
+        match self.read_once() {
+            Some(val) => {
+                if reopened_this_tick || self.pread_err_logged {
+                    eprintln!(
+                        "{}: recovered /sys/class/gpio/gpio{}/value",
+                        self.log_tag, self.gpio
+                    );
+                    self.pread_err_logged = false;
+                }
+                Ok(val)
+            }
+            None => {
+                if !self.pread_err_logged {
+                    eprintln!(
+                        "{}: pread failed on gpio{}; reopening",
+                        self.log_tag, self.gpio
+                    );
+                    self.pread_err_logged = true;
+                }
+                self.file = None;
+                // Transient pread fault on an already-open FD retries on the very next 5 ms tick
+                // (preserving GpioFaultFilter hysteresis); persistent failure on a freshly reopened
+                // FD arms bounded backoff so an openable-but-unreadable node cannot spin at 200 Hz.
+                self.reopen_countdown = if reopened_this_tick {
+                    self.reopen_backoff_ticks
+                } else {
+                    0
+                };
+                Err(())
+            }
         }
-        reading
     }
 }
 
@@ -214,5 +240,71 @@ mod tests {
         assert_eq!(input.sample(), Err(()));
         assert!(!input.is_open());
         assert_eq!(input.reopen_countdown, REVERSE_GPIO_REOPEN_TICKS);
+    }
+
+    #[test]
+    fn persistently_unreadable_openable_file_arms_backoff_and_clears_only_on_real_read() {
+        let path = std::env::temp_dir().join(format!(
+            "mzd-gpio-unreadable-openable-{}.val",
+            std::process::id()
+        ));
+        fs::write(&path, b"").expect("create empty temp gpio file");
+        let file = File::open(&path).expect("open empty temp gpio file");
+
+        let mut input = SysfsGpioInput::from_file(
+            HW_REVERSE_GPIO,
+            "mzd-rev-gpio",
+            REVERSE_GPIO_REOPEN_TICKS,
+            file,
+        );
+
+        // 1. Initial transient pread fault on already-open FD drops FD with countdown=0.
+        assert_eq!(input.sample_with(|_| File::open(&path).ok()), Err(()));
+        assert!(!input.is_open());
+        assert_eq!(input.reopen_countdown, 0);
+        assert!(input.pread_err_logged);
+
+        // 2. Immediate next-tick reopen succeeds, but pread STILL fails -> MUST arm bounded backoff
+        //    (no 200 Hz loop!) and keep pread_err_logged latched (no false recovery!).
+        let mut opens = 0usize;
+        assert_eq!(
+            input.sample_with(|_| {
+                opens += 1;
+                File::open(&path).ok()
+            }),
+            Err(())
+        );
+        assert_eq!(opens, 1);
+        assert!(!input.is_open());
+        assert_eq!(input.reopen_countdown, REVERSE_GPIO_REOPEN_TICKS);
+        assert!(input.pread_err_logged);
+
+        // 3. During the entire backoff window, zero reopen attempts occur.
+        for _ in 0..REVERSE_GPIO_REOPEN_TICKS {
+            assert_eq!(
+                input.sample_with(|_| {
+                    opens += 1;
+                    File::open(&path).ok()
+                }),
+                Err(())
+            );
+        }
+        assert_eq!(opens, 1);
+        assert_eq!(input.reopen_countdown, 0);
+
+        // 4. Once valid '1\n' content appears, reopen + pread succeeds and clears pread_err_logged.
+        fs::write(&path, b"1\n").expect("write valid gpio value");
+        assert_eq!(
+            input.sample_with(|_| {
+                opens += 1;
+                File::open(&path).ok()
+            }),
+            Ok(true)
+        );
+        assert_eq!(opens, 2);
+        assert!(input.is_open());
+        assert!(!input.pread_err_logged);
+
+        let _ = fs::remove_file(&path);
     }
 }
