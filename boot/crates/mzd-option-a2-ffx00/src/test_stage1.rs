@@ -551,3 +551,93 @@ fn four_a_adr_7791_sector_stock_toob_inspect_install_and_revert() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn torn_post_up_mzf1_refresh_recovers_on_retry_and_preserves_boot1_fill_on_scrub() {
+    use crate::mzf1::{
+        MZF1_SLOT_A_OFFSET, MZF1_SLOT_B_OFFSET, Mzf1Anchor, Mzf1AnchorOutcome, ensure_mzf1_anchor,
+        read_mzf1_anchor, refresh_mzf1_anchor_from_live_stock, scrub_boot1_to_factory_fill,
+    };
+    use crate::sha256::Digest;
+
+    let dir = std::env::temp_dir().join(format!(
+        "mzd-a2-torn-mzf1-refresh-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let boot1 = dir.join("boot1.img");
+
+    let stale_s0 = encode_toob_sector0(&[
+        (TOOB_TYPE_KERNEL, 4_000 * 512, 1, 4_000),
+        (TOOB_TYPE_CMDLINE, 64, 4_001, 1),
+        (TOOB_TYPE_INITRD, 3_782 * 512, 4_002, 3_782),
+    ]);
+    let newer_s0 = encode_toob_sector0(&[
+        (TOOB_TYPE_KERNEL, 4_002 * 512, 1, 4_002),
+        (TOOB_TYPE_CMDLINE, 64, 4_003, 1),
+        (TOOB_TYPE_INITRD, 3_782 * 512, 4_004, 3_782),
+    ]);
+    let stale_sha = Digest([0x11; 32]);
+    let newer_sha = Digest([0x22; 32]);
+
+    let write_torn_boot1 = || {
+        let mut raw = vec![0xffu8; 1024 * 1024];
+        let a_new = Mzf1Anchor::new(newer_s0, newer_sha, 0xff).unwrap().encode();
+        let b_old = Mzf1Anchor::new(stale_s0, stale_sha, 0xff).unwrap().encode();
+        raw[MZF1_SLOT_A_OFFSET as usize..MZF1_SLOT_A_OFFSET as usize + a_new.len()]
+            .copy_from_slice(&a_new);
+        raw[MZF1_SLOT_B_OFFSET as usize..MZF1_SLOT_B_OFFSET as usize + b_old.len()]
+            .copy_from_slice(&b_old);
+        fs::write(&boot1, &raw).unwrap();
+    };
+
+    // 1. Power-cut torn state: Slot A = newer post-.up (0xFF), Slot B = stale pre-.up (0xFF).
+    //    Strict read/ensure MUST still fail closed with IntegrityMismatch!
+    write_torn_boot1();
+    assert!(matches!(
+        read_mzf1_anchor(&boot1),
+        Err(OptionA2Error::IntegrityMismatch(_))
+    ));
+    assert!(matches!(
+        ensure_mzf1_anchor(&boot1, &newer_s0, newer_sha, true, false),
+        Err(OptionA2Error::IntegrityMismatch(_))
+    ));
+
+    // 2. Retrying post-.up refresh recognizes the torn refresh, preserves boot1_factory_fill=0xFF,
+    //    and writes both slots cleanly!
+    let outcome = refresh_mzf1_anchor_from_live_stock(&boot1, &newer_s0, newer_sha, true, false)
+        .expect("torn post-.up refresh retry must recover cleanly");
+    assert_eq!(
+        outcome,
+        Mzf1AnchorOutcome::Refreshed {
+            boot1_factory_fill: 0xff
+        }
+    );
+    let loaded = read_mzf1_anchor(&boot1)
+        .expect("both slots valid after recovery")
+        .expect("anchor present");
+    assert!(loaded.slot_a_valid && loaded.slot_b_valid);
+    assert_eq!(loaded.anchor.factory_sector0, newer_s0);
+    assert_eq!(loaded.anchor.stock_protected_sha256, newer_sha);
+    assert_eq!(loaded.anchor.boot1_factory_fill, 0xff);
+
+    // 3. Scrubbing directly from the torn state recovers boot1_factory_fill=0xFF (NOT 0x00!)
+    //    and restores every byte of boot1 to 0xFF!
+    write_torn_boot1();
+    let scrub = scrub_boot1_to_factory_fill(&boot1, None, true, false)
+        .expect("scrub from torn refresh must recover boot1_factory_fill=0xFF");
+    assert_eq!(scrub.fill_byte, 0xff);
+    assert!(fs::read(&boot1).unwrap().iter().all(|&b| b == 0xff));
+
+    // 4. `probe_live_factory_stock_sector0` fails loudly on missing/truncated `/dev/ffx00`!
+    assert!(probe_live_factory_stock_sector0(&dir.join("missing.img")).is_err());
+    let tiny = dir.join("tiny-ffx.img");
+    fs::write(&tiny, vec![0xfeu8; 4096]).unwrap();
+    assert!(probe_live_factory_stock_sector0(&tiny).is_err());
+
+    let _ = fs::remove_dir_all(&dir);
+}

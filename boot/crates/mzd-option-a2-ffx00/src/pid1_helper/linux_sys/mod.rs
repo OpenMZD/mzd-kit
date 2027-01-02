@@ -211,10 +211,10 @@ pub(super) fn wait_char_dev(
 
 /// Single canonical live Stage 2 read-only SPI-NOR `mtd0..mtd3` allowlist preflight.
 ///
-/// Stock `3.0.35` builds `spi_imx`, `mtdchar`, and `m25p80` directly into `zImage` alongside
-/// `CONFIG_DEVTMPFS=y`; `wait_char_dev` verifies/materializes `/dev/mtd0..mtd3` from
-/// `/sys/class/mtd/mtd{0..3}/dev` and fails closed if any device is missing, unreadable,
-/// unrecognized in the allowlist, or `mtd1[0] != 0xff`.
+/// Stock `3.0.35` builds `spi_imx`, `mtdchar`, and `m25p80` directly into `zImage` (zero `.ko`
+/// modules); Stage 2's PID-1 initramfs does not mount `devtmpfs`, so `wait_char_dev`
+/// materializes `/dev/mtd0..mtd3` from `/sys/class/mtd/mtd{0..3}/dev` and fails closed if any
+/// device is missing, unreadable, unrecognized in the allowlist, or `mtd1[0] != 0xff`.
 pub(crate) fn verify_live_stage2_bootloader_preflight() -> Result<(), String> {
     for idx in 0..4 {
         let dev = format!("/dev/mtd{idx}");

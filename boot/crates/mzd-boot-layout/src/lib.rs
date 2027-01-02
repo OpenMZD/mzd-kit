@@ -227,28 +227,38 @@ impl RegionProfile {
         }
     }
 
-    /// Parse Stock Mazda Connect `/jci/version.ini` `JCI_SW_FLAVOR` value (e.g. `cmu150_NA`,
-    /// `cmu150_ADR`, `cmu150_EU`), conservatively defaulting to [`Self::Eu`] (`2,415 MiB` floor)
-    /// when `JP`, empty, or unrecognized.
-    pub fn from_jci_sw_flavor(flavor: &str) -> Self {
+    /// Try to parse Stock Mazda Connect `/jci/version.ini` `JCI_SW_FLAVOR` value (e.g.
+    /// `cmu150_NA`, `cmu150_ADR`, `cmu150_EU`). Returns `None` for unrecognized/empty values
+    /// (such as `cmu150_JP`) so callers can log a fallback warning before defaulting to `Eu`.
+    pub fn try_from_jci_sw_flavor(flavor: &str) -> Option<Self> {
         let cleaned = flavor.trim().trim_matches('"').trim();
         let upper = cleaned.to_ascii_uppercase();
         if upper == "NA" || upper.ends_with("_NA") {
-            Self::Na
+            Some(Self::Na)
         } else if upper == "4A"
             || upper == "ADR"
             || upper.ends_with("_4A")
             || upper.ends_with("_ADR")
         {
-            Self::Adr4a
+            Some(Self::Adr4a)
+        } else if upper == "EU" || upper.ends_with("_EU") {
+            Some(Self::Eu)
         } else {
-            Self::Eu
+            None
         }
     }
 
-    /// Extract `JCI_SW_FLAVOR` from Stock `/jci/version.ini` text, safely defaulting to
-    /// [`Self::Eu`] (`2,415 MiB` floor) whenever absent or unrecognized.
-    pub fn from_version_ini(contents: &str) -> Self {
+    /// Parse Stock Mazda Connect `/jci/version.ini` `JCI_SW_FLAVOR` value (e.g. `cmu150_NA`,
+    /// `cmu150_ADR`, `cmu150_EU`), conservatively defaulting to [`Self::Eu`] (`2,415 MiB` floor)
+    /// when `JP`, empty, or unrecognized.
+    pub fn from_jci_sw_flavor(flavor: &str) -> Self {
+        Self::try_from_jci_sw_flavor(flavor).unwrap_or(Self::Eu)
+    }
+
+    /// Try to extract and parse `JCI_SW_FLAVOR` from Stock `/jci/version.ini` text.
+    /// Returns `Err(Some(raw_value))` when `JCI_SW_FLAVOR` is present but unrecognized, or
+    /// `Err(None)` when `JCI_SW_FLAVOR` is absent.
+    pub fn try_from_version_ini(contents: &str) -> Result<Self, Option<&str>> {
         for line in contents.lines() {
             let trimmed = line.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -256,11 +266,18 @@ impl RegionProfile {
             }
             if let Some((k, v)) = trimmed.split_once('=') {
                 if k.trim() == "JCI_SW_FLAVOR" {
-                    return Self::from_jci_sw_flavor(v);
+                    let raw = v.trim();
+                    return Self::try_from_jci_sw_flavor(raw).ok_or(Some(raw));
                 }
             }
         }
-        Self::Eu
+        Err(None)
+    }
+
+    /// Extract `JCI_SW_FLAVOR` from Stock `/jci/version.ini` text, safely defaulting to
+    /// [`Self::Eu`] (`2,415 MiB` floor) whenever absent or unrecognized.
+    pub fn from_version_ini(contents: &str) -> Self {
+        Self::try_from_version_ini(contents).unwrap_or(Self::Eu)
     }
 
     /// Canonical short name.

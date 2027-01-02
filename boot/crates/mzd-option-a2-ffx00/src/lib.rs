@@ -46,7 +46,7 @@ mod test_stage1;
 pub use ffx_io::{extract_stock_toob_image, probe_ffx00_size_bytes, validate_target_path};
 pub use ffx_ops::{
     ExtractedStockComponents, InspectReport, RevertOptions, RevertReport,
-    extract_stock_components_from_ffx00, inspect_target, is_ffx00_live_factory_stock,
+    extract_stock_components_from_ffx00, inspect_target, probe_live_factory_stock_sector0,
     revert_to_factory, revert_to_factory_from_bytes,
 };
 pub use stage1_install::{

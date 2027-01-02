@@ -4,8 +4,10 @@
 
 use super::{SafeShutdownLatch, GPIO106_DEBOUNCE_SAMPLES, MAX_STOCK_FFX00_BACKUP_BYTES};
 use mzd_protocol::{CarKey, InterlockBlock};
-use std::fs::{self, File};
+use std::fs::{self, OpenOptions};
 use std::io::Read;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 /// Portable edge-triggered `GPIO106` (`DI_ACC_SENSE`, `GPIO4_IO10`, active-low) glitch debouncer.
@@ -273,7 +275,11 @@ pub fn verify_stock_backup(path: &Path) -> bool {
         return false;
     }
 
-    let Ok(mut file) = File::open(path) else {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    let Ok(mut file) = opts.open(path) else {
         return false;
     };
     let mut s0 = [0u8; 512];

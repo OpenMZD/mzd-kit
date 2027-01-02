@@ -11,7 +11,7 @@ use mzd_boot_layout::MIN_SAFE_BATTERY_MV;
 use mzd_boot_layout::sha256::{Digest, Sha256};
 use mzd_carrier::platform::{parse_gpio_value, resolve_gpio_active_low};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -177,104 +177,10 @@ pub fn check_battery_voltage(override_path: Option<&Path>, root: &Path) -> Resul
     Ok(())
 }
 
-/// Hardcoded Stock Linux `3.0.35` kernel symbol addresses required by `oc_kexec_jump.ko`
-/// (verified verbatim in `bsp/mazda-gen1/kexec/oc_kexec_jump.c` and Stock `74.00.324A` `vmlinux`).
-/// `printk` is `0x8035_0534` on all `74.x` regions (NA/EU/4A/JP) and `0x8035_020c` on `70.00.367A`;
-/// the remaining 8 symbols are bit-identical across `70.00.367A` and all `74.x` regions.
-const OC_KEXEC_PRINTK_ADDRS: [u32; 2] = [0x8035_0534, 0x8035_020c];
-const OC_KEXEC_REQUIRED_KSYMS: [(&str, u32); 8] = [
-    ("__arm_ioremap", 0x8004_f3e4),
-    ("__iounmap", 0x8004_f174),
-    ("__copy_from_user", 0x801a_df10),
-    ("smp_send_stop", 0x8004_c3a4),
-    ("setup_mm_for_reboot", 0x8004_f0d8),
-    ("v7_flush_kern_cache_all", 0x8005_09cc),
-    ("l2x0_flush_all", 0x8005_1374),
-    ("l2x0_disable", 0x8005_1324),
-];
-
-/// Fail-closed pre-`insmod oc_kexec_jump.ko` Stock kernel ABI gate: streams `<root>/proc/kallsyms`
-/// (heap-allocated 8 KiB reader, safe within Stock `3.0.35`'s `128 KiB` `RLIMIT_STACK`) and
-/// requires an exact match for all 9 `oc_kexec_jump.c` kernel text symbol addresses.
+/// Fail-closed pre-`insmod oc_kexec_jump.ko` Stock kernel ABI gate delegating directly to the
+/// single canonical [`mzd_boot_kexec::toob::verify_stock_kernel_compatible`] helper.
 pub fn verify_stock_kernel_compatible(root: &Path) -> Result<()> {
-    let kallsyms_path = root.join("proc/kallsyms");
-    if is_symlink(&kallsyms_path) {
-        bail!("refusing symlink {}", kallsyms_path.display());
-    }
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
-    let file = opts
-        .open(&kallsyms_path)
-        .with_context(|| format!("open {} for Stock kernel ABI gate", kallsyms_path.display()))?;
-
-    let mut reader = BufReader::with_capacity(8 * 1024, file);
-    let mut line = String::with_capacity(128);
-    let mut printk_ok = false;
-    let mut matched_mask: u16 = 0;
-    let all_required_mask: u16 = (1u16 << OC_KEXEC_REQUIRED_KSYMS.len()) - 1;
-
-    loop {
-        line.clear();
-        let n = reader
-            .read_line(&mut line)
-            .with_context(|| format!("read {}", kallsyms_path.display()))?;
-        if n == 0 {
-            break;
-        }
-        let mut parts = line.split_whitespace();
-        let (Some(addr_hex), Some(sym_type), Some(sym_name), None) =
-            (parts.next(), parts.next(), parts.next(), parts.next())
-        else {
-            continue;
-        };
-        if sym_type != "T" && sym_type != "t" {
-            continue;
-        }
-        if sym_name == "printk" {
-            let addr = u32::from_str_radix(addr_hex, 16)
-                .with_context(|| format!("invalid printk address `{addr_hex}` in kallsyms"))?;
-            if !OC_KEXEC_PRINTK_ADDRS.contains(&addr) {
-                bail!(
-                    "incompatible Stock kernel: printk=0x{addr:08x} (expected 0x{:08x} or 0x{:08x})",
-                    OC_KEXEC_PRINTK_ADDRS[0],
-                    OC_KEXEC_PRINTK_ADDRS[1]
-                );
-            }
-            printk_ok = true;
-        } else if let Some((idx, &(_, expected))) = OC_KEXEC_REQUIRED_KSYMS
-            .iter()
-            .enumerate()
-            .find(|(_, (name, _))| *name == sym_name)
-        {
-            let addr = u32::from_str_radix(addr_hex, 16)
-                .with_context(|| format!("invalid {sym_name} address `{addr_hex}` in kallsyms"))?;
-            if addr != expected {
-                bail!(
-                    "incompatible Stock kernel: {sym_name}=0x{addr:08x} (expected 0x{expected:08x})"
-                );
-            }
-            matched_mask |= 1u16 << idx;
-        }
-        if printk_ok && matched_mask == all_required_mask {
-            return Ok(());
-        }
-    }
-
-    if !printk_ok {
-        bail!("incompatible Stock kernel: missing printk in /proc/kallsyms");
-    }
-    let missing: Vec<&str> = OC_KEXEC_REQUIRED_KSYMS
-        .iter()
-        .enumerate()
-        .filter(|(idx, _)| (matched_mask & (1u16 << idx)) == 0)
-        .map(|(_, (name, _))| *name)
-        .collect();
-    bail!(
-        "incompatible Stock kernel: missing required symbols in /proc/kallsyms: {}",
-        missing.join(", ")
-    );
+    mzd_boot_kexec::toob::verify_stock_kernel_compatible(root).map_err(|e| anyhow::anyhow!("{e}"))
 }
 
 /// Single canonical read-only SPI-NOR bootloader allowlist check (`mtd0..mtd3`) under `root`.

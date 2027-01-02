@@ -15,16 +15,14 @@ use super::{
     MzdBootFlashReport, PathAProgressPhase, SingleSlotUpdateOptions, SingleSlotUpdateReport,
     Stage1UpdateReport, read_prefix_512,
 };
-use crate::mzf1::{refresh_mzf1_anchor_from_live_stock, restore_emmc_user_area_if_linux};
+use crate::mzf1::{read_mzb1_guarded, refresh_mzf1_anchor_from_live_stock, update_mzb1_guarded};
 use crate::sha256::{Digest, Sha256};
 use crate::{
     DEFAULT_STAGE1_CMDLINE, OptionA2Error, SECTOR_SIZE, Stage1InstallOptions, WriteSafetyAuth,
     extract_stock_components_from_ffx00, inspect_installed_stage1_mzd1, install_stage1_toob_bytes,
-    probe_ffx00_size_bytes, validate_factory_sector0, validate_factory_sector0_for_total,
-    write_atomic_regular_backup,
+    probe_live_factory_stock_sector0, validate_factory_sector0, write_atomic_regular_backup,
 };
 use mzd_boot_layout::mzb1::{MZB1_STAGE1_ABI_V2, Mzb1NextAction};
-use mzd_boot_layout::mzb1_io::{read_mzb1_from_boot1, update_mzb1_atomic_on_boot1};
 use mzd_boot_layout::mzd1::MZD1_MAX_BYTES;
 use mzd_boot_layout::os_meta::{
     DefaultOs, FACTORY_SECTOR0_REL_PATH, OS_DIR_REL_PATH, OS_NEXT_DIR_REL_PATH,
@@ -154,8 +152,7 @@ pub fn update_stage1_bootloader(
 }
 
 fn require_mzb1_v2(opts: &SingleSlotUpdateOptions) -> Result<(), OptionA2Error> {
-    let existing_v2 = read_mzb1_from_boot1(&opts.boot1_path, opts.auth.allow_regular_file)
-        .map_err(OptionA2Error::Io)?;
+    let existing_v2 = read_mzb1_guarded(&opts.boot1_path, opts.auth.allow_regular_file)?;
     if existing_v2.is_some() {
         return Ok(());
     }
@@ -270,7 +267,7 @@ fn atomic_rotate_os_dirs(
 }
 
 fn commit_mzb1_v2_after_update(opts: &SingleSlotUpdateOptions) -> Result<(), OptionA2Error> {
-    update_mzb1_atomic_on_boot1(&opts.boot1_path, opts.auth.allow_regular_file, |cur| {
+    update_mzb1_guarded(&opts.boot1_path, opts.auth.allow_regular_file, |cur| {
         let mut next = cur.clone();
         next.trial_pending = true;
         next.boot_attempts = 0;
@@ -279,22 +276,8 @@ fn commit_mzb1_v2_after_update(opts: &SingleSlotUpdateOptions) -> Result<(), Opt
         next.min_stage1_abi = MZB1_STAGE1_ABI_V2;
         next.last_stage1_rc = 0;
         Ok(next)
-    })
-    .map_err(OptionA2Error::Io)?;
-    restore_emmc_user_area_if_linux(!opts.auth.allow_regular_file)?;
+    })?;
     Ok(())
-}
-
-/// Inspect live `/dev/ffx00` Sector 0 directly: returns `Some(live_s0)` iff live `/dev/ffx00`
-/// Sector 0 is currently valid `FactoryStock` (indicating an official Mazda `.up` update
-/// superseded Stage 1 while leaving existing `p3`/`p4` intact).
-fn detect_live_factory_stock_sector0(ffx00_path: &Path) -> Option<[u8; SECTOR_SIZE]> {
-    let total_bytes = probe_ffx00_size_bytes(ffx00_path).ok()?;
-    let total_sectors = (total_bytes / (SECTOR_SIZE as u64)) as u32;
-    let live_s0 = read_prefix_512(ffx00_path).ok()?;
-    validate_factory_sector0_for_total(&live_s0, total_sectors)
-        .ok()
-        .map(|_| live_s0)
 }
 
 /// Power-cut-safe single-slot OS update on `mmcblk0p4:/mzd-boot/os/` directly from a single-file
@@ -319,10 +302,11 @@ where
     require_mzb1_v2(opts)?;
     let boot_payloads = validate_optional_boot_payloads_from_mzd(&mut reader, opts)?;
 
-    // Invariant-based post-.up self-repair check (#103): if live `/dev/ffx00` Sector 0 is
-    // valid `FactoryStock` on an existing `p3`/`p4` CMU, verify upfront (0 writes!) that the
-    // bundle includes `boot/loader.bin` and live Stock components extract cleanly before touching p4.
-    let live_factory_s0 = detect_live_factory_stock_sector0(&opts.ffx00_path);
+    // Invariant-based post-.up self-repair check (#103): inspect live `/dev/ffx00` Sector 0
+    // fail-loudly. If live Sector 0 is valid `FactoryStock` on an existing `p3`/`p4` CMU, verify
+    // upfront (0 writes!) that the bundle includes `boot/loader.bin` and live Stock components
+    // extract cleanly before touching p4.
+    let live_factory_s0 = probe_live_factory_stock_sector0(&opts.ffx00_path)?;
     if let Some(ref live_s0) = live_factory_s0 {
         if boot_payloads.stage1_bytes.is_none() {
             return Err(OptionA2Error::InvalidInput(

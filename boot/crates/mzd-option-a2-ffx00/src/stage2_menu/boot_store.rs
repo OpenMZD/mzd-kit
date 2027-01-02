@@ -4,10 +4,8 @@
 //! `p4:/mzd-boot/os/meta.toml` and one-shot `next-action` files.
 
 use super::{MAX_NEXT_ACTION_BYTES, NEXT_ACTION_REL_PATH, Stage2BootIntent, choice_to_default_os};
+use crate::mzf1::{read_mzb1_guarded, update_mzb1_guarded, write_mzb1_guarded};
 use mzd_boot_layout::mzb1::{Mzb1Arbitration, Mzb1ControlBlock, Mzb1NextAction};
-use mzd_boot_layout::mzb1_io::{
-    read_mzb1_from_boot1, update_mzb1_atomic_on_boot1, write_mzb1_atomic_to_boot1,
-};
 use mzd_boot_layout::os_meta::{DefaultOs, OS_META_REL_PATH, OsMeta, load_os_meta};
 use mzd_boot_menu::state::DefaultOsChoice;
 use std::fs;
@@ -179,7 +177,7 @@ impl Mzb1BootControlStore {
         if !boot1.exists() {
             return Ok(None);
         }
-        read_mzb1_from_boot1(boot1, self.allow_regular_boot1).map_err(|e| e.to_string())
+        read_mzb1_guarded(boot1, self.allow_regular_boot1).map_err(|e| e.to_string())
     }
 
     pub fn write_mzb1_block(
@@ -190,8 +188,7 @@ impl Mzb1BootControlStore {
             .boot1_path
             .as_deref()
             .ok_or_else(|| "boot1 path not configured for MZB1 write".to_string())?;
-        let out = write_mzb1_atomic_to_boot1(boot1, block, self.allow_regular_boot1)?;
-        crate::mzf1::restore_emmc_user_area_if_linux(!self.allow_regular_boot1)
+        let out = write_mzb1_guarded(boot1, block, self.allow_regular_boot1)
             .map_err(|e| e.to_string())?;
         if self.sync_on_write {
             mzd_boot_menu::hw_linux::sync_filesystems();
@@ -206,14 +203,13 @@ impl Mzb1BootControlStore {
         if self.read_mzb1()?.is_none() {
             return Ok(false);
         }
-        update_mzb1_atomic_on_boot1(boot1, self.allow_regular_boot1, |cur| {
+        update_mzb1_guarded(boot1, self.allow_regular_boot1, |cur| {
             let mut next = cur.clone();
             next.next_action = action;
             next.last_stage1_rc = 0;
             Ok(next)
-        })?;
-        crate::mzf1::restore_emmc_user_area_if_linux(!self.allow_regular_boot1)
-            .map_err(|e| e.to_string())?;
+        })
+        .map_err(|e| e.to_string())?;
         if self.sync_on_write {
             mzd_boot_menu::hw_linux::sync_filesystems();
         }
@@ -242,10 +238,16 @@ impl BootControlStore for Mzb1BootControlStore {
         let mzd_boot_sha256 = self
             .inspect_installed_stage1()
             .map(|info| info.sha256.to_string());
-        let ffx00_is_factory_stock = self
-            .ffx00_path
-            .as_deref()
-            .is_some_and(crate::is_ffx00_live_factory_stock);
+        let ffx00_is_factory_stock = match self.ffx00_path.as_deref() {
+            Some(path) => match crate::probe_live_factory_stock_sector0(path) {
+                Ok(opt) => opt.is_some(),
+                Err(e) => {
+                    eprintln!("STAGE2_FFX00_PROBE_WARN: {}: {e}", path.display());
+                    false
+                }
+            },
+            None => false,
+        };
         if let Some(arb) = mzb_v2 {
             Ok(Some(Stage2BootSnapshot {
                 os_meta,
@@ -277,14 +279,12 @@ impl BootControlStore for Mzb1BootControlStore {
             .boot1_path
             .as_deref()
             .ok_or_else(|| "boot1 path missing for MZB1 default_os update".to_string())?;
-        update_mzb1_atomic_on_boot1(boot1, self.allow_regular_boot1, |cur| {
+        update_mzb1_guarded(boot1, self.allow_regular_boot1, |cur| {
             let mut next = cur.clone();
             next.default_os = choice_to_default_os(choice);
             Ok(next)
         })
         .map_err(|e| format!("persist MZB1 default_os: {e}"))?;
-        crate::mzf1::restore_emmc_user_area_if_linux(!self.allow_regular_boot1)
-            .map_err(|e| e.to_string())?;
         if self.sync_on_write {
             mzd_boot_menu::hw_linux::sync_filesystems();
         }
@@ -339,7 +339,7 @@ impl BootControlStore for Mzb1BootControlStore {
         if self.read_mzb1()?.is_none() {
             return Ok(false);
         }
-        update_mzb1_atomic_on_boot1(boot1, self.allow_regular_boot1, |cur| {
+        update_mzb1_guarded(boot1, self.allow_regular_boot1, |cur| {
             let mut next = cur.clone();
             // Preserve `trial_pending` so retrying an unsettled OS from Recovery keeps full
             // 3-strike rollback protection, while resetting `boot_attempts = 0` for a fresh retry!
@@ -349,8 +349,6 @@ impl BootControlStore for Mzb1BootControlStore {
             Ok(next)
         })
         .map_err(|e| format!("arm MZB1 BootCustomOnce: {e}"))?;
-        crate::mzf1::restore_emmc_user_area_if_linux(!self.allow_regular_boot1)
-            .map_err(|e| e.to_string())?;
         if self.sync_on_write {
             mzd_boot_menu::hw_linux::sync_filesystems();
         }

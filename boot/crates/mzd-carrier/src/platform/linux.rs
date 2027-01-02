@@ -348,6 +348,17 @@ impl ChainloadPlatform for LinuxPlatform {
             PlatformError::KexecFailed("module_params contains interior NUL".to_string())
         })?;
 
+        // 0. Fail-closed Stock Linux 3.0.35 kernel ABI gate at the SYS_init_module choke point
+        //    (covering Stage 2 Try <OS>, Stage 2 Stock kexec fallback, standalone CLI, and
+        //    mzd-bootstrap identically) strictly BEFORE pausing PU/LVDS, offlining CPUs, or
+        //    loading `oc_kexec_jump.ko`!
+        mzd_boot_kexec::toob::verify_stock_kernel_compatible_at(
+            &self.cfg.proc_dir.join("kallsyms"),
+        )
+        .map_err(|e| {
+            PlatformError::KexecFailed(format!("Stock kernel ABI gate refused kexec module: {e}"))
+        })?;
+
         // 1. Pause & drain active userspace Vivante GC2000/GC320/GC355 (/dev/galcore*) and
         //    CODA960 VPU (/dev/mxc_vpu*) clients BEFORE offlining secondary CPUs or invoking
         //    SYS_init_module(oc_kexec_jump.ko) so all in-flight GPU/VPU AXI bursts finish idle

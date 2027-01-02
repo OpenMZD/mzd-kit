@@ -816,7 +816,14 @@ fn single_slot_update_with_progress_emits_smooth_monotonic_zero_to_hundred() {
     write_mzb1_atomic_to_boot1(&boot1_path, &Mzb1ControlBlock::default(), true).unwrap();
 
     let ffx_path = root.join("ffx00.img");
-    fs::write(&ffx_path, vec![0xfeu8; 4096]).unwrap();
+    let (_s0, _stock_sha) = make_synthetic_ffx00(&ffx_path);
+    let stage1_s0 = crate::build_option_a2_toob_sector(78_548, 154, 23).unwrap();
+    {
+        use std::io::{Seek, SeekFrom, Write};
+        let mut f = fs::OpenOptions::new().write(true).open(&ffx_path).unwrap();
+        f.seek(SeekFrom::Start(0)).unwrap();
+        f.write_all(&stage1_s0).unwrap();
+    }
 
     let mut events: Vec<(PathAProgressPhase, u8)> = Vec::new();
     let rep = execute_single_slot_update_with_progress(

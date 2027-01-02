@@ -561,12 +561,51 @@ fn linux_kexec_load_module_pins_cpu0_offlines_secondary_and_rolls_back_on_error(
     };
     assert!(have_before, "sched_getaffinity should succeed on Linux");
 
+    let proc_dir = sysfs.path().join("empty-proc");
+    fs::create_dir_all(&proc_dir).unwrap();
+    // Incompatible / missing kallsyms MUST fail closed BEFORE offlining secondary CPUs!
+    let dummy_path = sysfs.path().join("dummy.ko");
     let mut plat = LinuxPlatform::new(PlatformConfig {
         cpu_sysfs_dir: sysfs.path().to_path_buf(),
-        proc_dir: sysfs.path().join("empty-proc"),
+        proc_dir: proc_dir.clone(),
         ..PlatformConfig::default()
     });
-    let dummy_path = sysfs.path().join("dummy.ko");
+    fs::write(proc_dir.join("kallsyms"), "80340000 T printk\n").unwrap();
+    let gate_err = plat
+        .kexec_load_module(&KexecRequest {
+            module_bytes: b"\x7fELFnot-a-real-ko",
+            module_path: &dummy_path,
+            kernel_path: &dummy_path,
+            dtb_path: &dummy_path,
+            initramfs_path: Some(&dummy_path),
+            cmdline: None,
+            module_params: "",
+        })
+        .expect_err("incompatible kallsyms must refuse kexec_load_module");
+    assert!(
+        matches!(&gate_err, PlatformError::KexecFailed(msg) if msg.contains("Stock kernel ABI gate")),
+        "expected Stock kernel ABI gate error, got {gate_err:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(sysfs.path().join("cpu1/online")).unwrap(),
+        "1\n"
+    );
+
+    // Compatible Stock 74.x kallsyms passes the gate and exercises CPU0 pin + secondary offline
+    // + rollback on SYS_init_module failure.
+    fs::write(
+        proc_dir.join("kallsyms"),
+        "8004c3a4 T smp_send_stop\n\
+         8004f0d8 T setup_mm_for_reboot\n\
+         8004f174 T __iounmap\n\
+         8004f3e4 T __arm_ioremap\n\
+         800509cc T v7_flush_kern_cache_all\n\
+         80051324 t l2x0_disable\n\
+         80051374 t l2x0_flush_all\n\
+         801adf10 T __copy_from_user\n\
+         80350534 T printk\n",
+    )
+    .unwrap();
     let res = plat.kexec_load_module(&KexecRequest {
         module_bytes: b"\x7fELFnot-a-real-ko",
         module_path: &dummy_path,

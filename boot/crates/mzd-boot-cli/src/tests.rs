@@ -297,7 +297,7 @@ fn cli_reboot_stock_dry_run_and_preflight_fail_closed() {
     ]))
     .err()
     .unwrap();
-    assert!(err.contains("unrecognized SPI-NOR hash"));
+    assert!(err.contains("bootloader preflight rejected (unrecognized mtd0 (IBS)"));
     assert!(err.contains("mtd1 (SEL) : 0xff [NORMAL]"));
 
     // Recovery-mode mtd1[0] != 0xff surfaces RECOVERY_MODE and fails closed.

@@ -88,6 +88,7 @@ pub(in crate::pid1_helper) struct Stage2MenuLaunch {
     pub(in crate::pid1_helper) raw_args: Vec<String>,
     pub(in crate::pid1_helper) lvds_awake: bool,
     pub(in crate::pid1_helper) resume_plan: Option<ReexecResumePlan>,
+    pub(in crate::pid1_helper) detected_region: Option<mzd_boot_layout::RegionProfile>,
 }
 
 struct Stage2MmcPresence {
@@ -210,10 +211,11 @@ pub(in crate::pid1_helper) fn run_pid1_stage2_menu(
         mount_stage2_initial_partitions(&mmc, &p3_dir, &data_dir);
     }
 
-    // Read Stock `/jci/version.ini` `JCI_SW_FLAVOR` strictly RO (unmounting `/newroot` immediately)
-    // while VIP SPI keepalive is still active, pinning the regional 74.x `p1` shrink floor and
-    // realistic Confirm Install duration estimate.
-    let detected_region = super::read_stock_region_profile_ro();
+    // Reuse Stock region captured during module bring-up (avoiding a redundant `/dev/ffx01p1`
+    // mount on cold entry); mount RO standalone ONLY on self-reexec while VIP keepalive is active.
+    let detected_region = launch
+        .detected_region
+        .unwrap_or_else(super::read_stock_region_profile_ro);
     mzd_boot_menu::diag_log::log_stdout(&format!(
         "STAGE2_STOCK_REGION: region={} min_p1_mib={} est_mins={}",
         detected_region.as_str(),
@@ -289,6 +291,9 @@ pub(in crate::pid1_helper) fn run_pid1_stage2_menu(
     umount_path("/tmp/mzd-p3");
     umount_path("/tmp/mzd-data");
     mzd_boot_menu::diag_log::flush_final_before_reboot_best_effort(None);
+    if let Err(e) = crate::mzf1::restore_emmc_user_area_if_linux(true) {
+        eprintln!("STAGE2_EXIT_EMMC_USER_AREA_WARN: {e}");
+    }
     let _ = stop_vip_and_log(exit_vip);
     sync_and_reboot_with_carrier(Some(&final_carrier));
 }

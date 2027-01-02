@@ -253,6 +253,25 @@ fn fail_update_early(
     }
 }
 
+/// Run canonical SPI-NOR `mtd0..mtd3` allowlist preflight + fail-loud `/dev/ffx00` Sector 0
+/// `FactoryStock` check strictly BEFORE remounting kernel-RO `p3` RW or mutating storage.
+fn verify_update_preflight_and_ffx(
+    ffx00_path: &Path,
+    bundle: &UsbBundleInfo,
+) -> Result<bool, String> {
+    crate::pid1_helper::linux_sys::verify_live_stage2_bootloader_preflight()?;
+    let live_ffx_is_factory_stock = crate::probe_live_factory_stock_sector0(ffx00_path)
+        .map_err(|err| format!("probe /dev/ffx00 Sector 0 failed: {err}"))?
+        .is_some();
+    if live_ffx_is_factory_stock && bundle.bundled_mzd_boot_sha256.is_none() {
+        return Err(
+            "reinstalling after a Mazda Connect update requires a bundle with Bootloader (boot/loader.bin)"
+                .to_string(),
+        );
+    }
+    Ok(live_ffx_is_factory_stock)
+}
+
 pub(super) fn execute_os_update(
     hw: &mut LinuxStage2Hardware,
     bundle: &UsbBundleInfo,
@@ -309,13 +328,11 @@ pub(super) fn execute_os_update(
         }
     };
 
-    // Canonical SPI-NOR mtd0..mtd3 allowlist preflight runs strictly BEFORE mounting p3 RW
-    // or mutating p3/p4/boot1/ffx00 (covers post-.up self-repair, Stage 1 updates, and
-    // loader-only bundles identically).
-    if let Err(err) = crate::pid1_helper::linux_sys::verify_live_stage2_bootloader_preflight() {
-        return fail_update_early(hw, emitter, vip_guard, ERR_UPD_PREFLIGHT, err);
-    }
-    let live_ffx_is_factory_stock = crate::is_ffx00_live_factory_stock(&hw.paths.ffx00_path);
+    let live_ffx_is_factory_stock =
+        match verify_update_preflight_and_ffx(&hw.paths.ffx00_path, bundle) {
+            Ok(v) => v,
+            Err(err) => return fail_update_early(hw, emitter, vip_guard, ERR_UPD_PREFLIGHT, err),
+        };
 
     let p3_str = hw.paths.p3_dir.to_string_lossy().to_string();
     let p3_cleanup =

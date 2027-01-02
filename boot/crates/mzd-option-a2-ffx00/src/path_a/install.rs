@@ -14,6 +14,7 @@ use super::{
     PathAProgressPhase, lerp_pct, read_verified_512_backup, save_journal_durable,
     sync_scratch_media_checked,
 };
+use crate::mzf1::write_mzb1_guarded;
 use crate::scratch::probe_scratch_directory;
 use crate::sha256::Digest;
 use crate::tar_stream::{
@@ -28,7 +29,6 @@ use mzd_boot_layout::mzb1::{
     MZB1_DEFAULT_MAX_ATTEMPTS, MZB1_DEFAULT_OS_PART, MZB1_DEFAULT_STAGE2_PART, MZB1_STAGE1_ABI_V2,
     Mzb1ControlBlock, Mzb1NextAction,
 };
-use mzd_boot_layout::mzb1_io::write_mzb1_atomic_to_boot1;
 use mzd_boot_layout::mzd1::MZD1_MAX_BYTES;
 use mzd_boot_layout::os_meta::{DefaultOs, OS_DIR_REL_PATH, load_os_meta};
 use mzd_boot_layout::parse_factory_mbr_sector;
@@ -422,8 +422,7 @@ fn step_flash_stage1_bootloader<O: PathAOps>(
         p4_sectors: plan.installed.p4.sector_count,
         ..Mzb1ControlBlock::default()
     };
-    write_mzb1_atomic_to_boot1(boot1, &init_mzb1, ops.write_auth().allow_regular_file)
-        .map_err(OptionA2Error::Io)?;
+    write_mzb1_guarded(boot1, &init_mzb1, ops.write_auth().allow_regular_file)?;
 
     // Flash ~80 KiB MZD1 v2 Bootloader into /dev/ffx00 (2-entry TOOB + MZF1 anchor)!
     let s1_rep = install_stage1_toob_bytes(

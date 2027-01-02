@@ -86,18 +86,23 @@ pub struct ExtractedStockComponents {
     pub stock_protected_sha256: Digest,
 }
 
-/// Strictly read-only invariant check returning `true` iff live `/dev/ffx00` Sector 0 is a valid
-/// factory Stock `3.0.35` `TOOB` for the live device's total sector capacity (never returns `true`
-/// for Stage 1 / Option A2 2-entry tables or corrupt Sector 0).
-pub fn is_ffx00_live_factory_stock(target_path: &Path) -> bool {
-    let Ok(opened) = open_target(target_path, false, None) else {
-        return false;
-    };
+/// Strictly read-only invariant check inspecting live `/dev/ffx00` Sector 0 directly:
+/// - `Ok(Some(sec0))` iff live Sector 0 is a valid factory Stock `3.0.35` `TOOB` for the live
+///   device's total sector capacity,
+/// - `Ok(None)` when `/dev/ffx00` was opened & read cleanly and Sector 0 is not `FactoryStock`
+///   (e.g. installed Stage 1 2-entry `TOOB`),
+/// - `Err(_)` loudly on open / probe / read I/O errors (never silently swallowing device failures).
+pub fn probe_live_factory_stock_sector0(
+    target_path: &Path,
+) -> Result<Option<[u8; SECTOR_SIZE]>, OptionA2Error> {
+    let opened = open_target(target_path, false, None)?;
     let mut sec0 = [0u8; SECTOR_SIZE];
-    if read_exact_at_offset(&opened.file, &mut sec0, 0).is_err() {
-        return false;
+    read_exact_at_offset(&opened.file, &mut sec0, 0)?;
+    if validate_factory_sector0_for_total(&sec0, opened.total_sectors).is_ok() {
+        Ok(Some(sec0))
+    } else {
+        Ok(None)
     }
-    validate_factory_sector0_for_total(&sec0, opened.total_sectors).is_ok()
 }
 
 /// 100% read-only inspection of a `/dev/ffx00` device or mock image (dynamic geometry & Stock ceiling).

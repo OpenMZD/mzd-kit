@@ -5,10 +5,9 @@
 use mzd_boot_layout::classifier::{
     Boot1ProbeState, CmuStorageSnapshot, CmuStorageState, classify_cmu_storage,
 };
-use mzd_boot_layout::mzb1_io::read_mzb1_from_boot1;
 use std::fs::OpenOptions;
 use std::io::Read;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::path::Path;
 
 pub(crate) fn read_prefix_512_nofollow(path: &Path) -> Option<[u8; 512]> {
@@ -28,45 +27,59 @@ pub fn probe_boot1_state(boot1_path: Option<&Path>, allow_regular_file: bool) ->
     let Some(path) = boot1_path else {
         return Boot1ProbeState::Unavailable;
     };
-    let mut file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(crate::os_o_nofollow() | crate::os_o_cloexec())
-        .open(path)
-    {
-        Ok(f) => f,
-        Err(_) => return Boot1ProbeState::Unavailable,
-    };
+    let scan = (|| -> Option<(u64, bool, bool, [u8; 4])> {
+        let mut file = OpenOptions::new()
+            .read(true)
+            .custom_flags(crate::os_o_nofollow() | crate::os_o_cloexec())
+            .open(path)
+            .ok()?;
+        let is_block = file
+            .metadata()
+            .map(|m| m.file_type().is_block_device())
+            .unwrap_or(!allow_regular_file);
+        let emmc_guard = crate::mzf1::EmmcUserAreaGuard::arm_hardware(is_block);
 
-    // Heap-allocated 64 KiB buffer to stay safely within Stock 3.0.35's 128 KiB stack limit.
-    let mut buf = vec![0u8; 65_536];
-    let mut total: u64 = 0;
-    let mut all_zero = true;
-    let mut all_ff = true;
-    let mut first4 = [0u8; 4];
-    let mut have_first4 = 0usize;
+        // Heap-allocated 64 KiB buffer to stay safely within Stock 3.0.35's 128 KiB stack limit.
+        let mut buf = vec![0u8; 65_536];
+        let mut total: u64 = 0;
+        let mut all_zero = true;
+        let mut all_ff = true;
+        let mut first4 = [0u8; 4];
+        let mut have_first4 = 0usize;
 
-    loop {
-        let n = match file.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(_) => return Boot1ProbeState::Unavailable,
+        let ok = loop {
+            match file.read(&mut buf) {
+                Ok(0) => break true,
+                Ok(n) => {
+                    if have_first4 < 4 {
+                        let take = (4 - have_first4).min(n);
+                        first4[have_first4..have_first4 + take].copy_from_slice(&buf[..take]);
+                        have_first4 += take;
+                    }
+                    if all_zero && buf[..n].iter().any(|&b| b != 0x00) {
+                        all_zero = false;
+                    }
+                    if all_ff && buf[..n].iter().any(|&b| b != 0xff) {
+                        all_ff = false;
+                    }
+                    total = total.saturating_add(n as u64);
+                    if total > crate::preflight::MAX_BOOT1_BYTES {
+                        break false;
+                    }
+                }
+                Err(_) => break false,
+            }
         };
-        if have_first4 < 4 {
-            let take = (4 - have_first4).min(n);
-            first4[have_first4..have_first4 + take].copy_from_slice(&buf[..take]);
-            have_first4 += take;
+        drop(file);
+        if let Err(e) = emmc_guard.restore_now() {
+            eprintln!("STAGE2_PROBE_BOOT1_EMMC_RESTORE_WARN: {e}");
         }
-        if all_zero && buf[..n].iter().any(|&b| b != 0x00) {
-            all_zero = false;
-        }
-        if all_ff && buf[..n].iter().any(|&b| b != 0xff) {
-            all_ff = false;
-        }
-        total = total.saturating_add(n as u64);
-        if total > crate::preflight::MAX_BOOT1_BYTES {
-            return Boot1ProbeState::Unavailable;
-        }
-    }
+        ok.then_some((total, all_zero, all_ff, first4))
+    })();
+
+    let Some((total, all_zero, all_ff, first4)) = scan else {
+        return Boot1ProbeState::Unavailable;
+    };
 
     if total < crate::preflight::MIN_BOOT1_BYTES {
         return Boot1ProbeState::TooSmall { bytes: total };
@@ -74,7 +87,7 @@ pub fn probe_boot1_state(boot1_path: Option<&Path>, allow_regular_file: bool) ->
     if all_zero || all_ff {
         return Boot1ProbeState::Blank;
     }
-    if read_mzb1_from_boot1(path, allow_regular_file)
+    if crate::mzf1::read_mzb1_guarded(path, allow_regular_file)
         .ok()
         .flatten()
         .is_some()

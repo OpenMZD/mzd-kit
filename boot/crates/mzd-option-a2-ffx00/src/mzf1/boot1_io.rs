@@ -352,3 +352,66 @@ impl Drop for EmmcUserAreaGuard<'_> {
         }
     }
 }
+
+fn finish_with_emmc_restore<T>(
+    res: Result<T, OptionA2Error>,
+    emmc_guard: EmmcUserAreaGuard<'_>,
+) -> Result<T, OptionA2Error> {
+    match (res, emmc_guard.restore_now()) {
+        (Ok(val), Ok(())) => Ok(val),
+        (Ok(_), Err(restore_err)) => Err(restore_err),
+        (Err(op_err), Ok(())) => Err(op_err),
+        (Err(op_err), Err(restore_err)) => Err(OptionA2Error::Io(format!(
+            "{op_err}; additionally failed to restore eMMC user area: {restore_err}"
+        ))),
+    }
+}
+
+/// Guarded `MZB1 v2` read on `boot1` guaranteeing `EXT_CSD[179] PARTITION_ACCESS = 0` restoration
+/// on both normal return and error paths (Zero-Brick Invariant #6).
+pub fn read_mzb1_guarded(
+    boot1_path: &Path,
+    allow_regular_file: bool,
+) -> Result<Option<mzd_boot_layout::mzb1::Mzb1Arbitration>, OptionA2Error> {
+    let emmc_guard = EmmcUserAreaGuard::arm_hardware(!allow_regular_file);
+    let res = mzd_boot_layout::mzb1_io::read_mzb1_from_boot1(boot1_path, allow_regular_file)
+        .map_err(OptionA2Error::Io);
+    finish_with_emmc_restore(res, emmc_guard)
+}
+
+/// Guarded atomic `MZB1 v2` write on `boot1` guaranteeing `EXT_CSD[179] PARTITION_ACCESS = 0`
+/// restoration on both normal return and write-error paths (Zero-Brick Invariant #6).
+pub fn write_mzb1_guarded(
+    boot1_path: &Path,
+    block: &mzd_boot_layout::mzb1::Mzb1ControlBlock,
+    allow_regular_file: bool,
+) -> Result<mzd_boot_layout::mzb1::Mzb1Arbitration, OptionA2Error> {
+    let emmc_guard = EmmcUserAreaGuard::arm_hardware(!allow_regular_file);
+    let res =
+        mzd_boot_layout::mzb1_io::write_mzb1_atomic_to_boot1(boot1_path, block, allow_regular_file)
+            .map_err(OptionA2Error::Io);
+    finish_with_emmc_restore(res, emmc_guard)
+}
+
+/// Guarded atomic `MZB1 v2` read-modify-write on `boot1` guaranteeing
+/// `EXT_CSD[179] PARTITION_ACCESS = 0` restoration on both normal return and error paths
+/// (Zero-Brick Invariant #6).
+pub fn update_mzb1_guarded<F>(
+    boot1_path: &Path,
+    allow_regular_file: bool,
+    mutate: F,
+) -> Result<mzd_boot_layout::mzb1::Mzb1Arbitration, OptionA2Error>
+where
+    F: FnOnce(
+        &mzd_boot_layout::mzb1::Mzb1ControlBlock,
+    ) -> Result<mzd_boot_layout::mzb1::Mzb1ControlBlock, String>,
+{
+    let emmc_guard = EmmcUserAreaGuard::arm_hardware(!allow_regular_file);
+    let res = mzd_boot_layout::mzb1_io::update_mzb1_atomic_on_boot1(
+        boot1_path,
+        allow_regular_file,
+        mutate,
+    )
+    .map_err(OptionA2Error::Io);
+    finish_with_emmc_restore(res, emmc_guard)
+}

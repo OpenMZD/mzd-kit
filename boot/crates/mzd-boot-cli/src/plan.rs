@@ -386,9 +386,10 @@ pub(crate) fn run_preflight(args: &[String]) -> Result<CmdResult, String> {
     };
 
     if !all_ok {
-        return Err(format!(
-            "bootloader preflight rejected unrecognized SPI-NOR hash\n{out}"
-        ));
+        let reason = report
+            .mismatch_summary()
+            .unwrap_or_else(|| "unrecognized SPI-NOR bootloader".to_string());
+        return Err(format!("bootloader preflight rejected ({reason})\n{out}"));
     }
     Ok(CmdResult::ok(out))
 }
