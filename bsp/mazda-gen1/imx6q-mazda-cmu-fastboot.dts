@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Greenlight OS — Opt-In Phase 2B Fast-Boot DTS (Issue #52)
+ * OpenMZD mzd-kit — Opt-In Two-Stage Fast-Boot DTS
  *
  * Inherits the complete Mazda Connect Gen-1 board tree while keeping SPI NOR
  * (&ecspi1), raw GPMI NAND (&gpmi), i.MX6 eFuses (&ocotp), and Vivante OpenVG

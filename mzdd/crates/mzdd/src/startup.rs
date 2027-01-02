@@ -163,8 +163,8 @@ pub(crate) fn build_engine_config(
     (cfg, mode)
 }
 
-/// Export canonical BT alias BEFORE binding `state.shm`/`hal.sock` so `/etc/mzd/init` readiness
-/// barrier guarantees `/run/mzd-init/bt-name` exists before optional sidecars (`cprxd.sh`) start.
+/// Export canonical BT alias BEFORE binding `state.shm`/`hal.sock` so `mzd-init`'s readiness
+/// barrier guarantees `/run/mzd-init/bt-name` exists before optional declarative sidecars start.
 pub(crate) fn export_bt_alias_before_bind(bt_adapter_name: &str) {
     #[cfg(target_os = "linux")]
     if let Err(e) = crate::bt_worker::export_bt_adapter_name_atomic(

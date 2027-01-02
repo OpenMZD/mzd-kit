@@ -68,7 +68,7 @@ fn stage_etnaviv_libs(
     }
     let out_lib = out_dir.join("usr/lib/arm-linux-gnueabihf");
     let out_dri = out_lib.join("dri");
-    let out_share = out_dir.join("usr/share/greenlight");
+    let out_share = out_dir.join("usr/share/mzd");
     fs::create_dir_all(&out_dri).map_err(|e| format!("mkdir dri: {e}"))?;
     fs::create_dir_all(&out_share).map_err(|e| format!("mkdir share: {e}"))?;
 
@@ -273,7 +273,7 @@ fn verify_etnaviv_outputs(out_canon: &Path) -> Result<usize, String> {
     if !has_sha1_gnu_build_id(&dri_path)? {
         return Err("etnaviv_dri.so missing 20-byte SHA-1 NT_GNU_BUILD_ID".to_string());
     }
-    let profile_path = out_canon.join("usr/share/greenlight/mesa-profile.txt");
+    let profile_path = out_canon.join("usr/share/mzd/mesa-profile.txt");
     let profile_txt =
         fs::read_to_string(&profile_path).map_err(|e| format!("read mesa-profile.txt: {e}"))?;
     if !profile_txt

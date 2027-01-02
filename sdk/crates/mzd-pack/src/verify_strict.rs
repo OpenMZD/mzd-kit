@@ -5,7 +5,8 @@
 //! - `slot-initramfs`: valid non-XZ stream, static ARM32 `/init`, and required early-probe
 //!   firmware (including exact 1,113-byte `wl128x-nvs.bin`).
 //! - Guest `initramfs`: valid multi-frame stream, WL128x radio NVS/firmware sanity, Mesa
-//!   `shader_cache=enabled` profile, vaulted `cprxd.toml`, and `cprxd` BlueZ D-Bus non-lobotomy.
+//!   `shader_cache=enabled` profile, and sidecar-agnostic `/etc/mzd/services.d/*.toml` manifest +
+//!   ARM32 ELF sanity.
 
 #![forbid(unsafe_code)]
 
@@ -25,21 +26,8 @@ const MAX_DECOMPRESSED_BYTES: usize = 512 * 1024 * 1024;
 const WL128X_FW_MR: &str = "lib/firmware/ti-connectivity/wl128x-fw-5-mr.bin";
 const WL128X_FW_SR: &str = "lib/firmware/ti-connectivity/wl128x-fw-5-sr.bin";
 
-const CPRXD_CANONICAL_PATHS: &[&str] = &[
-    "usr/bin/cprxd",
-    "bin/cprxd",
-    "usr/local/bin/cprxd",
-    "usr/sbin/cprxd",
-    "sbin/cprxd",
-];
-
-const MESA_PROFILE_PATHS: &[&str] = &[
-    "usr/share/mzd/mesa-profile.txt",
-    "usr/share/greenlight/mesa-profile.txt",
-];
-
-const CPRXD_MANIFEST_PATH: &str = "etc/mzd/services.d/cprxd.toml";
-const RETIRED_CPRXD_SH_PATH: &str = "etc/mzd/services.d/cprxd.sh";
+const MESA_PROFILE_PATH: &str = "usr/share/mzd/mesa-profile.txt";
+const SERVICES_D_PREFIX: &str = "etc/mzd/services.d/";
 
 /// Strictly verify `stage2-overlay.cpio.gz` (or raw CPIO): valid archive, static ARM32
 /// `/mzd-boot` + `/bin/mzd-carrier`, and ARM32 relocatable `/lib/mzd-boot/oc_kexec_jump.ko`.
@@ -143,7 +131,7 @@ pub fn verify_slot_initramfs_strict(si_bytes: &[u8]) -> Result<(), PackError> {
     )
 }
 
-fn verify_cprxd_elf_bytes(bytes: &[u8], label: &str) -> Result<(), PackError> {
+fn verify_arm32_elf_bytes(bytes: &[u8], label: &str) -> Result<(), PackError> {
     let elf = Elf::parse(bytes)
         .map_err(|e| PackError::Integrity(format!("{label}: invalid ELF: {e}")))?;
     if elf.is_64 || !elf.little_endian || elf.header.e_machine != EM_ARM {
@@ -151,113 +139,179 @@ fn verify_cprxd_elf_bytes(bytes: &[u8], label: &str) -> Result<(), PackError> {
             "{label}: expected 32-bit little-endian ARM ELF"
         )));
     }
-    if !elf.libraries.contains(&"libdbus-1.so.3") {
+    Ok(())
+}
+
+fn validate_service_abs_path(path: &str, manifest: &str, field: &str) -> Result<(), PackError> {
+    if !path.starts_with('/') || path.contains('\0') || path.split('/').any(|s| s == "..") {
         return Err(PackError::Safety(format!(
-            "{label}: missing DT_NEEDED libdbus-1.so.3 (BlueZ D-Bus support required)"
-        )));
-    }
-    const EIR_UUID: &[u8] = b"ec884348-cd41-40a2-9727-575d50bf1fd3";
-    const STAGE_TOK: &[u8] = b"bluez_profiles_ready";
-    if !contains_bytes(bytes, EIR_UUID) {
-        return Err(PackError::Safety(format!(
-            "{label}: missing CarPlay EIR UUID marker"
-        )));
-    }
-    if !contains_bytes(bytes, STAGE_TOK) {
-        return Err(PackError::Safety(format!(
-            "{label}: missing bluez_profiles_ready marker"
+            "initramfs:/{manifest} {field} has unsafe path `{path}`"
         )));
     }
     Ok(())
 }
 
-fn verify_cprxd_manifest(
+fn verify_services_d_manifests(
     files: &CpioFileMap,
     symlinks: &CpioLinkMap,
-    require_manifest: bool,
 ) -> Result<(), PackError> {
-    if files.contains_key(RETIRED_CPRXD_SH_PATH) || symlinks.contains_key(RETIRED_CPRXD_SH_PATH) {
-        return Err(PackError::Safety(format!(
-            "initramfs:/{RETIRED_CPRXD_SH_PATH} is retired; ship declarative /{CPRXD_MANIFEST_PATH} instead"
-        )));
-    }
-    if symlinks.contains_key(CPRXD_MANIFEST_PATH) {
-        return Err(PackError::Safety(format!(
-            "initramfs:/{CPRXD_MANIFEST_PATH} must be a regular file, not a symlink"
-        )));
-    }
-    let Some(raw) = files.get(CPRXD_MANIFEST_PATH) else {
-        if require_manifest {
+    for path in files.keys().chain(symlinks.keys()) {
+        if path.starts_with(SERVICES_D_PREFIX) && path.ends_with(".sh") {
             return Err(PackError::Safety(format!(
-                "initramfs contains cprxd ELF binary without regular /{CPRXD_MANIFEST_PATH} manifest; compose etc/mzd/services.d/cprxd.toml via [guest] rootfs so mzd-init starts cprxd"
+                "initramfs:/{path} is retired; ship declarative /etc/mzd/services.d/<name>.toml instead"
             )));
         }
+    }
+    for path in symlinks.keys() {
+        if path.starts_with(SERVICES_D_PREFIX) && path.ends_with(".toml") {
+            return Err(PackError::Safety(format!(
+                "initramfs:/{path} must be a regular file, not a symlink"
+            )));
+        }
+    }
+
+    let mut checked_bins = BTreeSet::new();
+    for (path, raw) in files {
+        if path.starts_with(SERVICES_D_PREFIX) && path.ends_with(".toml") {
+            verify_one_service_manifest(path, raw, files, symlinks, &mut checked_bins)?;
+        }
+    }
+    Ok(())
+}
+
+fn verify_service_dirs(doc: &toml::Value, path: &str) -> Result<(), PackError> {
+    let Some(val) = doc.get("dirs") else {
         return Ok(());
     };
-    let text = std::str::from_utf8(raw).map_err(|_| {
-        PackError::Safety(format!("initramfs:/{CPRXD_MANIFEST_PATH} invalid UTF-8"))
-    })?;
-    let active: String = text
-        .lines()
-        .filter(|l| !l.trim_start().starts_with('#'))
-        .collect::<Vec<_>>()
-        .join("\n");
-    if active.contains("/var/lib/mzd/cprxd") {
-        return Err(PackError::Safety(format!(
-            "initramfs:/{CPRXD_MANIFEST_PATH} references retired unpersisted /var/lib/mzd/cprxd"
-        )));
+    let arr = val
+        .as_array()
+        .ok_or_else(|| PackError::Safety(format!("initramfs:/{path} [[dirs]] must be an array")))?;
+    for item in arr {
+        let tbl = item.as_table().ok_or_else(|| {
+            PackError::Safety(format!("initramfs:/{path} [[dirs]] entries must be tables"))
+        })?;
+        let dpath = tbl
+            .get("path")
+            .and_then(toml::Value::as_str)
+            .ok_or_else(|| {
+                PackError::Safety(format!(
+                    "initramfs:/{path} [[dirs]] entry missing string `path`"
+                ))
+            })?;
+        validate_service_abs_path(dpath, path, "[[dirs]].path")?;
+        if dpath == "/run/mzd" || dpath.starts_with("/run/mzd/") {
+            return Err(PackError::Safety(format!(
+                "initramfs:/{path} [[dirs]].path `{dpath}` violates /run/mzd quarantine"
+            )));
+        }
+        if let Some(mode_val) = tbl.get("mode") {
+            let mode_s = mode_val.as_str().ok_or_else(|| {
+                PackError::Safety(format!(
+                    "initramfs:/{path} [[dirs]].mode must be an octal string"
+                ))
+            })?;
+            u32::from_str_radix(mode_s.trim(), 8).map_err(|_| {
+                PackError::Safety(format!(
+                    "initramfs:/{path} [[dirs]].mode `{mode_s}` is not valid octal"
+                ))
+            })?;
+        }
     }
-    let doc: toml::Value = toml::from_str(text).map_err(|e| {
-        PackError::Safety(format!(
-            "initramfs:/{CPRXD_MANIFEST_PATH} invalid TOML: {e}"
-        ))
-    })?;
+    Ok(())
+}
+
+fn verify_one_service_manifest(
+    path: &str,
+    raw: &[u8],
+    files: &CpioFileMap,
+    symlinks: &CpioLinkMap,
+    checked_bins: &mut BTreeSet<String>,
+) -> Result<(), PackError> {
+    let text = std::str::from_utf8(raw)
+        .map_err(|_| PackError::Safety(format!("initramfs:/{path} invalid UTF-8")))?;
+    let doc: toml::Value = toml::from_str(text)
+        .map_err(|e| PackError::Safety(format!("initramfs:/{path} invalid TOML: {e}")))?;
     let service = doc
         .get("service")
         .and_then(toml::Value::as_table)
-        .ok_or_else(|| {
-            PackError::Safety(format!(
-                "initramfs:/{CPRXD_MANIFEST_PATH} missing [service] table"
-            ))
-        })?;
+        .ok_or_else(|| PackError::Safety(format!("initramfs:/{path} missing [service] table")))?;
     let svc_name = service
         .get("name")
         .and_then(toml::Value::as_str)
         .unwrap_or("");
+    if svc_name.is_empty()
+        || !svc_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(PackError::Safety(format!(
+            "initramfs:/{path} [service] requires valid name"
+        )));
+    }
     let svc_exec = service
         .get("exec")
         .and_then(toml::Value::as_str)
         .unwrap_or("");
-    if svc_name.trim().is_empty() || svc_exec.trim().is_empty() {
+    if svc_exec.is_empty() {
         return Err(PackError::Safety(format!(
-            "initramfs:/{CPRXD_MANIFEST_PATH} [service] requires non-empty name and exec"
+            "initramfs:/{path} [service] requires non-empty exec"
         )));
     }
-    let env = doc
-        .get("env")
-        .and_then(toml::Value::as_table)
-        .ok_or_else(|| {
+    validate_service_abs_path(svc_exec, path, "[service].exec")?;
+
+    let mut exec_candidates = vec![svc_exec];
+    if let Some(val) = service.get("fallback_exec") {
+        let arr = val.as_array().ok_or_else(|| {
             PackError::Safety(format!(
-                "initramfs:/{CPRXD_MANIFEST_PATH} missing [env] table"
+                "initramfs:/{path} [service].fallback_exec must be an array of paths"
             ))
         })?;
-    let homekit = env
-        .get("CPRX_HOMEKIT")
-        .and_then(toml::Value::as_str)
-        .unwrap_or("");
-    if !homekit.starts_with("/var/lib/greenlight/carplay") {
-        return Err(PackError::Safety(format!(
-            "initramfs:/{CPRXD_MANIFEST_PATH} must point CPRX_HOMEKIT into /var/lib/greenlight/carplay"
-        )));
+        for item in arr {
+            let fb = item.as_str().ok_or_else(|| {
+                PackError::Safety(format!(
+                    "initramfs:/{path} [service].fallback_exec entries must be strings"
+                ))
+            })?;
+            validate_service_abs_path(fb, path, "[service].fallback_exec")?;
+            exec_candidates.push(fb);
+        }
     }
-    let name = env
-        .get("CPRX_NAME")
-        .and_then(toml::Value::as_str)
-        .unwrap_or("");
-    if name.trim().is_empty() {
-        return Err(PackError::Safety(format!(
-            "initramfs:/{CPRXD_MANIFEST_PATH} missing CPRX_NAME entry in [env]"
-        )));
+    if let Some(val) = service.get("log_file") {
+        let lf = val.as_str().ok_or_else(|| {
+            PackError::Safety(format!(
+                "initramfs:/{path} [service].log_file must be a string"
+            ))
+        })?;
+        validate_service_abs_path(lf, path, "[service].log_file")?;
+    }
+    verify_service_dirs(&doc, path)?;
+    if let Some(val) = doc.get("env") {
+        let tbl = val
+            .as_table()
+            .ok_or_else(|| PackError::Safety(format!("initramfs:/{path} [env] must be a table")))?;
+        for (k, v) in tbl {
+            if !v.is_str() {
+                return Err(PackError::Safety(format!(
+                    "initramfs:/{path} [env].{k} must be a string"
+                )));
+            }
+        }
+    }
+
+    for cand in exec_candidates {
+        let Some(rel) = norm_rel_posix(cand) else {
+            continue;
+        };
+        if files.contains_key(&rel) || symlinks.contains_key(&rel) {
+            let (tgt, blob) = resolve_confined_link(&rel, "", files, symlinks).map_err(|e| {
+                PackError::Safety(format!(
+                    "initramfs:/{path} executable `/{rel}` symlink invalid: {e}"
+                ))
+            })?;
+            if checked_bins.insert(tgt) {
+                verify_arm32_elf_bytes(blob, &format!("initramfs:/{rel}"))?;
+            }
+        }
     }
     Ok(())
 }
@@ -273,31 +327,21 @@ fn verify_mesa_profile_if_drivers_present(
     if !has_mesa {
         return Ok(());
     }
-    for &p in MESA_PROFILE_PATHS {
-        if symlinks.contains_key(p) {
-            return Err(PackError::Safety(format!(
-                "initramfs:/{p} must be a regular file, not a symlink"
-            )));
-        }
+    if symlinks.contains_key(MESA_PROFILE_PATH) {
+        return Err(PackError::Safety(format!(
+            "initramfs:/{MESA_PROFILE_PATH} must be a regular file, not a symlink"
+        )));
     }
-    let present: Vec<&str> = MESA_PROFILE_PATHS
-        .iter()
-        .copied()
-        .filter(|p| files.contains_key(*p))
-        .collect();
-    if present.is_empty() {
-        return Err(PackError::Safety(
-            "initramfs contains Mesa drivers but is missing /usr/share/{mzd,greenlight}/mesa-profile.txt"
-                .to_string(),
-        ));
-    }
-    for p in present {
-        let txt = std::str::from_utf8(&files[p]).unwrap_or("");
-        if !txt.lines().any(|l| l.trim() == "shader_cache=enabled") {
-            return Err(PackError::Safety(format!(
-                "initramfs:/{p} missing shader_cache=enabled"
-            )));
-        }
+    let raw = files.get(MESA_PROFILE_PATH).ok_or_else(|| {
+        PackError::Safety(format!(
+            "initramfs contains Mesa drivers but is missing /{MESA_PROFILE_PATH}"
+        ))
+    })?;
+    let txt = std::str::from_utf8(raw).unwrap_or("");
+    if !txt.lines().any(|l| l.trim() == "shader_cache=enabled") {
+        return Err(PackError::Safety(format!(
+            "initramfs:/{MESA_PROFILE_PATH} missing shader_cache=enabled"
+        )));
     }
     Ok(())
 }
@@ -374,26 +418,7 @@ pub fn verify_guest_initramfs_with_required(
     }
 
     verify_mesa_profile_if_drivers_present(&files, &symlinks)?;
-
-    let mut checked = BTreeSet::new();
-    for &cpath in CPRXD_CANONICAL_PATHS {
-        if files.contains_key(cpath) || symlinks.contains_key(cpath) {
-            let (tgt, blob) = resolve_confined_link(cpath, "", &files, &symlinks)
-                .map_err(|e| PackError::Safety(format!("initramfs cprxd symlink invalid: {e}")))?;
-            verify_cprxd_elf_bytes(blob, &format!("initramfs:/{cpath}"))?;
-            checked.insert(tgt);
-        }
-    }
-    for (path, blob) in &files {
-        if !checked.contains(path)
-            && path.rsplit('/').next() == Some("cprxd")
-            && blob.starts_with(b"\x7fELF")
-        {
-            verify_cprxd_elf_bytes(blob, &format!("initramfs:/{path}"))?;
-            checked.insert(path.clone());
-        }
-    }
-    verify_cprxd_manifest(&files, &symlinks, !checked.is_empty())?;
+    verify_services_d_manifests(&files, &symlinks)?;
     Ok(())
 }
 
@@ -402,19 +427,50 @@ mod tests {
     use super::verify_guest_initramfs_strict;
     use option_a2_ffx00::cpio::{CpioEntry, build_newc_archive};
 
+    fn make_minimal_arm32_elf() -> Vec<u8> {
+        let mut b = vec![0u8; 64];
+        b[0..4].copy_from_slice(b"\x7fELF");
+        b[4] = 1; // ELFCLASS32
+        b[5] = 1; // ELFDATA2LSB
+        b[6] = 1; // EV_CURRENT
+        b[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+        b[18..20].copy_from_slice(&40u16.to_le_bytes()); // EM_ARM
+        b[20..24].copy_from_slice(&1u32.to_le_bytes());
+        b[40..42].copy_from_slice(&52u16.to_le_bytes());
+        b
+    }
+
     #[test]
-    fn verifies_declarative_cprxd_toml_and_rejects_retired_sh() {
-        let good_toml = b"[service]\nname = \"cprxd\"\nexec = \"/usr/bin/cprxd\"\n\n[env]\nCPRX_HOMEKIT = \"/var/lib/greenlight/carplay/homekit.bin\"\nCPRX_NAME = \"{bt_alias}\"\n";
-        let ok_cpio = build_newc_archive(&[CpioEntry {
-            name: "etc/mzd/services.d/cprxd.toml",
-            mode: 0o100_644,
-            data: good_toml,
-        }])
+    fn verifies_sidecar_agnostic_services_d_toml_and_rejects_sh_or_quarantine_escape() {
+        let arm_elf = make_minimal_arm32_elf();
+        let aarxd_toml = b"[service]\nname = \"aarxd\"\nexec = \"/usr/bin/aarxd\"\nlog_file = \"/tmp/aarxd.log\"\n\n[[dirs]]\npath = \"/run/aarxd\"\nmode = \"0750\"\n\n[[dirs]]\npath = \"/var/lib/mzd/sidecars/aarxd\"\nmode = \"0700\"\n\n[env]\nAARX_NAME = \"{bt_alias}\"\n";
+        let ok_cpio = build_newc_archive(&[
+            CpioEntry {
+                name: "etc/mzd/services.d/aarxd.toml",
+                mode: 0o100_644,
+                data: aarxd_toml,
+            },
+            CpioEntry {
+                name: "usr/bin/aarxd",
+                mode: 0o100_755,
+                data: &arm_elf,
+            },
+        ])
         .unwrap();
         verify_guest_initramfs_strict(&ok_cpio).unwrap();
 
+        // Base-only image (no services.d manifests) passes cleanly.
+        let base_only = build_newc_archive(&[CpioEntry {
+            name: "etc/hostname",
+            mode: 0o100_644,
+            data: b"mzd\n",
+        }])
+        .unwrap();
+        verify_guest_initramfs_strict(&base_only).unwrap();
+
+        // Any retired services.d/*.sh hook (regular or symlink) fails closed.
         let retired_cpio = build_newc_archive(&[CpioEntry {
-            name: "etc/mzd/services.d/cprxd.sh",
+            name: "etc/mzd/services.d/aarxd.sh",
             mode: 0o100_755,
             data: b"#!/bin/sh\n",
         }])
@@ -422,35 +478,27 @@ mod tests {
         let err = verify_guest_initramfs_strict(&retired_cpio).unwrap_err();
         assert!(err.to_string().contains("retired"), "got: {err}");
 
-        let bad_path_cpio = build_newc_archive(&[CpioEntry {
-            name: "etc/mzd/services.d/cprxd.toml",
+        // Quarantine escape into /run/mzd fails closed.
+        let quarantine_cpio = build_newc_archive(&[CpioEntry {
+            name: "etc/mzd/services.d/bad.toml",
             mode: 0o100_644,
-            data: b"[service]\nname = \"cprxd\"\nexec = \"/usr/bin/cprxd\"\n[env]\nCPRX_HOMEKIT = \"/var/lib/mzd/cprxd/homekit.bin\"\nCPRX_NAME = \"Mazda\"\n",
+            data: b"[service]\nname = \"bad\"\nexec = \"/usr/bin/bad\"\n[[dirs]]\npath = \"/run/mzd/escape\"\nmode = \"0750\"\n",
         }])
         .unwrap();
-        assert!(verify_guest_initramfs_strict(&bad_path_cpio).is_err());
+        let q_err = verify_guest_initramfs_strict(&quarantine_cpio).unwrap_err();
+        assert!(q_err.to_string().contains("/run/mzd"), "got: {q_err}");
 
+        // Missing [service] table fails closed.
         let missing_service_cpio = build_newc_archive(&[CpioEntry {
             name: "etc/mzd/services.d/cprxd.toml",
             mode: 0o100_644,
-            data: b"[env]\nCPRX_HOMEKIT = \"/var/lib/greenlight/carplay/homekit.bin\"\nCPRX_NAME = \"Mazda\"\n",
+            data: b"[env]\nCPRX_NAME = \"Mazda\"\n",
         }])
         .unwrap();
         let svc_err = verify_guest_initramfs_strict(&missing_service_cpio).unwrap_err();
         assert!(svc_err.to_string().contains("[service]"), "got: {svc_err}");
 
-        let missing_name_cpio = build_newc_archive(&[CpioEntry {
-            name: "etc/mzd/services.d/cprxd.toml",
-            mode: 0o100_644,
-            data: b"[service]\nname = \"cprxd\"\nexec = \"/usr/bin/cprxd\"\n[env]\nCPRX_HOMEKIT = \"/var/lib/greenlight/carplay/homekit.bin\"\n",
-        }])
-        .unwrap();
-        let name_err = verify_guest_initramfs_strict(&missing_name_cpio).unwrap_err();
-        assert!(
-            name_err.to_string().contains("CPRX_NAME"),
-            "got: {name_err}"
-        );
-
+        // Symlinked services.d/*.toml fails closed.
         let sym_cpio = build_newc_archive(&[CpioEntry {
             name: "etc/mzd/services.d/cprxd.toml",
             mode: 0o120_777,
@@ -458,6 +506,41 @@ mod tests {
         }])
         .unwrap();
         assert!(verify_guest_initramfs_strict(&sym_cpio).is_err());
+
+        // Broken TOML fails closed.
+        let broken_toml = build_newc_archive(&[CpioEntry {
+            name: "etc/mzd/services.d/aarxd.toml",
+            mode: 0o100_644,
+            data: b"[service\nbroken toml",
+        }])
+        .unwrap();
+        assert!(verify_guest_initramfs_strict(&broken_toml).is_err());
+
+        // Declared executable present as non-ARM32 ELF (e.g. x86_64 host binary) fails closed.
+        let mut x86_elf = vec![0u8; 64];
+        x86_elf[0..4].copy_from_slice(b"\x7fELF");
+        x86_elf[4] = 2; // ELFCLASS64
+        x86_elf[5] = 1; // ELFDATA2LSB
+        x86_elf[6] = 1; // EV_CURRENT
+        x86_elf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+        x86_elf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+        x86_elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        x86_elf[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize (ELF64)
+        let wrong_arch = build_newc_archive(&[
+            CpioEntry {
+                name: "etc/mzd/services.d/aarxd.toml",
+                mode: 0o100_644,
+                data: aarxd_toml,
+            },
+            CpioEntry {
+                name: "usr/bin/aarxd",
+                mode: 0o100_755,
+                data: &x86_elf,
+            },
+        ])
+        .unwrap();
+        let arch_err = verify_guest_initramfs_strict(&wrong_arch).unwrap_err();
+        assert!(arch_err.to_string().contains("ARM ELF"), "got: {arch_err}");
     }
 
     #[test]
@@ -500,134 +583,6 @@ mod tests {
         }])
         .unwrap();
         assert!(verify_guest_initramfs_strict(&sr_without_nvs).is_err());
-    }
-
-    fn make_valid_cprxd_elf() -> Vec<u8> {
-        let dyn_off = 128u32;
-        let str_off = 192u32;
-        let mut strtab = vec![0u8];
-        let lib_off = strtab.len() as u32;
-        strtab.extend_from_slice(b"libdbus-1.so.3\0");
-        let total_len = (str_off as usize) + strtab.len() + 128;
-        let mut b = vec![0u8; total_len];
-        b[0..4].copy_from_slice(b"\x7fELF");
-        b[4] = 1; // ELFCLASS32
-        b[5] = 1; // ELFDATA2LSB
-        b[6] = 1; // EV_CURRENT
-        b[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
-        b[18..20].copy_from_slice(&40u16.to_le_bytes()); // EM_ARM
-        b[20..24].copy_from_slice(&1u32.to_le_bytes());
-        b[28..32].copy_from_slice(&52u32.to_le_bytes());
-        b[40..42].copy_from_slice(&52u16.to_le_bytes());
-        b[42..44].copy_from_slice(&32u16.to_le_bytes());
-        b[44..46].copy_from_slice(&2u16.to_le_bytes());
-
-        let p0 = 52;
-        b[p0..p0 + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
-        b[p0 + 16..p0 + 20].copy_from_slice(&(total_len as u32).to_le_bytes());
-        b[p0 + 20..p0 + 24].copy_from_slice(&(total_len as u32).to_le_bytes());
-        b[p0 + 24..p0 + 28].copy_from_slice(&5u32.to_le_bytes());
-        b[p0 + 28..p0 + 32].copy_from_slice(&0x1000u32.to_le_bytes());
-
-        let p1 = 84;
-        b[p1..p1 + 4].copy_from_slice(&2u32.to_le_bytes()); // PT_DYNAMIC
-        b[p1 + 4..p1 + 8].copy_from_slice(&dyn_off.to_le_bytes());
-        b[p1 + 8..p1 + 12].copy_from_slice(&dyn_off.to_le_bytes());
-        b[p1 + 12..p1 + 16].copy_from_slice(&dyn_off.to_le_bytes());
-        b[p1 + 16..p1 + 20].copy_from_slice(&32u32.to_le_bytes());
-        b[p1 + 20..p1 + 24].copy_from_slice(&32u32.to_le_bytes());
-        b[p1 + 24..p1 + 28].copy_from_slice(&6u32.to_le_bytes());
-        b[p1 + 28..p1 + 32].copy_from_slice(&4u32.to_le_bytes());
-
-        let d = dyn_off as usize;
-        b[d..d + 4].copy_from_slice(&5u32.to_le_bytes());
-        b[d + 4..d + 8].copy_from_slice(&str_off.to_le_bytes());
-        b[d + 8..d + 12].copy_from_slice(&10u32.to_le_bytes());
-        b[d + 12..d + 16].copy_from_slice(&(strtab.len() as u32).to_le_bytes());
-        b[d + 16..d + 20].copy_from_slice(&1u32.to_le_bytes());
-        b[d + 20..d + 24].copy_from_slice(&lib_off.to_le_bytes());
-
-        let s = str_off as usize;
-        b[s..s + strtab.len()].copy_from_slice(&strtab);
-        b.extend_from_slice(b"ec884348-cd41-40a2-9727-575d50bf1fd3\0bluez_profiles_ready\0");
-        b
-    }
-
-    #[test]
-    fn cprxd_binary_requires_valid_regular_cprxd_toml_while_base_only_passes() {
-        let elf = make_valid_cprxd_elf();
-        let good_toml = b"[service]\nname = \"cprxd\"\nexec = \"/usr/bin/cprxd\"\n\n[env]\nCPRX_HOMEKIT = \"/var/lib/greenlight/carplay/homekit.bin\"\nCPRX_NAME = \"{bt_alias}\"\n";
-
-        // 1. Base-only image (neither cprxd ELF nor cprxd.toml) passes cleanly.
-        let base_only = build_newc_archive(&[CpioEntry {
-            name: "etc/hostname",
-            mode: 0o100_644,
-            data: b"mzd\n",
-        }])
-        .unwrap();
-        verify_guest_initramfs_strict(&base_only).unwrap();
-
-        // 2. cprxd ELF without etc/mzd/services.d/cprxd.toml MUST fail closed (#82).
-        for bin_path in ["usr/bin/cprxd", "opt/sidecar/cprxd"] {
-            let missing_manifest = build_newc_archive(&[CpioEntry {
-                name: bin_path,
-                mode: 0o100_755,
-                data: &elf,
-            }])
-            .unwrap();
-            let err = verify_guest_initramfs_strict(&missing_manifest).unwrap_err();
-            assert!(
-                err.to_string().contains("etc/mzd/services.d/cprxd.toml"),
-                "expected missing cprxd.toml error for {bin_path}, got: {err}"
-            );
-        }
-
-        // 3. cprxd ELF with symlinked or invalid cprxd.toml MUST fail closed.
-        let sym_manifest = build_newc_archive(&[
-            CpioEntry {
-                name: "usr/bin/cprxd",
-                mode: 0o100_755,
-                data: &elf,
-            },
-            CpioEntry {
-                name: "etc/mzd/services.d/cprxd.toml",
-                mode: 0o120_777,
-                data: b"/tmp/cprxd.toml",
-            },
-        ])
-        .unwrap();
-        assert!(verify_guest_initramfs_strict(&sym_manifest).is_err());
-
-        let invalid_manifest = build_newc_archive(&[
-            CpioEntry {
-                name: "usr/bin/cprxd",
-                mode: 0o100_755,
-                data: &elf,
-            },
-            CpioEntry {
-                name: "etc/mzd/services.d/cprxd.toml",
-                mode: 0o100_644,
-                data: b"[service\nbroken toml",
-            },
-        ])
-        .unwrap();
-        assert!(verify_guest_initramfs_strict(&invalid_manifest).is_err());
-
-        // 4. cprxd ELF + valid regular etc/mzd/services.d/cprxd.toml passes cleanly.
-        let valid_combo = build_newc_archive(&[
-            CpioEntry {
-                name: "usr/bin/cprxd",
-                mode: 0o100_755,
-                data: &elf,
-            },
-            CpioEntry {
-                name: "etc/mzd/services.d/cprxd.toml",
-                mode: 0o100_644,
-                data: good_toml,
-            },
-        ])
-        .unwrap();
-        verify_guest_initramfs_strict(&valid_combo).unwrap();
     }
 
     #[test]

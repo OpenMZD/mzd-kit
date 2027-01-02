@@ -6,7 +6,7 @@
 #include "imx6q.dtsi"
 
 / {
-	model = "Mazda Connect Gen-1 CMU (Greenlight OS / Mainline Linux 7)";
+	model = "Mazda Connect Gen-1 CMU (OpenMZD / Mainline Linux 7)";
 	compatible = "mazda,cmu-gen1", "fsl,imx6q";
 
 	aliases {
@@ -40,8 +40,8 @@
 			no-map;
 		};
 
-		/* Preserve pre-staged CarPlay/Wi-Fi/BT vault handed off by mzd-carrier (< 8 KiB) */
-		kexec_vault: greenlight-vault@37ff2000 {
+		/* Preserve pre-staged kexec handoff vault handed off by mzd-carrier (< 8 KiB) */
+		kexec_vault: mzd-kexec-vault@37ff2000 {
 			reg = <0x37ff2000 0x00002000>;
 			no-map;
 		};

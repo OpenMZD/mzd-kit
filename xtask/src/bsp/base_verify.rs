@@ -489,7 +489,7 @@ pub fn verify_compiled_dtb_and_pack_zimage(
                 .to_string(),
         );
     }
-    let vault_node = "/reserved-memory/greenlight-vault@37ff2000";
+    let vault_node = "/reserved-memory/mzd-kexec-vault@37ff2000";
     let vault_reg = fdtget_val(compiled_dtb, "x", vault_node, "reg")?.unwrap_or_default();
     if vault_reg != "37ff2000 2000" || !fdtget_props(compiled_dtb, vault_node)?.contains("no-map") {
         return Err(format!(
@@ -499,7 +499,7 @@ pub fn verify_compiled_dtb_and_pack_zimage(
     verify_dtb_clocks_and_peripherals(compiled_dtb)?;
 
     copy_file_mode(compiled_dtb, out_dtb, 0o644)?;
-    let bench_mode = std::env::var("GREENLIGHT_BENCH_MODE").ok().as_deref() == Some("1");
+    let bench_mode = std::env::var("MZD_BENCH_MODE").ok().as_deref() == Some("1");
     let base_bootargs = run_capture(
         Command::new("fdtget")
             .args(["-t", "s"])
@@ -510,18 +510,18 @@ pub fn verify_compiled_dtb_and_pack_zimage(
     let mut new_bootargs = base_bootargs.clone();
     if bench_mode {
         new_bootargs.push_str(" mzd.bench=1 mzd.telnet=1");
-        if let Ok(ip) = std::env::var("GREENLIGHT_BENCH_ETH0_IP") {
+        if let Ok(ip) = std::env::var("MZD_BENCH_ETH0_IP") {
             if !ip.is_empty() {
                 new_bootargs.push_str(&format!(" mzd.bench_ip={ip}"));
             }
         }
-        if let Ok(gw) = std::env::var("GREENLIGHT_BENCH_ETH0_GW") {
+        if let Ok(gw) = std::env::var("MZD_BENCH_ETH0_GW") {
             if !gw.is_empty() {
                 new_bootargs.push_str(&format!(" mzd.bench_gw={gw}"));
             }
         }
     }
-    if let Ok(extra) = std::env::var("GREENLIGHT_CMDLINE_EXTRA") {
+    if let Ok(extra) = std::env::var("MZD_CMDLINE_EXTRA") {
         if !extra.is_empty() {
             new_bootargs.push(' ');
             new_bootargs.push_str(&extra);

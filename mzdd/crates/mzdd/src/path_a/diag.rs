@@ -37,7 +37,9 @@ const SHUTDOWN_TAIL_MZDD_LOG_CAP: usize = 60 * 1024;
 #[cfg(any(target_os = "linux", test))]
 const SHUTDOWN_TAIL_GUEST_LOG_CAP: usize = 48 * 1024;
 #[cfg(any(target_os = "linux", test))]
-const SHUTDOWN_TAIL_CPRXD_LOG_CAP: usize = 44 * 1024;
+const SHUTDOWN_TAIL_SIDECAR_LOG_CAP: usize = 44 * 1024;
+#[cfg(target_os = "linux")]
+const SERVICES_D_DIR: &str = "/etc/mzd/services.d";
 #[cfg(any(target_os = "linux", test))]
 const SHUTDOWN_TAIL_DMESG_CAP: usize = 39 * 1024;
 #[cfg(target_os = "linux")]
@@ -393,6 +395,109 @@ fn format_shutdown_reason(reason: Option<mzd_protocol::ShutdownReason>) -> &'sta
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn parse_service_tmp_log_name(toml_text: &str) -> Option<String> {
+    const RESERVED: &[&str] = &[
+        "meta.txt",
+        "mzdd-flight-recorder.txt",
+        "mzdd.log",
+        "mzd-guest.log",
+        "dmesg.txt",
+    ];
+    let mut in_service = false;
+    for raw_line in toml_text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') {
+            let header = line.split('#').next().unwrap_or("").trim();
+            in_service = header == "[service]";
+            continue;
+        }
+        if !in_service {
+            continue;
+        }
+        let Some((key, rest)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim() != "log_file" {
+            continue;
+        }
+        let val_raw = rest.trim();
+        let quote = match val_raw.as_bytes().first() {
+            Some(b'"') => '"',
+            Some(b'\'') => '\'',
+            _ => continue,
+        };
+        let Some(end_idx) = val_raw[1..].find(quote) else {
+            continue;
+        };
+        let log_path = &val_raw[1..1 + end_idx];
+        let Some(name) = log_path.strip_prefix("/tmp/") else {
+            continue;
+        };
+        if name.is_empty()
+            || name.starts_with('.')
+            || name.contains('/')
+            || name.contains('\\')
+            || name.contains('\0')
+            || name.contains("..")
+            || RESERVED.contains(&name)
+        {
+            continue;
+        }
+        return Some(name.to_owned());
+    }
+    None
+}
+
+/// Discover safe sidecar log filenames (`/tmp/<name>`) declaratively from
+/// `<services_dir>/*.toml` (`O_NOFOLLOW`, bounded to 64 KiB, strictly `libc`-only) so Layer 1
+/// captures sidecar shutdown tails (`cprxd.log`, `aarxd.log`, etc.) with zero hardcoded service
+/// names.
+#[cfg(any(target_os = "linux", test))]
+fn discover_sidecar_log_names(services_dir: &Path) -> Vec<String> {
+    if !is_non_symlink_dir(services_dir) {
+        return Vec::new();
+    }
+    let Ok(rd) = std::fs::read_dir(services_dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<std::path::PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("toml"))
+        .collect();
+    files.sort();
+    let mut out = Vec::new();
+    for p in files {
+        let Ok(f) = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&p)
+        else {
+            continue;
+        };
+        if !f.metadata().is_ok_and(|m| m.file_type().is_file()) {
+            continue;
+        }
+        let mut buf = Vec::new();
+        if f.take(64 * 1024).read_to_end(&mut buf).is_err() {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(&buf) else {
+            continue;
+        };
+        if let Some(name) = parse_service_tmp_log_name(text) {
+            if !out.contains(&name) {
+                out.push(name);
+            }
+        }
+    }
+    out
+}
+
 /// Atomically stage a bounded (`<= 256 KiB` total, strictly zero secrets, `O_NOFOLLOW`-guarded)
 /// post-ACC-OFF shutdown diagnostic tail into `<persist_root>/diag-tail/last-shutdown/`.
 ///
@@ -400,9 +505,11 @@ fn format_shutdown_reason(reason: Option<mzd_protocol::ShutdownReason>) -> &'sta
 /// directory swap; the caller's immediately following `quiesce_p3_persist_ro_for_powerdown()`
 /// commits the renamed directory entry and remounts `/mnt/p3-persist` RO in one final barrier.
 #[cfg(any(target_os = "linux", test))]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn stage_shutdown_diag_tail_into(
     persist_root: &Path,
     log_dir: &Path,
+    services_dir: &Path,
     flight: &mzdd_core::flight::FlightRecorder,
     now_ms: u64,
     reason: Option<mzd_protocol::ShutdownReason>,
@@ -444,13 +551,27 @@ pub(crate) fn stage_shutdown_diag_tail_into(
         let log_specs = [
             ("mzdd.log", SHUTDOWN_TAIL_MZDD_LOG_CAP),
             ("mzd-guest.log", SHUTDOWN_TAIL_GUEST_LOG_CAP),
-            ("cprxd.log", SHUTDOWN_TAIL_CPRXD_LOG_CAP),
         ];
         for (name, cap) in log_specs {
             let allow = cap.min(remaining);
             if let Some(bytes) = read_regular_file_tail_safe(&log_dir.join(name), allow) {
                 write_file_strict_0600(&tmp_dir, name, &bytes)
                     .map_err(|e| format!("write {name}: {e}"))?;
+                remaining = remaining.saturating_sub(bytes.len());
+                payload_bytes += bytes.len();
+                let _ = writeln!(summary, "{name}={}", bytes.len());
+            }
+        }
+
+        let sidecar_logs = discover_sidecar_log_names(services_dir);
+        let mut sidecar_budget = SHUTDOWN_TAIL_SIDECAR_LOG_CAP.min(remaining);
+        for (idx, name) in sidecar_logs.iter().enumerate() {
+            let left = sidecar_logs.len() - idx;
+            let allow = (sidecar_budget / left).min(remaining);
+            if let Some(bytes) = read_regular_file_tail_safe(&log_dir.join(name), allow) {
+                write_file_strict_0600(&tmp_dir, name, &bytes)
+                    .map_err(|e| format!("write {name}: {e}"))?;
+                sidecar_budget = sidecar_budget.saturating_sub(bytes.len());
                 remaining = remaining.saturating_sub(bytes.len());
                 payload_bytes += bytes.len();
                 let _ = writeln!(summary, "{name}={}", bytes.len());
@@ -519,6 +640,7 @@ pub(crate) fn stage_p4_shutdown_tail(
         match stage_shutdown_diag_tail_into(
             Path::new(super::PATH_A_PERSIST_MNT),
             Path::new("/tmp"),
+            Path::new(SERVICES_D_DIR),
             flight,
             now_ms,
             reason,
@@ -568,21 +690,44 @@ mod tests {
         let base = mk_temp_dir("cap");
         let persist = base.join("p3-persist");
         let logs = base.join("tmp-logs");
+        let services = base.join("services.d");
         std::fs::create_dir_all(&persist).unwrap();
         std::fs::create_dir_all(&logs).unwrap();
+        std::fs::create_dir_all(&services).unwrap();
 
-        // Oversized inputs (~300 KiB combined, each exceeding its individual cap) must hard-cap
+        // Declaratively discover multiple sidecar logs (e.g. aarxd.log + cprxd.log) while ignoring
+        // unsafe or non-/tmp paths and sharing the bounded 44 KiB sidecar budget.
+        std::fs::write(
+            services.join("aarxd.toml"),
+            "[service]\nname = \"aarxd\"\nexec = \"/usr/bin/aarxd\"\nlog_file = \"/tmp/aarxd.log\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            services.join("cprxd.toml"),
+            "[service]\nname = \"cprxd\"\nexec = \"/usr/bin/cprxd\"\nlog_file = \"/tmp/cprxd.log\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            services.join("escape.toml"),
+            "[service]\nname = \"escape\"\nexec = \"/usr/bin/x\"\nlog_file = \"/etc/shadow\"\n",
+        )
+        .unwrap();
+
+        // Oversized inputs (~340 KiB combined, each exceeding its individual cap) must hard-cap
         // total staged output <= 256 KiB and keep the trailing (most recent) shutdown lines!
         let mut big_mzdd = "EARLY_MZDD_LINE\n".repeat(4_500);
         big_mzdd.push_str("FINAL_MZDD_ACC_OFF_TAIL\n");
         let mut big_guest = "EARLY_GUEST_LINE\n".repeat(3_500);
         big_guest.push_str("FINAL_GUEST_ACK_TAIL\n");
+        let mut big_aarxd = "EARLY_AARXD_LINE\n".repeat(2_000);
+        big_aarxd.push_str("FINAL_AARXD_DISCONNECT_TAIL\n");
         let mut big_cprxd = "EARLY_CPRXD_LINE\n".repeat(3_500);
         big_cprxd.push_str("FINAL_CPRXD_DISCONNECT_TAIL\n");
         let mut big_dmesg = "EARLY_DMESG_LINE\n".repeat(3_500);
         big_dmesg.push_str("FINAL_DMESG_USB_DISCONNECT_TAIL\n");
         std::fs::write(logs.join("mzdd.log"), &big_mzdd).unwrap();
         std::fs::write(logs.join("mzd-guest.log"), &big_guest).unwrap();
+        std::fs::write(logs.join("aarxd.log"), &big_aarxd).unwrap();
         std::fs::write(logs.join("cprxd.log"), &big_cprxd).unwrap();
         std::fs::write(logs.join("wifi-psk"), "TOP_SECRET_PSK").unwrap();
 
@@ -596,6 +741,7 @@ mod tests {
         let total = stage_shutdown_diag_tail_into(
             &persist,
             &logs,
+            &services,
             &flight,
             9_900,
             Some(mzd_protocol::ShutdownReason::LowVoltage),
@@ -612,6 +758,7 @@ mod tests {
             "mzdd-flight-recorder.txt",
             "mzdd.log",
             "mzd-guest.log",
+            "aarxd.log",
             "cprxd.log",
             "dmesg.txt",
         ] {
@@ -631,6 +778,9 @@ mod tests {
         assert!(std::fs::read_to_string(out.join("mzd-guest.log"))
             .unwrap()
             .ends_with("FINAL_GUEST_ACK_TAIL\n"));
+        assert!(std::fs::read_to_string(out.join("aarxd.log"))
+            .unwrap()
+            .ends_with("FINAL_AARXD_DISCONNECT_TAIL\n"));
         assert!(std::fs::read_to_string(out.join("cprxd.log"))
             .unwrap()
             .ends_with("FINAL_CPRXD_DISCONNECT_TAIL\n"));
@@ -643,6 +793,7 @@ mod tests {
         let total2 = stage_shutdown_diag_tail_into(
             &persist,
             &logs,
+            &services,
             &flight,
             12_345,
             Some(mzd_protocol::ShutdownReason::AccOff),
@@ -678,11 +829,27 @@ mod tests {
         let real_persist = base.join("real-persist");
         let sym_persist = base.join("sym-persist");
         let logs = base.join("logs");
+        let services = base.join("services.d");
         let secret = base.join("secret.txt");
         std::fs::create_dir_all(&real_persist).unwrap();
         std::fs::create_dir_all(&logs).unwrap();
+        std::fs::create_dir_all(&services).unwrap();
         std::fs::write(&secret, b"SUPER_SECRET_KEY").unwrap();
         std::os::unix::fs::symlink(&real_persist, &sym_persist).unwrap();
+        std::fs::write(
+            services.join("sidecar.toml"),
+            "[service]\nname = \"sidecar\"\nexec = \"/usr/bin/sidecar\"\nlog_file = \"/tmp/sidecar.log\"\n",
+        )
+        .unwrap();
+        // Symlinked services.d/*.toml must be ignored fail-closed.
+        let evil_toml = base.join("evil.toml");
+        std::fs::write(
+            &evil_toml,
+            "[service]\nname = \"evil\"\nexec = \"/usr/bin/evil\"\nlog_file = \"/tmp/evil.log\"\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&evil_toml, services.join("evil.toml")).unwrap();
+        std::fs::write(logs.join("evil.log"), b"must_not_copy\n").unwrap();
 
         let flight = mzdd_core::flight::FlightRecorder::default();
         assert!(!stage_p4_shutdown_tail(
@@ -704,6 +871,7 @@ mod tests {
         assert!(stage_shutdown_diag_tail_into(
             &sym_persist,
             &logs,
+            &services,
             &flight,
             100,
             Some(mzd_protocol::ShutdownReason::AccOff),
@@ -714,10 +882,11 @@ mod tests {
 
         // Symlinked source `/tmp/mzdd.log` pointing to secret must NEVER be copied!
         std::os::unix::fs::symlink(&secret, logs.join("mzdd.log")).unwrap();
-        std::fs::write(logs.join("cprxd.log"), b"clean_cprxd_line\n").unwrap();
+        std::fs::write(logs.join("sidecar.log"), b"clean_sidecar_line\n").unwrap();
         stage_shutdown_diag_tail_into(
             &real_persist,
             &logs,
+            &services,
             &flight,
             200,
             Some(mzd_protocol::ShutdownReason::AccOff),
@@ -727,9 +896,10 @@ mod tests {
         .unwrap();
         let out = real_persist.join(P4_LAST_SHUTDOWN_DIR_REL);
         assert!(!out.join("mzdd.log").exists());
+        assert!(!out.join("evil.log").exists());
         assert_eq!(
-            std::fs::read_to_string(out.join("cprxd.log")).unwrap(),
-            "clean_cprxd_line\n"
+            std::fs::read_to_string(out.join("sidecar.log")).unwrap(),
+            "clean_sidecar_line\n"
         );
 
         // Symlinked `last-shutdown` destination must fail closed without touching target.
@@ -740,6 +910,7 @@ mod tests {
         assert!(stage_shutdown_diag_tail_into(
             &real_persist,
             &logs,
+            &services,
             &flight,
             300,
             Some(mzd_protocol::ShutdownReason::AccOff),

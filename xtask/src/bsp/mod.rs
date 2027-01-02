@@ -333,10 +333,10 @@ pub fn ensure_rust_armhf_docker_env(
         .unwrap_or_else(|| format!("mzd-kit-armhf:{}", &df_hash[..12]));
     ensure_docker_image(&image_tag, &dockerfile, &repo.join("bsp/docker"))?;
 
-    let reg_vol = std::env::var("GREENLIGHT_CARGO_REG_VOL")
-        .unwrap_or_else(|_| "mzd-cargo-registry".to_string());
+    let reg_vol =
+        std::env::var("MZD_CARGO_REG_VOL").unwrap_or_else(|_| "mzd-cargo-registry".to_string());
     let git_vol =
-        std::env::var("GREENLIGHT_CARGO_GIT_VOL").unwrap_or_else(|_| "mzd-cargo-git".to_string());
+        std::env::var("MZD_CARGO_GIT_VOL").unwrap_or_else(|_| "mzd-cargo-git".to_string());
     let target_vol = std::env::var("MZD_CARGO_TARGET_DIR")
         .ok()
         .filter(|s| !s.is_empty())

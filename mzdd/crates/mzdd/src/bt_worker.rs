@@ -232,8 +232,8 @@ pub fn resolve_bt_adapter_name(cli_override: Option<&str>) -> String {
 
 /// Atomically export the canonical resolved Bluetooth adapter name (`tmp -> fsync -> chmod 0644 ->
 /// rename -> dir fsync`, rejecting symlinked parent or target via `O_NOFOLLOW`) so optional
-/// sidecars (e.g. `cprxd.sh`) consume `mzdd`'s single source of truth instead of re-parsing
-/// `/etc/mzd/guest.toml`.
+/// sidecars (via `/etc/mzd/services.d/*.toml`) consume `mzdd`'s single source of truth instead of
+/// re-parsing `/etc/mzd/guest.toml`.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn export_bt_adapter_name_atomic(path: &Path, adapter_name: &str) -> std::io::Result<()> {
     use std::io::{self, Write};
