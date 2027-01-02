@@ -4509,7 +4509,7 @@ mzd-check live --run-dir /tmp/mzd-sim --test-sim-interlocks --require-healthy
 mzd-vm run -- mzd-check live --test-sim-interlocks
 
 <span class="c-com"># Pin mzd-kit-base &amp; pack a single-file .mzd OS bundle (zero kernel compile)</span>
-mzd-pack lock --base mzd-kit-base.tar.zst --kit-version <span class="c-num">0.5.2</span> --out mzd-kit.lock
+mzd-pack lock --base mzd-kit-base.tar.zst --kit-version <span class="c-num">0.6.0</span> --out mzd-kit.lock
 mzd-pack pack --guest mzd-guest.toml --lock mzd-kit.lock --base mzd-kit-base.tar.zst --out dist/my-os.mzd
 mzd-pack verify --bundle dist/my-os.mzd</pre>
           </div>

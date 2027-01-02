@@ -17,17 +17,17 @@ cargo install --path boot/crates/mzd-bootstrap
 
 ```bash
 # 1. Pin mzd-kit-base (and any [[layers]] sidecar tarballs) in mzd-kit.lock
-mzd-pack lock --base mzd-kit-base-0.5.2.tar.zst --kit-version 0.5.2 \
+mzd-pack lock --base mzd-kit-base-0.6.0.tar.zst --kit-version 0.6.0 \
   --profile fastboot-emmc-boot1 --out mzd-kit.lock
 # When using [[layers]] (e.g. cprxd v0.4.9+), pass --layer <id>=<PATH> to BOTH `lock` and `pack`:
-# mzd-pack lock --base mzd-kit-base-0.5.2.tar.zst --kit-version 0.5.2 \
+# mzd-pack lock --base mzd-kit-base-0.6.0.tar.zst --kit-version 0.6.0 \
 #   --layer cprxd=cprxd-layer-0.4.9.tar.zst --out mzd-kit.lock
 # (Prebuilt `cprxd-sim-macos-arm64` and `cprxd-sim-linux-x86_64` host binaries are also published on
 # OpenMZD/cprxd Releases for instant local `--sim` Wireless CarPlay testing alongside `mzd-vm`.)
 
 # 2. Pack your ARMv7 Guest binary into a single-file `.mzd` OS bundle (< 1 s)
 mzd-pack pack --guest mzd-guest.toml --lock mzd-kit.lock \
-  --base mzd-kit-base-0.5.2.tar.zst \
+  --base mzd-kit-base-0.6.0.tar.zst \
   --binary target/armv7-unknown-linux-gnueabihf/release/<your-guest> \
   --out dist/<your-guest>.mzd
 
@@ -37,7 +37,7 @@ mzd-pack verify --bundle dist/<your-guest>.mzd
 # 4. (Optional) Build a universal FAT32 `-usb.zip` (first-time Stock install, Try Once, and upgrades)
 #    dist/mzd-bootstrap is the extracted static ARMv7 car binary passed via --bin (not executed on your host);
 #    the host `mzd-bootstrap` CLI installed above runs `stage-usb` to assemble `-usb.zip`.
-mzd-pack extract-bootstrap --base mzd-kit-base-0.5.2.tar.zst --out dist/mzd-bootstrap
+mzd-pack extract-bootstrap --base mzd-kit-base-0.6.0.tar.zst --out dist/mzd-bootstrap
 mzd-bootstrap stage-usb --bin dist/mzd-bootstrap --bundle dist/<your-guest>.mzd --out dist/<your-guest>-usb.zip
 ```
 

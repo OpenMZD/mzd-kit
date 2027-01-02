@@ -1426,22 +1426,23 @@ fn two_stage_pack_fails_closed_on_unpaired_tampered_and_bad_magic_inputs() {
 }
 
 #[test]
-fn version_compatibility_050_matrix() {
+fn version_compatibility_060_matrix() {
     use mzd_pack::compat::{
         BaseManifestMeta, CargoSdkDeps, CompatCheckInput, SemVer, check_compatibility,
     };
 
     for (base_ver, crate_ver) in [
+        ("0.6.0", "0.6.0"),
+        ("0.6.0", "0.5.2"),
+        ("0.5.2", "0.6.0"),
         ("0.5.2", "0.5.2"),
-        ("0.5.2", "0.5.1"),
-        ("0.5.1", "0.5.2"),
         ("0.5.1", "0.5.1"),
         ("0.5.0", "0.5.0"),
         ("0.5.0", "0.4.9"),
         ("0.4.9", "0.5.0"),
     ] {
-        let ok_05x = check_compatibility(&CompatCheckInput {
-            tool_version: SemVer::new(0, 5, 2),
+        let ok_06x = check_compatibility(&CompatCheckInput {
+            tool_version: SemVer::new(0, 6, 0),
             guest: None,
             lock: None,
             base_meta: Some(&BaseManifestMeta {
@@ -1456,13 +1457,13 @@ fn version_compatibility_050_matrix() {
             }),
         });
         assert!(
-            ok_05x.is_empty(),
-            "expected 0 warnings for base {base_ver} + crate {crate_ver} under tool 0.5.2: {ok_05x:?}"
+            ok_06x.is_empty(),
+            "expected 0 warnings for base {base_ver} + crate {crate_ver} under tool 0.6.0: {ok_06x:?}"
         );
     }
 
-    let drift_050 = check_compatibility(&CompatCheckInput {
-        tool_version: SemVer::new(0, 5, 0),
+    let drift_060 = check_compatibility(&CompatCheckInput {
+        tool_version: SemVer::new(0, 6, 0),
         guest: None,
         lock: None,
         base_meta: Some(&BaseManifestMeta {
@@ -1471,35 +1472,35 @@ fn version_compatibility_050_matrix() {
         }),
         cargo_deps: Some(&CargoSdkDeps {
             source_path: Some(PathBuf::from("Cargo.lock")),
-            mzd_protocol: vec!["0.5.0".to_string()],
-            mzd_dmabuf_egl: vec!["0.5.0".to_string()],
-            mzd_display: vec!["0.5.0".to_string()],
+            mzd_protocol: vec!["0.6.0".to_string()],
+            mzd_dmabuf_egl: vec!["0.6.0".to_string()],
+            mzd_display: vec!["0.6.0".to_string()],
         }),
     });
     assert!(
-        drift_050.iter().any(|w| w.code == "CRATE_BASE_MINOR_DRIFT"),
-        "expected CRATE_BASE_MINOR_DRIFT for 0.5.0 crate + 0.2.0 base: {drift_050:?}"
+        drift_060.iter().any(|w| w.code == "CRATE_BASE_MINOR_DRIFT"),
+        "expected CRATE_BASE_MINOR_DRIFT for 0.6.0 crate + 0.2.0 base: {drift_060:?}"
     );
 
-    let future_060 = check_compatibility(&CompatCheckInput {
-        tool_version: SemVer::new(0, 5, 0),
+    let future_070 = check_compatibility(&CompatCheckInput {
+        tool_version: SemVer::new(0, 6, 0),
         guest: None,
         lock: None,
         base_meta: Some(&BaseManifestMeta {
-            kit_version: Some("0.6.0".to_string()),
+            kit_version: Some("0.7.0".to_string()),
             ..BaseManifestMeta::default()
         }),
         cargo_deps: Some(&CargoSdkDeps {
             source_path: Some(PathBuf::from("Cargo.lock")),
-            mzd_protocol: vec!["0.6.0".to_string()],
+            mzd_protocol: vec!["0.7.0".to_string()],
             mzd_dmabuf_egl: vec![],
             mzd_display: vec![],
         }),
     });
     assert!(
-        future_060.iter().any(|w| w.code == "BASE_NEWER_THAN_TOOL")
-            && future_060.iter().any(|w| w.code == "CRATE_NEWER_THAN_TOOL"),
-        "expected BASE/CRATE_NEWER_THAN_TOOL for 0.6.0 under tool 0.5.0: {future_060:?}"
+        future_070.iter().any(|w| w.code == "BASE_NEWER_THAN_TOOL")
+            && future_070.iter().any(|w| w.code == "CRATE_NEWER_THAN_TOOL"),
+        "expected BASE/CRATE_NEWER_THAN_TOOL for 0.7.0 under tool 0.6.0: {future_070:?}"
     );
 }
 

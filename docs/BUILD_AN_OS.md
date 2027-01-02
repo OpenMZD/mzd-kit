@@ -218,7 +218,7 @@ If the binary is missing, both tools fail closed, list every exact path tried, a
 
 Zero Linux kernel compiles required: download the latest prebuilt `mzd-kit-base-*.tar.zst` from [GitHub Releases](https://github.com/OpenMZD/mzd-kit/releases/latest) (and optional `cprxd-layer-*.tar.zst` from [`OpenMZD/cprxd` Releases](https://github.com/OpenMZD/cprxd/releases/latest)) and pack in under a second.
 
-> **Versioning note ([`docs/VERSIONING.md`](VERSIONING.md)):** `mzd-kit.lock`'s `kit_version` always tracks the **`mzd-kit-base` GitHub Release** (currently `0.5.2`), independently of the crates.io `mzd-protocol` crate version (`0.5.x`). `mzd-kit-base-0.5.2.tar.zst` bundles the Bootloader (`boot/loader.bin`), Boot Menu / Recovery (`boot/recovery.cpio.gz`), and early-init (`boot/early-init.cpio.lz4`) so a single `mzd-pack pack --out dist/<your-guest>.mzd` bundle automatically carries both USB **Try Once** and on-car **Install** without manual overrides. Check [`docs/VERSIONING.md`](VERSIONING.md) for the exact `mzd-kit-base` ↔ SDK crate compatibility matrix (`mzd-pack` and `mzd-check` warn automatically on incompatible or drifted pairings).
+> **Versioning note ([`docs/VERSIONING.md`](VERSIONING.md)):** `mzd-kit.lock`'s `kit_version` always tracks the **`mzd-kit-base` GitHub Release** (currently `0.6.0`), independently of the crates.io `mzd-protocol` crate version (`0.6.x`). `mzd-kit-base-0.6.0.tar.zst` bundles the Bootloader (`boot/loader.bin`), Boot Menu / Recovery (`boot/recovery.cpio.gz`), early-init (`boot/early-init.cpio.lz4`), and static ARMv7 `bootstrap/mzd-bootstrap` so a single `mzd-pack pack --out dist/<your-guest>.mzd` bundle automatically carries both USB **Try Once** and on-car **Install** without manual overrides. Check [`docs/VERSIONING.md`](VERSIONING.md) for the exact `mzd-kit-base` ↔ SDK crate compatibility matrix (`mzd-pack` and `mzd-check` warn automatically on incompatible or drifted pairings).
 
 ```bash
 # 1. (First time or when updating base/sidecars) Pin mzd-kit-base & optional layers in mzd-kit.lock
@@ -226,17 +226,17 @@ Zero Linux kernel compiles required: download the latest prebuilt `mzd-kit-base-
 #    or --profile sd-only (for custom SD-only base builds).
 #    If mzd-guest.toml declares `[[layers]]` (e.g. `cprxd`), pass `--layer <id>=<PATH>` to BOTH `lock` and `pack`!
 mzd-pack lock \
-  --base mzd-kit-base-0.5.2.tar.zst --kit-version 0.5.2 --profile fastboot-emmc-boot1 \
+  --base mzd-kit-base-0.6.0.tar.zst --kit-version 0.6.0 --profile fastboot-emmc-boot1 \
   --out mzd-kit.lock
 # Example with Wireless CarPlay sidecar layer (cprxd v0.4.9+):
-# mzd-pack lock --base mzd-kit-base-0.5.2.tar.zst --kit-version 0.5.2 \
+# mzd-pack lock --base mzd-kit-base-0.6.0.tar.zst --kit-version 0.6.0 \
 #   --layer cprxd=cprxd-layer-0.4.9.tar.zst --out mzd-kit.lock
 
 # 2. Pack your ARMv7 Guest binary into a single-file `.mzd` OS bundle (< 1 s; built-in `zstd` crate)
 #    Omit --binary if `[guest] binary = "..."` is already set in mzd-guest.toml.
 #    Add `--layer cprxd=cprxd-layer-0.4.9.tar.zst` when `mzd-guest.toml` declares `[[layers]] id = "cprxd"`.
 mzd-pack pack \
-  --guest mzd-guest.toml --lock mzd-kit.lock --base mzd-kit-base-0.5.2.tar.zst \
+  --guest mzd-guest.toml --lock mzd-kit.lock --base mzd-kit-base-0.6.0.tar.zst \
   --binary target/armv7-unknown-linux-gnueabihf/release/<your-guest> \
   --out dist/<your-guest>.mzd
 
@@ -246,7 +246,7 @@ mzd-pack verify --bundle dist/<your-guest>.mzd
 # 4. (Optional) Package a universal extract-to-FAT32-USB-root `-usb.zip` (works on Stock Mazda Connect & upgrades)
 #    dist/mzd-bootstrap is the extracted static ARMv7 car binary passed via --bin (not executed on your host);
 #    the host `mzd-bootstrap` CLI installed in §3.1 runs `stage-usb` to assemble `-usb.zip`.
-mzd-pack extract-bootstrap --base mzd-kit-base-0.5.2.tar.zst --out dist/mzd-bootstrap
+mzd-pack extract-bootstrap --base mzd-kit-base-0.6.0.tar.zst --out dist/mzd-bootstrap
 mzd-bootstrap stage-usb --bin dist/mzd-bootstrap --bundle dist/<your-guest>.mzd --out dist/<your-guest>-usb.zip
 ```
 
