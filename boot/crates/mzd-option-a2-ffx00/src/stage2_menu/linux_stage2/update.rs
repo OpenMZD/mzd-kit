@@ -59,7 +59,7 @@ impl UpdateProgressEmitter {
         let step_label = update_phase_label(self.fb_kind, phase);
         let (kind, mono_pct) =
             self.throttle
-                .classify_monotonic(phase, pct, eta_label, false, Instant::now());
+                .classify_monotonic(phase, pct, eta_label, Instant::now());
         match kind {
             ProgressEmitKind::Skip => {}
             ProgressEmitKind::SerialHeartbeatOnly => {
@@ -81,7 +81,6 @@ impl UpdateProgressEmitter {
                     pct: mono_pct,
                     step_label,
                     eta_label,
-                    multi_minute_p1_copy: false,
                     done: matches!(phase, PathAProgressPhase::Done),
                     tip: None,
                 });

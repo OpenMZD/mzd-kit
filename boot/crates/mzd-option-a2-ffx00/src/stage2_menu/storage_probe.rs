@@ -107,7 +107,6 @@ pub fn probe_cmu_storage_from_paths(
     boot1_path: Option<&Path>,
     ffx00_path: &Path,
     allow_regular_file: bool,
-    has_incomplete_recovery_journal: bool,
 ) -> CmuStorageState {
     let emmc_mbr = read_prefix_512_nofollow(emmc_path);
     let boot1 = probe_boot1_state(boot1_path, allow_regular_file);
@@ -122,6 +121,5 @@ pub fn probe_cmu_storage_from_paths(
         boot1,
         ffx00_total_sectors,
         ffx00_sector0,
-        has_incomplete_recovery_journal,
     })
 }

@@ -61,7 +61,7 @@ fn favorites_star_toggles_default_os_on_bootable_rows_only() {
 }
 
 #[test]
-fn confirm_uninstall_gates_on_3gb_scratch_media_and_unlocks_live() {
+fn confirm_uninstall_is_zero_usb_and_locks_progress_inputs() {
     let mut st = MenuState::new_main("v0.4.0", Some("Greenlight"), None, true, true);
     st.handle_input(MenuInput::RotateCw); // focus 1 (Boot Mazda Connect)
     st.handle_input(MenuInput::RotateCw); // focus 2 (Restore Factory)
@@ -74,19 +74,7 @@ fn confirm_uninstall_gates_on_3gb_scratch_media_and_unlocks_live() {
         }
     );
 
-    // Without 3 GB USB/SD scratch media: Uninstall is disabled & focus clamps to 0 (Cancel)!
-    assert_eq!(st.row_count(), 1);
-    st.handle_input(MenuInput::RotateCw);
-    assert_eq!(
-        st.screen,
-        Screen::ConfirmUninstall {
-            focus: 0,
-            return_to: ReturnScreen::Main
-        }
-    );
-
-    // Plug in writable 3 GB USB drive -> unlocks live!
-    st.handle_input(MenuInput::ScratchMediaChanged(Some(ScratchMedia::UsbDrive)));
+    // Zero-USB Restore Factory is immediately unlocked with safe Cancel default (focus 0).
     assert_eq!(st.row_count(), 2);
     st.handle_input(MenuInput::RotateCw);
     assert_eq!(
@@ -96,20 +84,6 @@ fn confirm_uninstall_gates_on_3gb_scratch_media_and_unlocks_live() {
             return_to: ReturnScreen::Main
         }
     );
-
-    // Unplug USB before pressing OK -> immediately clamps focus back to Cancel!
-    st.handle_input(MenuInput::ScratchMediaChanged(None));
-    assert_eq!(
-        st.screen,
-        Screen::ConfirmUninstall {
-            focus: 0,
-            return_to: ReturnScreen::Main
-        }
-    );
-
-    // Plug SD card -> rotate to Uninstall -> OK triggers UninstallStock & locks inputs!
-    st.handle_input(MenuInput::ScratchMediaChanged(Some(ScratchMedia::SdCard)));
-    st.handle_input(MenuInput::RotateCw);
     assert_eq!(
         st.handle_input(MenuInput::OkPress),
         MenuAction::UninstallStock
@@ -123,20 +97,6 @@ fn confirm_uninstall_gates_on_3gb_scratch_media_and_unlocks_live() {
     ));
     assert_eq!(st.handle_input(MenuInput::Back), MenuAction::None);
     assert_eq!(st.handle_input(MenuInput::Preempt), MenuAction::None);
-
-    // Legacy Split-TOOB without mmcblk0p3 (`require_scratch_for_uninstall = false`):
-    // Zero-USB uninstall stays immediately unlocked without needing a 3 GB scratch drive!
-    let mut legacy = MenuState::new_main("v0.4.0", Some("Greenlight"), None, true, true);
-    legacy.require_scratch_for_uninstall = false;
-    legacy.handle_input(MenuInput::RotateCw); // Boot Mazda Connect
-    legacy.handle_input(MenuInput::RotateCw); // Restore Factory
-    legacy.handle_input(MenuInput::OkPress);
-    assert_eq!(legacy.row_count(), 2);
-    legacy.handle_input(MenuInput::RotateCw);
-    assert_eq!(
-        legacy.handle_input(MenuInput::OkPress),
-        MenuAction::UninstallStock
-    );
 }
 
 #[test]
@@ -543,7 +503,7 @@ fn initial_screen_direct_confirm_install_exit_to_caller_and_fallback() {
 
 #[test]
 fn initial_screen_direct_confirm_restore_exit_to_caller_and_fallback() {
-    // 4. Direct confirm-restore on Path A: Cancel/Back -> BootInstalled; unlocks live on 3 GB USB
+    // 4. Direct confirm-restore: Cancel/Back -> BootInstalled; immediately ready (Zero-USB!)
     let mut st_res = MenuState::new_main("v0.4.0", Some("Greenlight"), None, true, true);
     st_res.apply_initial_screen(InitialScreen::ConfirmRestore);
     assert_eq!(
@@ -557,14 +517,10 @@ fn initial_screen_direct_confirm_restore_exit_to_caller_and_fallback() {
         st_res.handle_input(MenuInput::Back),
         MenuAction::BootInstalled
     );
-    // Locked (no 3 GB scratch media) -> RotateCw stays on Cancel, Ok returns BootInstalled
-    st_res.handle_input(MenuInput::RotateCw);
     assert_eq!(
         st_res.handle_input(MenuInput::OkPress),
         MenuAction::BootInstalled
     );
-    // Plug in 3 GB USB -> unlocks Restore Factory!
-    st_res.handle_input(MenuInput::ScratchMediaChanged(Some(ScratchMedia::UsbDrive)));
     st_res.handle_input(MenuInput::RotateCw);
     assert_eq!(
         st_res.handle_input(MenuInput::OkPress),
@@ -762,9 +718,8 @@ fn rotate_clamps_at_top_and_bottom_across_all_screens() {
         }
     );
 
-    // 5. ConfirmUninstall (2 rows unlocked: 0..=1)
+    // 5. ConfirmUninstall (2 rows: 0..=1)
     let mut cu = MenuState::new_main("v0.4.0", Some("Greenlight"), None, true, true);
-    cu.require_scratch_for_uninstall = false;
     cu.handle_input(MenuInput::RotateCw);
     cu.handle_input(MenuInput::RotateCw);
     cu.handle_input(MenuInput::OkPress);
@@ -799,7 +754,7 @@ fn rotate_clamps_at_top_and_bottom_across_all_screens() {
 }
 
 #[test]
-fn progress_starts_at_zero_and_scratch_issue_and_error_transitions() {
+fn progress_starts_at_zero_and_error_transitions() {
     // Initial progress step MUST start at 0% "Preparing" (zero 22% -> 9% jump!)
     assert_eq!(FIRST_INSTALL_STEPS[0].pct, 0);
     assert_eq!(FIRST_INSTALL_STEPS[0].label, "Preparing");
@@ -807,19 +762,11 @@ fn progress_starts_at_zero_and_scratch_issue_and_error_transitions() {
     assert_eq!(INSTALL_STEPS[0].label, "Preparing");
     assert_eq!(UNINSTALL_STEPS[0].pct, 0);
     assert_eq!(UNINSTALL_STEPS[0].label, "Preparing");
-    assert_eq!(FIRST_INSTALL_STEPS[1].label, "Restoring Mazda resources");
+    assert_eq!(FIRST_INSTALL_STEPS[1].label, "Resizing Mazda resources");
     assert_eq!(UNINSTALL_STEPS[1].label, "Restoring Mazda resources");
 
-    // ScratchIssue sets amber notice and clears once valid ScratchMedia arrives
-    let mut st = MenuState::new_main("v0.4.0", Some("Greenlight"), None, true, true);
-    st.handle_input(MenuInput::ScratchIssueChanged(Some(
-        ScratchIssue::UnformattedSd,
-    )));
-    assert_eq!(st.scratch_issue, Some(ScratchIssue::UnformattedSd));
-    st.handle_input(MenuInput::ScratchMediaChanged(Some(ScratchMedia::SdCard)));
-    assert_eq!(st.scratch_issue, None);
-
     // Status notice clears on next user navigation
+    let mut st = MenuState::new_main("v0.4.0", Some("Greenlight"), None, true, true);
     st.status_notice = Some("Could not save default.".to_string());
     st.handle_input(MenuInput::RotateCw);
     assert!(st.status_notice.is_none());
@@ -839,9 +786,9 @@ fn progress_starts_at_zero_and_scratch_issue_and_error_transitions() {
     // Error screen with can_return_to_menu=false triggers Restart on OK and ignores Back
     let mut err_reboot = MenuState::new_error(
         "v0.4.0",
-        ErrorScreenKind::RecoverySafeToResume {
+        ErrorScreenKind::OperationInterrupted {
             code: "E-INS-EXEC",
-            detail: "copy interrupted".to_string(),
+            detail: "resize interrupted".to_string(),
         },
         false,
     );

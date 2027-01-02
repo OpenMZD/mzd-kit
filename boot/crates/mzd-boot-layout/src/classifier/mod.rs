@@ -2,8 +2,8 @@
 //! Strictly read-only Mazda Connect Gen-1 CMU internal storage classifier (`Guard #3`).
 //!
 //! Pure, `#![forbid(unsafe_code)]` classifier that inspects a read-only
-//! [`CmuStorageSnapshot`] (eMMC MBR + total sectors, `mmcblk0boot1` state, `/dev/ffx00` Sector 0 +
-//! capacity, and optional incomplete recovery journal flag) strictly upfront on Stage 2 entry.
+//! [`CmuStorageSnapshot`] (eMMC MBR + total sectors, `mmcblk0boot1` state, and `/dev/ffx00`
+//! Sector 0 + capacity) strictly upfront on Stage 2 entry.
 //!
 //! Any unrecognized, incompatible, or unsafe CMU storage layout (e.g., GPT disk, unknown non-zero
 //! `mmcblk0boot1` bytes, corrupt/missing MBR or `/dev/ffx00` `TOOB`, missing factory `p1`/`p2`, or
@@ -85,8 +85,6 @@ pub struct CmuStorageSnapshot {
     pub ffx00_total_sectors: Option<u32>,
     /// Raw 512-byte Sector 0 of `/dev/ffx00` (`None` if missing/unreadable).
     pub ffx00_sector0: Option<[u8; 512]>,
-    /// True when an active incomplete `MZD_RECOVERY/journal.toml` is known to be present.
-    pub has_incomplete_recovery_journal: bool,
 }
 
 /// Structured fail-closed reason why a Mazda CMU storage layout is unsupported.
@@ -188,8 +186,8 @@ pub enum CmuStorageState {
     /// Valid `#37/#38` Two-Stage 4-partition installation (`p1`+`p2`+`p3`+`p4`, valid `MZB1` on
     /// `boot1`, Stage 1 2-entry `TOOB` on `/dev/ffx00`).
     TwoStageInstalled,
-    /// Interrupted Install or Restore Factory (active recovery journal or mid-transition
-    /// partition/`TOOB`/`MZB1` state). Safe for Resume / Recovery.
+    /// Interrupted Install or Restore Factory (mid-transition partition/`TOOB`/`MZB1` state).
+    /// Safe to retry Install or Restore Factory cleanly.
     IncompleteRecovery { detail: String },
     /// Unrecognized, incompatible, or unsafe storage layout. Stage 2 MUST refuse cleanly without
     /// making any modifications!
@@ -475,13 +473,6 @@ pub fn classify_cmu_storage(snap: &CmuStorageSnapshot) -> CmuStorageState {
         Ok(k) => k,
         Err(reason) => return CmuStorageState::UnsupportedStorage(reason),
     };
-
-    // Active recovery journal overrides transitional partition states once basic safety checks pass.
-    if snap.has_incomplete_recovery_journal {
-        return CmuStorageState::IncompleteRecovery {
-            detail: "active MZD_RECOVERY/journal.toml detected".to_string(),
-        };
-    }
 
     let geom = DiskGeometry {
         sector_size: SECTOR_SIZE,

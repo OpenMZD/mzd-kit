@@ -41,8 +41,6 @@ pub trait Stage2HardwareOps {
         &mut self,
         bundle: &UsbBundleInfo,
         usb_dev: Option<&Path>,
-        scratch_dev: Option<&Path>,
-        recovered_stock_toob: Option<&Path>,
     ) -> Stage2ActionOutcome;
 
     fn execute_os_update(
@@ -56,7 +54,7 @@ pub trait Stage2HardwareOps {
     fn execute_restore_factory(
         &mut self,
         os_name: &str,
-        scratch_dev: Option<&Path>,
+        usb_dev: Option<&Path>,
     ) -> Stage2ActionOutcome;
 
     fn boot_installed_os(
@@ -164,6 +162,7 @@ pub fn build_initial_menu_state(
         .as_ref()
         .and_then(|m| m.rootfs_tar_sha256.clone());
     let is_first_time = !is_installed_two_stage;
+    let allow_uninstall = cfg.allow_uninstall && (!is_first_time || store.has_valid_mzb1());
     let effective_version = store
         .installed_mzd_boot_version()
         .map(|v| format!("v{v}"))
@@ -175,7 +174,7 @@ pub fn build_initial_menu_state(
             installed_name_opt,
             cfg.recovery_countdown_s,
             cfg.allow_install,
-            cfg.allow_uninstall && !is_first_time,
+            allow_uninstall,
         )
     } else {
         MenuState::new_main(
@@ -183,7 +182,7 @@ pub fn build_initial_menu_state(
             installed_name_opt,
             None,
             cfg.allow_install,
-            cfg.allow_uninstall && !is_first_time,
+            allow_uninstall,
         )
     };
 
@@ -193,15 +192,12 @@ pub fn build_initial_menu_state(
     state.installed_mzd_boot_sha256 = mzd_boot_sha;
     state.is_first_time_install = is_first_time;
     state.default_os = default_os;
-    state.require_scratch_for_uninstall = true;
     state.cancel_exits_to_stock = cfg.cancel_exits_to_stock || is_first_time;
     state.confirm_return_to = if !is_first_time && ffx00_is_factory_stock {
         mzd_boot_menu::state::ReturnScreen::MainWithUsb
     } else {
         mzd_boot_menu::state::ReturnScreen::ExitToCaller
     };
-    state.first_install_est_mins =
-        is_first_time.then(|| cfg.detected_region.estimated_first_install_minutes());
     state
 }
 

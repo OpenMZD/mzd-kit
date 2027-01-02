@@ -10,8 +10,8 @@ use super::payloads::{
 use super::{PathAProgressPhase, lerp_pct};
 use crate::sha256::{Digest, Sha256};
 use crate::tar_stream::{
-    MAX_CPIO_ZST_COMPRESSED_BYTES, TarTreePolicy, TarWritebackMode,
-    extract_cpio_zst_reader_to_dir_with_writeback, hash_dir_tree_with_policy,
+    MAX_CPIO_ZST_COMPRESSED_BYTES, TarWritebackMode, extract_cpio_zst_reader_to_dir_with_writeback,
+    hash_os_rootfs_tree,
 };
 use crate::{
     ExtractedStockComponents, OptionA2Error, SECTOR_SIZE, extract_stock_components_from_ffx00,
@@ -428,7 +428,7 @@ pub(super) fn stage_os_from_mzd_with_progress(
         )));
     }
     on_progress(PathAProgressPhase::Verifying, range.extract_end);
-    let verify = hash_dir_tree_with_policy(&rootfs_dst, TarTreePolicy::OsRootfs, |done, total| {
+    let verify = hash_os_rootfs_tree(&rootfs_dst, |done, total| {
         on_progress(
             PathAProgressPhase::Verifying,
             lerp_pct(range.extract_end, range.verify_end, done, total),

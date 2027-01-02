@@ -2,9 +2,7 @@
 //! Live non-blocking removable `/dev/sd*` USB OS bundle scanner (`vfat`/`ext4` read-only mount +
 //! cancellable SHA-256 verification).
 
-use super::bundle_staging::{
-    build_usb_bundle_info_from_report, stage_usb_stock_toob_fallback_blocking,
-};
+use super::bundle_staging::build_usb_bundle_info_from_report;
 use super::jobs::{spawn_blocking_io_job, KeepaliveWorkerToken, NonBlockingJob};
 use super::linux_ffi::{mount, MS_NODEV, MS_NOEXEC, MS_NOSUID, MS_RDONLY};
 use super::rcu_umount::umount2_detach_best_effort;
@@ -30,19 +28,13 @@ enum MountUsbOutcome {
 }
 
 pub(super) enum UsbProbeOutcome {
-    Verified {
-        bundles: Vec<UsbBundleInfo>,
-        recovered_stock_toob: Option<PathBuf>,
-    },
+    Verified(Vec<UsbBundleInfo>),
     NotBundle,
     Cancelled,
 }
 
 pub(super) enum UsbScanEvent {
-    Inserted {
-        bundles: Vec<UsbBundleInfo>,
-        recovered_stock_toob: Option<PathBuf>,
-    },
+    Inserted(Vec<UsbBundleInfo>),
     Removed,
 }
 
@@ -253,10 +245,9 @@ impl LiveUsbScanner {
     }
 
     fn probe_usb_partition_blocking(
-        worker: KeepaliveWorkerToken,
+        _worker: KeepaliveWorkerToken,
         dev: &str,
         mount_dir: &Path,
-        stock_toob_fallback_dst: Option<&Path>,
         cancel: &AtomicBool,
     ) -> UsbProbeOutcome {
         match Self::mount_usb_ro_best_effort(dev, mount_dir, cancel) {
@@ -332,16 +323,7 @@ impl LiveUsbScanner {
             umount2_detach_best_effort(mount_dir);
             return UsbProbeOutcome::Cancelled;
         }
-        let recovered_stock_toob = stock_toob_fallback_dst
-            .and_then(|dst| stage_usb_stock_toob_fallback_blocking(worker, mount_dir, dst));
-        if cancel.load(Ordering::Relaxed) {
-            umount2_detach_best_effort(mount_dir);
-            return UsbProbeOutcome::Cancelled;
-        }
-        UsbProbeOutcome::Verified {
-            bundles: verified_bundles,
-            recovered_stock_toob,
-        }
+        UsbProbeOutcome::Verified(verified_bundles)
     }
 
     fn apply_outcome(
@@ -350,19 +332,10 @@ impl LiveUsbScanner {
         outcome: Result<UsbProbeOutcome, String>,
     ) -> (Option<UsbScanEvent>, bool) {
         match outcome {
-            Ok(UsbProbeOutcome::Verified {
-                bundles,
-                recovered_stock_toob,
-            }) => {
+            Ok(UsbProbeOutcome::Verified(bundles)) => {
                 self.mounted_dev = Some(dev);
                 self.current_bundles = bundles.clone();
-                (
-                    Some(UsbScanEvent::Inserted {
-                        bundles,
-                        recovered_stock_toob,
-                    }),
-                    false,
-                )
+                (Some(UsbScanEvent::Inserted(bundles)), false)
             }
             Ok(UsbProbeOutcome::NotBundle) => {
                 self.ignored_devs.push(dev);
@@ -397,11 +370,7 @@ impl LiveUsbScanner {
     /// Non-blocking scan step: collects any completed job, detects unplug of an active USB
     /// mount, and (when `allow_spawn` is true and idle) spawns at most ONE background probe
     /// job before returning immediately with **0 ms** UI stall.
-    pub(super) fn poll_nonblocking(
-        &mut self,
-        stock_toob_fallback_dst: Option<&Path>,
-        allow_spawn: bool,
-    ) -> (Option<UsbScanEvent>, bool) {
+    pub(super) fn poll_nonblocking(&mut self, allow_spawn: bool) -> (Option<UsbScanEvent>, bool) {
         let (ev, probe_next) = self.try_collect_in_flight();
         if ev.is_some() || self.in_flight.is_some() {
             return (ev, probe_next);
@@ -429,15 +398,8 @@ impl LiveUsbScanner {
             }
             let dev_owned = dev.clone();
             let mount_dir_owned = self.mount_dir.clone();
-            let fallback_owned = stock_toob_fallback_dst.map(Path::to_path_buf);
             match spawn_blocking_io_job("mzd-usb-io", move |worker, cancel| {
-                Self::probe_usb_partition_blocking(
-                    worker,
-                    &dev_owned,
-                    &mount_dir_owned,
-                    fallback_owned.as_deref(),
-                    &cancel,
-                )
+                Self::probe_usb_partition_blocking(worker, &dev_owned, &mount_dir_owned, &cancel)
             }) {
                 Ok(job) => {
                     self.in_flight = Some(UsbInFlight { dev, job });
@@ -456,7 +418,6 @@ impl LiveUsbScanner {
     /// direct-entry settle, never inside the live UI event loop).
     pub(super) fn poll_with_keepalive<K: FnMut()>(
         &mut self,
-        stock_toob_fallback_dst: Option<&Path>,
         mut keepalive: K,
     ) -> Option<UsbScanEvent> {
         let parts = Self::list_removable_usb_parts();
@@ -481,15 +442,8 @@ impl LiveUsbScanner {
             }
             let dev_owned = dev.clone();
             let mount_dir_owned = self.mount_dir.clone();
-            let fallback_owned = stock_toob_fallback_dst.map(Path::to_path_buf);
             let job = match spawn_blocking_io_job("mzd-usb-io", move |worker, cancel| {
-                Self::probe_usb_partition_blocking(
-                    worker,
-                    &dev_owned,
-                    &mount_dir_owned,
-                    fallback_owned.as_deref(),
-                    &cancel,
-                )
+                Self::probe_usb_partition_blocking(worker, &dev_owned, &mount_dir_owned, &cancel)
             }) {
                 Ok(job) => job,
                 Err(worker_err) => {
@@ -514,7 +468,7 @@ impl LiveUsbScanner {
             let res = active
                 .job
                 .join_with_keepalive(true, Duration::from_millis(40), keepalive);
-            if matches!(res, Ok(UsbProbeOutcome::Verified { .. }) | Err(_)) {
+            if matches!(res, Ok(UsbProbeOutcome::Verified(_)) | Err(_)) {
                 umount2_detach_best_effort(&self.mount_dir);
             }
         }
@@ -527,7 +481,7 @@ impl Drop for LiveUsbScanner {
             let res = active
                 .job
                 .join_with_keepalive(true, Duration::from_millis(10), || {});
-            if matches!(res, Ok(UsbProbeOutcome::Verified { .. }) | Err(_)) {
+            if matches!(res, Ok(UsbProbeOutcome::Verified(_)) | Err(_)) {
                 umount2_detach_best_effort(&self.mount_dir);
             }
         }

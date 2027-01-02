@@ -51,19 +51,19 @@ Two-Stage `mzd-boot` flashes a tiny **`~77 KiB`** (hard-capped at `<= 96 KiB`) b
 4. **Step 3: Single Atomic 512 B FlashFX Pro Sector-0 Flip (`Stage B`):**
    - Writes the new 512-byte 2-entry `TOOB` table to Sector 0 (executed by FlashFX Pro's copy-on-write FTL as a single atomic logical sector commit) followed immediately by `fsync` + `ioctl(BLKFLSBUF)` + Sector-0 SHA-256 readback + final protected-Stock re-hash.
 
-> **On Restore Factory, the order is strictly mirrored (`revert_to_factory_from_bytes`):**
-> Sector 0 is flipped back to the verified 512-byte factory Stock `TOOB` **first** and verified via `BLKFLSBUF` readback (making the car immediately bootable into bone-stock Mazda Connect). Only *after* Sector 0 is verified restored are tail sectors refilled with `0xFE` and `mmcblk0boot1` scrubbed back to its exact recorded factory fill byte (`0x00`/`0xFF`).
+> **On Restore Factory, the order guarantees zero-USB power-cut recovery (`execute_path_a_uninstall`):**
+> The exact factory 2-partition MBR is restored **first** (expanding `p1` and removing `p3`/`p4`), then `relrs` grows `p1` in place via Copy-on-Write and strictly verifies `1:1` volume-to-partition integrity (`backing_size_bytes == master.volume_bytes()`). **Only after `p1` is grown and verified** is `/dev/ffx00` Sector 0 reverted back to the verified factory Stock `TOOB` (or preserved if live Sector 0 is already newer valid `FactoryStock` post-`.up`), tail sectors refilled with `0xFE`, and `mmcblk0boot1` scrubbed back to its exact recorded factory fill (`0x00`/`0xFF`, `PARTITION_ACCESS = 0`).
 
 ### 1.3 Millisecond-by-Millisecond Power-Loss Timeline
 
 ```mermaid
 flowchart LR
-    A["Pre-Write Guards & Backup<br/>4 Storage Guards + MZD_RECOVERY/<br/>+ sync(2) + fsync(blkdev)<br/>(0 car bytes changed)"]
-    B["eMMC Repartition<br/>p1 shrink + p3 16 MiB RO<br/>+ p4:/mzd-boot/os/ + fsck.relfs<br/>(Sector 0 = Stock)"]
-    C["Stage A: Tail Write<br/>ffx00 [8192, 8208..N]<br/>~77 KiB (1.85 s)<br/>(Sector 0 = Stock)"]
-    D["Physical Readback<br/>fsync + BLKFLSBUF<br/>SHA-256 [tail & Stock]<br/>(Sector 0 = Stock)"]
+    A["Read-Only Preflight<br/>4 Storage Guards + relrs<br/>dry-run shrink<br/>(0 car bytes changed)"]
+    B["relrs CoW Shrink<br/>Tail extents relocated<br/>into free blocks +<br/>atomic Block 0 commit"]
+    C["eMMC 4-Part MBR & Stage<br/>p1 exact 1:1 verify +<br/>p3 16 MiB RO + p4 OS<br/>(Sector 0 = Stock)"]
+    D["Stage A: Tail Write & Verify<br/>ffx00 [8192, 8208..N]<br/>~77 KiB (1.85 s) + BLKFLSBUF<br/>(Sector 0 = Stock)"]
     E["Stage B: Sector 0 Flip<br/>Single 512 B FlashFX<br/>CoW atomic commit"]
-    F["Verified Installed<br/>Stage 1 -> p4:/mzd-boot/os/<br/>MZD_RECOVERY/ deleted"]
+    F["Verified Installed<br/>Stage 1 -> p4:/mzd-boot/os/<br/>USB stayed read-only"]
 
     A --> B --> C --> D --> E --> F
 ```
@@ -71,18 +71,18 @@ flowchart LR
 ```text
 Operation & Exact Power-Cut Window         Internal State on Cut            Next Power-On Outcome & Recovery
 ------------------------------------------------------------------------------------------------------------------------
-FIRST-TIME INSTALL (NA 5m 44s measured; EU ~15-18 min)
-  [Preflight]  4 Storage Guards + >= 11.0V 0 bytes written to car           Unsupported storage / low battery refused calmly
-               (read-only classification)                                   with stable CMU-* code & [ Exit ] (instant WDOG1).
-  [0% .. ~30%] Backup p1 -> USB            0 bytes written to car           Boots 100% bone-stock Mazda Connect.
-               + sync(2)+fsync(blkdev)                                      Re-plug USB -> Resume (or delete MZD_RECOVERY/).
-  [~30% .. ~95%] Patch MBR, format/restore Sector 0 still points to Stock;  Boots factory Mazda Connect. Re-plug same USB ->
-               p1, verify fsck.relfs,      p2 untouched; MZD_RECOVERY/      prompt auto-detects journal.toml -> Resume finishes
-               populate p3 (16 MiB) & p4   intact & synced on USB           p1/p3/p4 cleanly (no serial cable).
-  [~95% .. ~99%] Stage A tail write        Sector 0 still points to Stock;  Boots factory Mazda Connect. Re-plug same USB ->
-               (~77 KiB, 1.85-2.06 s) +    p1/p3/p4 already verified        Resume finishes final ~2 s Stage 1 flip.
+FIRST-TIME INSTALL (~30 s across NA/4A/EU; read-only USB, zero USB scratch)
+  [Preflight]  4 Storage Guards + >= 11.0V 0 bytes written to car           Unsupported storage / low battery / bad volume refused
+               + relrs dry-run shrink                                       calmly with stable CMU-* code & [ Exit ] (WDOG1).
+  [5% .. ~44%] relrs CoW tail relocation   Live RelFS Block 0 & active      Boots 100% bone-stock Mazda Connect; re-insert USB ->
+               (before Block 0 flip)       B-tree untouched (free blocks)   Install retries cleanly from scratch.
+  [~45% .. 92%] Block 0 shrunk, 4-part MBR Sector 0 still points to Stock;  Boots factory Mazda Connect; re-insert USB -> Install
+               committed, p3 (16 MiB) &    p2 untouched; relrs & MBR are    detects already-shrunk p1 / 4-part MBR and finishes
+               p4 ext4 populated           self-describing checkpoints      idempotently from that checkpoint (no USB journal).
+  [92% .. ~99%] Stage A tail write         Sector 0 still points to Stock;  Boots factory Mazda Connect; re-insert USB -> Install
+               (~77 KiB, 1.85-2.06 s) +    p1/p3/p4 already verified        finishes final ~2 s Stage 1 flip cleanly.
                BLKFLSBUF SHA-256 readback
-  [99.9%]      Stage B 512 B Sector 0 flip FlashFX Pro CoW atomic sector:   Pre-commit -> boots Stock (Resume finishes).
+  [99.9%]      Stage B 512 B Sector 0 flip FlashFX Pro CoW atomic sector:   Pre-commit -> boots Stock (Install finishes).
                (~1 ms logical commit)      either old Stock or new Stage 1  Post-commit -> Stage 1 -> p4:/mzd-boot/os/ (3-strike trial).
 
 STAGE 1 BOOTLOADER UPDATE (1.85-2.06 s when SHA-256 differs; 0 writes when identical)
@@ -98,13 +98,14 @@ SINGLE-SLOT OS UPDATE OR OS SWITCH (~10-25 s; 0 writes to p1, p2, p3, or /dev/ff
   [100%]       MZB1 v2 arm trial_pending=1 Dual-sector 1<->5 CRC-32 + seq;  New OS runs 3-strike trial; failing 3x drops straight
                (boot1 opposite sector)     previous sector stays intact     to Stage 2 Recovery (12 s auto-boot to Stock).
 
-RESTORE FACTORY (NA 5m 39s measured; 0-byte-diff bone-stock)
-  [Phase 1]    Backup shrunk p1 -> USB     0 bytes changed on car           Boots normally; re-plug USB to retry or cancel.
-  [Phase 2]    Restore Sector 0 -> Stock   Car already boots bone-stock!    Boots factory Mazda Connect. Re-plug same USB ->
-               FIRST, refill tail 0xFE                                      Resume finishes MBR/p1 expand & boot1 scrub.
-  [Phase 3]    Restore 512 B factory MBR,  Sector 0 = Stock; verified       Boots factory Mazda Connect. Re-plug same USB ->
-               expand/verify p1, scrub     MZD_RECOVERY/ still on USB       Resume finishes p1 restore + fsck.relfs -> 0-byte diff.
-               boot1 -> delete MZD_RECOVERY
+RESTORE FACTORY (~5 s; ZERO USB REQUIRED; 0-byte-diff bone-stock)
+  [Phase 1]    Load factory MBR + S0 to    0 bytes changed on car           Stage 1 still active; retry Restore Factory anytime.
+               RAM, verify p1, umount p3/4
+  [Phase 2]    Restore 512 B factory MBR   Stage 1 still active on ffx00;   Hold Back -> Restore Factory detects factory MBR
+               FIRST + relrs CoW grow p1   p2 untouched; p1 grown via CoW   (and grown p1) and finishes idempotently (zero USB).
+  [Phase 3]    ONLY AFTER p1 verified 1:1: Sector 0 restored (or live       Boots 100% bone-stock Mazda Connect (0-byte diff).
+               revert ffx00 S0 + tail +    FactoryStock preserved post-.up)
+               scrub boot1 (PART_ACCESS=0)
 ```
 
 For full recovery steps (including the ultimate fallback via an official Mazda `.up` firmware package if a USB stick were ever physically lost) see **[`docs/FACTORY_RECOVERY.md`](FACTORY_RECOVERY.md)**.
@@ -190,7 +191,7 @@ We are strictly transparent about what has been verified on live silicon versus 
 Rather than hoping unseen firmware trims or hardware revisions look like a North American `2016 Mazda3`, `mzd-kit` runs **four fail-closed storage-gracefulness guards** strictly *before* mounting USB writable or modifying a single internal byte, layered on top of zero-write Try Mode, native Stock `3.0.35` Stage 2, and cryptographic USB verification:
 
 1. **Guard #1: Upfront `mmcblk0boot1` Clean-Canvas Check (`verify_boot1_clean_canvas`):**
-   Inspects `/dev/mmcblk0boot1` strictly read-only *before* mounting USB RW or creating `MZD_RECOVERY/journal.toml`. Refuses installation fail-closed if `boot1` is undersized (`< 512 KiB`, `CMU-B1-02`) or contains unrecognized non-blank data (`CMU-B1-01`).
+   Inspects `/dev/mmcblk0boot1` strictly read-only *before* mutating any internal partition. Refuses installation fail-closed if `boot1` is undersized (`< 512 KiB`, `CMU-B1-02`) or contains unrecognized non-blank data (`CMU-B1-01`).
 2. **Guard #2: Dynamic `/dev/ffx00` Stock Ceiling (`Ffx00Layout::from_factory_toob` + `BLKGETSIZE64`):**
    Never hardcodes Stock `74.00.324A` sector offsets. Probes live `/dev/ffx00` capacity (`BLKGETSIZE64` → `/sys/block` → `SEEK_END`) and parses the car's own Sector-0 `TOOB` (rejecting shifted `type=0 >= 512`) to dynamically compute the protected Stock ceiling, 512-sector-aligned `cmdline_sector`, `+16` Stage 1 start, and mandatory `64`-sector IBC `0x00912af8` tail headroom (preserving bit-exact `74.00.324A` geometry while adapting safely to unseen Stock kernel sizes).
 3. **Guard #3: Upfront Read-Only Storage Classifier (`classify_cmu_storage`) & Calm Refusal Screen:**
@@ -211,7 +212,7 @@ Rather than hoping unseen firmware trims or hardware revisions look like a North
    *(OS authors targeting worldwide Gen-1 compatibility should keep their installed OS `<= 192 MiB` so both live `os/` and atomic-update staging `os.next/` fit cleanly on EU units as well as NA/4A.)*
 
 7. **Car-Specific Stock Backups, Pure-Stock-`3.0.35` Stage 2 & `mzd-pack verify --strict-consumer`:**
-   - Extracts each car's *own* Stock `3.0.35` `stock-zimage`, `stock-initrd`, `stock-cmdline`, `mbr-factory.bin`, and `ffx00-sector0.bin` into both synced USB `MZD_RECOVERY/` and kernel-RO `mmcblk0p3:/mzd-boot/factory/` (plus mirrored write-once `MZF1` anchors in `mmcblk0boot1`).
+   - Extracts each car's *own* Stock `3.0.35` `stock-zimage`, `stock-initrd`, `stock-cmdline`, `mbr-factory.bin`, and `ffx00-sector0.bin` into kernel-RO `mmcblk0p3:/mzd-boot/factory/` (plus mirrored write-once `MZF1` anchors in `mmcblk0boot1`).
    - Runs Stage 2 install, rescue, and Restore Factory on the car's **own native Stock `3.0.35` kernel & OEM drivers** (with RCU-safe `umount2` kicker `957537f`), eliminating Linux-7 eMMC/NAND/RelFS driver mismatch risk on unseen cars.
    - `mzd-pack verify --bundle <file.mzd> --strict-consumer` runs a read-only pure-Rust cryptographic gate enforcing `.mzd` `manifest.toml` schema v2 `[files]` SHA-256s, `MZD1 abi_ver >= 2`, rejection of retired `mzd_boot_initramfs`, zero bench/telnet cmdline tokens in BOTH TOML and raw DTB, inner `boot/recovery.cpio.*` and `boot/early-init.cpio.*` static ARMv7 LE ELF ABI + early firmware (`1,113 B` `wl128x-nvs.bin`), guest `initramfs` Mesa `shader_cache=enabled` + `cprxd` BlueZ D-Bus readiness, and `mzd-boot-kexec` `.mzd` bundle verification.
 
@@ -244,7 +245,7 @@ Every power-cut claim in this repository is backed by controlled hardware fault-
 
 ## 5. Related Guides
 
-- **[`docs/FACTORY_RECOVERY.md`](FACTORY_RECOVERY.md)**: Stage-by-stage power-cut matrix and step-by-step recovery procedures (`MZD_RECOVERY/` USB Resume, `Hold Back` → `Restore Factory`, and official Mazda `.up` firmware recovery)
+- **[`docs/FACTORY_RECOVERY.md`](FACTORY_RECOVERY.md)**: Stage-by-stage power-cut matrix and step-by-step recovery procedures (idempotent `relrs` CoW retry, `Hold Back` → Zero-USB `Restore Factory`, and official Mazda `.up` firmware recovery)
 - **[`docs/MZD_BOOT_GUIDE.md`](MZD_BOOT_GUIDE.md)**: Day-to-day `mzd-boot` user guide (`Hold Back`, `★` Favorites default, live USB hotplug, `~10–25 s` atomic OS swaps, and `Restore Factory`)
 - **[`docs/ONBOARDING.md`](ONBOARDING.md)**: Plain-English 0 → 100% journey (Try from USB, Install, Recover, Restore Factory)
 - **[`boot/docs/safety-invariants.md`](../boot/docs/safety-invariants.md)**: Formal fail-closed `INV-01`..`INV-08` specification for bootloader contributors

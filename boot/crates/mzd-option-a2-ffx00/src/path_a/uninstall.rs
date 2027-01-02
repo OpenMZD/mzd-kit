@@ -1,419 +1,246 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Strict Option 2A 0-byte-diff factory uninstall and power-cut journal resume engine.
+//! True Zero-USB `~5 s` Restore Factory via `relrs` in-place Copy-on-Write RelFS grow.
+//!
+//! Exact empirically required ordering (`fsck.relfs -V:3` + power-cut safety):
+//! 0. Load verified factory MBR (`p3:/mzd-boot/factory/mbr-factory.bin` or bit-exact deterministic
+//!    reconstruction matching immutable `p2`) + verified factory `/dev/ffx00` Sector 0 (preserving
+//!    live valid `FactoryStock` Sector 0 per PR #113 if post-`.up`, else `p3`, else `MZF1`/fallback)
+//!    into RAM; verify `Volume::open("/dev/mmcblk0p1")` clean; unmount `p3`/`p4`.
+//! 1. Restore exact factory 2-partition MBR (`p1` expanded back to exact factory sector count,
+//!    `p2` bit-exact immutable, `p3`/`p4` deleted) + kernel partition sync.
+//! 2. If `master.volume_bytes() < factory_p1_bytes`, run
+//!    `relrs::resize::grow_volume_with_progress("/dev/mmcblk0p1", factory_p1_bytes, ...)`!
+//! 3. Strictly verify `Volume::open("/dev/mmcblk0p1")` exact `1:1`
+//!    `backing_size_bytes == master.volume_bytes() == factory_p1_bytes` & `!has_corrupt_backup_slot`.
+//! 4. ONLY AFTER `p1` is grown & verified: restore factory `/dev/ffx00` Sector 0 (or preserve live
+//!    valid `FactoryStock` Sector 0) + scrub `/dev/ffx00` tail strictly past live
+//!    `stock_protected_end_excl`, then scrub `mmcblk0boot1` to `boot1_factory_fill` +
+//!    unconditionally restore `EXT_CSD[179] = 0`.
 
+use super::payloads::inspect_relfs_volume_ro;
 use super::{
-    OverallEtaTracker, PathAOps, PathAProgressPhase, PathAUninstallOptions, PathAUninstallReport,
-    read_prefix_512, read_verified_512_backup, save_journal_durable, sync_scratch_media_checked,
+    PathAOps, PathAProgressPhase, PathAUninstallOptions, PathAUninstallReport, map_relrs_error,
+    map_relrs_progress, read_prefix_512,
 };
 use crate::mzf1::{resolve_factory_sector0_with_fallback, scrub_boot1_to_factory_fill};
-use crate::scratch::probe_scratch_directory;
-use crate::sha256::Digest;
-use crate::tar_stream::{
-    TarTreePolicy, archive_dir_to_tar, extract_tar_to_dir, verify_dir_tree_metadata_counts,
-    verify_tar_file_sha256,
-};
+use crate::sha256::Sha256;
 use crate::{
     OptionA2Error, RevertOptions, SECTOR_SIZE, probe_ffx00_size_bytes,
-    revert_to_factory_from_bytes, validate_factory_sector0_for_total, write_atomic_regular_backup,
+    revert_to_factory_from_bytes, validate_factory_sector0_for_total,
 };
 use mzd_boot_layout::os_meta::{FACTORY_MBR_REL_PATH, FACTORY_SECTOR0_REL_PATH};
-use mzd_boot_layout::parse_factory_mbr_sector;
-use mzd_boot_layout::recovery::{
-    RECOVERY_DIR_NAME, RECOVERY_JOURNAL_FILE, RECOVERY_MBR_FILE, RECOVERY_P1_TAR_FILE,
-    RECOVERY_SECTOR0_FILE, RecoveryJournal, RecoveryOperation, RecoveryStage, ResumeStep,
-    load_recovery_journal, plan_resume_steps,
+use mzd_boot_layout::two_stage_mbr::{
+    parse_two_stage_mbr_sector, reconstruct_factory_mbr_sector_from_two_stage,
+    restore_factory_mbr_sector_from_two_stage,
 };
-use mzd_boot_layout::two_stage_mbr::restore_factory_mbr_sector_from_two_stage;
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::time::Instant;
+use mzd_boot_layout::{DiskGeometry, FactoryMbrLayout, parse_factory_mbr_sector};
+use relrs::resize::{ResizeOptions, grow_volume_with_progress};
+use relrs::volume::BlockOwner;
+use std::path::Path;
 
-struct UninstallPaths {
-    rec_dir: PathBuf,
-    journal_path: PathBuf,
-    tar_path: PathBuf,
-    mbr_bak_path: PathBuf,
-    s0_bak_path: PathBuf,
-}
+const RESTORE_ETA_SHORT: Option<&str> = Some("Less than 1 min remaining");
 
-impl UninstallPaths {
-    fn from_scratch_dir(scratch_dir: &Path) -> Self {
-        let rec_dir = scratch_dir.join(RECOVERY_DIR_NAME);
-        Self {
-            journal_path: rec_dir.join(RECOVERY_JOURNAL_FILE),
-            tar_path: rec_dir.join(RECOVERY_P1_TAR_FILE),
-            mbr_bak_path: rec_dir.join(RECOVERY_MBR_FILE),
-            s0_bak_path: rec_dir.join(RECOVERY_SECTOR0_FILE),
-            rec_dir,
-        }
+/// Resolve the exact 512-byte factory 2-partition MBR into RAM before unmounting `p3`.
+///
+/// Handles both:
+/// - Normal installed 4-partition MBR (prefers verified `p3:/mzd-boot/factory/mbr-factory.bin`,
+///   falling back cleanly to bit-exact `reconstruct_factory_mbr_sector_from_two_stage` matching
+///   immutable `p2` if `p3` was not finalized).
+/// - Already-restored factory 2-partition MBR (power-cut retry after Step 1!).
+fn resolve_factory_mbr_in_ram(
+    cur_mbr: &[u8; 512],
+    p3_dir: &Path,
+    geom: DiskGeometry,
+) -> Result<([u8; 512], FactoryMbrLayout, bool), OptionA2Error> {
+    if parse_two_stage_mbr_sector(cur_mbr, geom).is_ok() {
+        let p3_mbr_path = p3_dir.join(FACTORY_MBR_REL_PATH);
+        let raw_factory_mbr = if p3_mbr_path.is_file() {
+            let candidate = read_prefix_512(&p3_mbr_path)?;
+            restore_factory_mbr_sector_from_two_stage(cur_mbr, &candidate, geom)
+                .map_err(|e| OptionA2Error::SafetyInterlock(e.to_string()))?
+        } else {
+            reconstruct_factory_mbr_sector_from_two_stage(cur_mbr, geom)
+                .map_err(|e| OptionA2Error::SafetyInterlock(e.to_string()))?
+        };
+        let parsed = parse_factory_mbr_sector(&raw_factory_mbr, geom)
+            .map_err(|e| OptionA2Error::SafetyInterlock(e.to_string()))?;
+        return Ok((raw_factory_mbr, parsed, false));
     }
+
+    if let Ok(parsed) = parse_factory_mbr_sector(cur_mbr, geom) {
+        return Ok((*cur_mbr, parsed, true));
+    }
+
+    Err(OptionA2Error::SafetyInterlock(
+        "unrecognized eMMC MBR partition layout; refusing factory restore".to_string(),
+    ))
 }
 
-fn step_uninstall_backup_p1<O: PathAOps>(
-    ops: &mut O,
+/// Resolve the verified 512-byte factory `/dev/ffx00` Sector 0 into RAM before unmounting `p3`.
+///
+/// Preserves live valid `FactoryStock` Sector 0 untouched (PR #113 post-`.up` safety!) instead of
+/// clobbering a newer Stock firmware with stale `p3` / `MZF1` backups.
+fn resolve_factory_sector0_in_ram<O: PathAOps>(
+    ops: &O,
     opts: &PathAUninstallOptions,
-    paths: &UninstallPaths,
-    overall_eta: &mut OverallEtaTracker,
-    journal: &mut RecoveryJournal,
-) -> Result<(), OptionA2Error> {
-    ops.on_progress(PathAProgressPhase::Preparing, 0, None, true);
-    let p3_mbr_path = ops.p3_dir().join(FACTORY_MBR_REL_PATH);
-    let raw_factory_mbr = read_prefix_512(&p3_mbr_path)?;
-    let factory_mbr = parse_factory_mbr_sector(&raw_factory_mbr, ops.disk_geometry())
-        .map_err(|e| OptionA2Error::SafetyInterlock(e.to_string()))?;
-
-    // Validate current installed Two-Stage 4-partition MBR cleanly reverts to `factory_mbr` bit-for-bit!
-    let cur_mbr = ops.read_mbr()?;
-    restore_factory_mbr_sector_from_two_stage(&cur_mbr, &raw_factory_mbr, ops.disk_geometry())
-        .map_err(|e| OptionA2Error::SafetyInterlock(e.to_string()))?;
-
-    // Invariant-based post-.up safety (#103): inspect live `/dev/ffx00` Sector 0 FIRST!
-    // If live Sector 0 is ALREADY a valid `FactoryStock` TOOB (e.g., after an official Mazda `.up`
-    // firmware update), preserve live Sector 0 untouched rather than overwriting a newer Stock
-    // Sector 0 with stale pre-.up `p3:/mzd-boot/factory/ffx00-sector0.bin` or `MZF1`!
+) -> Result<([u8; SECTOR_SIZE], bool), OptionA2Error> {
     let live_ffx_bytes = probe_ffx00_size_bytes(ops.ffx00_path())?;
     let live_ffx_sectors = (live_ffx_bytes / (SECTOR_SIZE as u64)) as u32;
     let live_s0 = read_prefix_512(ops.ffx00_path())?;
-    let factory_s0 = if validate_factory_sector0_for_total(&live_s0, live_ffx_sectors).is_ok() {
-        live_s0
-    } else {
-        let p3_s0_path = ops.p3_dir().join(FACTORY_SECTOR0_REL_PATH);
-        if p3_s0_path.is_file() {
-            let s0 = read_prefix_512(&p3_s0_path)?;
-            validate_factory_sector0_for_total(&s0, live_ffx_sectors)?;
-            s0
-        } else {
-            let resolved = resolve_factory_sector0_with_fallback(
-                ops.boot1_path(),
-                opts.stock_toob_fallback.as_deref(),
-            )?
-            .factory_sector0;
-            validate_factory_sector0_for_total(&resolved, live_ffx_sectors)?;
-            resolved
-        }
-    };
+    if validate_factory_sector0_for_total(&live_s0, live_ffx_sectors).is_ok() {
+        return Ok((live_s0, true));
+    }
 
-    let mbr_sha = write_atomic_regular_backup(&paths.mbr_bak_path, &raw_factory_mbr)?;
-    let s0_sha = write_atomic_regular_backup(&paths.s0_bak_path, &factory_s0)?;
+    let p3_s0_path = ops.p3_dir().join(FACTORY_SECTOR0_REL_PATH);
+    if p3_s0_path.is_file() {
+        let s0 = read_prefix_512(&p3_s0_path)?;
+        validate_factory_sector0_for_total(&s0, live_ffx_sectors)?;
+        return Ok((s0, false));
+    }
 
-    let p1_dir = ops.p1_dir().to_path_buf();
-    let t0 = Instant::now();
-    let backup = archive_dir_to_tar(&p1_dir, &paths.tar_path, |done, total| {
-        let frac = if total == 0 {
-            1.0
-        } else {
-            (done as f64 / total as f64).clamp(0.0, 1.0)
-        };
-        let pct = (2.0 + frac * 26.0) as u8;
-        let eta = overall_eta.on_backup_progress(done, total, t0.elapsed().as_secs_f64());
-        ops.on_progress(
-            PathAProgressPhase::BackingUpMazda,
-            pct,
-            eta.as_deref(),
-            true,
-        );
-    })?;
-
-    let t_ver = Instant::now();
-    verify_tar_file_sha256(&paths.tar_path, backup.tar_sha256, |done, total| {
-        let frac = if total == 0 {
-            1.0
-        } else {
-            (done as f64 / total as f64).clamp(0.0, 1.0)
-        };
-        let pct = (28.0 + frac * 7.0) as u8;
-        let eta = overall_eta.on_verify_backup_progress(done, total, t_ver.elapsed().as_secs_f64());
-        ops.on_progress(PathAProgressPhase::Verifying, pct, eta.as_deref(), true);
-    })?;
-
-    // Barrier #1: flush verified backup artifacts (`mbr-factory.bin`, `ffx00-sector0.bin`,
-    // `p1-backup.tar`) to physical USB/SD flash BEFORE bumping `journal.toml` to
-    // `UninstallBackupP1Verified`.
-    sync_scratch_media_checked(ops, "uninstall_backup_artifacts")?;
-
-    journal.p1_tar_sha256 = Some(backup.tar_sha256.to_string());
-    journal.p1_tree_sha256 = Some(backup.tree_sha256.to_string());
-    journal.p1_file_count = backup.file_count;
-    journal.p1_total_bytes = backup.total_bytes;
-    journal.mbr_factory_sha256 = Some(mbr_sha.to_string());
-    journal.ffx00_sector0_sha256 = Some(s0_sha.to_string());
-    journal.target_p1_sectors = factory_mbr.p1.sector_count;
-    journal.stage = RecoveryStage::UninstallBackupP1Verified;
-    // Barrier #2: durably flush `UninstallBackupP1Verified` strictly BEFORE
-    // reverting `/dev/ffx00` Sector 0 or mutating eMMC!
-    save_journal_durable(ops, &paths.journal_path, journal)
+    let resolved = resolve_factory_sector0_with_fallback(
+        ops.boot1_path(),
+        opts.stock_toob_fallback.as_deref(),
+    )?
+    .factory_sector0;
+    validate_factory_sector0_for_total(&resolved, live_ffx_sectors)?;
+    Ok((resolved, false))
 }
 
-fn step_uninstall_revert_ffx<O: PathAOps>(
+/// Execute true Zero-USB `~5 s` Restore Factory via `relrs` in-place CoW grow.
+pub fn execute_path_a_uninstall<O: PathAOps>(
     ops: &mut O,
     opts: &PathAUninstallOptions,
-    paths: &UninstallPaths,
-    overall_eta: &mut OverallEtaTracker,
-    journal: &mut RecoveryJournal,
-    restore_erased_fill: bool,
-) -> Result<(), OptionA2Error> {
-    overall_eta.set_p1_total_bytes(journal.p1_total_bytes);
-    let (extra_secs, pct, next_stage) = if restore_erased_fill {
-        (32, 39, RecoveryStage::UninstallFfxTailCleared)
-    } else {
-        (36, 36, RecoveryStage::UninstallSector0Restored)
+) -> Result<PathAUninstallReport, OptionA2Error> {
+    ops.on_progress(PathAProgressPhase::Preparing, 0, None);
+    let geom = ops.disk_geometry();
+    let cur_mbr = ops.read_mbr()?;
+    let (raw_factory_mbr, factory_mbr, mbr_already_factory) =
+        resolve_factory_mbr_in_ram(&cur_mbr, ops.p3_dir(), geom)?;
+    let (factory_s0, preserved_live_factory_sector0) = resolve_factory_sector0_in_ram(ops, opts)?;
+    let factory_p1_bytes = factory_mbr
+        .p1
+        .size_bytes(geom.sector_size)
+        .map_err(|e| OptionA2Error::SafetyInterlock(e.to_string()))?;
+
+    // Ensure p1 is unmounted and verify RelFS volume health strictly BEFORE touching MBR!
+    ops.unmount_p1_if_mounted()?;
+    let p1_dev = ops.p1_dev_path().to_path_buf();
+    {
+        let (vol, _rep, _used) = inspect_relfs_volume_ro(&p1_dev)?;
+        let block_size = u64::from(vol.master.block_size.bytes());
+        if factory_p1_bytes == 0 || !factory_p1_bytes.is_multiple_of(block_size) {
+            return Err(OptionA2Error::SafetyInterlock(format!(
+                "factory p1 size ({factory_p1_bytes} B) is not aligned to RelFS block size ({block_size} B)"
+            )));
+        }
+        if vol.master.volume_bytes() > factory_p1_bytes {
+            return Err(OptionA2Error::SafetyInterlock(format!(
+                "current RelFS volume ({} B) exceeds factory p1 size ({factory_p1_bytes} B)",
+                vol.master.volume_bytes()
+            )));
+        }
+        if vol.block_owners().any(|o| o == BlockOwner::FreePending) {
+            return Err(OptionA2Error::SafetyInterlock(
+                "RelFS volume has unresolved pending-free extents; refusing grow".to_string(),
+            ));
+        }
+    }
+
+    // Unmount p3 and p4 strictly before restoring factory 2-partition MBR.
+    ops.unmount_p3_and_p4()?;
+
+    // First internal storage mutation starts here.
+    ops.mark_car_writes_started();
+
+    // STEP 1 (MBR-before-grow): Restore exact factory 2-partition MBR (`p1` expanded back to
+    // exact factory sector count, `p2` bit-exact immutable, `p3`/`p4` deleted) + partition sync!
+    ops.on_progress(PathAProgressPhase::UpdatingStorage, 12, RESTORE_ETA_SHORT);
+    if !mbr_already_factory {
+        ops.write_mbr_and_verify(&raw_factory_mbr)?;
+    }
+    ops.on_progress(PathAProgressPhase::UpdatingStorage, 20, RESTORE_ETA_SHORT);
+
+    // STEP 2: Grow `p1` in place via `relrs` CoW grow if `master.volume_bytes() < factory_p1_bytes`.
+    let current_vol_bytes = {
+        let (vol, _rep, _used) = inspect_relfs_volume_ro(&p1_dev)?;
+        if vol.backing_size_bytes != factory_p1_bytes {
+            return Err(OptionA2Error::IntegrityMismatch(format!(
+                "post-MBR p1 backing size ({} B) != factory p1 size ({factory_p1_bytes} B)",
+                vol.backing_size_bytes
+            )));
+        }
+        vol.master.volume_bytes()
     };
-    let eta = overall_eta
-        .on_milestone_remaining_secs(overall_eta.pre_restore_remaining_secs() + extra_secs);
+
+    ops.on_progress(PathAProgressPhase::RestoringMazda, 22, RESTORE_ETA_SHORT);
+    if current_vol_bytes < factory_p1_bytes {
+        let grow_opts = ResizeOptions {
+            dry_run: false,
+            record_write_log: false,
+            no_truncate: true,
+        };
+        let _ = grow_volume_with_progress(&p1_dev, factory_p1_bytes, &grow_opts, |p| {
+            let pct = map_relrs_progress(22, 70, p);
+            ops.on_progress(PathAProgressPhase::RestoringMazda, pct, RESTORE_ETA_SHORT);
+        })
+        .map_err(|e| map_relrs_error("RelFS in-place grow failed", e))?;
+    }
+    ops.on_progress(PathAProgressPhase::Verifying, 72, RESTORE_ETA_SHORT);
+
+    // STEP 3: Strict post-grow exact 1:1 geometry & integrity verification!
+    let (verified_vol, verified_report, _used) = inspect_relfs_volume_ro(&p1_dev)?;
+    if verified_vol.backing_size_bytes != verified_vol.master.volume_bytes()
+        || verified_vol.master.volume_bytes() != factory_p1_bytes
+    {
+        return Err(OptionA2Error::IntegrityMismatch(format!(
+            "post-grow RelFS 1:1 geometry mismatch: backing={} B, MAST={} B, factory={} B",
+            verified_vol.backing_size_bytes,
+            verified_vol.master.volume_bytes(),
+            factory_p1_bytes
+        )));
+    }
+    let p1_live_blocks = u64::from(verified_report.live_data_blocks)
+        .saturating_add(u64::from(verified_report.live_metadata_blocks));
+    drop(verified_vol);
+
+    // STEP 4: ONLY AFTER `p1` is grown & verified:
+    //   a) Restore factory `/dev/ffx00` Sector 0 (or preserve live valid FactoryStock Sector 0)
+    //      + scrub `/dev/ffx00` tail strictly past live `stock_protected_end_excl`.
+    //   b) Scrub `mmcblk0boot1` back to `boot1_factory_fill` + restore `EXT_CSD[179] = 0`.
     ops.on_progress(
         PathAProgressPhase::UpdatingBootloader,
-        pct,
-        Some(&eta),
-        true,
+        80,
+        RESTORE_ETA_SHORT,
     );
-    let factory_s0 = read_verified_512_backup(
-        &paths.s0_bak_path,
-        journal.ffx00_sector0_sha256.as_deref(),
-        "ffx00-sector0.bin",
-    )?;
     revert_to_factory_from_bytes(
         ops.ffx00_path(),
         &factory_s0,
         &RevertOptions {
             expected_stock_sha256: opts.expected_stock_sha256,
-            restore_erased_fill,
+            restore_erased_fill: true,
             boot1_path: None,
             scrub_boot1: false,
             dry_run: false,
             auth: ops.write_auth(),
         },
     )?;
-    journal.stage = next_stage;
-    save_journal_durable(ops, &paths.journal_path, journal)
-}
 
-fn step_uninstall_restore_mbr<O: PathAOps>(
-    ops: &mut O,
-    paths: &UninstallPaths,
-    overall_eta: &mut OverallEtaTracker,
-    journal: &mut RecoveryJournal,
-) -> Result<(), OptionA2Error> {
-    // STEP 3b: Restore exact 512 B factory MBR & readback-verify
-    overall_eta.set_p1_total_bytes(journal.p1_total_bytes);
-    let eta = overall_eta.on_milestone_remaining_secs(overall_eta.pre_restore_remaining_secs() + 8);
-    ops.on_progress(PathAProgressPhase::UpdatingStorage, 45, Some(&eta), true);
-    let raw_factory_mbr = read_verified_512_backup(
-        &paths.mbr_bak_path,
-        journal.mbr_factory_sha256.as_deref(),
-        "mbr-factory.bin",
-    )?;
-    let parsed = parse_factory_mbr_sector(&raw_factory_mbr, ops.disk_geometry())
-        .map_err(|e| OptionA2Error::SafetyInterlock(e.to_string()))?;
-    ops.write_mbr_and_verify(&raw_factory_mbr)?;
-    journal.target_p1_sectors = parsed.p1.sector_count;
-    journal.stage = RecoveryStage::UninstallMbrRestored;
-    save_journal_durable(ops, &paths.journal_path, journal)
-}
-
-fn step_uninstall_restore_full_p1<O: PathAOps>(
-    ops: &mut O,
-    paths: &UninstallPaths,
-    overall_eta: &mut OverallEtaTracker,
-    journal: &mut RecoveryJournal,
-) -> Result<(), OptionA2Error> {
-    // STEP 3c: mkfs.relfs full p1 + extract .tar (in-flight SHA-256) + fsck.relfs +
-    // fast exact post-fsck metadata commit verification.
-    let expected_tar = Digest::from_hex(journal.p1_tar_sha256.as_deref().ok_or_else(|| {
-        OptionA2Error::InvalidInput("missing p1_tar_sha256 in journal".to_string())
-    })?)
-    .map_err(OptionA2Error::InvalidInput)?;
-    let _expected_tree = Digest::from_hex(journal.p1_tree_sha256.as_deref().ok_or_else(|| {
-        OptionA2Error::InvalidInput("missing p1_tree_sha256 in journal".to_string())
-    })?)
-    .map_err(OptionA2Error::InvalidInput)?;
-
-    overall_eta.set_p1_total_bytes(journal.p1_total_bytes);
-    let pre_eta = overall_eta.on_milestone_remaining_secs(overall_eta.pre_restore_remaining_secs());
-    ops.on_progress(PathAProgressPhase::RestoringMazda, 48, Some(&pre_eta), true);
-    ops.format_and_mount_p1(journal.target_p1_sectors)?;
-    let p1_dir = ops.p1_dir().to_path_buf();
-    let t0 = Instant::now();
-    extract_tar_to_dir(
-        &paths.tar_path,
-        &p1_dir,
-        Some(expected_tar),
-        |done, total| {
-            let frac = if total == 0 {
-                1.0
-            } else {
-                (done as f64 / total as f64).clamp(0.0, 1.0)
-            };
-            let pct = (48.0 + frac * 42.0) as u8;
-            let eta = overall_eta.on_restore_progress(done, total, t0.elapsed().as_secs_f64());
-            ops.on_progress(
-                PathAProgressPhase::RestoringMazda,
-                pct,
-                eta.as_deref(),
-                true,
-            );
-        },
-    )?;
-
-    let fsck_eta = overall_eta.on_milestone_remaining_secs(26);
-    ops.on_progress(PathAProgressPhase::Verifying, 91, Some(&fsck_eta), true);
-    ops.fsck_p1()?;
-    verify_dir_tree_metadata_counts(
-        &p1_dir,
-        TarTreePolicy::Strict,
-        journal.p1_file_count,
-        journal.p1_total_bytes,
-    )?;
-    let done_ver_eta = overall_eta.on_milestone_remaining_secs(8);
-    ops.on_progress(PathAProgressPhase::Verifying, 95, Some(&done_ver_eta), true);
-    journal.stage = RecoveryStage::UninstallP1RestoredVerified;
-    save_journal_durable(ops, &paths.journal_path, journal)
-}
-
-fn step_uninstall_scrub_boot1<O: PathAOps>(
-    ops: &mut O,
-    paths: &UninstallPaths,
-    journal: &mut RecoveryJournal,
-) -> Result<bool, OptionA2Error> {
-    // STEP 3d: Scrub mmcblk0boot1 back to factory fill (restoring PARTITION_ACCESS=0)
-    ops.on_progress(PathAProgressPhase::Finalizing, 96, None, true);
+    ops.on_progress(PathAProgressPhase::Finalizing, 92, None);
     let mut boot1_scrubbed = false;
     if let Some(b1) = ops.boot1_path() {
         let _ = scrub_boot1_to_factory_fill(b1, None, ops.write_auth().allow_regular_file, false)?;
         boot1_scrubbed = true;
     }
-    journal.stage = RecoveryStage::UninstallBoot1Scrubbed;
-    save_journal_durable(ops, &paths.journal_path, journal)?;
-    Ok(boot1_scrubbed)
-}
 
-fn step_uninstall_cleanup_recovery<O: PathAOps>(
-    ops: &mut O,
-    paths: &UninstallPaths,
-    journal: &mut RecoveryJournal,
-) -> Result<(), OptionA2Error> {
-    ops.on_progress(PathAProgressPhase::Finalizing, 98, None, false);
-    journal.stage = RecoveryStage::Completed;
-    save_journal_durable(ops, &paths.journal_path, journal)?;
-    if journal.stage.safe_to_cleanup_recovery_dir() && paths.rec_dir.exists() {
-        fs::remove_dir_all(&paths.rec_dir)
-            .map_err(|e| OptionA2Error::Io(format!("cleanup {}: {e}", paths.rec_dir.display())))?;
-        sync_scratch_media_checked(ops, "uninstall_cleanup_recovery_dir")?;
-    }
-    ops.on_progress(PathAProgressPhase::Done, 100, None, false);
-    Ok(())
-}
-
-/// Execute strict Option 2A Uninstall (or automatically resume from `MZD_RECOVERY/journal.toml`):
-/// 1. Stream `p1` -> `MZD_RECOVERY/p1-backup.tar` + readback SHA-256 (`0` car writes!)
-/// 2. Restore factory `/dev/ffx00` Sector 0 FIRST
-/// 3. Clear `/dev/ffx00` tail `8,192..44,680` back to `0xFE`
-/// 4. Restore exact `512 B` factory `mmcblk0` MBR & readback-verify
-/// 5. `mkfs.relfs` full `p1` + extract `.tar` + `fsck.relfs` + 100% readback SHA-256 verify
-/// 6. Scrub `mmcblk0boot1` to factory fill (`PARTITION_ACCESS=0`)
-/// 7. Remove `MZD_RECOVERY/` ONLY after every step passes!
-pub fn execute_path_a_uninstall_or_resume<O: PathAOps>(
-    ops: &mut O,
-    opts: &PathAUninstallOptions,
-) -> Result<PathAUninstallReport, OptionA2Error> {
-    let paths = UninstallPaths::from_scratch_dir(&opts.scratch_dir);
-
-    let (mut journal, resumed_from) = if paths.journal_path.is_file() {
-        let existing = load_recovery_journal(&paths.journal_path)
-            .map_err(|e| OptionA2Error::InvalidInput(e.to_string()))?;
-        if existing.operation != RecoveryOperation::Uninstall {
-            return Err(OptionA2Error::SafetyInterlock(format!(
-                "scratch {} contains an active `{}` recovery journal; cannot start uninstall",
-                paths.rec_dir.display(),
-                existing.operation.as_str()
-            )));
-        }
-        let prev = existing.stage;
-        (existing, Some(prev))
-    } else {
-        probe_scratch_directory(
-            &opts.scratch_dir,
-            opts.scratch_kind,
-            None,
-            opts.min_scratch_free_bytes,
-        )?;
-        let j = RecoveryJournal::new(RecoveryOperation::Uninstall, &opts.os_name);
-        save_journal_durable(ops, &paths.journal_path, &j)?;
-        (j, None)
-    };
-
-    let steps =
-        plan_resume_steps(&journal).map_err(|e| OptionA2Error::InvalidInput(e.to_string()))?;
-    let mut overall_eta = OverallEtaTracker::new(false, journal.p1_total_bytes);
-    let mut boot1_scrubbed = false;
-
-    for step in steps {
-        match step {
-            ResumeStep::UninstallBackupP1ToTarAndVerify => {
-                step_uninstall_backup_p1(ops, opts, &paths, &mut overall_eta, &mut journal)?;
-            }
-            ResumeStep::UninstallRestoreFactorySector0First => {
-                // STEP 2: Restore factory /dev/ffx00 Sector 0 FIRST (before tail/MBR/p1)!
-                step_uninstall_revert_ffx(
-                    ops,
-                    opts,
-                    &paths,
-                    &mut overall_eta,
-                    &mut journal,
-                    false,
-                )?;
-            }
-            ResumeStep::UninstallClearFfxTailToFe => {
-                // STEP 3a: Clear /dev/ffx00 tail 8,192..44,680 back to factory 0xFE fill
-                step_uninstall_revert_ffx(ops, opts, &paths, &mut overall_eta, &mut journal, true)?;
-            }
-            ResumeStep::UninstallRestoreFactoryMbr => {
-                step_uninstall_restore_mbr(ops, &paths, &mut overall_eta, &mut journal)?;
-            }
-            ResumeStep::UninstallFormatAndRestoreFullP1WithFsckAndHash => {
-                step_uninstall_restore_full_p1(ops, &paths, &mut overall_eta, &mut journal)?;
-            }
-            ResumeStep::UninstallScrubBoot1 => {
-                boot1_scrubbed = step_uninstall_scrub_boot1(ops, &paths, &mut journal)?;
-            }
-            ResumeStep::CleanupRecoveryDir => {
-                step_uninstall_cleanup_recovery(ops, &paths, &mut journal)?;
-            }
-            _ => {
-                return Err(OptionA2Error::SafetyInterlock(
-                    "unexpected install step in uninstall flow".to_string(),
-                ));
-            }
-        }
-
-        if opts.stop_after_stage_for_test == Some(journal.stage) {
-            break;
-        }
-    }
-
-    let restored_tree = journal
-        .p1_tree_sha256
-        .as_deref()
-        .and_then(|s| Digest::from_hex(s).ok())
-        .unwrap_or(Digest([0u8; 32]));
-    let restored_mbr = journal
-        .mbr_factory_sha256
-        .as_deref()
-        .and_then(|s| Digest::from_hex(s).ok())
-        .unwrap_or(Digest([0u8; 32]));
-    let restored_s0 = journal
-        .ffx00_sector0_sha256
-        .as_deref()
-        .and_then(|s| Digest::from_hex(s).ok())
-        .unwrap_or(Digest([0u8; 32]));
-
+    ops.on_progress(PathAProgressPhase::Done, 100, None);
     Ok(PathAUninstallReport {
-        resumed_from,
-        restored_p1_tree_sha256: restored_tree,
-        restored_p1_files: journal.p1_file_count,
-        restored_p1_bytes: journal.p1_total_bytes,
-        restored_mbr_sha256: restored_mbr,
-        restored_sector0_sha256: restored_s0,
+        resumed_from_partial: mbr_already_factory,
+        p1_volume_bytes: factory_p1_bytes,
+        p1_live_blocks,
+        restored_mbr_sha256: Sha256::hash_bytes(&raw_factory_mbr),
+        restored_sector0_sha256: Sha256::hash_bytes(&factory_s0),
         boot1_scrubbed,
-        recovery_cleaned: !paths.rec_dir.exists(),
+        preserved_live_factory_sector0,
     })
 }

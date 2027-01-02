@@ -255,9 +255,9 @@ pub(in crate::pid1_helper) fn load_stock_modules_and_start_vip(
     })
 }
 
-/// RAII guard mounting `/dev/ffx01p1` strictly read-only on `/newroot` ONLY for the duration
-/// of a Stock userspace tool invocation (`mkfs.relfs`, `fsck.relfs`, `mkfs.ext4`), guaranteeing
-/// `/newroot` is NEVER mounted during any `/dev/ffx00` NAND write!
+/// RAII guard mounting `/dev/ffx01p1` strictly read-only on `/newroot` ONLY for Stock module
+/// loading, `/jci/version.ini` region probing, or `mkfs.ext4` invocation, guaranteeing `/newroot`
+/// is NEVER mounted during any `/dev/ffx00` NAND write!
 pub(super) struct RoStockRootGuard;
 
 impl RoStockRootGuard {

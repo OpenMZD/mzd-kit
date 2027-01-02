@@ -3,7 +3,6 @@
 
 use super::super::*;
 use super::sample_usb_bundle;
-use crate::state::ScratchMedia;
 use std::collections::VecDeque;
 use std::io::Cursor;
 use std::path::Path;
@@ -140,48 +139,6 @@ fn headless_stdin_prompt_matches_frozen_exit_codes() {
 }
 
 #[test]
-fn stage_usb_stock_toob_fallback_validates_magic_size_and_rejects_symlinks() {
-    let base = std::env::temp_dir().join(format!("mzd-menu-stock-toob-fb-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
-    let usb = base.join("usb");
-    let rec = usb.join("MZD_RECOVERY");
-    std::fs::create_dir_all(&rec).unwrap();
-    let dst = base.join("run/ffx00-stock.bin");
-
-    // Missing file -> None
-    assert!(stage_usb_stock_toob_fallback(&usb, &dst).is_none());
-
-    // Bad magic -> None
-    let mut bad = vec![0u8; 512];
-    bad[..4].copy_from_slice(b"NOPE");
-    std::fs::write(rec.join("stock-ffx00.bin"), &bad).unwrap();
-    assert!(stage_usb_stock_toob_fallback(&usb, &dst).is_none());
-    assert!(!dst.exists());
-
-    // Valid TOOB header -> copied cleanly
-    let mut good = vec![0x55u8; 1024];
-    good[..4].copy_from_slice(b"TOOB");
-    std::fs::write(rec.join("stock-ffx00.bin"), &good).unwrap();
-    let staged = stage_usb_stock_toob_fallback(&usb, &dst).expect("valid TOOB staged");
-    assert_eq!(staged, dst);
-    assert_eq!(std::fs::read(&dst).unwrap(), good);
-
-    // Symlinked source rejected fail-closed
-    #[cfg(unix)]
-    {
-        let real = base.join("outside.bin");
-        std::fs::write(&real, &good).unwrap();
-        let _ = std::fs::remove_file(rec.join("stock-ffx00.bin"));
-        std::os::unix::fs::symlink(&real, rec.join("stock-ffx00.bin")).unwrap();
-        let dst2 = base.join("run/ffx00-stock-2.bin");
-        assert!(stage_usb_stock_toob_fallback(&usb, &dst2).is_none());
-        assert!(!dst2.exists());
-    }
-
-    let _ = std::fs::remove_dir_all(&base);
-}
-
-#[test]
 fn standalone_menu_config_defaults_bench_stdin_false() {
     let cfg = StandaloneMenuConfig::default();
     assert!(!cfg.bench_stdin);
@@ -223,7 +180,7 @@ fn lvds_wake_retry_fires_once_after_delay_and_uses_saturating_time() {
 }
 
 #[test]
-fn favorites_0x00a9_primary_and_0x00b6_legacy_sd_sniffing_and_lvds_blank_cmd() {
+fn favorites_0x00a9_primary_and_0x00b6_legacy_disk_name_and_lvds_blank_cmd() {
     assert_eq!(VIP_MSG_FAVORITES_BTN, 0x00a9);
     assert_eq!(VIP_MSG_FAVORITES_BTN_LEGACY, 0x00b6);
     assert_eq!(LVDS_BACKLIGHT_BLANK_CMD, encode_lvds_brightness_cmd(0));
@@ -244,33 +201,6 @@ fn favorites_0x00a9_primary_and_0x00b6_legacy_sd_sniffing_and_lvds_blank_cmd() {
     out.clear();
     link.on_rx_frame(&encode_vip_frame(0x00a5, &[1]), false, &mut out);
     assert!(out.is_empty());
-
-    assert_eq!(
-        classify_removable_scratch_kind("Generic", "Ultra HS-COMBO"),
-        ScratchMedia::SdCard
-    );
-
-    let mut exfat = [0u8; 512];
-    exfat[3..11].copy_from_slice(b"EXFAT   ");
-    assert_eq!(
-        sniff_unsupported_fs_magic(&exfat),
-        Some(UnsupportedFsKind::Exfat)
-    );
-    let mut ntfs = [0u8; 512];
-    ntfs[3..11].copy_from_slice(b"NTFS    ");
-    assert_eq!(
-        sniff_unsupported_fs_magic(&ntfs),
-        Some(UnsupportedFsKind::Ntfs)
-    );
-    assert_eq!(
-        sniff_unsupported_fs_magic(&[0u8; 512]),
-        Some(UnsupportedFsKind::Unformatted)
-    );
-    let mut fat32 = [0u8; 512];
-    fat32[3..11].copy_from_slice(b"MSDOS5.0");
-    fat32[510] = 0x55;
-    fat32[511] = 0xAA;
-    assert_eq!(sniff_unsupported_fs_magic(&fat32), None);
 
     assert_eq!(
         block_disk_name_from_dev_path(Path::new("/dev/sda1")).as_deref(),
@@ -1122,45 +1052,7 @@ fn non_blocking_job_try_take_never_stalls_and_cooperatively_cancels() {
 }
 
 #[test]
-fn scratch_scanner_gating_lvds_sleep_cmd_and_transition_resets() {
-    assert!(!should_poll_scratch_scanner(
-        true,
-        &crate::state::Screen::Main { focus: 0 }
-    ));
-    assert!(!should_poll_scratch_scanner(
-        true,
-        &crate::state::Screen::MainWithUsb { focus: 0 }
-    ));
-    assert!(!should_poll_scratch_scanner(
-        true,
-        &crate::state::Screen::ConfirmInstall {
-            focus: 0,
-            return_to: crate::state::ReturnScreen::MainWithUsb,
-        }
-    ));
-    assert!(!should_poll_scratch_scanner(
-        true,
-        &crate::state::Screen::Recovery {
-            focus: 0,
-            countdown_s: 12,
-            paused: false,
-        }
-    ));
-    assert!(!should_poll_scratch_scanner(
-        false,
-        &crate::state::Screen::ConfirmUninstall {
-            focus: 0,
-            return_to: crate::state::ReturnScreen::Main,
-        }
-    ));
-    assert!(should_poll_scratch_scanner(
-        true,
-        &crate::state::Screen::ConfirmUninstall {
-            focus: 0,
-            return_to: crate::state::ReturnScreen::Main,
-        }
-    ));
-
+fn lvds_sleep_cmd_and_transition_titles_match_contract() {
     let sleep_sum: u8 = LVDS_SLEEP_MODE_CMD[..10]
         .iter()
         .fold(0u8, |acc, &b| acc.wrapping_add(b));
@@ -1184,31 +1076,4 @@ fn scratch_scanner_gating_lvds_sleep_cmd_and_transition_resets() {
         standalone_transition_title(&MenuAction::TryUsb(Box::new(dummy_usb)), "Greenlight"),
         None
     );
-
-    let confirm_uninstall = crate::state::Screen::ConfirmUninstall {
-        focus: 0,
-        return_to: crate::state::ReturnScreen::Main,
-    };
-    let main_screen = crate::state::Screen::Main { focus: 0 };
-    let progress_screen = crate::state::Screen::Progress {
-        kind: crate::state::ProgressKind::Uninstalling,
-        step_idx: 0,
-        pct_override: None,
-        eta_secs_override: None,
-    };
-    assert!(should_reset_scratch_on_transition(
-        &confirm_uninstall,
-        &main_screen,
-        &MenuAction::None
-    ));
-    assert!(!should_reset_scratch_on_transition(
-        &confirm_uninstall,
-        &progress_screen,
-        &MenuAction::UninstallStock
-    ));
-    assert!(!should_reset_scratch_on_transition(
-        &main_screen,
-        &confirm_uninstall,
-        &MenuAction::None
-    ));
 }

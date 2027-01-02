@@ -10,7 +10,7 @@ use super::identity::{
 };
 use super::types::{
     CompleteKind, DefaultOsChoice, ErrorScreenKind, InstallPolicy, MainMenuItem, ReturnScreen,
-    ScratchIssue, ScratchMedia, Screen, UsbBundleInfo, USB_MUTATION_PRESS_INHIBIT,
+    Screen, UsbBundleInfo, USB_MUTATION_PRESS_INHIBIT,
 };
 use std::time::{Duration, Instant};
 
@@ -39,15 +39,7 @@ pub struct MenuState {
     /// CMUs where existing `p3`/`p4` is present and live `/dev/ffx00` Sector 0 is `FactoryStock`
     /// so `Back`/`Cancel` reaches the Main Menu and `Restore Factory` is never hidden).
     pub confirm_return_to: ReturnScreen,
-    /// Optional realistic size-based duration estimate in minutes (`~6 min` NA / `~16 min` EU)
-    /// rendered on first-time `ConfirmInstall`.
-    pub first_install_est_mins: Option<u8>,
     pub default_os: DefaultOsChoice,
-    /// Require a writable `>= 3 GiB` USB/SD scratch drive on `ConfirmUninstall`.
-    pub require_scratch_for_uninstall: bool,
-    pub scratch_media: Option<ScratchMedia>,
-    /// Specific amber guidance when an inserted SD card is unsuitable (exFAT / NTFS / <3 GB / RO).
-    pub scratch_issue: Option<ScratchIssue>,
     /// Transient inline amber notice shown on Main/MainWithUsb (e.g. `"Could not save default."`).
     pub status_notice: Option<String>,
     pub install_policy: InstallPolicy,
@@ -99,11 +91,7 @@ impl MenuState {
             is_first_time_install: false,
             cancel_exits_to_stock: false,
             confirm_return_to: ReturnScreen::ExitToCaller,
-            first_install_est_mins: None,
             default_os: DefaultOsChoice::Custom,
-            require_scratch_for_uninstall: true,
-            scratch_media: None,
-            scratch_issue: None,
             status_notice: None,
             install_policy: InstallPolicy::from_allowed(allow_install),
             allow_uninstall,
@@ -131,11 +119,7 @@ impl MenuState {
             is_first_time_install: false,
             cancel_exits_to_stock: false,
             confirm_return_to: ReturnScreen::ExitToCaller,
-            first_install_est_mins: None,
             default_os: DefaultOsChoice::Custom,
-            require_scratch_for_uninstall: true,
-            scratch_media: None,
-            scratch_issue: None,
             status_notice: None,
             install_policy: InstallPolicy::from_allowed(allow_install),
             allow_uninstall,
@@ -166,11 +150,7 @@ impl MenuState {
             is_first_time_install: false,
             cancel_exits_to_stock: false,
             confirm_return_to: ReturnScreen::ExitToCaller,
-            first_install_est_mins: None,
             default_os: DefaultOsChoice::Custom,
-            require_scratch_for_uninstall: false,
-            scratch_media: None,
-            scratch_issue: None,
             status_notice: None,
             install_policy: InstallPolicy::from_allowed(allow_install),
             allow_uninstall: false,
@@ -186,7 +166,7 @@ impl MenuState {
         kind: CompleteKind,
         media_removed: bool,
     ) -> Self {
-        let auto_restart_s = if kind.requires_media_removal() {
+        let auto_restart_s = if kind.requires_media_removal() && !media_removed {
             None
         } else {
             Some(DEFAULT_COMPLETE_AUTO_RESTART_S)
@@ -201,11 +181,7 @@ impl MenuState {
             is_first_time_install: false,
             cancel_exits_to_stock: false,
             confirm_return_to: ReturnScreen::ExitToCaller,
-            first_install_est_mins: None,
             default_os: DefaultOsChoice::Custom,
-            require_scratch_for_uninstall: false,
-            scratch_media: None,
-            scratch_issue: None,
             status_notice: None,
             install_policy: InstallPolicy::TryOnly,
             allow_uninstall: false,
@@ -235,11 +211,7 @@ impl MenuState {
             is_first_time_install: false,
             cancel_exits_to_stock: false,
             confirm_return_to: ReturnScreen::ExitToCaller,
-            first_install_est_mins: None,
             default_os: DefaultOsChoice::Custom,
-            require_scratch_for_uninstall: false,
-            scratch_media: None,
-            scratch_issue: None,
             status_notice: None,
             install_policy: InstallPolicy::TryOnly,
             allow_uninstall: false,
@@ -525,12 +497,6 @@ impl MenuState {
         Some((cur, next))
     }
 
-    /// True iff the `Uninstall` confirmation action is unlocked (either legacy Zero-USB mode or
-    /// Option 2A with a verified `>= 3 GiB` writable USB/SD scratch drive ready).
-    pub fn uninstall_ready(&self) -> bool {
-        !self.require_scratch_for_uninstall || self.scratch_media.is_some()
-    }
-
     pub fn usb_name(&self) -> &str {
         self.usb()
             .map(|u| u.name.as_str())
@@ -560,15 +526,7 @@ impl MenuState {
                     2
                 }
             }
-            Screen::ConfirmUninstall { .. } => {
-                // Option 2A gate (Path A only): Uninstall row stays disabled until 3 GB writable USB/SD is ready.
-                if self.uninstall_ready() {
-                    2
-                } else {
-                    1
-                }
-            }
-            Screen::ConfirmInstall { .. } => 2,
+            Screen::ConfirmUninstall { .. } | Screen::ConfirmInstall { .. } => 2,
             Screen::ParkedPopup { .. } => {
                 if self.install_allowed() {
                     3

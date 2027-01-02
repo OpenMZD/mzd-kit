@@ -71,7 +71,6 @@ pub struct ReexecResumePlan {
     pub dev: Option<String>,
     pub bundle_rel: String,
     pub action: ReexecResumeAction,
-    pub scratch_dev: Option<String>,
     pub lvds_awake: bool,
 }
 
@@ -146,12 +145,6 @@ pub fn serialize_reexec_resume(plan: &ReexecResumePlan) -> Result<String, String
             ));
         }
     };
-    let scratch = plan
-        .scratch_dev
-        .as_deref()
-        .map(validate_sd_dev_path)
-        .transpose()?;
-
     let mut out = String::new();
     out.push_str(&format!("source = \"{}\"\n", plan.source.as_str()));
     if let Some(d) = dev {
@@ -159,9 +152,6 @@ pub fn serialize_reexec_resume(plan: &ReexecResumePlan) -> Result<String, String
     }
     out.push_str(&format!("bundle_rel = \"{rel}\"\n"));
     out.push_str(&format!("action = \"{}\"\n", plan.action.as_str()));
-    if let Some(sd) = scratch {
-        out.push_str(&format!("scratch_dev = \"{sd}\"\n"));
-    }
     out.push_str(&format!(
         "lvds_awake = {}\n",
         if plan.lvds_awake { "true" } else { "false" }
@@ -188,7 +178,6 @@ pub fn parse_reexec_resume(raw: &str) -> Result<ReexecResumePlan, String> {
     let mut dev: Option<String> = None;
     let mut bundle_rel: Option<String> = None;
     let mut action: Option<ReexecResumeAction> = None;
-    let mut scratch_dev: Option<String> = None;
     let mut lvds_awake = false;
 
     for (idx, line_raw) in raw.lines().enumerate() {
@@ -224,10 +213,6 @@ pub fn parse_reexec_resume(raw: &str) -> Result<ReexecResumePlan, String> {
                         .ok_or_else(|| format!("unknown reexec resume action `{s}`"))?,
                 );
             }
-            "scratch_dev" => {
-                let s = unquote_toml_str(val, key)?;
-                scratch_dev = Some(validate_sd_dev_path(s)?);
-            }
             "lvds_awake" => {
                 lvds_awake = match val {
                     "true" => true,
@@ -258,7 +243,6 @@ pub fn parse_reexec_resume(raw: &str) -> Result<ReexecResumePlan, String> {
         dev,
         bundle_rel,
         action,
-        scratch_dev,
         lvds_awake,
     })
 }
@@ -369,7 +353,6 @@ mod tests {
             dev: Some("/dev/sda1".to_string()),
             bundle_rel: "My Car OS 2.0.mzd".to_string(),
             action: ReexecResumeAction::Update,
-            scratch_dev: Some("/dev/sdb1".to_string()),
             lvds_awake: true,
         };
         let p = tmp.join("resume.toml");
@@ -384,7 +367,6 @@ mod tests {
             dev: None,
             bundle_rel: "mzd-boot/staged-update.mzd".to_string(),
             action: ReexecResumeAction::Update,
-            scratch_dev: None,
             lvds_awake: false,
         };
         save_reexec_resume_atomic(&p, &staged_plan).unwrap();

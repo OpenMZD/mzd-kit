@@ -168,7 +168,7 @@ pub fn resolve_under_root(root: &Path, target_path: &str) -> Option<PathBuf> {
 
 /// Parse the `PT_INTERP` dynamic linker path from a 32-bit little-endian ARM ELF binary (or
 /// return `None` for static ELFs). Used by PID-1 Flash-Helper to invoke Stock's dynamically linked
-/// `/sbin/mkfs.relfs`, `/sbin/fsck.relfs`, and `/sbin/mkfs.ext4` from RO `/newroot` without chroot.
+/// `/sbin/mkfs.ext4` from RO `/newroot` without chroot.
 pub fn parse_elf_pt_interp(elf_bytes: &[u8]) -> Option<String> {
     if elf_bytes.len() < 52
         || &elf_bytes[0..4] != b"\x7fELF"

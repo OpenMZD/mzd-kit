@@ -7,8 +7,8 @@ use super::modal_screens::format_restore_factory_subtitle;
 use super::*;
 use crate::font_inter::INTER_REG_22;
 use crate::state::{
-    CompleteKind, DefaultOsChoice, ErrorScreenKind, MenuState, ProgressKind, ReturnScreen,
-    ScratchIssue, ScratchMedia, Screen, UsbBundleInfo,
+    CompleteKind, DefaultOsChoice, ErrorScreenKind, MenuState, ProgressKind, ReturnScreen, Screen,
+    UsbBundleInfo,
 };
 use std::path::PathBuf;
 
@@ -34,13 +34,11 @@ fn base_render_state(
     screen: Screen,
     usb: Option<UsbBundleInfo>,
     default_os: DefaultOsChoice,
-    scratch_media: Option<ScratchMedia>,
 ) -> MenuState {
     let mut state = MenuState::new_main("v0.4.0", Some("Greenlight"), usb, true, true);
     state.installed_id = Some("greenlight".to_string());
     state.installed_version = Some("0.4.0".to_string());
     state.default_os = default_os;
-    state.scratch_media = scratch_media;
     state.screen = screen;
     state
 }
@@ -49,18 +47,8 @@ fn base_render_state(
 fn all_screens_render_distinct_non_blank_800x480_frames() {
     let usb = sample_render_usb("myos", "MyOS", Some("1.0"));
     let screens = [
-        (
-            Screen::Main { focus: 0 },
-            None,
-            DefaultOsChoice::Custom,
-            None,
-        ),
-        (
-            Screen::Main { focus: 1 },
-            None,
-            DefaultOsChoice::Stock,
-            None,
-        ),
+        (Screen::Main { focus: 0 }, None, DefaultOsChoice::Custom),
+        (Screen::Main { focus: 1 }, None, DefaultOsChoice::Stock),
         (
             Screen::Recovery {
                 focus: 0,
@@ -69,13 +57,11 @@ fn all_screens_render_distinct_non_blank_800x480_frames() {
             },
             None,
             DefaultOsChoice::Custom,
-            None,
         ),
         (
             Screen::MainWithUsb { focus: 0 },
             Some(usb.clone()),
             DefaultOsChoice::Custom,
-            None,
         ),
         (
             Screen::ConfirmUninstall {
@@ -84,7 +70,6 @@ fn all_screens_render_distinct_non_blank_800x480_frames() {
             },
             None,
             DefaultOsChoice::Custom,
-            None,
         ),
         (
             Screen::ConfirmUninstall {
@@ -93,7 +78,6 @@ fn all_screens_render_distinct_non_blank_800x480_frames() {
             },
             None,
             DefaultOsChoice::Custom,
-            Some(ScratchMedia::UsbDrive),
         ),
         (
             Screen::ConfirmInstall {
@@ -102,13 +86,11 @@ fn all_screens_render_distinct_non_blank_800x480_frames() {
             },
             Some(usb.clone()),
             DefaultOsChoice::Custom,
-            None,
         ),
         (
             Screen::ParkedPopup { focus: 0 },
             Some(usb.clone()),
             DefaultOsChoice::Custom,
-            None,
         ),
         (
             Screen::Progress {
@@ -119,7 +101,6 @@ fn all_screens_render_distinct_non_blank_800x480_frames() {
             },
             Some(usb.clone()),
             DefaultOsChoice::Custom,
-            None,
         ),
         (
             Screen::Progress {
@@ -130,7 +111,6 @@ fn all_screens_render_distinct_non_blank_800x480_frames() {
             },
             Some(usb),
             DefaultOsChoice::Custom,
-            None,
         ),
         (
             Screen::Progress {
@@ -141,13 +121,12 @@ fn all_screens_render_distinct_non_blank_800x480_frames() {
             },
             None,
             DefaultOsChoice::Custom,
-            Some(ScratchMedia::SdCard),
         ),
     ];
 
     let mut c = Canvas::new();
-    for (scr, u, def_os, scratch) in screens {
-        let st = base_render_state(scr.clone(), u, def_os, scratch);
+    for (scr, u, def_os) in screens {
+        let st = base_render_state(scr.clone(), u, def_os);
         render_menu(&st, &mut c);
         let non_bg = c.pixels.iter().filter(|&&p| p != COL_BG).count();
         assert!(
@@ -158,42 +137,28 @@ fn all_screens_render_distinct_non_blank_800x480_frames() {
 }
 
 #[test]
-fn confirm_uninstall_unlocked_renders_red_focus_bar_and_locked_renders_amber_gate() {
+fn confirm_uninstall_renders_zero_usb_red_focus_bar() {
     let mut c = Canvas::new();
-    let st_locked = base_render_state(
+    let st_cancel = base_render_state(
         Screen::ConfirmUninstall {
             focus: 0,
             return_to: ReturnScreen::Main,
         },
         None,
         DefaultOsChoice::Custom,
-        None,
     );
-    render_menu(&st_locked, &mut c);
-    assert!(c.pixels.contains(&COL_AMBER));
+    render_menu(&st_cancel, &mut c);
+    assert!(!c.pixels.contains(&COL_AMBER));
     assert!(!c.pixels.contains(&COL_DANGER_BG));
 
-    let mut st_ready = st_locked.clone();
-    st_ready.scratch_media = Some(ScratchMedia::UsbDrive);
-    st_ready.screen = Screen::ConfirmUninstall {
+    let mut st_restore = st_cancel;
+    st_restore.screen = Screen::ConfirmUninstall {
         focus: 1,
         return_to: ReturnScreen::Main,
     };
-    render_menu(&st_ready, &mut c);
+    render_menu(&st_restore, &mut c);
     assert!(c.pixels.contains(&COL_DANGER_BG));
     assert!(c.pixels.contains(&COL_WHITE));
-    assert!(!c.pixels.contains(&COL_AMBER));
-
-    // Legacy non-p3 Split-TOOB confirm renders red focus bar without amber scratch notice
-    let mut st_legacy = st_locked;
-    st_legacy.require_scratch_for_uninstall = false;
-    st_legacy.scratch_media = None;
-    st_legacy.screen = Screen::ConfirmUninstall {
-        focus: 1,
-        return_to: ReturnScreen::Main,
-    };
-    render_menu(&st_legacy, &mut c);
-    assert!(c.pixels.contains(&COL_DANGER_BG));
     assert!(!c.pixels.contains(&COL_AMBER));
 }
 
@@ -213,7 +178,6 @@ fn unified_confirm_install_variants_and_inline_versions_render_distinctly() {
         },
         Some(usb_same.clone()),
         DefaultOsChoice::Custom,
-        None,
     );
     st_same.installed_mzd_boot_sha256 = Some(sha_a);
 
@@ -240,18 +204,6 @@ fn unified_confirm_install_variants_and_inline_versions_render_distinctly() {
     assert_ne!(c_same.pixels, c_first.pixels);
     assert_ne!(c_diff.pixels, c_first.pixels);
 
-    // First-time ConfirmInstall renders distinct NA (~6 min) vs EU (~16 min) duration subtitles.
-    let mut st_na = st_first.clone();
-    st_na.first_install_est_mins = Some(6);
-    let mut st_eu = st_first.clone();
-    st_eu.first_install_est_mins = Some(16);
-    let mut c_na = Canvas::new();
-    let mut c_eu = Canvas::new();
-    render_menu(&st_na, &mut c_na);
-    render_menu(&st_eu, &mut c_eu);
-    assert_ne!(c_first.pixels, c_na.pixels);
-    assert_ne!(c_na.pixels, c_eu.pixels);
-
     // Vector right-arrow renders visible pixels cleanly on a blank canvas
     let mut c_arr = Canvas::new();
     let w = c_arr.draw_right_arrow(100, 120, COL_MUTED);
@@ -268,18 +220,17 @@ fn unified_confirm_install_variants_and_inline_versions_render_distinctly() {
 }
 
 #[test]
-fn polish_single_line_backup_notices_and_recovery_retry_version() {
+fn polish_single_line_confirm_subtitles_and_recovery_retry_version() {
     let callout_w = ROW_W - 2 * ROW_TEXT_PAD - 19; // 673 px inside 800x480
     for msg in [
-        UNINSTALL_NEED_USB_TEXT,
-        ScratchMedia::UsbDrive.ready_text(),
-        ScratchMedia::SdCard.ready_text(),
+        "First-time install  \u{00b7}  ~30 sec",
+        "No USB required  \u{00b7}  ~5 sec",
     ] {
         let lines = wrap_lines(&INTER_REG_22, msg, callout_w);
         assert_eq!(
             lines.len(),
             1,
-            "uninstall notice must fit cleanly on 1 line at 22 px Inter: {msg:?} -> {lines:?}"
+            "confirm subtitle must fit cleanly on 1 line at 22 px Inter: {msg:?} -> {lines:?}"
         );
         assert!(
             Canvas::measure_text(&INTER_REG_22, msg) <= callout_w,
@@ -389,14 +340,8 @@ fn notices_and_error_copy_use_supported_atlas_glyphs_and_fit_single_line() {
     let prompt_restore_plugged = CompleteKind::Restore.prompt_text(false, None);
     let prompt_restore_removed = CompleteKind::Restore.prompt_text(true, None);
     let single_line_notices = [
-        UNINSTALL_NEED_USB_TEXT,
-        ScratchMedia::UsbDrive.ready_text(),
-        ScratchMedia::SdCard.ready_text(),
-        ScratchIssue::ExfatSd.guidance_text(),
-        ScratchIssue::NtfsSd.guidance_text(),
-        ScratchIssue::UnformattedSd.guidance_text(),
-        ScratchIssue::InsufficientSpaceSd.guidance_text(),
-        ScratchIssue::ReadOnlySd.guidance_text(),
+        "First-time install  \u{00b7}  ~30 sec",
+        "No USB required  \u{00b7}  ~5 sec",
         prompt_install_3s.as_str(),
         prompt_install_ok.as_str(),
         prompt_update_1s.as_str(),
@@ -430,12 +375,12 @@ fn notices_and_error_copy_use_supported_atlas_glyphs_and_fit_single_line() {
             detail: "bundle initramfs is gzip".to_string(),
         },
         ErrorScreenKind::RestoreFailedPreWrite {
-            code: "E-RST-SCRATCH",
-            detail: "scratch mount failed".to_string(),
+            code: "E-RST-PREFLIGHT",
+            detail: "factory MBR check failed".to_string(),
         },
-        ErrorScreenKind::RecoverySafeToResume {
+        ErrorScreenKind::OperationInterrupted {
             code: "E-INS-EXEC",
-            detail: "interrupted during copy".to_string(),
+            detail: "interrupted during resize".to_string(),
         },
         ErrorScreenKind::LowBatteryPreWrite {
             code: "E-BATT-LOW",
@@ -514,9 +459,9 @@ fn complete_error_and_progress_screens_render_expected_semantic_colors() {
     render_menu(
         &MenuState::new_error(
             "v0.4.0",
-            ErrorScreenKind::RecoverySafeToResume {
+            ErrorScreenKind::OperationInterrupted {
                 code: "E-INS-EXEC",
-                detail: "copy interrupted".to_string(),
+                detail: "resize interrupted".to_string(),
             },
             false,
         ),
@@ -555,25 +500,23 @@ fn standalone_progress_and_tip_rotation_render_distinctly_and_suppress_on_restor
         "Wireless CarPlay on stock hardware. No dongles or hub swap.".to_string(),
     ];
     let p0 = render_standalone_progress(&StandaloneProgressFrame {
-        kind: ProgressKind::Installing,
+        kind: ProgressKind::FirstTimeInstall,
         os_name: "Greenlight 2.0.0",
         transition: None,
         pct: 0,
         step_label: "Preparing",
         eta_label: None,
-        multi_minute_p1_copy: true,
         done: false,
         tip: Some(sample_tips[0].as_str()),
         version: "v0.4.0",
     });
     let p50 = render_standalone_progress(&StandaloneProgressFrame {
-        kind: ProgressKind::Installing,
+        kind: ProgressKind::FirstTimeInstall,
         os_name: "Greenlight 2.0.0",
         transition: None,
         pct: 50,
-        step_label: "Backing up Mazda resources",
-        eta_label: Some("About 3 min remaining"),
-        multi_minute_p1_copy: true,
+        step_label: "Resizing Mazda resources",
+        eta_label: Some("About 15 sec remaining"),
         done: false,
         tip: Some(sample_tips[1].as_str()),
         version: "v0.4.0",
@@ -583,9 +526,8 @@ fn standalone_progress_and_tip_rotation_render_distinctly_and_suppress_on_restor
         os_name: "Greenlight",
         transition: None,
         pct: 64,
-        step_label: "Restoring",
+        step_label: "Restoring Mazda resources",
         eta_label: None,
-        multi_minute_p1_copy: false,
         done: false,
         tip: None,
         version: "v0.4.0",
@@ -647,9 +589,8 @@ fn standalone_progress_tip_rotation_bounds_and_restore_suppression() {
         os_name: "Greenlight 2.0.0",
         transition: None,
         pct: 25,
-        step_label: "Backing up Mazda resources",
+        step_label: "Resizing Mazda resources",
         eta_label: None,
-        multi_minute_p1_copy: true,
         done: false,
         tip: None,
         version: "v0.4.0",
@@ -659,9 +600,8 @@ fn standalone_progress_tip_rotation_bounds_and_restore_suppression() {
         os_name: "Greenlight 2.0.0",
         transition: None,
         pct: 25,
-        step_label: "Backing up Mazda resources",
+        step_label: "Resizing Mazda resources",
         eta_label: None,
-        multi_minute_p1_copy: true,
         done: false,
         tip: Some(sample_tips[2].as_str()),
         version: "v0.4.0",
@@ -675,7 +615,6 @@ fn standalone_progress_tip_rotation_bounds_and_restore_suppression() {
         pct: 25,
         step_label: "Restoring Mazda resources",
         eta_label: None,
-        multi_minute_p1_copy: true,
         done: false,
         tip: None,
         version: "v0.4.0",
@@ -687,7 +626,6 @@ fn standalone_progress_tip_rotation_bounds_and_restore_suppression() {
         pct: 25,
         step_label: "Restoring Mazda resources",
         eta_label: None,
-        multi_minute_p1_copy: true,
         done: false,
         tip: Some(sample_tips[0].as_str()),
         version: "v0.4.0",
@@ -913,7 +851,6 @@ fn progress_and_standalone_upgrade_sha_transitions_render_distinctly() {
         pct: 50,
         step_label: "Installing",
         eta_label: Some("Less than 1 min remaining"),
-        multi_minute_p1_copy: false,
         done: false,
         tip: None,
         version: "v2.0.0",
@@ -925,7 +862,6 @@ fn progress_and_standalone_upgrade_sha_transitions_render_distinctly() {
         pct: 50,
         step_label: "Upgrading",
         eta_label: Some("Less than 1 min remaining"),
-        multi_minute_p1_copy: false,
         done: false,
         tip: None,
         version: "v2.0.0",
@@ -937,7 +873,6 @@ fn progress_and_standalone_upgrade_sha_transitions_render_distinctly() {
         pct: 50,
         step_label: "Upgrading",
         eta_label: Some("Less than 1 min remaining"),
-        multi_minute_p1_copy: false,
         done: false,
         tip: None,
         version: "v2.0.0",
@@ -949,7 +884,6 @@ fn progress_and_standalone_upgrade_sha_transitions_render_distinctly() {
         pct: 50,
         step_label: "Upgrading",
         eta_label: None,
-        multi_minute_p1_copy: false,
         done: false,
         tip: None,
         version: "v2.0.0",

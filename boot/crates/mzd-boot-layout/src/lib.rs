@@ -4,8 +4,8 @@
 //! Responsibilities:
 //! - Validate factory Mazda Connect Gen-1 `mmcblk0` MBR geometry (`p1` RelFS `resources`,
 //!   `p2` `data_persist`, empty `p3`/`p4`).
-//! - Dynamically calculate a conservative, sector-aligned shrink of read-only `mmcblk0p1`
-//!   from live regional `/tmp/mnt/resources` usage (NA / 4A ADR / EU) while keeping
+//! - Dynamically calculate a conservative, sector-aligned shrink of `mmcblk0p1`
+//!   from live regional RelFS `resources` usage (NA / 4A ADR / EU) while keeping
 //!   `mmcblk0p2` bit-for-bit untouched in place.
 //! - Carve native `ext4` `mmcblk0p3` strictly inside sectors reclaimed from `mmcblk0p1`
 //!   and compute symmetric A/B OS slot + persistent state quotas.
@@ -21,17 +21,10 @@ pub mod mzb1;
 pub mod mzb1_io;
 pub mod mzd1;
 pub mod os_meta;
-pub mod recovery;
-mod relfs;
 pub mod sha256;
 pub mod two_stage_mbr;
 
 pub use mbr::{parse_factory_mbr_sector, DiskGeometry, FactoryMbrLayout, MbrPartition};
-pub use relfs::{
-    build_fsck_relfs_args, build_mkfs_relfs_args, validate_relfs_mount_opts,
-    validate_relfs_target_device, FSCK_RELFS_BIN, MKFS_RELFS_BIN, RELFS_BULK_RESTORE_MOUNT_OPTS,
-    RELFS_LOGICAL_BLOCK_SIZE,
-};
 
 use mbr::ceil_div_u128;
 
@@ -200,22 +193,6 @@ pub const REGION_MIN_P1_NA_MIB: u64 = 920;
 pub const REGION_MIN_P1_4A_MIB: u64 = 1_980;
 pub const REGION_MIN_P1_EU_MIB: u64 = 2_415;
 
-/// Estimate realistic first-time Two-Stage install duration in whole minutes from `p1`
-/// (`resources`) payload size, calibrated against measured NA `74.00.324A` silicon
-/// (`877 MiB` -> `~6 min`, `4A ADR 1,979 MiB` -> `~13 min`, `EU 2,413 MiB` -> `~16 min`).
-pub const fn estimate_first_install_minutes(used_p1_bytes: u64) -> u8 {
-    let mib = used_p1_bytes / MIB;
-    let est_secs = 40u64.saturating_add(mib.saturating_mul(375) / 1000);
-    let mins = est_secs.saturating_add(30) / 60;
-    if mins < 2 {
-        2
-    } else if mins > 90 {
-        90
-    } else {
-        mins as u8
-    }
-}
-
 impl RegionProfile {
     /// Parse a CLI region identifier (`na`, `4a`, `adr`, `eu`).
     pub fn parse(s: &str) -> Option<Self> {
@@ -310,11 +287,6 @@ impl RegionProfile {
             Self::Adr4a => 2_074_701_158, // Exact 4A ADR 74.00.333A uncompressed sum (~1,978.59 MiB)
             Self::Eu => 2_529_973_599,    // Exact EU 74.00.324A uncompressed sum (~2,412.77 MiB)
         }
-    }
-
-    /// Realistic first-time install duration estimate in whole minutes for this region.
-    pub fn estimated_first_install_minutes(self) -> u8 {
-        estimate_first_install_minutes(self.typical_resources_used_bytes())
     }
 }
 

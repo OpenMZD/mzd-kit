@@ -1,20 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Live Linux PID-1 [`PathAOps`] backend (`Pid1PathAOps`) operating on `/dev/mmcblk0*`,
-//! RelFS/ext4 Stock userspace tools under RO `/newroot`, `/dev/ffx00`, and `/dev/fb0`.
+//! Live Linux PID-1 [`PathAOps`] backend (`Pid1PathAOps`) operating directly on `/dev/mmcblk0*`
+//! (with `relrs` in-place CoW resize on `/dev/mmcblk0p1`), `mkfs.ext4` under RO `/newroot`,
+//! `/dev/ffx00`, and `/dev/fb0`.
 
 use super::modules_bringup::RoStockRootGuard;
-use super::{
-    MS_NOATIME, MS_RDONLY, is_mountpoint_active, mount_fs, sync, umount_strict, wait_block_dev,
-};
+use super::{MS_NOATIME, mount_fs, umount_strict, wait_block_dev};
 use crate::blkpg;
 use crate::fb_progress::{Fb0ProgressPresenter, FbProgressKind};
 use crate::path_a::{PathAOps, PathAProgressPhase, ProgressEmitKind, ProgressEmitThrottle};
-use crate::pid1_helper::{build_mkfs_ext4_args, sync_scratch_media_device};
+use crate::pid1_helper::build_mkfs_ext4_args;
 use crate::{OptionA2Error, WriteSafetyAuth};
-use mzd_boot_layout::{
-    DiskGeometry, RELFS_BULK_RESTORE_MOUNT_OPTS, build_fsck_relfs_args, build_mkfs_relfs_args,
-    validate_relfs_mount_opts,
-};
+use mzd_boot_layout::DiskGeometry;
 use std::fs::OpenOptions;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -30,7 +26,7 @@ const MKFS_EXT4_CANDIDATES: &[&str] = &[
 
 /// Configuration for constructing a [`Pid1PathAOps`] backend.
 pub(crate) struct Pid1PathAOpsConfig {
-    pub(crate) scratch_dev: PathBuf,
+    pub(crate) p1_dev: PathBuf,
     pub(crate) p1_dir: PathBuf,
     pub(crate) p3_dir: PathBuf,
     pub(crate) p4_dir: Option<PathBuf>,
@@ -43,7 +39,7 @@ pub(crate) struct Pid1PathAOpsConfig {
 }
 
 pub(crate) struct Pid1PathAOps<'a> {
-    scratch_dev: PathBuf,
+    p1_dev: PathBuf,
     p1_dir: PathBuf,
     p3_dir: PathBuf,
     p4_dir: Option<PathBuf>,
@@ -57,12 +53,13 @@ pub(crate) struct Pid1PathAOps<'a> {
     progress_throttle: ProgressEmitThrottle,
     started_at: Instant,
     last_tip_idx: Option<usize>,
+    car_writes_started: bool,
 }
 
 impl<'a> Pid1PathAOps<'a> {
     pub(crate) fn new(cfg: Pid1PathAOpsConfig, fb_prog: &'a mut Fb0ProgressPresenter) -> Self {
         Self {
-            scratch_dev: cfg.scratch_dev,
+            p1_dev: cfg.p1_dev,
             p1_dir: cfg.p1_dir,
             p3_dir: cfg.p3_dir,
             p4_dir: cfg.p4_dir,
@@ -76,7 +73,12 @@ impl<'a> Pid1PathAOps<'a> {
             progress_throttle: ProgressEmitThrottle::new(),
             started_at: Instant::now(),
             last_tip_idx: None,
+            car_writes_started: false,
         }
+    }
+
+    pub(crate) const fn car_writes_started(&self) -> bool {
+        self.car_writes_started
     }
 }
 
@@ -106,13 +108,26 @@ impl PathAOps for Pid1PathAOps<'_> {
         Ok(buf)
     }
 
-    fn write_mbr_and_verify(&mut self, mbr: &[u8; 512]) -> Result<(), OptionA2Error> {
+    fn unmount_p1_if_mounted(&mut self) -> Result<(), OptionA2Error> {
         let p1_str = self.p1_dir.to_string_lossy().to_string();
+        umount_strict(&p1_str, "pid1-umount-p1")
+    }
+
+    fn unmount_p3_and_p4(&mut self) -> Result<(), OptionA2Error> {
         let p3_str = self.p3_dir.to_string_lossy().to_string();
-        umount_strict(&p1_str, "pid1-pre-mbr-p1")?;
-        umount_strict(&p3_str, "pid1-pre-mbr-p3")?;
-        umount_strict("/tmp/mzd-data", "pid1-pre-mbr-data")?;
-        umount_strict("/tmp/mzd-p4", "pid1-pre-mbr-p4")?;
+        umount_strict(&p3_str, "pid1-umount-p3")?;
+        umount_strict("/tmp/mzd-data", "pid1-umount-data")?;
+        umount_strict("/tmp/mzd-p4", "pid1-umount-p4")?;
+        if let Some(ref p4) = self.p4_dir {
+            let p4_str = p4.to_string_lossy().to_string();
+            umount_strict(&p4_str, "pid1-umount-p4-cfg")?;
+        }
+        Ok(())
+    }
+
+    fn write_mbr_and_verify(&mut self, mbr: &[u8; 512]) -> Result<(), OptionA2Error> {
+        self.unmount_p1_if_mounted()?;
+        self.unmount_p3_and_p4()?;
 
         let f = OpenOptions::new()
             .read(true)
@@ -132,11 +147,11 @@ impl PathAOps for Pid1PathAOps<'_> {
                 "512-byte MBR readback mismatch after PID-1 write".to_string(),
             ));
         }
-        let (_p1_sec, p3_sec, p4_sec) = blkpg::sync_p1_p3_p4_from_mbr(&f, mbr)?;
+        let (p1_sec, p3_sec, p4_sec) = blkpg::sync_p1_p3_p4_from_mbr(&f, mbr)?;
         drop(f);
 
         if !wait_block_dev(
-            Path::new("/dev/mmcblk0p1"),
+            &self.p1_dev,
             "/sys/block/mmcblk0/mmcblk0p1/dev",
             30,
             Duration::from_millis(100),
@@ -145,6 +160,14 @@ impl PathAOps for Pid1PathAOps<'_> {
                 "/dev/mmcblk0p1 did not reappear after BLKPG sync".to_string(),
             ));
         }
+        let actual_p1_bytes = crate::probe_block_device_size_bytes_ro(&self.p1_dev)?;
+        let expected_p1_bytes = p1_sec.saturating_mul(512);
+        if actual_p1_bytes != expected_p1_bytes {
+            return Err(OptionA2Error::IntegrityMismatch(format!(
+                "kernel /dev/mmcblk0p1 size after BLKPG sync ({actual_p1_bytes} B) != MBR p1 ({expected_p1_bytes} B)"
+            )));
+        }
+
         if p3_sec > 0
             && !wait_block_dev(
                 Path::new("/dev/mmcblk0p3"),
@@ -154,7 +177,7 @@ impl PathAOps for Pid1PathAOps<'_> {
             )
         {
             return Err(OptionA2Error::Io(
-                "/dev/mmcblk0p3 did not appear after BLKPG sync".to_string(),
+                "/dev/mmcblk0p3 did not reappear after BLKPG sync".to_string(),
             ));
         }
         if p4_sec > 0
@@ -166,63 +189,18 @@ impl PathAOps for Pid1PathAOps<'_> {
             )
         {
             return Err(OptionA2Error::Io(
-                "/dev/mmcblk0p4 did not appear after BLKPG sync".to_string(),
+                "/dev/mmcblk0p4 did not reappear after BLKPG sync".to_string(),
             ));
         }
         Ok(())
     }
 
-    fn p1_dir(&self) -> &Path {
-        &self.p1_dir
+    fn p1_dev_path(&self) -> &Path {
+        &self.p1_dev
     }
 
     fn p3_dir(&self) -> &Path {
         &self.p3_dir
-    }
-
-    fn format_and_mount_p1(&mut self, _new_p1_sectors: u64) -> Result<(), OptionA2Error> {
-        let p1_str = self.p1_dir.to_string_lossy().to_string();
-        umount_strict(&p1_str, "pid1-format-p1-umount")?;
-        let mkfs_args = build_mkfs_relfs_args("/dev/mmcblk0p1")
-            .map_err(|e| OptionA2Error::SafetyInterlock(e.to_string()))?;
-        {
-            let tools = RoStockRootGuard::mount()?;
-            tools.run_tool(&["/sbin/mkfs.relfs"], &mkfs_args, "pid1-mkfs.relfs")?;
-        }
-        let _ = std::fs::create_dir_all(&self.p1_dir);
-        validate_relfs_mount_opts(RELFS_BULK_RESTORE_MOUNT_OPTS)
-            .map_err(|e| OptionA2Error::SafetyInterlock(e.to_string()))?;
-        mount_fs(
-            "/dev/mmcblk0p1",
-            &p1_str,
-            "relfs",
-            MS_NOATIME,
-            RELFS_BULK_RESTORE_MOUNT_OPTS,
-        )
-        .map_err(OptionA2Error::Io)
-    }
-
-    fn fsck_p1(&mut self) -> Result<(), OptionA2Error> {
-        // SAFETY: Flush all extracted RelFS data before unmounting for fsck.relfs.
-        unsafe {
-            sync();
-        }
-        let p1_str = self.p1_dir.to_string_lossy().to_string();
-        umount_strict(&p1_str, "pid1-fsck-p1-umount")?;
-        let fsck_args = build_fsck_relfs_args("/dev/mmcblk0p1", false)
-            .map_err(|e| OptionA2Error::SafetyInterlock(e.to_string()))?;
-        {
-            let tools = RoStockRootGuard::mount()?;
-            tools.run_tool(&["/sbin/fsck.relfs"], &fsck_args, "pid1-fsck.relfs")?;
-        }
-        mount_fs(
-            "/dev/mmcblk0p1",
-            &p1_str,
-            "relfs",
-            MS_RDONLY | MS_NOATIME,
-            "",
-        )
-        .map_err(OptionA2Error::Io)
     }
 
     fn format_and_mount_p3(&mut self, _p3_sectors: u64) -> Result<(), OptionA2Error> {
@@ -256,24 +234,6 @@ impl PathAOps for Pid1PathAOps<'_> {
         mount_fs("/dev/mmcblk0p4", &p4_str, "ext4", MS_NOATIME, "").map_err(OptionA2Error::Io)
     }
 
-    fn mount_existing_p4_rw(&mut self) -> Result<(), OptionA2Error> {
-        let Some(ref p4_dir) = self.p4_dir else {
-            return Ok(());
-        };
-        let p4_str = p4_dir.to_string_lossy().to_string();
-        if is_mountpoint_active(&p4_str) {
-            return Ok(());
-        }
-        let _ = wait_block_dev(
-            Path::new("/dev/mmcblk0p4"),
-            "/sys/block/mmcblk0/mmcblk0p4/dev",
-            30,
-            Duration::from_millis(100),
-        );
-        let _ = std::fs::create_dir_all(p4_dir);
-        mount_fs("/dev/mmcblk0p4", &p4_str, "ext4", MS_NOATIME, "").map_err(OptionA2Error::Io)
-    }
-
     fn ffx00_path(&self) -> &Path {
         &self.ffx00_path
     }
@@ -286,23 +246,14 @@ impl PathAOps for Pid1PathAOps<'_> {
         self.auth
     }
 
-    fn sync_scratch_media(&mut self) -> Result<(), String> {
-        sync_scratch_media_device(Some(&self.scratch_dev))
+    fn mark_car_writes_started(&mut self) {
+        self.car_writes_started = true;
     }
 
-    fn on_progress(
-        &mut self,
-        phase: PathAProgressPhase,
-        pct: u8,
-        eta: Option<&str>,
-        multi_minute_p1_copy: bool,
-    ) {
+    fn on_progress(&mut self, phase: PathAProgressPhase, pct: u8, eta: Option<&str>) {
         let now = Instant::now();
         let done = matches!(phase, PathAProgressPhase::Done);
-        let (tip_idx, tip_str) = if self.fb_kind == FbProgressKind::Installing
-            && multi_minute_p1_copy
-            && !done
-        {
+        let (tip_idx, tip_str) = if self.fb_kind == FbProgressKind::Installing && !done {
             let elapsed_s = now.saturating_duration_since(self.started_at).as_secs();
             match mzd_boot_menu::render::select_install_progress_tip(&self.install_tips, elapsed_s)
             {
@@ -313,9 +264,9 @@ impl PathAOps for Pid1PathAOps<'_> {
             (None, None)
         };
         let tip_changed = tip_idx != self.last_tip_idx;
-        let (kind, mono_pct) =
-            self.progress_throttle
-                .classify_monotonic(phase, pct, eta, multi_minute_p1_copy, now);
+        let (kind, mono_pct) = self
+            .progress_throttle
+            .classify_monotonic(phase, pct, eta, now);
         let emit_ui = matches!(kind, ProgressEmitKind::FullUiAndSerial) || tip_changed;
         if !emit_ui && matches!(kind, ProgressEmitKind::Skip) {
             return;
@@ -336,7 +287,6 @@ impl PathAOps for Pid1PathAOps<'_> {
                     pct: mono_pct,
                     step_label: phase.label(),
                     eta_label: eta,
-                    multi_minute_p1_copy,
                     done,
                     tip: tip_str,
                 });

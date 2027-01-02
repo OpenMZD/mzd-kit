@@ -2,19 +2,19 @@
 //! Linux PID-1 display (MAX9259 LVDS blank/wake), cpufreq, USB VBUS power, bench stdin, and
 //! Complete / Error confirmation wait loops prior to reboot.
 
-use super::scratch_ops::authorize_usb_devices_best_effort;
 use super::{
     B230400, CBAUD, CLOCAL, CREAD, CRTSCTS, CS8, CSIZE, CSTOPB, F_GETFL, F_SETFL, KernelTermios,
     O_NOCTTY, O_NONBLOCK, PARENB, PARODD, TCGETS, TCSETS, VipKeepaliveGuard, fcntl, ioctl, read,
     sync_and_reboot, wait_char_dev,
 };
-use crate::fb_progress::{Fb0ProgressPresenter, FbProgressKind};
+use crate::fb_progress::Fb0ProgressPresenter;
 use crate::pid1_helper::{
     LVDS_BRIGHTNESS_WAKE_SAFE, LVDS_PWRDWN_RESET_PULSE_MS, LVDS_WAKE_PASSES, USB_HOST1_PWR_ALIASES,
     USB_HOST1_PWR_GPIO, USB_OTG_PWR_ALIASES, USB_OTG_PWR_GPIO, VipKeepaliveStats,
     configure_cpufreq_at, encode_lvds_brightness_cmd, run_lvds_wake_passes, set_lvds_pwrdwn_gpio,
     set_sysfs_gpio_output,
 };
+use mzd_boot_menu::hw_linux::authorize_usb_devices_best_effort;
 use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -252,16 +252,6 @@ fn poll_bench_stdin_enter() -> bool {
     }
 }
 
-fn scratch_disk_sysfs_path(dev_path: &str) -> Option<PathBuf> {
-    let name = dev_path.strip_prefix("/dev/")?;
-    let disk: String = name.chars().take_while(|c| !c.is_ascii_digit()).collect();
-    if disk.starts_with("sd") && disk.len() <= 4 {
-        Some(PathBuf::from(format!("/sys/block/{disk}")))
-    } else {
-        None
-    }
-}
-
 pub(crate) fn stop_vip_and_log(vip_guard: Option<VipKeepaliveGuard>) -> VipKeepaliveStats {
     if let Some(guard) = vip_guard {
         let stats = guard.stop_and_join();
@@ -280,163 +270,6 @@ pub(crate) fn stop_vip_and_log(vip_guard: Option<VipKeepaliveGuard>) -> VipKeepa
     } else {
         VipKeepaliveStats::default()
     }
-}
-
-/// Best-effort fallback for `FlashHelperConfig::Update` (when `scratch_dev` is `None`):
-/// locate the first currently-inserted removable USB flash drive (`/sys/block/sd*`, skipping
-/// empty `size == 0` slots and dash SD readers like `Generic Ultra HS-COMBO`) so pulling the
-/// install USB stick updates `"Remove the USB drive..."` -> `"Drive removed."` live!
-fn find_present_removable_usb_sysfs_path() -> Option<PathBuf> {
-    let rd = std::fs::read_dir("/sys/block").ok()?;
-    let mut disks: Vec<String> = rd
-        .filter_map(|e| e.ok())
-        .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|n| n.starts_with("sd") && n.len() <= 4)
-        .collect();
-    disks.sort();
-    for disk in disks {
-        let base = PathBuf::from(format!("/sys/block/{disk}"));
-        let rem = std::fs::read_to_string(base.join("removable"))
-            .map(|s| s.trim() == "1")
-            .unwrap_or(false);
-        if !rem {
-            continue;
-        }
-        let sz = std::fs::read_to_string(base.join("size"))
-            .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .unwrap_or(0);
-        if sz == 0 {
-            continue;
-        }
-        let vendor = std::fs::read_to_string(base.join("device/vendor")).unwrap_or_default();
-        let model = std::fs::read_to_string(base.join("device/model")).unwrap_or_default();
-        if crate::scratch::classify_removable_sd_kind(&vendor, &model)
-            == crate::scratch::ScratchMediaKind::UsbDrive
-        {
-            return Some(base);
-        }
-    }
-    None
-}
-
-fn wait_complete_with_vip_guard(
-    fb_prog: &mut Fb0ProgressPresenter,
-    guard: &VipKeepaliveGuard,
-    kind: FbProgressKind,
-    disk_sys: Option<&Path>,
-    mut media_removed: bool,
-    mut auto_restart_s: Option<u8>,
-    bench_stdin: bool,
-) {
-    let mut last_tick = Instant::now();
-    let mut baseline = guard.ok_press_count();
-    loop {
-        if !media_removed {
-            // Hard USB/SD-removal gate (Restore Factory): ignore OK presses while media is
-            // still inserted and advance baseline so buffered clicks never auto-fire on pull.
-            baseline = guard.ok_press_count();
-            if let Some(p) = disk_sys
-                && mzd_boot_menu::hw_linux::is_removable_disk_sysfs_absent_or_empty(p)
-            {
-                media_removed = true;
-                fb_prog.present_complete(&crate::fb_progress::FbCompleteSpec {
-                    kind,
-                    media_removed: true,
-                    auto_restart_s: None,
-                });
-            }
-        } else {
-            let cur_ok = guard.ok_press_count();
-            let ok_triggered = cur_ok > baseline || (bench_stdin && poll_bench_stdin_enter());
-            if ok_triggered {
-                baseline = cur_ok;
-                if !mzd_boot_menu::hw_linux::is_reverse_gpio_engaged() {
-                    break;
-                }
-            }
-            if let Some(secs) = auto_restart_s
-                && Instant::now().saturating_duration_since(last_tick) >= Duration::from_secs(1)
-            {
-                last_tick = Instant::now();
-                if secs <= 1 {
-                    if !mzd_boot_menu::hw_linux::is_reverse_gpio_engaged() {
-                        break;
-                    }
-                } else {
-                    auto_restart_s = Some(secs - 1);
-                    fb_prog.present_complete(&crate::fb_progress::FbCompleteSpec {
-                        kind,
-                        media_removed,
-                        auto_restart_s,
-                    });
-                }
-            }
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
-pub(in crate::pid1_helper) fn wait_complete_and_reboot(
-    fb_prog: &mut Fb0ProgressPresenter,
-    vip_guard: Option<VipKeepaliveGuard>,
-    kind: FbProgressKind,
-    scratch_dev: Option<&str>,
-) -> ! {
-    let require_unplug = matches!(kind, FbProgressKind::Uninstalling);
-    let disk_sys = if require_unplug {
-        scratch_dev
-            .and_then(scratch_disk_sysfs_path)
-            .or_else(find_present_removable_usb_sysfs_path)
-    } else {
-        None
-    };
-    let media_removed = !require_unplug
-        || disk_sys
-            .as_ref()
-            .is_none_or(|p| mzd_boot_menu::hw_linux::is_removable_disk_sysfs_absent_or_empty(p));
-    let auto_restart_s = if require_unplug {
-        None
-    } else {
-        Some(mzd_boot_menu::state::DEFAULT_COMPLETE_AUTO_RESTART_S)
-    };
-    fb_prog.present_complete(&crate::fb_progress::FbCompleteSpec {
-        kind,
-        media_removed,
-        auto_restart_s,
-    });
-    mzd_boot_menu::diag_log::log_stdout("GL_FLASH_HELPER_WAIT_CONFIRM: kind=complete");
-
-    let bench_stdin = enable_bench_stdin_nonblock();
-    if let Some(ref guard) = vip_guard {
-        wait_complete_with_vip_guard(
-            fb_prog,
-            guard,
-            kind,
-            disk_sys.as_deref(),
-            media_removed,
-            auto_restart_s,
-            bench_stdin,
-        );
-    } else {
-        // No VIP keepalive thread (legacy fast single-sector path): keep readable briefly,
-        // well inside the 20 s cold-boot VIP watchdog window.
-        let started = Instant::now();
-        while Instant::now().saturating_duration_since(started) < Duration::from_secs(3) {
-            if bench_stdin && poll_bench_stdin_enter() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-    }
-
-    // Stop VIP keepalive BEFORE blanking LVDS to PWM=0 so the background VIP thread can never
-    // race a live brightness adjustment frame after blanking.
-    let _ = stop_vip_and_log(vip_guard);
-    fb_prog.blank_black();
-    blank_lvds_display_best_effort();
-    mzd_boot_menu::diag_log::flush_final_before_reboot_best_effort(None);
-    sync_and_reboot();
 }
 
 pub(in crate::pid1_helper) fn wait_error_and_reboot(

@@ -6,8 +6,8 @@
 
 use super::cpio_zst::extract_cpio_zst_with_limits;
 use super::{
-    TarTreePolicy, TarWritebackMode, extract_cpio_zst_to_dir_with_writeback,
-    hash_dir_tree_with_policy, verify_cpio_zst_file,
+    TarWritebackMode, extract_cpio_zst_to_dir_with_writeback, hash_os_rootfs_tree,
+    verify_cpio_zst_file,
 };
 use crate::cpio::{
     CPIO_MODE_DIR, CPIO_MODE_REG_EXEC, CPIO_MODE_REG_RO, CpioEntry, append_newc_entry,
@@ -408,7 +408,7 @@ fn multi_frame_zero_gap_zstd_and_hardlinks_extract_and_verify() {
     assert!(progress_points.windows(2).all(|w| w[0].0 <= w[1].0));
 
     assert_extracted_hardlinks_and_overlays(&dst, &dri_payload);
-    let tree = hash_dir_tree_with_policy(&dst, TarTreePolicy::OsRootfs, |_, _| {}).unwrap();
+    let tree = hash_os_rootfs_tree(&dst, |_, _| {}).unwrap();
     assert_eq!(tree.file_count, 10);
 }
 

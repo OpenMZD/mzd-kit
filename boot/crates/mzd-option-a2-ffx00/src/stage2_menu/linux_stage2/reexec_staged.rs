@@ -307,10 +307,6 @@ fn build_reexec_resume_plan(
         dev,
         bundle_rel,
         action: req.action,
-        scratch_dev: req
-            .scratch_dev
-            .and_then(|p| p.to_str())
-            .map(ToString::to_string),
         // Preserve live LVDS state across `execve`: when the interactive menu already painted the
         // 0% progress screen (`hw.lvds_awake == true`), keep `/dev/fb0` + LVDS lit seamlessly and
         // re-attach post-reexec via `Fb0Display::attach_active_best_effort()`. Headless staged

@@ -372,15 +372,17 @@ fn assert_pid1_action_env_and_uninstall_round_trip() {
     assert!(!should_auto_run_pid1(Some("option-a2-ffx00")));
     assert!(!should_auto_run_pid1(None));
 
-    // Parser fail-closed checks: retired non-Stage2 `uninstall`, `update`, and `path-a-install` MUST fail closed!
+    // Parser fail-closed checks: retired non-Stage2 actions MUST fail closed!
     assert!(parse_action_env("GL_FH_ACTION=bogus\n").is_err());
     assert!(parse_action_env("GL_FH_ACTION=uninstall\n").is_err());
     assert!(parse_action_env("GL_FH_ACTION=update\n").is_err());
     assert!(parse_action_env("GL_FH_ACTION=path-a-install\n").is_err());
-    assert!(parse_action_env("GL_FH_ACTION=path-a-uninstall\nUNKNOWN_KEY=1\n").is_err());
+    assert!(parse_action_env("GL_FH_ACTION=path-a-uninstall\n").is_err());
+    assert!(parse_action_env("GL_FH_ACTION=stage2-menu\nUNKNOWN_KEY=1\n").is_err());
     assert!(matches!(
-        parse_action_env("GL_FH_ACTION='path-a-uninstall'\nGL_FH_OS_NAME='Greenlight'\n").unwrap(),
-        FlashHelperConfig::PathAUninstall { .. }
+        parse_action_env("GL_FH_ACTION='stage2-menu'\nGL_FH_INITIAL_SCREEN='confirm-install'\n")
+            .unwrap(),
+        FlashHelperConfig::Stage2Menu { .. }
     ));
 
     // Retired `flash-helper-exec` subcommand must be rejected while `revert` remains intact.
@@ -600,13 +602,6 @@ fn phase2b_vip_keepalive_policy_and_relfs_spidev_resolvers() {
         kexec_module_path: None,
         bench_stdin: false,
         cancel_exits_to_stock: false,
-    }));
-    assert!(requires_vip_keepalive(&FlashHelperConfig::PathAUninstall {
-        factory_sector0_path: PathBuf::from("/gl-fh/factory-sector0.bin"),
-        os_name: "Custom OS".to_string(),
-        scratch_dev: None,
-        boot1_path: None,
-        expected_stock_sha256: None,
     }));
 
     // relfs & spidev.ko module resolvers (including -localversion fallback & symlink refusal!)
@@ -934,21 +929,21 @@ fn pid1_path_a_action_env_ext4_mmc_and_elf_interp_parser() {
         resolve_ext4_module_paths,
     };
 
-    // Retired legacy `path-a-install` and `update` actions MUST fail closed!
+    // Retired legacy `path-a-install`, `path-a-uninstall`, and `update` actions MUST fail closed!
     assert!(parse_action_env("GL_FH_ACTION=path-a-install\n").is_err());
+    assert!(parse_action_env("GL_FH_ACTION=path-a-uninstall\n").is_err());
     assert!(parse_action_env("GL_FH_ACTION=update\n").is_err());
 
-    let raw_uninstall = "GL_FH_ACTION=path-a-uninstall\nGL_FH_OS_NAME=Greenlight 0.5.0\nGL_FH_SCRATCH_DEV=/dev/sdb1\n";
-    let cfg_u = parse_action_env(raw_uninstall).expect("parse path-a-uninstall");
-    assert!(requires_vip_keepalive(&cfg_u));
+    let raw_stage2 = "GL_FH_ACTION=stage2-menu\nGL_FH_INITIAL_SCREEN=confirm-restore\n";
+    let cfg_s2 = parse_action_env(raw_stage2).expect("parse stage2-menu");
+    assert!(requires_vip_keepalive(&cfg_s2));
     assert!(matches!(
-        cfg_u,
-        FlashHelperConfig::PathAUninstall {
-            scratch_dev: Some(ref d),
+        cfg_s2,
+        FlashHelperConfig::Stage2Menu {
+            initial_screen: option_a2_ffx00::stage2_menu::Stage2InitialScreen::ConfirmRestore,
             ..
-        } if d == "/dev/sdb1"
+        }
     ));
-    assert!(parse_action_env(&raw_uninstall.replace("/dev/sdb1", "/dev/mmcblk0p2")).is_err());
 
     // Stock 3.0.35 ext4 & eMMC module resolution order
     let tmp = TempDir::new("ext4-mmc-mods");
@@ -982,7 +977,7 @@ fn pid1_path_a_action_env_ext4_mmc_and_elf_interp_parser() {
     assert!(mmc_mods[1].ends_with("kernel/drivers/mmc/host/sdhci.ko"));
     assert!(mmc_mods[2].ends_with("kernel/drivers/mmc/host/sdhci-platform.ko"));
     assert!(mmc_mods[3].ends_with("kernel/drivers/mmc/card/mmc_block.ko"));
-    assert!(option_a2_ffx00::pid1_helper::needs_mmc_modules(&cfg_u));
+    assert!(option_a2_ffx00::pid1_helper::needs_mmc_modules(&cfg_s2));
 
     // Verify 32-bit LE ELF PT_INTERP parser (dynamic vs static ELF)
     let mut elf = vec![0u8; 256];
@@ -1276,25 +1271,6 @@ fn pid1_cpufreq_governor_and_scratch_sync_device_guards() {
         option_a2_ffx00::pid1_helper::configure_cpufreq_at(dir_none.path()),
         "none (unsupported; available=conservative)"
     );
-
-    let sync_dir = TempDir::new("pid1-scratch-sync");
-    let scratch_file = sync_dir.path().join("mock-usb-blk.img");
-    fs::write(&scratch_file, b"USB-SCRATCH-SYNC-TEST").unwrap();
-    assert!(option_a2_ffx00::pid1_helper::sync_scratch_media_device(Some(&scratch_file)).is_ok());
-
-    let sym_dev = sync_dir.path().join("mock-usb-symlink");
-    std::os::unix::fs::symlink(&scratch_file, &sym_dev).unwrap();
-    assert!(
-        option_a2_ffx00::pid1_helper::sync_scratch_media_device(Some(&sym_dev)).is_err(),
-        "sync_scratch_media_device must reject symlinked device path fail-closed"
-    );
-    assert!(
-        option_a2_ffx00::pid1_helper::sync_scratch_media_device(Some(
-            &sync_dir.path().join("does-not-exist-dev")
-        ))
-        .is_err(),
-        "sync_scratch_media_device must fail closed on missing device path"
-    );
 }
 
 #[test]
@@ -1317,25 +1293,7 @@ fn pid1_vip_link_mini_edge_dedupes_commander_ok() {
 }
 
 #[test]
-fn relfs_fastpath_uses_4k_blocks_trans_5020_and_forbids_ignoresync_or_trans_zero() {
-    use mzd_boot_layout::{
-        RELFS_BULK_RESTORE_MOUNT_OPTS, RELFS_LOGICAL_BLOCK_SIZE, build_mkfs_relfs_args,
-        validate_relfs_mount_opts,
-    };
-
-    assert_eq!(RELFS_LOGICAL_BLOCK_SIZE, 4096);
-    assert_eq!(
-        build_mkfs_relfs_args("/dev/mmcblk0p1").unwrap(),
-        vec!["/dev/mmcblk0p1", "-B:4096", "-V:3", "-NoConfirm"]
-    );
-    assert_eq!(RELFS_BULK_RESTORE_MOUNT_OPTS, "trans=5020");
-    assert!(validate_relfs_mount_opts(RELFS_BULK_RESTORE_MOUNT_OPTS).is_ok());
-    assert!(validate_relfs_mount_opts("ignoresync").is_err());
-    assert!(validate_relfs_mount_opts("noatime,ignoresync").is_err());
-    assert!(validate_relfs_mount_opts("trans=0").is_err());
-    assert!(validate_relfs_mount_opts("noatime,trans=0").is_err());
-
-    // Source-level negative guard: PID-1 helper and CLI must never pass `ignoresync` or `trans=0`.
+fn relrs_inplace_migration_forbids_legacy_mkfs_relfs_and_unsafe_mount_opts() {
     let read_rs_tree = |rel_stem: &str| -> String {
         let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let single = base.join(format!("{rel_stem}.rs"));
@@ -1366,20 +1324,20 @@ fn relfs_fastpath_uses_4k_blocks_trans_5020_and_forbids_ignoresync_or_trans_zero
     let pid1_src = read_rs_tree("pid1_helper");
     let mut cli_src = read_rs_tree("main");
     cli_src.push_str(&read_rs_tree("cli"));
-    assert!(
-        pid1_src.contains("RELFS_BULK_RESTORE_MOUNT_OPTS")
-            && pid1_src.contains("validate_relfs_mount_opts"),
-        "pid1_helper must mount RelFS bulk restore via validated RELFS_BULK_RESTORE_MOUNT_OPTS"
-    );
     for (name, src) in [("pid1_helper", pid1_src), ("main+cli", cli_src)] {
-        assert!(
-            !src.to_ascii_lowercase().contains("ignoresync"),
-            "{name} must never reference forbidden relfs `ignoresync` option"
-        );
-        assert!(
-            !src.to_ascii_lowercase().contains("trans=0"),
-            "{name} must never reference forbidden relfs `trans=0` option"
-        );
+        let low = src.to_ascii_lowercase();
+        for forbidden in [
+            "mkfs.relfs",
+            "fsck.relfs",
+            "ignoresync",
+            "trans=0",
+            "mzd_recovery",
+        ] {
+            assert!(
+                !low.contains(forbidden),
+                "{name} must never reference retired `{forbidden}`"
+            );
+        }
     }
 }
 

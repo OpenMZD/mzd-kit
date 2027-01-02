@@ -90,7 +90,7 @@ Per **"Safe by default, overridable on purpose"**, a blank OS gets automatic Rev
   - **You own every baseline hardware loop:** feeding `DO_WDI` (`400 ms`) + VIP `0x0030` watchdog keepalive (otherwise the Renesas VIP MCU resets the CPU), Reverse camera presentation, LVDS brightness control, and clean ACC-OFF shutdown inside the `410 ms` USB rail drop.
 - **Brightness & screen-off overrides:**
   - Never blank the 7″ TN-LVDS backlight to `0` while Reverse is active, and respect off-axis daytime glare / night contrast floors (see [`docs/mazda-ux-invariants.md`](mazda-ux-invariants.md)).
-- **Universal bootloader recovery stays unbreakable:** **Hold `Back` while booting** (from key-on, or right after Mazda's 10-second `Back + Nav + Mute` hard reset) opens standalone Commander-only Stage 2 `mzd-boot` directly off kernel-RO `mmcblk0p3` (`0 ms` overhead on normal boot, 100% ghost-touch immune, physical `★` Favorites default toggle, 3-strike trial fallback to Stage 2 / Stock, live USB hotplug, instant `WDOG1` `Exit`, and 0-byte-diff **Restore Factory** with any ordinary `>= 3 GB` USB/SD, even if `mzdd` is disabled or your OS crashed / ran `rm -rf /`). See [`docs/MZD_BOOT_GUIDE.md`](MZD_BOOT_GUIDE.md). Unplugging a Try USB stick or dropping a 0-byte `boot-stock` file on any FAT32 USB stick also boots **Mazda Connect** directly.
+- **Universal bootloader recovery stays unbreakable:** **Hold `Back` while booting** (from key-on, or right after Mazda's 10-second `Back + Nav + Mute` hard reset) opens standalone Commander-only Stage 2 `mzd-boot` directly off kernel-RO `mmcblk0p3` (`0 ms` overhead on normal boot, 100% ghost-touch immune, physical `★` Favorites default toggle, 3-strike trial fallback to Stage 2 / Stock, live USB hotplug, instant `WDOG1` `Exit`, and Zero-USB `~5 s` 0-byte-diff **Restore Factory**, even if `mzdd` is disabled or your OS crashed / ran `rm -rf /`). See [`docs/MZD_BOOT_GUIDE.md`](MZD_BOOT_GUIDE.md). Unplugging a Try USB stick or dropping a 0-byte `boot-stock` file on any FAT32 USB stick also boots **Mazda Connect** directly.
 
 ---
 
@@ -114,7 +114,7 @@ Per **"Safe by default, overridable on purpose"**, a blank OS gets automatic Rev
 
 ## Related Guides
 
-- [`docs/MZD_BOOT_GUIDE.md`](MZD_BOOT_GUIDE.md): Standalone `mzd-boot` user guide (`Hold Back`, `★` default, `Restore Factory`, `MZD_RECOVERY/` power-cut safety)
+- [`docs/MZD_BOOT_GUIDE.md`](MZD_BOOT_GUIDE.md): Standalone `mzd-boot` user guide (`Hold Back`, `★` default, Zero-USB `Restore Factory`, `relrs` CoW power-cut safety)
 - [`docs/CAPABILITIES.md`](CAPABILITIES.md): Plain-English capability catalog with honest verification status and known Gen-1 gaps
 - [`docs/NORTH_STAR.md`](NORTH_STAR.md): Mission, three-repo architecture, and the 7 Design Principles
 - [`docs/BUILD_AN_OS.md`](BUILD_AN_OS.md): Quickstart, simulator loop, and packaging guide

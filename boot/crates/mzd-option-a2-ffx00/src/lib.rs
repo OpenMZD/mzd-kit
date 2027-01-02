@@ -32,7 +32,6 @@ pub mod mzf1;
 pub mod path_a;
 pub mod pid1_helper;
 pub mod preflight;
-pub mod scratch;
 pub use mzd_boot_layout::sha256;
 mod stage1_install;
 pub mod stage2_menu;

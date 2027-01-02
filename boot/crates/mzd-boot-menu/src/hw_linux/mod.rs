@@ -30,8 +30,6 @@ mod linux_ffi;
 mod rcu_umount;
 #[cfg(target_os = "linux")]
 mod runner;
-#[cfg(target_os = "linux")]
-mod scratch_scanner;
 mod sysfs;
 #[cfg(target_os = "linux")]
 mod usb_scanner;
@@ -43,7 +41,7 @@ mod vip_protocol;
 #[cfg(test)]
 mod tests;
 
-pub use bundle_staging::{build_usb_bundle_info_from_report, stage_usb_stock_toob_fallback};
+pub use bundle_staging::build_usb_bundle_info_from_report;
 pub use gpio_lvds::{
     compute_lvds_brightness_level, encode_lvds_brightness_cmd, find_exported_sysfs_gpio_dir,
     initial_last_sent_brightness, kick_hw_wdi_at, percent_to_stock_boot_pwm, set_lvds_pwrdwn_gpio,
@@ -62,11 +60,11 @@ pub use jobs::{run_with_keepalive, NonBlockingJob};
 pub use rcu_umount::umount2_rcu_safe;
 pub use rcu_umount::{run_with_rcu_kicker, MNT_DETACH, UMOUNT_RCU_KICK_INTERVAL_MS};
 pub use sysfs::{
-    block_disk_name_from_dev_path, classify_removable_scratch_kind, encode_linux_dev,
-    ensure_dev_node_from_sysfs, ensure_dev_node_major_minor, is_removable_disk_absent_or_empty,
+    block_disk_name_from_dev_path, encode_linux_dev, ensure_dev_node_from_sysfs,
+    ensure_dev_node_major_minor, is_removable_disk_absent_or_empty,
     is_removable_disk_absent_or_empty_at, is_removable_disk_sysfs_absent_or_empty,
-    parse_sysfs_dev_major_minor, probe_empty_removable_scsi_disk, sniff_unsupported_fs_magic,
-    wait_dev_node_from_sysfs, SysfsDevKind, UnsupportedFsKind,
+    parse_sysfs_dev_major_minor, probe_empty_removable_scsi_disk, wait_dev_node_from_sysfs,
+    SysfsDevKind,
 };
 #[cfg(unix)]
 pub use vip_io::VipIrqPin;
@@ -228,9 +226,6 @@ pub struct StandaloneMenuConfig {
     pub initial_screen: InitialScreen,
     /// Bounded USB enumeration settle wait (ms) for `--initial-screen confirm-install`.
     pub usb_settle_ms: u64,
-    /// Optional RAM destination to stage `<usb>/MZD_RECOVERY/stock-ffx00.bin` when no
-    /// on-board `/lib/stock/ffx00-stock.bin` exists (Bone-Stock first-time install handoff).
-    pub stock_toob_fallback_dst: Option<PathBuf>,
     /// Strictly opt-in HIL/bench serial stdin input (`--bench-stdin`, ONLY passed by init when
     /// `/proc/cmdline` explicitly contains `mzd.bench=1`). Always `false` on production boots!
     pub bench_stdin: bool,
@@ -258,7 +253,6 @@ impl Default for StandaloneMenuConfig {
             skip_hw_probe: false,
             initial_screen: InitialScreen::Menu,
             usb_settle_ms: DEFAULT_USB_SETTLE_MS,
-            stock_toob_fallback_dst: None,
             bench_stdin: false,
             watch_removed_dev: None,
             skip_initial_screen_override: false,
@@ -274,13 +268,8 @@ impl Default for StandaloneMenuConfig {
 /// `UninstallStock`), then cleanly unmounting and releasing DRM master on `Drop`.
 pub struct StandaloneMenuOutcome {
     pub action: MenuAction,
-    /// Verified writable `>= 3 GiB` removable USB/SD scratch block device (if detected).
-    pub scratch_dev: Option<PathBuf>,
     /// Verified OS USB bundle block device (if detected).
     pub usb_dev: Option<PathBuf>,
-    /// Populated when a Bone-Stock USB handoff staged `<usb>/MZD_RECOVERY/stock-ffx00.bin`
-    /// into RAM during USB settle/detection.
-    pub recovered_stock_toob: Option<PathBuf>,
     /// Latest calibrated 12 V automotive battery voltage (`mV`) received from VIP ATOD (`0x0081`),
     /// used by Stage 2's pre-install `MIN_SAFE_BATTERY_MV` (`11.0 V`) interlock.
     pub last_battery_mv: Option<u16>,
@@ -350,26 +339,6 @@ where
 /// Return `true` iff FMVSS 111 Reverse gear is engaged (fails closed `true` on corrupt state).
 pub fn is_reverse_gpio_engaged() -> bool {
     mzd_boot_kexec::kexec::probe_reverse_engaged(None, None).unwrap_or(true)
-}
-
-/// True iff `LiveScratchScanner` is permitted to run RW `>= 3 GiB` scratch probes on `screen`.
-/// Gated strictly to `Screen::ConfirmUninstall` so `Main` / `MainWithUsb` / `ConfirmInstall`
-/// perform strictly ZERO RW mounts, ZERO FAT32 `statvfs` scans, and ZERO `.mzd-boot-probe` fsyncs!
-pub fn should_poll_scratch_scanner(allow_uninstall: bool, screen: &crate::state::Screen) -> bool {
-    allow_uninstall && matches!(screen, crate::state::Screen::ConfirmUninstall { .. })
-}
-
-/// True iff leaving `Screen::ConfirmUninstall` should invalidate cached `LiveScratchScanner` state
-/// (any transition out of `ConfirmUninstall` except committing `MenuAction::UninstallStock`, which
-/// still consumes the verified `scratch_dev` handle).
-pub fn should_reset_scratch_on_transition(
-    prev: &crate::state::Screen,
-    next: &crate::state::Screen,
-    action: &MenuAction,
-) -> bool {
-    matches!(prev, crate::state::Screen::ConfirmUninstall { .. })
-        && !matches!(next, crate::state::Screen::ConfirmUninstall { .. })
-        && !matches!(action, MenuAction::UninstallStock)
 }
 
 /// Optional short transition screen title painted when leaving the standalone menu.

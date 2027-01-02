@@ -35,7 +35,7 @@ Mode B: Two-Stage Daily-Driver Install (4-Partition eMMC + Bare-Metal Stage 1)
 | --- | --- | --- | --- |
 | SPI-NOR (`mtd0..mtd8`) | `8 MiB` | IBS (`mtd0`), boot-select (`mtd1`), IBC1/IBC2 (`mtd2`/`mtd3`), config, fail-safe (`mtd7`) | **PERMANENTLY READ-ONLY** (SHA-256 preflight allowlist on `mtd0`/`mtd2`/`mtd3` only) |
 | Raw NAND `/dev/ffx00` | Dynamically probed via `BLKGETSIZE64` (`22,908,928 B` = `44,744` sectors on `74.00.324A`) | Stock `TOOB` table (Sector 0) + Stock `zImage`/`cmdline`/`initrd` (`1..=7,788`, `3.99 MiB`) + `~17.8 MiB` unused tail | Tiny `~77 KiB` bare-metal Stage 1 SPL (`MZD1 abi_ver=2`, `1.85–2.06 s` flash) in dynamic unused tail; Stock payload sectors preserved intact; `BLKFLSBUF` SHA-256 readback before atomic Sector-0 flip |
-| Raw NAND `/dev/ffx01p1` | RelFS | Stock Linux `3.0.35` rootfs (`/jci`, `/sbin/mkfs.relfs`, `/lib/modules/3.0.35/...`) | Read-only reference during Stage 2 (never formatted or wiped by `mzd-boot`) |
+| Raw NAND `/dev/ffx01p1` | RelFS | Stock Linux `3.0.35` rootfs (`/jci`, `/sbin/mkfs.ext4`, `/lib/modules/3.0.35/...`) | Read-only reference during Stage 2 (`spidev.ko`, `mkfs.ext4`, `/jci/version.ini`; never formatted or wiped by `mzd-boot`) |
 | eMMC `mmcblk0` (`usdhc3`) | `7,684,096` sectors (`3,934,257,152 B` = `3,752 MiB`, `MMC04G`) | Out-of-order MBR: `mmcblk0p2` (`data_persist`, sectors `16..=1,171,967` = `572.24 MiB`, **FIRST on disk**) + `mmcblk0p1` (`resources`, sectors `1,171,968..=7,684,095` = `3,179.75 MiB`, **AT TAIL**, RelFS mounted RO by Stock) | **Dynamic end-sector shrink of `mmcblk0p1` only**; **`mmcblk0p2` (`16..=1,171,967`) & `mmcblk0p1` start (`1,171,968`) 100% untouched**; **`p3` (`16 MiB` RO Stage 2) + `p4` (`512–1,968 MiB` RW OS sandbox) carved cleanly at the tail (`4 MiB`-aligned)** |
 | eMMC `boot1` (`hwpart 2`) | `1–4 MiB` (`>= 512 KiB`) | Unused by Stock (clean `0x00`/`0xFF` canvas verified upfront by Guard #1) | Atomic dual-sector **`MZB1 v2`** (`sectors 1 & 5`) + write-once mirrored **`MZF1`** factory Sector-0 anchor (`sectors 2..3 & 6..7`); scrubbed back to exact recorded factory fill on Restore Factory (`PARTITION_ACCESS=0`) |
 | eMMC `boot0` / `rpmb` | Hardware areas (`boot0` = `1 MiB`) | Factory reserved | **PERMANENTLY OFF-LIMITS** |
@@ -51,18 +51,17 @@ Measured directly on Mazda Connect Gen-1 `74.00.324A` (`fdisk -lu /dev/mmcblk0`,
 | 3 | *(unused)* | - | - | - | - | `0x00` | - |
 | 4 | *(unused)* | - | - | - | - | `0x00` | - |
 
-Stock `3.0.35` rootfs includes `/sbin/mkfs.relfs` (`507,947 B`), `/sbin/fsck.relfs` (`505,089 B`), `/sbin/mkfs.ext4`, `/sbin/e2fsck`, `/sbin/fdisk` (BusyBox), and `/sbin/losetup` (no `sfdisk` or `parted`), so `mzd-boot-layout::two_stage_mbr` directly patches only MBR entries `p1` (`446..462`), `p3` (`478..494`), and `p4` (`494..510`) while leaving `0..446`, raw 16-byte `p2` (`462..478`), and `0x55AA` (`510..512`) bit-for-bit untouched.
+Stock `3.0.35` rootfs includes `/sbin/mkfs.ext4`, `/sbin/e2fsck`, `/sbin/fdisk` (BusyBox), and `/sbin/losetup` (no `sfdisk` or `parted`), so `mzd-boot-layout::two_stage_mbr` directly patches only MBR entries `p1` (`446..462`), `p3` (`478..494`), and `p4` (`494..510`) while leaving `0..446`, raw 16-byte `p2` (`462..478`), and `0x55AA` (`510..512`) bit-for-bit untouched.
 
-### 2.2 Verified Loopback `mkfs.relfs` & `fsck.relfs` Calibration
+### 2.2 In-Place `relrs` CoW RelFS Shrink & Grow
 
-Verified on live Stock `74.00.324A` using an isolated tmpfs loopback device (zero internal eMMC writes):
+`mzd-option-a2-ffx00` resizes `/dev/mmcblk0p1` directly **in place via Copy-on-Write (`relrs`, `default-features = false`, `#![forbid(unsafe_code)]`)** with zero temporary USB backup and zero `mkfs.relfs` reformat:
 
-- **Stock `mmcblk0p1` Master Block (`0x40 'MAST'`):** Datalight Reliance Nitro `v2.7.1 Build 2175BA`, **`512 B`** logical block size (`0x00000200` at offset `0x48`), **`6,512,128`** blocks (`0x00635e00` at offset `0x4c`).
-- **Mandatory `DevName`-First CLI Contract:** Passing options before `DevName` fails with status `0x10310002`:
-  - Format: `/sbin/mkfs.relfs <DevName> -B:4096 -V:3 -NoConfirm` (`RC=0`; `4096 B` logical block size matching Stock `/` & `/tmp/mnt/data`, `53 KiB` format overhead + `~2.3 MiB` / `0.26%` tail slack across 1,184 files, delivering `3.16×` write & `2.0×` read throughput vs `-B:512`)
-  - Verify: `/sbin/fsck.relfs <DevName> -V:3` (`RC=0`; `-Quick` for superficial header probe)
-  - Bulk-restore mount options: `MS_NOATIME` + `trans=5020` (`VOLFULL | UMOUNT | SYNC`; NEVER `ignoresync` or `trans=0`!)
-- **Conservative Shrink Policy (`ShrinkPolicy::default()`):** Retains `+5%` overhead + `16 MiB` fixed metadata + `32 MiB` hard safety floor (and up to `256 MiB` Stock update cushion when space permits), clamping gracefully only to preserve `16 MiB` `p3` and `p4 >= 512 MiB`.
+- **Direct RO Inspection & Dry-Run Preflight:** Opens `/dev/mmcblk0p1` read-only via `relrs::volume::Volume::open` + `inspect_report(false)` (verifying `!has_corrupt_backup_slot`, no `relfs.ko` mount of `p1` needed), computes `(live_data_blocks + live_metadata_blocks) * block_size` + regional `74.x` floor (`NA >= 920` / `4A >= 1,980` / `EU >= 2,415 MiB`), and runs `relrs::resize::shrink_volume(..., ResizeOptions { dry_run: true, record_write_log: false, no_truncate: true })` before any write to any partition.
+- **Exact MBR-to-`MAST` `1:1` Geometry Ordering (Empirically Required by Datalight `fsck.relfs -V:3`):**
+  - **Install (Shrink):** Run `relrs::resize::shrink_volume_with_progress(..., no_truncate: true)` FIRST -> commit 4-part MBR (`p1 = new_blocks * 8` sectors, `p2` bit-exact immutable, `p3` `16 MiB`, `p4` remainder) + `BLKPG` sync -> verify `Volume::open("/dev/mmcblk0p1")` sees exact `backing_size_bytes == master.volume_bytes()`.
+  - **Restore Factory (Grow, Zero USB):** Restore exact factory 2-part MBR + `BLKPG` sync FIRST -> run `relrs::resize::grow_volume_with_progress(..., no_truncate: true)` -> verify `Volume::open("/dev/mmcblk0p1")` sees exact `backing_size_bytes == master.volume_bytes()` BEFORE reverting `/dev/ffx00` Sector 0 & scrubbing `boot1`.
+- **Conservative Shrink Policy (`ShrinkPolicy::for_region`):** Retains `+5%` overhead + `16 MiB` fixed metadata + `32 MiB` hard safety floor (and up to `256 MiB` Stock update cushion when space permits), clamping gracefully only to preserve `16 MiB` `p3` and `p4 >= 512 MiB`.
 
 ---
 
@@ -131,15 +130,15 @@ mmcblk0p4 (512–1,968 MiB ext4, ONLY writable user-area partition under Patch 0
 
 ## 5. Safe Install, Update & 100% Factory Revert Flow
 
-1. **Read-Only Preflight (4 Storage Guards):** Run `classify_cmu_storage()`, verify `boot1` clean canvas, verify SPI-NOR allowlist, compute dynamic `Ffx00Layout` and `TwoStageInstallPlan`, and confirm VIP ATOD `>= 11.0 V`. Refuse calmly with `CMU-*` code + instant `WDOG1` `[ Exit ]` if anything is unsafe (**0 bytes written**).
-2. **Backup & Sync (Zero Car Writes Yet):** Stream `p1` to `MZD_RECOVERY/p1-backup.tar` alongside `mbr-factory.bin`, `ffx00-sector0.bin`, and `journal.toml`, verify SHA-256, and flush physical USB/SD flash via `sync(2) + fsync(blkdev)` (`440e3ae`).
-3. **Pure-Stock-`3.0.35` Stage 2 Execution (With Compile-Time-Guarded VIP SPI Keepalive):**
-   - Write 4-partition MBR (`p1` shrunk, `p2` bit-identical, `p3` `16 MiB` + `p4` remainder).
-   - Format shrunk `p1` with Stock `/sbin/mkfs.relfs /dev/mmcblk0p1 -B:4096 -V:3 -NoConfirm`, mount `noatime,trans=5020`, restore + SHA-256 verify all `p1` files, run `/sbin/fsck.relfs /dev/mmcblk0p1 -V:3`, and verify committed metadata.
+1. **Read-Only Preflight (4 Storage Guards + `relrs` Dry-Run):** Run `classify_cmu_storage()`, verify `boot1` clean canvas, verify SPI-NOR allowlist, compute dynamic `Ffx00Layout` and `TwoStageInstallPlan` directly from `relrs::volume::Volume::open` + `inspect_report(false)`, run `relrs::resize::shrink_volume(..., dry_run: true, no_truncate: true)`, and confirm VIP ATOD `>= 11.0 V`. Refuse calmly with `CMU-*` code + instant `WDOG1` `[ Exit ]` if anything is unsafe (**0 bytes written**; USB remains strictly read-only!).
+2. **Pure-Stock-`3.0.35` Stage 2 Execution (With Compile-Time-Guarded VIP SPI Keepalive, `~30 s`):**
+   - Run idempotent `relrs::resize::shrink_volume_with_progress("/dev/mmcblk0p1", target_p1_bytes, no_truncate: true)` (relocating tail extents via CoW before atomic Block 0 flip).
+   - Write 4-partition MBR (`p1` = exact `new_blocks * 8` sectors, `p2` bit-identical, `p3` `16 MiB` + `p4` remainder) + `BLKPG` partition sync, and strictly verify `Volume::open("/dev/mmcblk0p1")` sees exact `backing_size_bytes == master.volume_bytes()`.
    - Format `p3` and `p4` as `ext4`, populate `p3:/mzd-boot/factory/*`, populate `p4:/mzd-boot/os/{boot,rootfs,meta.toml}`, and commit `MZB1 v2` (`InstallComplete` → `trial_pending = 1`) + write-once `MZF1` on `boot1`.
    - Flash `~77 KiB` Stage 1 (`MZD1 abi_ver=2`) into `/dev/ffx00` tail (`1.85–2.06 s`), run `fsync` + `ioctl(BLKFLSBUF)` SHA-256 readback, and flip Sector 0 **last**.
-   - Require physical USB/SD removal on `ActionComplete` before enabling `Restart`.
-4. **100% Bone-Stock Restore Factory (0-Byte Diff):**
-   - Back up shrunk `p1` to `>= 3 GB` USB/SD + `sync(2) + fsync(blkdev)`.
-   - Restore factory `/dev/ffx00` Sector 0 **first** (unit immediately boots bone-stock even if power drops later!), then refill tail back to `0xFE`.
-   - Restore exact 512 B factory MBR (`p1` expanded, `p3`/`p4` removed, `p2` untouched), reformat & restore full `p1` with Stock `mkfs.relfs`/`fsck.relfs`, scrub `boot1` back to exact recorded factory fill (`PARTITION_ACCESS=0`), and delete `MZD_RECOVERY/`.
+   - Require physical USB removal on `ActionComplete` before enabling `Restart`.
+3. **Zero-USB 100% Bone-Stock Restore Factory (`~5 s`, 0-Byte Diff):**
+   - Load verified factory MBR (`p3:/mzd-boot/factory/mbr-factory.bin`, or deterministic reconstruction matching immutable `p2`) + verified factory `/dev/ffx00` Sector 0 (preserving live valid `FactoryStock` if post-`.up`) into RAM; verify `Volume::open(p1)` clean; unmount `p3`/`p4`.
+   - Restore exact `512 B` factory 2-part MBR (`p1` expanded, `p3`/`p4` removed, `p2` untouched) + `BLKPG` sync **first**.
+   - Run `relrs::resize::grow_volume_with_progress("/dev/mmcblk0p1", factory_p1_bytes, no_truncate: true)` and strictly verify `Volume::open` `1:1` `backing_size_bytes == master.volume_bytes()`.
+   - **Only after `p1` is grown & verified:** restore factory `/dev/ffx00` Sector 0 (or preserve live valid `FactoryStock`) + scrub `/dev/ffx00` tail past live `stock_protected_end_excl`, then scrub `boot1` back to exact recorded factory fill (`PARTITION_ACCESS=0`).

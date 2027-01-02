@@ -27,7 +27,6 @@ struct ProgressBodySpec<'a> {
     pct: u8,
     step_label: &'a str,
     eta_label: Option<&'a str>,
-    multi_minute_p1_copy: bool,
     done: bool,
 }
 
@@ -45,7 +44,7 @@ pub(super) fn render_progress_screen(
     } else {
         None
     };
-    let (title_head, title_ver, steps, multi_minute) = match kind {
+    let (title_head, title_ver, steps) = match kind {
         ProgressKind::FirstTimeInstall => {
             let (usb_base, usb_ver) = state.usb_name_and_version();
             let head = if usb_base.is_empty() {
@@ -53,7 +52,7 @@ pub(super) fn render_progress_screen(
             } else {
                 format!("Installing {usb_base}")
             };
-            (head, usb_ver, &FIRST_INSTALL_STEPS, true)
+            (head, usb_ver, &FIRST_INSTALL_STEPS)
         }
         ProgressKind::Installing => {
             let (usb_base, usb_ver) = state.usb_name_and_version();
@@ -62,7 +61,7 @@ pub(super) fn render_progress_screen(
             } else {
                 format!("Installing {usb_base}")
             };
-            (head, usb_ver, &INSTALL_STEPS, false)
+            (head, usb_ver, &INSTALL_STEPS)
         }
         ProgressKind::Upgrading => {
             let (usb_base, usb_ver) = state.usb_name_and_version();
@@ -76,17 +75,12 @@ pub(super) fn render_progress_screen(
             } else {
                 usb_ver
             };
-            (head, ver, &UPGRADE_STEPS, false)
+            (head, ver, &UPGRADE_STEPS)
         }
-        ProgressKind::Uninstalling => (
-            "Restoring Factory".to_string(),
-            None,
-            &UNINSTALL_STEPS,
-            true,
-        ),
+        ProgressKind::Uninstalling => ("Restoring Factory".to_string(), None, &UNINSTALL_STEPS),
     };
     let st = steps[step_idx.min(steps.len() - 1)];
-    if matches!(kind, ProgressKind::FirstTimeInstall) && multi_minute && !st.done {
+    if matches!(kind, ProgressKind::FirstTimeInstall) && !st.done {
         if let Some(tip) = state
             .usb()
             .and_then(|u| u.install_tips.first())
@@ -112,28 +106,18 @@ pub(super) fn render_progress_screen(
             pct,
             step_label: st.label,
             eta_label: eta.as_deref(),
-            multi_minute_p1_copy: multi_minute,
             done: st.done,
         },
     );
 }
 
 fn render_progress_body(c: &mut Canvas, spec: &ProgressBodySpec<'_>) {
-    let show_acc_hint = spec.multi_minute_p1_copy && !spec.done;
     let title_h = 36;
     let caution_h = 28;
-    let acc_h = if show_acc_hint { 28 } else { 0 };
     let bar_h = 12;
     let step_h = 28;
-    let gap = if show_acc_hint { 18 } else { 22 };
-    let total_h = title_h
-        + gap
-        + caution_h
-        + if show_acc_hint { 6 + acc_h } else { 0 }
-        + gap
-        + bar_h
-        + gap
-        + step_h;
+    let gap = 22;
+    let total_h = title_h + gap + caution_h + gap + bar_h + gap + step_h;
     let mut y = BODY_Y + (BODY_H - total_h) / 2;
 
     if let Some((left, right)) = spec.title_transition {
@@ -167,8 +151,6 @@ fn render_progress_body(c: &mut Canvas, spec: &ProgressBodySpec<'_>) {
 
     let (caution, c_col) = if spec.done {
         ("Done.", COL_MUTED)
-    } else if spec.multi_minute_p1_copy {
-        ("Do not turn off the car or remove USB/SD.", COL_AMBER)
     } else {
         ("Do not turn off the car.", COL_AMBER)
     };
@@ -178,19 +160,7 @@ fn render_progress_body(c: &mut Canvas, spec: &ProgressBodySpec<'_>) {
         c_col,
         caution,
     );
-    y += caution_h;
-
-    if show_acc_hint {
-        y += 6;
-        c.draw_text_center(
-            &INTER_REG_22,
-            Rect::new(0, y, SCREEN_W as i32, acc_h),
-            COL_MUTED,
-            "Press brake or open driver door every 5 mins.",
-        );
-        y += acc_h;
-    }
-    y += gap;
+    y += caution_h + gap;
 
     let track_w = 500;
     let pct_gap = 14;
@@ -245,7 +215,6 @@ pub struct StandaloneProgressFrame<'a> {
     pub pct: u8,
     pub step_label: &'a str,
     pub eta_label: Option<&'a str>,
-    pub multi_minute_p1_copy: bool,
     pub done: bool,
     pub tip: Option<&'a str>,
     pub version: &'a str,
@@ -259,8 +228,7 @@ pub fn render_standalone_progress(spec: &StandaloneProgressFrame<'_>) -> Canvas 
     if matches!(
         spec.kind,
         ProgressKind::FirstTimeInstall | ProgressKind::Installing
-    ) && spec.multi_minute_p1_copy
-        && !spec.done
+    ) && !spec.done
     {
         if let Some(tip) = spec.tip {
             draw_footer_custom(&mut c, tip);
@@ -297,7 +265,6 @@ pub fn render_standalone_progress(spec: &StandaloneProgressFrame<'_>) -> Canvas 
             pct: spec.pct,
             step_label: spec.step_label,
             eta_label: spec.eta_label,
-            multi_minute_p1_copy: spec.multi_minute_p1_copy,
             done: spec.done,
         },
     );

@@ -3,8 +3,7 @@
 //!
 //! Strictly pure-safe Rust (`#![forbid(unsafe_code)]`), zero external dependencies, proportional
 //! Inter typography (`>= 22 px`, zero monospace/bitmap fonts), 4×4 supersampled vector `★`
-//! Favorites default icon, Option 2A live USB/SD scratch gate, real `%` + dynamic ETA progress
-//! with Mazda ACC-shutoff guidance, and Commander-only chrome.
+//! Favorites default icon, real `%` + dynamic ETA progress, and Commander-only chrome.
 
 #![forbid(unsafe_code)]
 
@@ -55,10 +54,7 @@ pub(super) const ROW_W: i32 = SCREEN_W as i32 - 2 * PAD_X; // 736
 pub(super) const ROW_TEXT_PAD: i32 = 22;
 pub(super) const INLINE_VER_GAP: i32 = 10;
 
-/// Amber scratch-drive guidance line shown on `ConfirmUninstall` when no 3 GB USB drive is plugged.
-pub const UNINSTALL_NEED_USB_TEXT: &str = "Plug in a USB drive (3 GB free) for temporary backup.";
-
-/// Rotation interval for optional OS-sourced install tips during multi-minute installs (seconds).
+/// Rotation interval for optional OS-sourced install tips during installs (seconds).
 pub const INSTALL_TIP_ROTATE_SECS: u64 = 15;
 
 /// Select the active OS-sourced install tip index and text for `elapsed_secs` (rotates every 15 s).

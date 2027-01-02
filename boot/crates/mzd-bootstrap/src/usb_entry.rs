@@ -11,9 +11,6 @@ use crate::sys::{
 use anyhow::{Context, Result, bail};
 use clap::Args;
 use mzd_boot_kexec::kexec::{discover_mzd_bundles_in_dir, is_mzd_bundle_path, verify_mzd_bundle};
-use mzd_boot_layout::recovery::{
-    RECOVERY_DIR_NAME, RECOVERY_JOURNAL_FILE, RecoveryStage, load_recovery_journal,
-};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 #[cfg(unix)]
@@ -156,18 +153,10 @@ pub fn run_usb_entry(args: &UsbEntryArgs) -> Result<()> {
     )?;
     log.log("SHA256_VERIFY: PASS");
 
-    let has_recovery = {
-        let j = args
-            .usb_dir
-            .join(RECOVERY_DIR_NAME)
-            .join(RECOVERY_JOURNAL_FILE);
-        is_regular_non_symlink(&j)
-            && load_recovery_journal(&j).is_ok_and(|rj| rj.stage != RecoveryStage::Completed)
-    };
     let has_mzd_bundle = discover_mzd_bundles_in_dir(&args.usb_dir).is_ok_and(|b| !b.is_empty());
-    if !has_mzd_bundle && !has_recovery {
-        log.log("USB_ENTRY_ABORT: missing_mzd_bundle_or_recovery");
-        bail!("USB drive has no .mzd OS bundle (and no active recovery journal)");
+    if !has_mzd_bundle {
+        log.log("USB_ENTRY_ABORT: missing_mzd_bundle");
+        bail!("USB drive has no .mzd OS bundle");
     }
 
     let dbus_ready = if live_cmu {

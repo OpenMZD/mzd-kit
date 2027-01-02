@@ -1,37 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Live USB bundle and removable scratch media hotplug handlers with logical focus preservation
-//! and post-mutation Commander Push inhibit guarding.
+//! Live USB bundle hotplug handlers with logical focus preservation and post-mutation
+//! Commander Push inhibit guarding.
 
 #![forbid(unsafe_code)]
 
 use super::machine::MenuState;
-use super::types::{
-    MenuAction, ReturnScreen, ScratchMedia, Screen, UsbBundleInfo, UsbPickerIntent,
-};
+use super::types::{MenuAction, ReturnScreen, Screen, UsbBundleInfo, UsbPickerIntent};
 use std::time::Instant;
 
 impl MenuState {
-    pub(super) fn handle_scratch_media_changed(
-        &mut self,
-        media: Option<ScratchMedia>,
-    ) -> MenuAction {
-        self.scratch_media = media;
-        if media.is_some() {
-            self.scratch_issue = None;
-        }
-        if let Screen::ConfirmUninstall { focus, return_to } = &self.screen {
-            if !self.uninstall_ready() && *focus > 0 {
-                let return_to = *return_to;
-                // Immediately clamp focus back to Cancel if scratch drive is unplugged.
-                self.screen = Screen::ConfirmUninstall {
-                    focus: 0,
-                    return_to,
-                };
-            }
-        }
-        MenuAction::None
-    }
-
     pub(super) fn handle_usb_inserted(
         &mut self,
         bundles: Vec<UsbBundleInfo>,

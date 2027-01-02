@@ -6,9 +6,9 @@
 //! zero-flicker `/dev/fb0` session** (no DRM-to-fb0 handover, no Linux 7 hop!):
 //! - `ConfirmInstall` -> `0%..100%` Path A Install -> `Install Complete`
 //! - `MainMenu` (`Boot <OS>`, `Boot Mazda Connect`, `★` Default toggle via [`BootControlStore`],
-//!   live USB single-slot atomic `Update <OS>`, `Try <OS>` via `oc_kexec_jump.ko`, `Restore Factory`
-//!   restoring `/dev/ffx00` Sector 0 FIRST per INV-05 -> expanding `relfs` `p1` -> removing
-//!   `p3`/`p4` -> `Restore Complete`)
+//!   live USB single-slot atomic `Update <OS>`, `Try <OS>` via `oc_kexec_jump.ko`, Zero-USB
+//!   `Restore Factory` restoring factory 2-partition MBR -> `relrs` in-place grow `p1` ->
+//!   reverting `/dev/ffx00` + scrubbing `boot1` -> `Restore Complete`)
 //! - `Recovery` & calm `Error` screens!
 //!
 //! [`BootControlStore`] abstracts single-slot `MZB1 v2` (`mmcblk0boot1` sectors `1`/`5`) +
@@ -131,7 +131,6 @@ pub struct SelfReexecRequest<'a> {
     pub source: ReexecResumeSource,
     pub bundle: &'a UsbBundleInfo,
     pub usb_dev: Option<&'a Path>,
-    pub scratch_dev: Option<&'a Path>,
     pub action: ReexecResumeAction,
 }
 
@@ -181,7 +180,6 @@ pub struct Stage2SessionConfig {
     /// Stock Mazda Connect region read from RO `/jci/version.ini` `JCI_SW_FLAVOR`, safely
     /// defaulting to [`mzd_boot_layout::RegionProfile::Eu`] (`2,415 MiB` `p1` floor) when absent.
     pub detected_region: mzd_boot_layout::RegionProfile,
-    pub stock_toob_fallback_dst: Option<PathBuf>,
     pub recovery_countdown_s: u8,
 }
 
@@ -196,7 +194,6 @@ impl Default for Stage2SessionConfig {
             allow_uninstall: true,
             cancel_exits_to_stock: false,
             detected_region: mzd_boot_layout::RegionProfile::Eu,
-            stock_toob_fallback_dst: Some(PathBuf::from("/run/mzd-boot/ffx00-stock.bin")),
             recovery_countdown_s: DEFAULT_RECOVERY_COUNTDOWN_S,
         }
     }
@@ -207,8 +204,6 @@ impl Default for Stage2SessionConfig {
 pub struct Stage2MenuRunResult {
     pub action: MenuAction,
     pub usb_dev: Option<PathBuf>,
-    pub scratch_dev: Option<PathBuf>,
-    pub recovered_stock_toob: Option<PathBuf>,
     /// Most recent calibrated Renesas VIP ATOD battery voltage reading in millivolts (`None` if
     /// no ATOD response has been observed yet).
     pub last_battery_mv: Option<u16>,
@@ -250,8 +245,8 @@ pub enum SelfReexecError {
     Fatal { code: &'static str, detail: String },
 }
 
-/// Resolve a `.mzd` bundle file path back to its parent USB mount root directory (where
-/// `MZD_RECOVERY/journal.toml` lives).
+/// Resolve a `.mzd` bundle file path back to its parent USB mount root directory.
+#[cfg(target_os = "linux")]
 pub(crate) fn bundle_ro_mount_root(bundle_path: &Path) -> PathBuf {
     bundle_path
         .parent()

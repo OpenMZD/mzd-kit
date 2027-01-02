@@ -40,12 +40,11 @@ pub(crate) fn print_usage() {
            mzd-boot verify-bundle --bundle <FILE.mzd> [--json]\n\
            mzd-boot mzb1 <read|settle|set-next-action|set-default> [--boot1 <PATH>] [--allow-regular-file]\n\
                          [--action none|boot-menu|boot-stock|boot-custom-once|install-complete] [--default custom|stock] [--dry-run] [--json]\n\
-           mzd-boot menu --dump-png <PATH> --screen <main|recovery|usb|usb-picker|confirm-uninstall|confirm-install|popup|first-install|installing|upgrading|uninstalling|complete-install|complete-update|complete-restore|error-install|error-update|error-restore|error-recovery|error-battery>\n\
+           mzd-boot menu --dump-png <PATH> --screen <main|recovery|usb|usb-picker|confirm-uninstall|confirm-install|popup|first-install|installing|upgrading|uninstalling|complete-install|complete-update|complete-restore|error-install|error-update|error-restore|error-interrupted|error-battery>\n\
                          [--os-meta <PATH>] [--installed-id <ID>] [--installed-name <NAME>] [--installed-version <VER>]\n\
                          [--installed-rootfs-sha256 <HEX>] [--installed-boot-sha256 <HEX>] [--first-install]\n\
                          [--usb-id <ID>] [--usb-name <NAME>] [--usb-version <VER>] [--usb-rootfs-sha256 <HEX>]\n\
                          [--usb-boot-sha256 <HEX>] [--usb-boot-version <VER>] [--default-os <custom|stock>]\n\
-                         [--scratch-ready <none|usb|sd>] [--scratch-issue <exfat-sd|ntfs-sd|unformatted-sd|low-space-sd|ro-sd>]\n\
                          [--status-notice <TEXT>] [--error-code <CODE>] [--error-detail <TEXT>]\n\
                          [--focus <N>] [--step <N>] [--pct <N>] [--eta-secs <N>] [--countdown <S>] [--paused] [--media-removed]\n\
            mzd-boot usb-prompt --stdin-keys --no-hw-io --bundle <FILE.mzd> [--os-name <NAME>] [--os-version <VER>]\n\

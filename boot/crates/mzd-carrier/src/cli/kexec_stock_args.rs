@@ -31,8 +31,6 @@ pub(super) struct KexecStockArgs {
     pub(super) quiesce_mount: Option<PathBuf>,
     pub(super) reverse_gpio: Option<PathBuf>,
     pub(super) reverse_polarity: ReversePolarity,
-    pub(super) os_name: Option<String>,
-    pub(super) scratch_dev: Option<String>,
     pub(super) expected_stock_sha256: Option<Digest>,
     pub(super) stage2_overlay_path: Option<PathBuf>,
     pub(super) expected_stage2_overlay_sha256: Option<Digest>,
@@ -59,8 +57,6 @@ struct RawKexecStockArgs {
     quiesce_mount: Option<PathBuf>,
     reverse_gpio: Option<PathBuf>,
     reverse_polarity: ReversePolarity,
-    os_name: Option<String>,
-    scratch_dev: Option<String>,
     expected_stock_sha256: Option<Digest>,
     stage2_overlay_path: Option<PathBuf>,
     expected_stage2_overlay_sha256: Option<Digest>,
@@ -92,8 +88,6 @@ impl Default for RawKexecStockArgs {
             reverse_polarity: ReversePolarity::Auto {
                 default_active_low: false,
             },
-            os_name: None,
-            scratch_dev: None,
             expected_stock_sha256: None,
             stage2_overlay_path: None,
             expected_stage2_overlay_sha256: None,
@@ -170,8 +164,6 @@ impl RawKexecStockArgs {
 
     fn apply_overlay_flag(&mut self, args: &[String], i: &mut usize) -> Result<(), String> {
         match args[*i].as_str() {
-            "--os-name" => self.os_name = Some(next_val(args, i, "--os-name")?),
-            "--scratch-dev" => self.scratch_dev = Some(next_val(args, i, "--scratch-dev")?),
             "--expected-stock-sha256" => {
                 let raw = next_val(args, i, "--expected-stock-sha256")?;
                 self.expected_stock_sha256 = Some(
@@ -204,9 +196,9 @@ impl RawKexecStockArgs {
             }
             "--stage2-action" => {
                 let raw = next_val(args, i, "--stage2-action")?;
-                if !matches!(raw.as_str(), "stage2-menu" | "path-a-uninstall") {
+                if raw != "stage2-menu" {
                     return Err(format!(
-                        "invalid --stage2-action `{raw}` (expected stage2-menu or path-a-uninstall)"
+                        "invalid --stage2-action `{raw}` (expected stage2-menu)"
                     ));
                 }
                 self.stage2_action = Some(raw);
@@ -268,8 +260,6 @@ impl RawKexecStockArgs {
             quiesce_mount: self.quiesce_mount,
             reverse_gpio: self.reverse_gpio,
             reverse_polarity: self.reverse_polarity,
-            os_name: self.os_name,
-            scratch_dev: self.scratch_dev,
             expected_stock_sha256: self.expected_stock_sha256,
             stage2_overlay_path: self.stage2_overlay_path,
             expected_stage2_overlay_sha256: self.expected_stage2_overlay_sha256,
@@ -285,8 +275,6 @@ impl RawKexecStockArgs {
                 || self.stage2_initial_screen.is_some()
                 || self.stage2_action.is_some()
                 || self.stage2_bench_stdin
-                || self.os_name.is_some()
-                || self.scratch_dev.is_some()
                 || self.expected_stock_sha256.is_some()
                 || self.stock_cmdline_arg.is_some()
             {
@@ -311,14 +299,6 @@ impl RawKexecStockArgs {
         if self.cmdline_arg.is_some() {
             return Err(
                 "`--stage2-overlay` does not accept `--cmdline` (use `--stock-cmdline` or `--cmdline-file`)"
-                    .to_string(),
-            );
-        }
-        if self.stage2_action.as_deref() == Some("path-a-uninstall")
-            && self.stage2_initial_screen.is_some()
-        {
-            return Err(
-                "`--initial-screen` cannot be combined with `--stage2-action path-a-uninstall`"
                     .to_string(),
             );
         }

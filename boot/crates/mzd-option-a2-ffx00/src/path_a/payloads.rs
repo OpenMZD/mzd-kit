@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! `.mzd` OS bundle payload validation, `p4` crash-recovery swap reconciliation, cmdline
-//! sanitization, and filesystem durability helpers.
+//! `.mzd` OS bundle payload validation, `relrs` read-only install preflight, `p4` crash-recovery
+//! swap reconciliation, cmdline sanitization, and filesystem durability helpers.
 
-use super::{OsSwapRecovery, PathAInstallOptions, PathAOps, read_prefix_512};
+use super::{OsSwapRecovery, PathAInstallOptions, PathAOps, map_relrs_error, read_prefix_512};
+use crate::mzf1::read_mzb1_guarded;
 use crate::sha256::{Digest, Sha256};
-use crate::tar_stream::{MAX_CPIO_ZST_COMPRESSED_BYTES, measure_dir_tree, verify_cpio_zst_reader};
+use crate::tar_stream::{MAX_CPIO_ZST_COMPRESSED_BYTES, verify_cpio_zst_reader};
 use crate::{
     ARM_ZIMAGE_MAGIC_LE, ARM_ZIMAGE_MAGIC_OFFSET, FDT_MAGIC_BE, OptionA2Error, SECTOR_SIZE,
 };
@@ -13,12 +14,17 @@ use mzd_boot_layout::mzd1::MZD1_MAX_BYTES;
 use mzd_boot_layout::os_meta::{
     OS_DIR_REL_PATH, OS_NEXT_DIR_REL_PATH, OS_PREV_DIR_REL_PATH, load_os_meta,
 };
-use mzd_boot_layout::parse_factory_mbr_sector;
-use mzd_boot_layout::two_stage_mbr::plan_two_stage_install;
+use mzd_boot_layout::two_stage_mbr::{
+    TwoStageInstallPlan, TwoStageMbrLayout, parse_two_stage_mbr_sector, plan_two_stage_install,
+    reconstruct_factory_mbr_sector_from_two_stage,
+};
+use mzd_boot_layout::{MIB, parse_factory_mbr_sector};
 use mzd_boot_menu::mzd_boot_kexec::kexec::{
     KexecError, MAX_LINUX_DTB_BYTES, MAX_LINUX_INITRD_BYTES, MzdBundleReader,
 };
 use mzd_boot_menu::mzd_boot_kexec::zimage::MAX_ZIMAGE_BYTES;
+use relrs::resize::{ResizeOptions, grow_volume, shrink_volume};
+use relrs::volume::Volume;
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -391,52 +397,242 @@ pub fn p3_stage2_overlay_matches_sha256(p3_dir: &Path, expected_sha256: Digest) 
     false
 }
 
-pub(super) struct UpfrontInstallPreflight {
-    pub(super) os_name: String,
-    pub(super) raw_mbr: [u8; 512],
-    pub(super) factory_s0: [u8; 512],
-    pub(super) used_p1_bytes: u64,
-    pub(super) target_p1_sectors: u64,
-    pub(super) target_p3_start: u64,
-    pub(super) target_p3_sectors: u64,
+/// Planned `relrs` action computed strictly read-only during upfront install preflight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RelFsInstallAction {
+    /// Normal fresh install: `master.volume_bytes() > target_p1_bytes`.
+    Shrink,
+    /// Power-cut recovery after a prior shrink left `master.volume_bytes() < target_p1_bytes`
+    /// while the factory 2-part MBR is still active: grow back up to exact `target_p1_bytes`.
+    GrowToTarget,
+    /// Power-cut recovery right after `relrs` Block 0 commit: `master.volume_bytes() == target_p1_bytes`.
+    AlreadyAtTarget,
 }
 
-/// Strictly read-only upfront preflight executed BEFORE creating `MZD_RECOVERY/journal.toml`
-/// (fresh install) and before mutating eMMC/NAND (resumed pre-MBR install).
+pub(super) struct UpfrontInstallPreflight {
+    pub(super) raw_factory_mbr: [u8; 512],
+    pub(super) factory_s0: [u8; 512],
+    pub(super) installed_layout: TwoStageMbrLayout,
+    pub(super) mbr_plan: Option<TwoStageInstallPlan>,
+    pub(super) target_p1_bytes: u64,
+    pub(super) relfs_action: RelFsInstallAction,
+    pub(super) resumed_from_partial: bool,
+}
+
+/// Measure live used bytes on `p1_dev_path` strictly via `relrs::volume::Volume::open` +
+/// `inspect_report(false)` (NO `relfs.ko` mount of `p1`!), verifying `!vol.has_corrupt_backup_slot`.
+pub(super) fn inspect_relfs_volume_ro(
+    p1_dev_path: &Path,
+) -> Result<(Volume, relrs::volume::InspectReport, u64), OptionA2Error> {
+    let mut vol = Volume::open(p1_dev_path)
+        .map_err(|e| map_relrs_error(&format!("open RelFS volume {}", p1_dev_path.display()), e))?;
+    if vol.has_corrupt_backup_slot {
+        return Err(OptionA2Error::IntegrityMismatch(format!(
+            "RelFS volume {} has a corrupt backup Metaroot/JMET slot; refusing resize",
+            p1_dev_path.display()
+        )));
+    }
+    let report = vol.inspect_report(false).map_err(|e| {
+        map_relrs_error(
+            &format!("inspect RelFS volume {}", p1_dev_path.display()),
+            e,
+        )
+    })?;
+    let live_blocks = u64::from(report.live_data_blocks)
+        .checked_add(u64::from(report.live_metadata_blocks))
+        .ok_or_else(|| {
+            OptionA2Error::IntegrityMismatch("RelFS live block count overflow".into())
+        })?;
+    let used_bytes = live_blocks
+        .checked_mul(u64::from(vol.master.block_size.bytes()))
+        .ok_or_else(|| OptionA2Error::IntegrityMismatch("RelFS live byte size overflow".into()))?;
+    Ok((vol, report, used_bytes))
+}
+
+/// Strictly read-only upfront preflight executed BEFORE ANY WRITE to ANY partition (`p1`, MBR,
+/// `p3`, `p4`, `boot1`, `/dev/ffx00`).
+///
+/// Supports both fresh Bone-Stock cars and idempotent completion after a power cut right after
+/// `relrs` Block 0 commit (before MBR update) or right after 4-part MBR commit (before Stage 1
+/// Sector 0 commit).
 pub(super) fn run_upfront_install_preflight<O: PathAOps>(
-    ops: &O,
+    ops: &mut O,
     opts: &PathAInstallOptions,
 ) -> Result<UpfrontInstallPreflight, OptionA2Error> {
-    let os_name = validate_mzd_bundle_for_first_time_install(&opts.bundle_path)?;
+    let _os_name = validate_mzd_bundle_for_first_time_install(&opts.bundle_path)?;
     if ops.p4_dir().is_none() {
         return Err(OptionA2Error::InvalidInput(
             "4-partition install requires ops.p4_dir()".to_string(),
         ));
     }
-    let boot1 = ops.boot1_path().ok_or_else(|| {
-        OptionA2Error::SafetyInterlock(
-            "install requires /dev/mmcblk0boot1 for MZB1 + MZF1".to_string(),
-        )
-    })?;
-    crate::preflight::verify_boot1_clean_canvas(boot1, true)?;
-    let raw_mbr = ops.read_mbr()?;
-    let factory_mbr = parse_factory_mbr_sector(&raw_mbr, ops.disk_geometry())
-        .map_err(|e| OptionA2Error::SafetyInterlock(e.to_string()))?;
-    let (_files, used_p1_bytes) = measure_dir_tree(ops.p1_dir())?;
-    let plan = plan_two_stage_install(&factory_mbr, used_p1_bytes.max(4096), &opts.policy)
-        .map_err(|e| OptionA2Error::SafetyInterlock(e.to_string()))?;
+    let boot1 = ops
+        .boot1_path()
+        .ok_or_else(|| {
+            OptionA2Error::SafetyInterlock(
+                "install requires /dev/mmcblk0boot1 for MZB1 + MZF1".to_string(),
+            )
+        })?
+        .to_path_buf();
+
+    // Ensure p1 is unmounted before inspecting raw block device via relrs.
+    ops.unmount_p1_if_mounted()?;
+
+    // Verify /dev/ffx00 Sector 0 is valid FactoryStock (never overwrite an already-installed Stage 1
+    // via first-time install!).
     let factory_s0 = read_prefix_512(ops.ffx00_path())?;
     let ffx_bytes = crate::probe_ffx00_size_bytes(ops.ffx00_path())?;
     let ffx_sectors = (ffx_bytes / (SECTOR_SIZE as u64)) as u32;
     crate::validate_factory_sector0_for_total(&factory_s0, ffx_sectors)?;
 
+    let geom = ops.disk_geometry();
+    let cur_mbr = ops.read_mbr()?;
+    let p1_dev = ops.p1_dev_path().to_path_buf();
+
+    // Path 1: Factory 2-partition MBR (fresh Bone-Stock install OR power-cut right after relrs
+    // Block 0 commit before 4-part MBR commit).
+    if let Ok(factory_mbr) = parse_factory_mbr_sector(&cur_mbr, geom) {
+        return preflight_factory_mbr_install(
+            &boot1,
+            &p1_dev,
+            cur_mbr,
+            factory_mbr,
+            factory_s0,
+            geom,
+            opts,
+        );
+    }
+
+    // Path 2: Power cut AFTER 4-part MBR commit BEFORE Stage 1 Sector 0 commit!
+    if let Ok(installed) = parse_two_stage_mbr_sector(&cur_mbr, geom) {
+        return preflight_partial_two_stage_mbr_install(
+            ops, &boot1, &p1_dev, &cur_mbr, installed, factory_s0, geom, opts,
+        );
+    }
+
+    Err(OptionA2Error::SafetyInterlock(
+        "unrecognized eMMC MBR partition layout; refusing first-time install".to_string(),
+    ))
+}
+
+fn preflight_factory_mbr_install(
+    boot1: &Path,
+    p1_dev: &Path,
+    cur_mbr: [u8; 512],
+    factory_mbr: mzd_boot_layout::FactoryMbrLayout,
+    factory_s0: [u8; 512],
+    geom: mzd_boot_layout::DiskGeometry,
+    opts: &PathAInstallOptions,
+) -> Result<UpfrontInstallPreflight, OptionA2Error> {
+    crate::preflight::verify_boot1_clean_canvas(boot1, true)?;
+    let (vol, _report, used_p1_bytes) = inspect_relfs_volume_ro(p1_dev)?;
+    let block_size = u64::from(vol.master.block_size.bytes());
+    let plan = plan_two_stage_install(&factory_mbr, used_p1_bytes.max(block_size), &opts.policy)
+        .map_err(|e| OptionA2Error::SafetyInterlock(e.to_string()))?;
+    let target_p1_bytes = plan
+        .installed
+        .p1
+        .size_bytes(geom.sector_size)
+        .map_err(|e| OptionA2Error::SafetyInterlock(e.to_string()))?;
+    if target_p1_bytes == 0
+        || !target_p1_bytes.is_multiple_of(block_size)
+        || target_p1_bytes != plan.installed.p1.sector_count.saturating_mul(512)
+    {
+        return Err(OptionA2Error::SafetyInterlock(format!(
+            "computed p1 target ({target_p1_bytes} B / {} sectors) is not aligned to RelFS block size ({block_size} B)",
+            plan.installed.p1.sector_count
+        )));
+    }
+
+    let current_vol_bytes = vol.master.volume_bytes();
+    drop(vol);
+
+    let dry_opts = ResizeOptions {
+        dry_run: true,
+        record_write_log: false,
+        no_truncate: true,
+    };
+    let (relfs_action, resumed_from_partial) = if current_vol_bytes > target_p1_bytes {
+        // Mandatory dry-run shrink BEFORE any write to any partition!
+        let _ = shrink_volume(p1_dev, target_p1_bytes, &dry_opts)
+            .map_err(|e| map_relrs_error("RelFS shrink preflight dry-run failed", e))?;
+        (RelFsInstallAction::Shrink, false)
+    } else if current_vol_bytes == target_p1_bytes {
+        (RelFsInstallAction::AlreadyAtTarget, true)
+    } else {
+        // Power cut after a prior shrink left MAST slightly smaller than recomputed target
+        // while factory 2-part MBR is still active: verify grow back up to exact target_p1_bytes.
+        let _ = grow_volume(p1_dev, target_p1_bytes, &dry_opts)
+            .map_err(|e| map_relrs_error("RelFS align-grow preflight dry-run failed", e))?;
+        (RelFsInstallAction::GrowToTarget, true)
+    };
+
     Ok(UpfrontInstallPreflight {
-        os_name,
-        raw_mbr,
+        raw_factory_mbr: cur_mbr,
         factory_s0,
-        used_p1_bytes,
-        target_p1_sectors: plan.installed.p1.sector_count,
-        target_p3_start: plan.installed.p3.start_sector,
-        target_p3_sectors: plan.installed.p3.sector_count,
+        installed_layout: plan.installed,
+        mbr_plan: Some(plan),
+        target_p1_bytes,
+        relfs_action,
+        resumed_from_partial,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn preflight_partial_two_stage_mbr_install<O: PathAOps>(
+    ops: &O,
+    boot1: &Path,
+    p1_dev: &Path,
+    cur_mbr: &[u8; 512],
+    installed: mzd_boot_layout::two_stage_mbr::TwoStageMbrLayout,
+    factory_s0: [u8; 512],
+    geom: mzd_boot_layout::DiskGeometry,
+    opts: &PathAInstallOptions,
+) -> Result<UpfrontInstallPreflight, OptionA2Error> {
+    let raw_factory_mbr = reconstruct_factory_mbr_sector_from_two_stage(cur_mbr, geom)
+        .map_err(|e| OptionA2Error::SafetyInterlock(e.to_string()))?;
+    let target_p1_bytes = installed
+        .p1
+        .size_bytes(geom.sector_size)
+        .map_err(|e| OptionA2Error::SafetyInterlock(e.to_string()))?;
+    let min_p1_bytes = opts.policy.min_p1_mib.saturating_mul(MIB);
+    if target_p1_bytes < min_p1_bytes {
+        return Err(OptionA2Error::SafetyInterlock(format!(
+            "existing shrunk p1 ({target_p1_bytes} B) is below required regional floor ({min_p1_bytes} B)"
+        )));
+    }
+    // Allow either clean boot1 or an already-written MZB1 v2 from an interrupted Step 6.
+    let boot1_clean = crate::preflight::verify_boot1_clean_canvas(boot1, true).is_ok();
+    let boot1_has_matching_mzb1 = read_mzb1_guarded(boot1, ops.write_auth().allow_regular_file)?
+        .is_some_and(|arb| {
+            arb.block.p3_start_lba == installed.p3.start_sector
+                && arb.block.p3_sectors == installed.p3.sector_count
+                && arb.block.p4_start_lba == installed.p4.start_sector
+                && arb.block.p4_sectors == installed.p4.sector_count
+        });
+    if !boot1_clean && !boot1_has_matching_mzb1 {
+        return Err(OptionA2Error::SafetyInterlock(
+            "boot1 contains unexpected non-factory data on partial 4-partition MBR".to_string(),
+        ));
+    }
+
+    let (vol, _report, _used) = inspect_relfs_volume_ro(p1_dev)?;
+    if vol.backing_size_bytes != vol.master.volume_bytes()
+        || vol.master.volume_bytes() != target_p1_bytes
+    {
+        return Err(OptionA2Error::IntegrityMismatch(format!(
+            "partial 4-partition MBR p1 geometry mismatch: backing={} B, MAST={} B, MBR={} B",
+            vol.backing_size_bytes,
+            vol.master.volume_bytes(),
+            target_p1_bytes
+        )));
+    }
+    Ok(UpfrontInstallPreflight {
+        raw_factory_mbr,
+        factory_s0,
+        installed_layout: installed,
+        mbr_plan: None,
+        target_p1_bytes,
+        relfs_action: RelFsInstallAction::AlreadyAtTarget,
+        resumed_from_partial: true,
     })
 }
