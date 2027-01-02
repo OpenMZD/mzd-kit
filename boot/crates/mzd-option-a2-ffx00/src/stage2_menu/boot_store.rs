@@ -431,3 +431,51 @@ pub(crate) fn resolve_boot_stock_transition(
         initrd.display()
     ))
 }
+
+/// Validate live `/dev/ffx00` and installed OS boot files strictly BEFORE arming
+/// `Mzb1NextAction::BootCustomOnce` on `boot1`.
+///
+/// On a post-`.up` CMU (or interrupted Restore after Step 1) where `/dev/ffx00` holds live
+/// `FactoryStock`, arming `BootCustomOnce` would leave a stale `MZB1` action on `boot1` while IBC
+/// boots straight back into Stock Mazda Connect; fail closed with zero `boot1` writes instead!
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn prepare_installed_os_boot_transition(
+    ffx00_path: &Path,
+    stage1_boot_dir: &Path,
+    store: &mut dyn BootControlStore,
+) -> Result<(), String> {
+    let ffx00_probe_err = match crate::probe_live_factory_stock_sector0(ffx00_path) {
+        Ok(Some(_)) => {
+            return Err(
+                "Mazda Connect replaced the mzd-boot Stage 1 bootloader in /dev/ffx00 — choose Install or Upgrade from USB to reinstall mzd-boot"
+                    .to_string(),
+            );
+        }
+        Ok(None) => None,
+        Err(e) => {
+            mzd_boot_menu::diag_log::log_stderr(&format!(
+                "STAGE2_BOOT_OS_FFX00_PROBE_WARN: {}: {e}",
+                ffx00_path.display()
+            ));
+            Some(e)
+        }
+    };
+
+    let has_stage1_os_boot =
+        stage1_boot_dir.join("zImage").is_file() && stage1_boot_dir.join("board.dtb").is_file();
+    if store.has_valid_mzb1() && has_stage1_os_boot && store.prepare_stage1_boot_custom()? {
+        return Ok(());
+    }
+
+    if let Some(probe_err) = ffx00_probe_err {
+        return Err(format!(
+            "installed OS boot files missing or bootloader state invalid under {}; {} probe failed: {probe_err}",
+            stage1_boot_dir.display(),
+            ffx00_path.display()
+        ));
+    }
+    Err(format!(
+        "installed OS boot files missing or bootloader state invalid under {}",
+        stage1_boot_dir.display()
+    ))
+}

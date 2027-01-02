@@ -314,10 +314,16 @@ impl MenuState {
                 };
                 MenuAction::None
             }
-            Screen::Main { .. } | Screen::MainWithUsb { .. } => match self.default_os {
-                DefaultOsChoice::Custom => MenuAction::BootInstalled,
-                DefaultOsChoice::Stock => MenuAction::BootStock,
-            },
+            Screen::Main { .. } | Screen::MainWithUsb { .. } => {
+                if self.is_first_time_install || self.cancel_exits_to_stock {
+                    MenuAction::BootStock
+                } else {
+                    match self.default_os {
+                        DefaultOsChoice::Custom => MenuAction::BootInstalled,
+                        DefaultOsChoice::Stock => MenuAction::BootStock,
+                    }
+                }
+            }
             Screen::Error {
                 can_return_to_menu: true,
                 ..

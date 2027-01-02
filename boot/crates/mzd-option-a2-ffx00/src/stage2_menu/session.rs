@@ -173,11 +173,12 @@ pub fn build_initial_menu_state_for_storage(
     let installed_rootfs_sha256 = installed_meta
         .as_ref()
         .and_then(|m| m.rootfs_tar_sha256.clone());
-    let is_first_time = !is_installed_two_stage;
+    let has_valid_mzb1 = store.has_valid_mzb1();
+    let is_first_time = !is_installed_two_stage || !has_valid_mzb1;
     let is_incomplete_recovery =
         matches!(storage_state, CmuStorageState::IncompleteRecovery { .. });
     let allow_uninstall =
-        cfg.allow_uninstall && (!is_first_time || store.has_valid_mzb1() || is_incomplete_recovery);
+        cfg.allow_uninstall && (!is_first_time || has_valid_mzb1 || is_incomplete_recovery);
     let effective_version = store
         .installed_mzd_boot_version()
         .map(|v| format!("v{v}"))
@@ -207,7 +208,8 @@ pub fn build_initial_menu_state_for_storage(
     state.installed_mzd_boot_sha256 = mzd_boot_sha;
     state.is_first_time_install = is_first_time;
     state.default_os = default_os;
-    state.cancel_exits_to_stock = cfg.cancel_exits_to_stock || is_first_time;
+    state.cancel_exits_to_stock =
+        cfg.cancel_exits_to_stock || is_first_time || ffx00_is_factory_stock;
     state.confirm_return_to = if (ffx00_is_factory_stock && (!is_first_time || allow_uninstall))
         || (is_incomplete_recovery && allow_uninstall)
     {
@@ -261,7 +263,10 @@ pub(super) fn refresh_menu_state_from_store(state: &mut MenuState, store: &dyn B
         state.installed_rootfs_sha256 = meta.rootfs_tar_sha256;
         state.installed_mzd_boot_sha256 = snap.mzd_boot_sha256;
         state.default_os = default_os_to_choice(snap.default_os);
-        state.is_first_time_install = false;
+        state.is_first_time_install = !store.has_valid_mzb1();
+        if snap.ffx00_is_factory_stock {
+            state.cancel_exits_to_stock = true;
+        }
         state.allow_uninstall = true;
     }
 }

@@ -31,8 +31,9 @@ pub struct MenuState {
     /// `Exit`/`Cancel` / `Install`, writing Stage 1, Stage 2 `p3`, and OS data `p4`).
     pub is_first_time_install: bool,
     /// True when a direct-entry confirm screen (`ReturnScreen::ExitToCaller`) was launched from
-    /// Stock Mazda Connect (`mzd_boot.confirm_install=1`) so `Exit`/`Back` returns straight to
-    /// Stock Mazda Connect even when Two-Stage `p3`/`p4` is already installed.
+    /// Stock Mazda Connect (`mzd_boot.confirm_install=1`) or live `/dev/ffx00` holds `FactoryStock`
+    /// so `Exit`/`Back` from confirm or `Main`/`MainWithUsb` returns straight to Stock Mazda
+    /// Connect even when Two-Stage `p3`/`p4` is already installed.
     pub cancel_exits_to_stock: bool,
     /// Return destination for direct-entry `InitialScreen::ConfirmInstall` (defaults to
     /// `ReturnScreen::ExitToCaller`, overridden to `ReturnScreen::MainWithUsb` on post-`.up`

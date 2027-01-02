@@ -29,7 +29,9 @@ mod tests;
 
 pub use boot_store::{BootControlStore, Mzb1BootControlStore, Stage2BootSnapshot};
 #[cfg(any(target_os = "linux", test))]
-pub(crate) use boot_store::{BootStockTransition, resolve_boot_stock_transition};
+pub(crate) use boot_store::{
+    BootStockTransition, prepare_installed_os_boot_transition, resolve_boot_stock_transition,
+};
 pub use carrier_args::{
     StockCmdlineSource, build_stage2_boot_stock_args, build_stage2_try_usb_args,
     build_stage2_wdog_reset_args, sanitize_stock_cmdline_fallback, select_stage2_os_data_dev,
@@ -38,7 +40,9 @@ pub use session::{
     Stage2HardwareOps, build_initial_menu_state, build_initial_menu_state_for_storage,
     resolve_os_update_progress, run_stage2_session, update_phase_label,
 };
-pub use storage_probe::{probe_boot1_state, probe_cmu_storage_from_paths};
+pub use storage_probe::{
+    probe_boot1_state, probe_cmu_storage_from_paths, probe_cmu_storage_from_paths_with_p1,
+};
 
 use crate::pid1_helper::{ReexecResumeAction, ReexecResumeSource};
 use mzd_boot_layout::mzb1::{MZB1_RC_OS_LOAD_ERR, MZB1_RC_STRIKE_EXHAUSTED};

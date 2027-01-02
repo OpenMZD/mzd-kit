@@ -6,9 +6,9 @@ use crate::mzf1::boot1_io::{
     write_all_at,
 };
 use crate::mzf1::{
-    Boot1ScrubReport, DEFAULT_STOCK_TOOB_FALLBACK, FactorySector0Source, MZF1_RECORD_LEN,
-    MZF1_SLOT_A_OFFSET, MZF1_SLOT_B_OFFSET, Mzf1Anchor, Mzf1AnchorLoad, Mzf1AnchorOutcome,
-    POST_SWITCH_ROOT_STOCK_TOOB_FALLBACK, ResolvedFactorySector0,
+    Boot1ScrubReport, DEFAULT_STOCK_TOOB_FALLBACK, FactorySector0Source, MZF1_MAGIC,
+    MZF1_RECORD_LEN, MZF1_SLOT_A_OFFSET, MZF1_SLOT_B_OFFSET, Mzf1Anchor, Mzf1AnchorLoad,
+    Mzf1AnchorOutcome, POST_SWITCH_ROOT_STOCK_TOOB_FALLBACK, ResolvedFactorySector0,
 };
 use crate::sha256::{Digest, Sha256};
 use crate::{OptionA2Error, SECTOR_SIZE, validate_factory_sector0};
@@ -87,16 +87,29 @@ fn read_mzf1_anchor_from_file(
     }
 }
 
-/// Detect the clean-canvas factory fill byte (`0x00` or `0xFF`) of a `boot1` image/device that
-/// does not yet have an `MZF1` anchor.
-fn detect_boot1_factory_fill(file: &File, size: u64, path: &Path) -> Result<u8, OptionA2Error> {
-    // First check if the entire partition is clean-canvas 0x00 or 0xFF.
+const BOOT1_CONTROL_REGION_BYTES: u64 = 0x01000;
+const BOOT1_RESERVED_SECTOR_4_OFFSET: u64 = 0x00800;
+const BOOT1_MZF1_REGION_BYTES: usize = 1024;
+
+/// Inspect `[start .. start + len)` in 64 KiB heap chunks (staying well inside Stock 3.0.35's
+/// 128 KiB `RLIMIT_STACK`) and return `Ok(Some(0x00))` / `Ok(Some(0xFF))` when the entire range is
+/// uniformly filled with that byte, or `Ok(None)` if mixed or empty.
+fn detect_uniform_range_fill(
+    file: &File,
+    start: u64,
+    len: u64,
+    path: &Path,
+) -> Result<Option<u8>, OptionA2Error> {
+    if len == 0 {
+        return Ok(None);
+    }
     let mut buf = vec![0u8; 65_536];
     let mut all_zero = true;
     let mut all_ff = true;
-    let mut off = 0u64;
-    while off < size {
-        let take = ((size - off) as usize).min(buf.len());
+    let mut off = start;
+    let end = start.saturating_add(len);
+    while off < end {
+        let take = ((end - off) as usize).min(buf.len());
         read_exact_at(file, &mut buf[..take], off, path)?;
         if all_zero && buf[..take].iter().any(|&b| b != 0x00) {
             all_zero = false;
@@ -105,44 +118,94 @@ fn detect_boot1_factory_fill(file: &File, size: u64, path: &Path) -> Result<u8, 
             all_ff = false;
         }
         if !all_zero && !all_ff {
-            break;
+            return Ok(None);
         }
         off += take as u64;
     }
-    if all_zero {
-        return Ok(0x00);
-    }
-    if all_ff {
-        return Ok(0xff);
+    Ok(if all_zero {
+        Some(0x00)
+    } else if all_ff {
+        Some(0xff)
+    } else {
+        None
+    })
+}
+
+fn read_mzb1_sector_validity(file: &File, path: &Path) -> (bool, bool) {
+    let mut s1 = [0u8; mzd_boot_layout::mzb1::MZB1_SIZE];
+    let mut s5 = [0u8; mzd_boot_layout::mzb1::MZB1_SIZE];
+    let a_ok = read_exact_at(file, &mut s1, mzd_boot_layout::mzb1::MZB1_OFFSET_A, path).is_ok()
+        && mzd_boot_layout::mzb1::Mzb1ControlBlock::decode(&s1).is_ok();
+    let b_ok = read_exact_at(file, &mut s5, mzd_boot_layout::mzb1::MZB1_OFFSET_B, path).is_ok()
+        && mzd_boot_layout::mzb1::Mzb1ControlBlock::decode(&s5).is_ok();
+    (a_ok, b_ok)
+}
+
+/// Detect the clean-canvas factory fill byte (`0x00` or `0xFF`) of a `boot1` image/device that
+/// does not yet have an `MZF1` anchor.
+fn detect_boot1_factory_fill(file: &File, size: u64, path: &Path) -> Result<u8, OptionA2Error> {
+    if let Some(fill) = detect_uniform_range_fill(file, 0, size, path)? {
+        return Ok(fill);
     }
 
-    // Two-Stage Stage 1 (`MZB1 v2` @ sectors 1/5):
-    // verify unused MZF1 slots (0x00400/0x00C00) are pure 0x00 or 0xFF!
+    // Two-Stage Stage 1 (`MZB1 v2` @ sectors 1/5): verify reserved sectors `0`/`4`, sectors
+    // `8..end`, and `MZF1` Slot B (`0x00C00..0x01000`) + Slot A slack (`0x00650..0x00800`) are
+    // uniformly filled with the same `0x00`/`0xFF` factory byte. Accept either blank `slot_a` or a
+    // torn partial `MZF1` Slot A write prefixed with `MZF1_MAGIC` so Install retry heals cleanly!
     let mut first4 = [0u8; 4];
     read_exact_at(file, &mut first4, 0, path)?;
-    let has_valid_mzb1 = {
-        let mut s1 = [0u8; mzd_boot_layout::mzb1::MZB1_SIZE];
-        let mut s5 = [0u8; mzd_boot_layout::mzb1::MZB1_SIZE];
-        read_exact_at(file, &mut s1, mzd_boot_layout::mzb1::MZB1_OFFSET_A, path).is_ok()
-            && read_exact_at(file, &mut s5, mzd_boot_layout::mzb1::MZB1_OFFSET_B, path).is_ok()
-            && mzd_boot_layout::mzb1::Mzb1ControlBlock::arbitrate(&s1, &s5).is_ok()
-    };
-    if !has_valid_mzb1 {
+    let (mzb1_a_ok, mzb1_b_ok) = read_mzb1_sector_validity(file, path);
+    if !mzb1_a_ok && !mzb1_b_ok {
         return Err(OptionA2Error::SafetyInterlock(format!(
             "refusing to write MZF1 onto unrecognized non-blank boot1 {} (first4={:02x?})",
             path.display(),
             first4
         )));
     }
-    let mut slot_a = [0u8; MZF1_RECORD_LEN];
-    let mut slot_b = [0u8; MZF1_RECORD_LEN];
-    read_exact_at(file, &mut slot_a, MZF1_SLOT_A_OFFSET, path)?;
-    read_exact_at(file, &mut slot_b, MZF1_SLOT_B_OFFSET, path)?;
-    if slot_a.iter().all(|&b| b == 0x00) && slot_b.iter().all(|&b| b == 0x00) {
-        return Ok(0x00);
+
+    let slot_a_slack_off = MZF1_SLOT_A_OFFSET + MZF1_RECORD_LEN as u64;
+    let slot_a_slack_len = BOOT1_RESERVED_SECTOR_4_OFFSET - slot_a_slack_off;
+    let expected_regions = [
+        (0u64, SECTOR_SIZE as u64),
+        (BOOT1_RESERVED_SECTOR_4_OFFSET, SECTOR_SIZE as u64),
+        (MZF1_SLOT_B_OFFSET, BOOT1_MZF1_REGION_BYTES as u64),
+        (slot_a_slack_off, slot_a_slack_len),
+        (
+            BOOT1_CONTROL_REGION_BYTES,
+            size.saturating_sub(BOOT1_CONTROL_REGION_BYTES),
+        ),
+    ];
+    let mut common_fill: Option<u8> = None;
+    for (start, len) in expected_regions {
+        let Some(region_fill) = detect_uniform_range_fill(file, start, len, path)? else {
+            return Err(OptionA2Error::SafetyInterlock(format!(
+                "refusing to write MZF1 onto {} — control/tail region 0x{start:x}..0x{:x} is not blank 0x00/0xFF",
+                path.display(),
+                start + len
+            )));
+        };
+        if let Some(prev) = common_fill {
+            if prev != region_fill {
+                return Err(OptionA2Error::SafetyInterlock(format!(
+                    "refusing to write MZF1 onto {} — mixed 0x00/0xFF fill across boot1 regions",
+                    path.display()
+                )));
+            }
+        } else {
+            common_fill = Some(region_fill);
+        }
     }
-    if slot_a.iter().all(|&b| b == 0xff) && slot_b.iter().all(|&b| b == 0xff) {
-        return Ok(0xff);
+    let fill = common_fill.ok_or_else(|| {
+        OptionA2Error::SafetyInterlock(format!(
+            "refusing to write MZF1 onto {} — could not determine boot1 factory fill",
+            path.display()
+        ))
+    })?;
+
+    let mut slot_a = [0u8; MZF1_RECORD_LEN];
+    read_exact_at(file, &mut slot_a, MZF1_SLOT_A_OFFSET, path)?;
+    if slot_a.iter().all(|&b| b == fill) || slot_a.starts_with(&MZF1_MAGIC) {
+        return Ok(fill);
     }
     Err(OptionA2Error::SafetyInterlock(format!(
         "refusing to write MZF1 onto {} — control slack 0x00400/0x00C00 is not blank 0x00/0xFF",
@@ -474,9 +537,114 @@ pub fn resolve_factory_sector0_with_fallback(
     ))
 }
 
+enum Boot1ScrubSentinel {
+    Mzb1B,
+    Mzb1A,
+    Mzf1 { slot_b_present: bool },
+}
+
+/// Atomic-sentinel `boot1` wipe: clears sectors `8..end`, reserved sectors `0`/`4`, `MZF1` Slots
+/// A & B (`2..3`, `6..7`), and the non-sentinel `MZB1` sector first, flushes the block device, and
+/// **DEAD LAST** overwrites the single 512 B sentinel `MZB1` sector (`5` when valid, else `1`) so
+/// `probe_boot1_state` transitions atomically from `HasMzb1` to `Blank` with zero `CMU-B1-01`
+/// power-cut window!
+fn write_boot1_atomic_sentinel_scrub(
+    rw_file: &File,
+    size: u64,
+    fill_byte: u8,
+    sentinel: Boot1ScrubSentinel,
+    is_block: bool,
+    boot1_path: &Path,
+) -> Result<(), OptionA2Error> {
+    // Heap-allocated 64 KiB buffer stays safely inside Stock 3.0.35's 128 KiB RLIMIT_STACK.
+    let chunk_buf = vec![fill_byte; 65_536];
+    let sector_buf = [fill_byte; SECTOR_SIZE];
+    let mzf1_buf = [fill_byte; BOOT1_MZF1_REGION_BYTES];
+
+    let mut off = BOOT1_CONTROL_REGION_BYTES;
+    while off < size {
+        let take = ((size - off) as usize).min(chunk_buf.len());
+        write_all_at(rw_file, &chunk_buf[..take], off, boot1_path)?;
+        off += take as u64;
+    }
+    write_all_at(rw_file, &sector_buf, 0, boot1_path)?;
+    write_all_at(
+        rw_file,
+        &sector_buf,
+        BOOT1_RESERVED_SECTOR_4_OFFSET,
+        boot1_path,
+    )?;
+
+    match sentinel {
+        Boot1ScrubSentinel::Mzb1B => {
+            write_all_at(rw_file, &mzf1_buf, MZF1_SLOT_A_OFFSET, boot1_path)?;
+            write_all_at(rw_file, &mzf1_buf, MZF1_SLOT_B_OFFSET, boot1_path)?;
+            write_all_at(
+                rw_file,
+                &sector_buf,
+                mzd_boot_layout::mzb1::MZB1_OFFSET_A,
+                boot1_path,
+            )?;
+            flush_blkdev_cache(rw_file, is_block);
+            // DEAD LAST: single 512 B sentinel sector 5 (`MZB1 B`) -> atomic `HasMzb1 -> Blank`!
+            write_all_at(
+                rw_file,
+                &sector_buf,
+                mzd_boot_layout::mzb1::MZB1_OFFSET_B,
+                boot1_path,
+            )?;
+            flush_blkdev_cache(rw_file, is_block);
+        }
+        Boot1ScrubSentinel::Mzb1A => {
+            write_all_at(rw_file, &mzf1_buf, MZF1_SLOT_A_OFFSET, boot1_path)?;
+            write_all_at(rw_file, &mzf1_buf, MZF1_SLOT_B_OFFSET, boot1_path)?;
+            write_all_at(
+                rw_file,
+                &sector_buf,
+                mzd_boot_layout::mzb1::MZB1_OFFSET_B,
+                boot1_path,
+            )?;
+            flush_blkdev_cache(rw_file, is_block);
+            // DEAD LAST: single 512 B sentinel sector 1 (`MZB1 A`) -> atomic `HasMzb1 -> Blank`!
+            write_all_at(
+                rw_file,
+                &sector_buf,
+                mzd_boot_layout::mzb1::MZB1_OFFSET_A,
+                boot1_path,
+            )?;
+            flush_blkdev_cache(rw_file, is_block);
+        }
+        Boot1ScrubSentinel::Mzf1 { slot_b_present } => {
+            write_all_at(
+                rw_file,
+                &sector_buf,
+                mzd_boot_layout::mzb1::MZB1_OFFSET_A,
+                boot1_path,
+            )?;
+            write_all_at(
+                rw_file,
+                &sector_buf,
+                mzd_boot_layout::mzb1::MZB1_OFFSET_B,
+                boot1_path,
+            )?;
+            let (first_mzf1, last_mzf1) = if slot_b_present {
+                (MZF1_SLOT_A_OFFSET, MZF1_SLOT_B_OFFSET)
+            } else {
+                (MZF1_SLOT_B_OFFSET, MZF1_SLOT_A_OFFSET)
+            };
+            write_all_at(rw_file, &mzf1_buf, first_mzf1, boot1_path)?;
+            flush_blkdev_cache(rw_file, is_block);
+            write_all_at(rw_file, &mzf1_buf, last_mzf1, boot1_path)?;
+            flush_blkdev_cache(rw_file, is_block);
+        }
+    }
+    Ok(())
+}
+
 /// Scrub `mmcblk0boot1` (or an offline mock image) completely back to its factory fill byte
-/// (`MZF1.boot1_factory_fill` if present, else `fill_override`, else `0x00`), verifying full
-/// readback equality and restoring `force_ro = 1` + eMMC `PARTITION_ACCESS = 0`.
+/// (`MZF1.boot1_factory_fill` if present, else `fill_override`, else uniform sectors `8..end`,
+/// else `0x00`), verifying full readback equality and restoring `force_ro = 1` + eMMC
+/// `PARTITION_ACCESS = 0`.
 pub fn scrub_boot1_to_factory_fill(
     boot1_path: &Path,
     fill_override: Option<u8>,
@@ -488,10 +656,21 @@ pub fn scrub_boot1_to_factory_fill(
 
     // Scope `ro_file` so it unconditionally closes BEFORE any error return, RW reopen, or
     // `EmmcUserAreaGuard` `EXT_CSD[179] = 0` restore. Recover `boot1_factory_fill` even across
-    // a torn post-.up refresh (`Slot A = new, Slot B = old`) whenever both decoded slots agree!
-    let (fill_byte, dry_run_sha) = {
+    // a torn post-.up refresh (`Slot A = new, Slot B = old`) or retry after MZF1 was already
+    // wiped (inferring from uniform sectors `8..end`).
+    let (fill_byte, sentinel, dry_run_sha) = {
         let ro_file = ro_file;
         let (slot_a, slot_b) = decode_mzf1_slots_from_file(&ro_file, boot1_path)?;
+        let (has_mzb1_a, has_mzb1_b) = read_mzb1_sector_validity(&ro_file, boot1_path);
+        let sentinel = if has_mzb1_b {
+            Boot1ScrubSentinel::Mzb1B
+        } else if has_mzb1_a {
+            Boot1ScrubSentinel::Mzb1A
+        } else {
+            Boot1ScrubSentinel::Mzf1 {
+                slot_b_present: slot_b.is_some(),
+            }
+        };
         let detected_fill = match (slot_a, slot_b) {
             (Some(aa), Some(bb)) if aa.boot1_factory_fill == bb.boot1_factory_fill => {
                 Some(aa.boot1_factory_fill)
@@ -499,7 +678,20 @@ pub fn scrub_boot1_to_factory_fill(
             (Some(a), None) | (None, Some(a)) => Some(a.boot1_factory_fill),
             _ => None,
         };
-        let fill_byte = fill_override.or(detected_fill).unwrap_or(0x00);
+        let tail_fill = if fill_override.is_none() && detected_fill.is_none() {
+            detect_uniform_range_fill(
+                &ro_file,
+                BOOT1_CONTROL_REGION_BYTES,
+                size.saturating_sub(BOOT1_CONTROL_REGION_BYTES),
+                boot1_path,
+            )?
+        } else {
+            None
+        };
+        let fill_byte = fill_override
+            .or(detected_fill)
+            .or(tail_fill)
+            .unwrap_or(0x00);
         if fill_byte != 0x00 && fill_byte != 0xff {
             return Err(OptionA2Error::InvalidInput(format!(
                 "boot1 scrub fill byte must be 0x00 or 0xff (got 0x{fill_byte:02x})"
@@ -519,7 +711,7 @@ pub fn scrub_boot1_to_factory_fill(
         } else {
             None
         };
-        (fill_byte, dry_run_sha)
+        (fill_byte, sentinel, dry_run_sha)
     };
 
     if let Some(full_boot1_sha256) = dry_run_sha {
@@ -540,15 +732,7 @@ pub fn scrub_boot1_to_factory_fill(
         )));
     }
 
-    // Heap-allocated 64 KiB buffer stays safely inside Stock 3.0.35's 128 KiB RLIMIT_STACK.
-    let chunk_buf = vec![fill_byte; 65_536];
-    let mut off = 0u64;
-    while off < size {
-        let take = ((size - off) as usize).min(chunk_buf.len());
-        write_all_at(&rw_file, &chunk_buf[..take], off, boot1_path)?;
-        off += take as u64;
-    }
-    flush_blkdev_cache(&rw_file, is_block);
+    write_boot1_atomic_sentinel_scrub(&rw_file, size, fill_byte, sentinel, is_block, boot1_path)?;
 
     // Full readback verification proving 0 bytes differ from factory fill!
     let mut rb = vec![0u8; 65_536];

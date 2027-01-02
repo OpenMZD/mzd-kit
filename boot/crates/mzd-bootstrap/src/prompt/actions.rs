@@ -116,6 +116,19 @@ pub(super) fn execute_choice(
     }
 }
 
+/// Build a [`PlatformConfig`] for in-process `mzd-carrier` execution from Stock Mazda Connect:
+/// sets `boot_mount_path` to the active USB directory while preserving
+/// `PlatformConfig::default().quiesce_mount_path` (`"/tmp/mnt/data_persist"` / `mmcblk0p2`) so
+/// `mmcblk0p2` is ALWAYS quiesced (RO remount / `FIFREEZE` + double `sync()`) before
+/// `oc_kexec_jump.ko` stops CPUs!
+fn build_bootstrap_platform_config(usb_dir: &Path, extra_cmdline: Option<&str>) -> PlatformConfig {
+    PlatformConfig {
+        boot_mount_path: Some(usb_dir.to_path_buf()),
+        extra_cmdline: extra_cmdline.map(str::to_string),
+        ..PlatformConfig::default()
+    }
+}
+
 fn execute_try(
     args: &OemPromptArgs,
     live_cmu: bool,
@@ -145,12 +158,7 @@ fn execute_try(
     ));
     log.flush();
 
-    let cfg = PlatformConfig {
-        boot_mount_path: Some(args.usb_dir.clone()),
-        quiesce_mount_path: args.usb_dir.clone(),
-        extra_cmdline: Some("mzd_boot.live_usb=1".to_string()),
-        ..PlatformConfig::default()
-    };
+    let cfg = build_bootstrap_platform_config(&args.usb_dir, Some("mzd_boot.live_usb=1"));
     let mut plat = native_platform(cfg);
 
     match execute_boot(mzd_path, "", plat.as_mut()) {
@@ -358,10 +366,7 @@ fn launch_recovery_in_process(
         return Err(exit_err(13, "OEM_INSTALL_REFUSED: reverse_engaged"));
     }
 
-    let cfg = PlatformConfig {
-        quiesce_mount_path: args.usb_dir.clone(),
-        ..PlatformConfig::default()
-    };
+    let cfg = build_bootstrap_platform_config(&args.usb_dir, None);
     let mut plat = native_platform(cfg);
 
     execute_stock_pid1_via_module(
@@ -738,5 +743,28 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[test]
+    fn bootstrap_platform_config_preserves_data_persist_quiesce_mount_path() {
+        let usb = Path::new("/tmp/mnt/sda1");
+        let try_cfg = build_bootstrap_platform_config(usb, Some("mzd_boot.live_usb=1"));
+        assert_eq!(try_cfg.boot_mount_path.as_deref(), Some(usb));
+        assert_eq!(
+            try_cfg.quiesce_mount_path,
+            Path::new("/tmp/mnt/data_persist")
+        );
+        assert_eq!(
+            try_cfg.extra_cmdline.as_deref(),
+            Some("mzd_boot.live_usb=1")
+        );
+
+        let rec_cfg = build_bootstrap_platform_config(usb, None);
+        assert_eq!(rec_cfg.boot_mount_path.as_deref(), Some(usb));
+        assert_eq!(
+            rec_cfg.quiesce_mount_path,
+            Path::new("/tmp/mnt/data_persist")
+        );
+        assert_eq!(rec_cfg.extra_cmdline, None);
     }
 }

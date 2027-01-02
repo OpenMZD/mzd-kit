@@ -9,7 +9,7 @@ mod update;
 use super::{
     BootControlStore, OsUpdateSource, SelfReexecError, SelfReexecRequest, Stage2ActionOutcome,
     Stage2HardwareOps, Stage2MenuRunResult, Stage2SessionConfig, StockCmdlineSource,
-    build_stage2_boot_stock_args, build_stage2_try_usb_args, probe_cmu_storage_from_paths,
+    build_stage2_boot_stock_args, build_stage2_try_usb_args, probe_cmu_storage_from_paths_with_p1,
     sanitize_stock_cmdline_fallback,
 };
 use crate::WriteSafetyAuth;
@@ -60,7 +60,15 @@ pub fn probe_cmu_storage_linux(
     ffx00_path: &Path,
 ) -> CmuStorageState {
     let emmc_total_sectors = probe_emmc_total_sectors_linux(emmc_path);
-    probe_cmu_storage_from_paths(emmc_path, emmc_total_sectors, boot1_path, ffx00_path, false)
+    let p1_path = (emmc_path == Path::new("/dev/mmcblk0")).then_some(Path::new("/dev/mmcblk0p1"));
+    probe_cmu_storage_from_paths_with_p1(
+        emmc_path,
+        emmc_total_sectors,
+        p1_path,
+        boot1_path,
+        ffx00_path,
+        false,
+    )
 }
 
 /// Runtime paths for live Stock `3.0.35` Stage 2 interactive menu execution.
@@ -393,19 +401,17 @@ impl Stage2HardwareOps for LinuxStage2Hardware {
         _meta: &OsMeta,
         store: &mut dyn BootControlStore,
     ) -> Result<(), String> {
-        // Bootloader cold-boot handoff: when valid MZB1 v2 exists and the canonical single-slot
-        // boot directory (`p4:/mzd-boot/os/boot/`) has zImage + board.dtb, arm MZB1 BootCustomOnce
-        // (with boot_attempts = 0 so Recovery Retry works cleanly) and cold-reboot into Bootloader.
+        // Bootloader cold-boot handoff: verify live `/dev/ffx00` has NOT been reverted to
+        // FactoryStock (e.g. post-`.up`), verify valid MZB1 v2 + `p4:/mzd-boot/os/boot/`
+        // (`zImage` + `board.dtb`), arm MZB1 BootCustomOnce (with `boot_attempts = 0` so Recovery
+        // Retry works cleanly), and cold-reboot into Bootloader.
         let stage1_boot_dir = self.paths.data_dir.join(OS_BOOT_DIR_REL_PATH);
-        let has_stage1_os_boot =
-            stage1_boot_dir.join("zImage").is_file() && stage1_boot_dir.join("board.dtb").is_file();
-        if store.has_valid_mzb1() && has_stage1_os_boot && store.prepare_stage1_boot_custom()? {
-            return self.reboot_system();
-        }
-        Err(format!(
-            "installed OS boot files missing or bootloader state invalid under {}",
-            stage1_boot_dir.display()
-        ))
+        super::prepare_installed_os_boot_transition(
+            &self.paths.ffx00_path,
+            &stage1_boot_dir,
+            store,
+        )?;
+        self.reboot_system()
     }
 
     fn boot_stock_mazda_connect(&mut self, store: &mut dyn BootControlStore) -> Result<(), String> {

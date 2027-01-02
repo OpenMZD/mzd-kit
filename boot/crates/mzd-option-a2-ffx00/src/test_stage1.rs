@@ -641,3 +641,102 @@ fn torn_post_up_mzf1_refresh_recovers_on_retry_and_preserves_boot1_fill_on_scrub
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn boot1_atomic_sentinel_scrub_retry_and_torn_mzf1_slot_a_recovery() {
+    use crate::mzf1::{
+        MZF1_SLOT_A_OFFSET, MZF1_SLOT_B_OFFSET, Mzf1Anchor, Mzf1AnchorOutcome, ensure_mzf1_anchor,
+        read_mzf1_anchor, scrub_boot1_to_factory_fill, write_mzb1_guarded,
+    };
+    use crate::sha256::Digest;
+    use crate::stage2_menu::probe_boot1_state;
+    use mzd_boot_layout::classifier::Boot1ProbeState;
+    use mzd_boot_layout::mzb1::{MZB1_OFFSET_A, MZB1_STAGE1_ABI_V2, Mzb1ControlBlock};
+
+    let dir = std::env::temp_dir().join(format!(
+        "mzd-a2-boot1-atomic-scrub-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let boot1 = dir.join("boot1.img");
+
+    let s0 = encode_toob_sector0(&[
+        (TOOB_TYPE_KERNEL, 4_000 * 512, 1, 4_000),
+        (TOOB_TYPE_CMDLINE, 64, 4_001, 1),
+        (TOOB_TYPE_INITRD, 3_782 * 512, 4_002, 3_782),
+    ]);
+    let stock_sha = Digest([0x33; 32]);
+    let mzb1 = Mzb1ControlBlock {
+        seq: 1,
+        min_stage1_abi: MZB1_STAGE1_ABI_V2,
+        ..Mzb1ControlBlock::default()
+    };
+
+    // 1. Simulated power cut right BEFORE the final atomic Sector 5 (`MZB1 B`) scrub write on an
+    //    `0xFF`-fill `boot1`: sectors `8..end`, `0`, `4`, `MZF1 A/B`, and `MZB1 A` are already
+    //    wiped to `0xFF`, leaving ONLY Sector 5 (`MZB1 B`) intact!
+    fs::write(&boot1, vec![0xffu8; 512 * 1024]).unwrap();
+    write_mzb1_guarded(&boot1, &mzb1, true).unwrap();
+    ensure_mzf1_anchor(&boot1, &s0, stock_sha, true, false).unwrap();
+
+    let mut cut_before_s5 = fs::read(&boot1).unwrap();
+    cut_before_s5[MZF1_SLOT_A_OFFSET as usize..MZF1_SLOT_A_OFFSET as usize + 1024].fill(0xff);
+    cut_before_s5[MZF1_SLOT_B_OFFSET as usize..MZF1_SLOT_B_OFFSET as usize + 1024].fill(0xff);
+    cut_before_s5[MZB1_OFFSET_A as usize..MZB1_OFFSET_A as usize + 512].fill(0xff);
+    fs::write(&boot1, &cut_before_s5).unwrap();
+
+    // Must remain `HasMzb1` (NEVER `UnknownNonZero` / `CMU-B1-01`!), and retry scrub infers `0xFF`
+    // from sectors `8..end` even though both `MZF1` slots are already cleared!
+    assert_eq!(
+        probe_boot1_state(Some(&boot1), true),
+        Boot1ProbeState::HasMzb1
+    );
+    let scrub = scrub_boot1_to_factory_fill(&boot1, None, true, false)
+        .expect("retry scrub after pre-sector-5 cut must succeed");
+    assert_eq!(scrub.fill_byte, 0xff);
+    assert!(fs::read(&boot1).unwrap().iter().all(|&b| b == 0xff));
+    assert_eq!(
+        probe_boot1_state(Some(&boot1), true),
+        Boot1ProbeState::Blank
+    );
+
+    // 2. Torn `MZF1` Slot A (power cut after first 512 B of `MZF1` Slot A written with
+    //    `MZF1_MAGIC` while `MZB1` is valid and `slot_b` / `0` / `4` / `8..end` are uniform 0xFF):
+    //    Install retry MUST detect `0xFF` and heal both slots cleanly!
+    fs::write(&boot1, vec![0xffu8; 512 * 1024]).unwrap();
+    write_mzb1_guarded(&boot1, &mzb1, true).unwrap();
+    let encoded_mzf1 = Mzf1Anchor::new(s0, stock_sha, 0xff).unwrap().encode();
+    let mut torn_slot_a = fs::read(&boot1).unwrap();
+    torn_slot_a[MZF1_SLOT_A_OFFSET as usize..MZF1_SLOT_A_OFFSET as usize + 512]
+        .copy_from_slice(&encoded_mzf1[..512]);
+    fs::write(&boot1, &torn_slot_a).unwrap();
+
+    assert_eq!(
+        ensure_mzf1_anchor(&boot1, &s0, stock_sha, true, false)
+            .expect("torn MZF1_MAGIC-prefixed Slot A with valid MZB1 must recover cleanly"),
+        Mzf1AnchorOutcome::WrittenFresh {
+            boot1_factory_fill: 0xff
+        }
+    );
+    let loaded = read_mzf1_anchor(&boot1).unwrap().unwrap();
+    assert!(loaded.slot_a_valid && loaded.slot_b_valid);
+    assert_eq!(loaded.anchor.boot1_factory_fill, 0xff);
+    assert_eq!(loaded.anchor.factory_sector0, s0);
+
+    // 3. Non-`MZF1_MAGIC` garbage in Slot A MUST still fail closed with SafetyInterlock!
+    fs::write(&boot1, vec![0xffu8; 512 * 1024]).unwrap();
+    write_mzb1_guarded(&boot1, &mzb1, true).unwrap();
+    let mut bogus = fs::read(&boot1).unwrap();
+    bogus[MZF1_SLOT_A_OFFSET as usize..MZF1_SLOT_A_OFFSET as usize + 16].fill(0xde);
+    fs::write(&boot1, &bogus).unwrap();
+    assert!(matches!(
+        ensure_mzf1_anchor(&boot1, &s0, stock_sha, true, false),
+        Err(OptionA2Error::SafetyInterlock(_))
+    ));
+
+    let _ = fs::remove_dir_all(&dir);
+}

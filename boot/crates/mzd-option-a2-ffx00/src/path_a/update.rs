@@ -78,9 +78,11 @@ fn refresh_p3_stage2_overlay_if_changed(
     } else {
         "stage2-overlay.cpio.gz"
     };
-    let _ = fs::remove_file(factory_dir.join(sibling));
     write_atomic_regular_backup(&factory_dir.join(target_name), ov_bytes)?;
-    // Flush p3 ext4 journal + block cache durably BEFORE touching `/dev/ffx00` NAND!
+    // Flush p3 ext4 journal + block cache durably BEFORE unlinking any alternate-extension
+    // sibling or touching `/dev/ffx00` NAND!
+    sync_os_partition_durable(&factory_dir);
+    let _ = fs::remove_file(factory_dir.join(sibling));
     sync_os_partition_durable(&factory_dir);
     Ok(true)
 }

@@ -85,6 +85,7 @@ fn sample_usb_bundle(name: &str, ver: &str) -> UsbBundleInfo {
 struct InMemoryBootControlStore {
     state: Option<Stage2BootSnapshot>,
     next_action: Option<Stage2BootIntent>,
+    has_mzb1: bool,
     fail_save_default: bool,
     saved_defaults: Vec<DefaultOsChoice>,
 }
@@ -94,15 +95,18 @@ impl InMemoryBootControlStore {
         Self {
             state: None,
             next_action: None,
+            has_mzb1: false,
             fail_save_default: false,
             saved_defaults: Vec::new(),
         }
     }
 
     fn with_state(st: Stage2BootSnapshot) -> Self {
+        let has_mzb1 = st.os_meta.is_some();
         Self {
             state: Some(st),
             next_action: None,
+            has_mzb1,
             fail_save_default: false,
             saved_defaults: Vec::new(),
         }
@@ -112,6 +116,10 @@ impl InMemoryBootControlStore {
 impl BootControlStore for InMemoryBootControlStore {
     fn load(&self) -> Result<Option<Stage2BootSnapshot>, String> {
         Ok(self.state.clone())
+    }
+
+    fn has_valid_mzb1(&self) -> bool {
+        self.has_mzb1
     }
 
     fn save_default_os(&mut self, choice: DefaultOsChoice) -> Result<(), String> {
@@ -1681,4 +1689,254 @@ fn boot_stock_transition_respects_live_ffx00_and_never_rearms_zombie_mzb1() {
         err_probe.contains("probe failed:"),
         "expected /dev/ffx00 probe error propagated, got: {err_probe}"
     );
+}
+
+#[test]
+fn power_cut_after_os_meta_before_mzb1_retries_first_time_install_and_exposes_restore() {
+    use mzd_boot_layout::RegionProfile;
+    use mzd_boot_menu::state::{MainMenuItem, ReturnScreen};
+
+    // Simulate power cut between writing `p4:/mzd-boot/os/meta.toml` (~90%) and `write_mzb1_guarded`
+    // (92%): `os_meta` is Some, `/dev/ffx00` is still FactoryStock, `boot1` has NO MZB1 yet, and
+    // Guard #3 classifies `IncompleteRecovery`.
+    let mut snap = sample_installed_snapshot("Greenlight", "2.0.0", 0);
+    snap.ffx00_is_factory_stock = true;
+    let mut store = InMemoryBootControlStore::with_state(snap);
+    store.has_mzb1 = false;
+
+    let usb_bundle = sample_usb_bundle("Greenlight", "2.0.0");
+    let cfg = Stage2SessionConfig {
+        initial_screen: Stage2InitialScreen::ConfirmInstall,
+        cancel_exits_to_stock: true,
+        detected_region: RegionProfile::Na,
+        ..Stage2SessionConfig::default()
+    };
+
+    let mut hw = ScriptedStage2Hw::new();
+    hw.storage_state = CmuStorageState::IncompleteRecovery {
+        detail: "4-partition eMMC without finalized Stage 1 + MZB1 commit".to_string(),
+    };
+    let b = usb_bundle.clone();
+    hw.steps.push_back(Box::new(move |state, _store| {
+        assert!(
+            state.is_first_time_install,
+            "os_meta.is_some() && !has_valid_mzb1 MUST treat install as first-time so retry runs execute_first_time_install (never ERR_UPD_MZB1!)"
+        );
+        assert!(state.allow_uninstall);
+        assert!(state.cancel_exits_to_stock);
+        assert_eq!(state.confirm_return_to, ReturnScreen::MainWithUsb);
+        state.set_usb_bundles(vec![b.clone()]);
+        state.apply_initial_screen(InitialScreen::ConfirmInstall);
+        // Back -> MainWithUsb keeps RestoreFactory reachable, then Back from MainWithUsb exits to Stock!
+        assert_eq!(state.handle_input(MenuInput::Back), MenuAction::None);
+        assert_eq!(state.screen, Screen::MainWithUsb { focus: 0 });
+        assert!(
+            state
+                .main_menu_items()
+                .contains(&MainMenuItem::RestoreFactory)
+        );
+        assert_eq!(state.handle_input(MenuInput::Back), MenuAction::BootStock);
+        // Now select Install from ConfirmInstall (simulate confirming Install on retry):
+        Stage2MenuRunResult {
+            action: MenuAction::InstallUsb(Box::new(b.clone())),
+            usb_dev: Some(PathBuf::from("/dev/sda1")),
+            last_battery_mv: Some(12_400),
+        }
+    }));
+    hw.push_inputs(vec![MenuInput::OkPress], None);
+
+    let exit = run_stage2_session(&cfg, &mut store, &mut hw).expect("retry install session");
+    assert_eq!(exit, Stage2ExitReason::RestartRequested);
+    assert!(
+        hw.actions_log
+            .iter()
+            .any(|a| a.starts_with("first_install:")),
+        "must route retry to execute_first_time_install, got {:?}",
+        hw.actions_log
+    );
+    assert!(
+        !hw.actions_log.iter().any(|a| a.starts_with("os_update:")),
+        "must NOT route missing-MZB1 retry to execute_os_update"
+    );
+}
+
+#[test]
+fn prepare_installed_os_boot_transition_refuses_factory_stock_ffx00_with_zero_boot1_writes() {
+    use crate::sha256::Sha256;
+    use mzd_boot_layout::mzb1::MZB1_STAGE1_ABI_V2;
+
+    let tmp = TempDir::new("boot-os-transition");
+    let data_dir = tmp.path().join("p4");
+    let boot_dir = data_dir.join(mzd_boot_layout::os_meta::OS_BOOT_DIR_REL_PATH);
+    let boot1 = tmp.path().join("boot1.img");
+    let ffx_stock = tmp.path().join("ffx00-stock.img");
+    let ffx_stage1 = tmp.path().join("ffx00-stage1.img");
+    fs::create_dir_all(&boot_dir).unwrap();
+    fs::write(boot_dir.join("zImage"), b"zimage").unwrap();
+    fs::write(boot_dir.join("board.dtb"), b"dtb").unwrap();
+
+    let mut stock_bytes = vec![0xfeu8; crate::FFX00_TOTAL_BYTES as usize];
+    stock_bytes[0..4].copy_from_slice(&0x424f_4f54u32.to_le_bytes());
+    stock_bytes[4..8].copy_from_slice(&3u32.to_le_bytes());
+    for (idx, (k, pbytes, start, nsec)) in [
+        (0u32, 2_404_776u32, 1u32, 4_697u32),
+        (2u32, 125u32, 4_698u32, 1u32),
+        (1u32, 1_579_277u32, 4_699u32, 3_085u32),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let off = 0x40 + idx * 20;
+        stock_bytes[off..off + 4].copy_from_slice(&k.to_le_bytes());
+        stock_bytes[off + 4..off + 8].copy_from_slice(&20u32.to_le_bytes());
+        stock_bytes[off + 8..off + 12].copy_from_slice(&pbytes.to_le_bytes());
+        stock_bytes[off + 12..off + 16].copy_from_slice(&start.to_le_bytes());
+        stock_bytes[off + 16..off + 20].copy_from_slice(&nsec.to_le_bytes());
+    }
+    fs::write(&ffx_stock, &stock_bytes).unwrap();
+
+    let mut stage1_bytes = stock_bytes;
+    let s1_s0 = crate::build_option_a2_toob_sector(78_548, 154, 23).unwrap();
+    stage1_bytes[..512].copy_from_slice(&s1_s0);
+    fs::write(&ffx_stage1, &stage1_bytes).unwrap();
+
+    fs::write(&boot1, vec![0u8; 512 * 1024]).unwrap();
+    write_mzb1_atomic_to_boot1(
+        &boot1,
+        &Mzb1ControlBlock {
+            seq: 1,
+            min_stage1_abi: MZB1_STAGE1_ABI_V2,
+            next_action: Mzb1NextAction::None,
+            ..Mzb1ControlBlock::default()
+        },
+        true,
+    )
+    .unwrap();
+    let boot1_before_sha = Sha256::hash_bytes(&fs::read(&boot1).unwrap());
+    let mut store = Mzb1BootControlStore::new(
+        &data_dir,
+        Some(boot1.clone()),
+        Some(ffx_stock.clone()),
+        true,
+        false,
+    );
+
+    // Post-`.up` (FactoryStock /dev/ffx00): MUST fail closed with clear message & ZERO boot1 writes!
+    let err = prepare_installed_os_boot_transition(&ffx_stock, &boot_dir, &mut store)
+        .expect_err("FactoryStock /dev/ffx00 must refuse BootInstalled");
+    assert!(err.contains("Mazda Connect replaced"));
+    assert_eq!(
+        Sha256::hash_bytes(&fs::read(&boot1).unwrap()),
+        boot1_before_sha,
+        "FactoryStock /dev/ffx00 must NOT write BootCustomOnce to boot1"
+    );
+
+    // Normal Stage 1 /dev/ffx00: arms BootCustomOnce cleanly!
+    prepare_installed_os_boot_transition(&ffx_stage1, &boot_dir, &mut store)
+        .expect("Stage 1 /dev/ffx00 must arm BootCustomOnce");
+    assert_eq!(
+        store.read_mzb1().unwrap().unwrap().block.next_action,
+        Mzb1NextAction::BootCustomOnce
+    );
+}
+
+#[test]
+fn probe_cmu_storage_classifies_two_part_mbr_with_shrunk_relfs_p1_as_incomplete_recovery() {
+    use mzd_boot_layout::{
+        FactoryMbrLayout, HARDWARE_EMMC_TOTAL_SECTORS, MBR_ENTRY_SIZE, MBR_SIG_OFFSET,
+        MBR_SIGNATURE, MBR_TABLE_OFFSET,
+    };
+    use relrs::format::{BlockSize, MasterBlock};
+
+    let tmp = TempDir::new("storage-probe-shrunk-p1");
+    let emmc = tmp.path().join("emmc.img");
+    let p1 = tmp.path().join("p1.relfs");
+    let boot1 = tmp.path().join("boot1.img");
+    let ffx00 = tmp.path().join("ffx00.img");
+
+    let factory = FactoryMbrLayout::hardware_factory();
+    let factory_p1_bytes = factory.p1.size_bytes(512).unwrap();
+    let factory_p1_blocks = (factory_p1_bytes / 4096) as u32;
+
+    let mut mbr = [0u8; 512];
+    for (idx, part) in [factory.p1, factory.p2].iter().enumerate() {
+        let off = MBR_TABLE_OFFSET + idx * MBR_ENTRY_SIZE;
+        mbr[off + 4] = part.partition_type;
+        mbr[off + 8..off + 12].copy_from_slice(&(part.start_sector as u32).to_le_bytes());
+        mbr[off + 12..off + 16].copy_from_slice(&(part.sector_count as u32).to_le_bytes());
+    }
+    mbr[MBR_SIG_OFFSET..512].copy_from_slice(&MBR_SIGNATURE);
+    fs::write(&emmc, mbr).unwrap();
+    fs::write(&boot1, vec![0u8; 1024 * 1024]).unwrap();
+
+    let mut ffx = vec![0xfeu8; crate::FFX00_TOTAL_BYTES as usize];
+    ffx[0..4].copy_from_slice(&0x424f_4f54u32.to_le_bytes());
+    ffx[4..8].copy_from_slice(&3u32.to_le_bytes());
+    for (idx, (k, pbytes, start, nsec)) in [
+        (0u32, 2_404_776u32, 1u32, 4_697u32),
+        (2u32, 125u32, 4_698u32, 1u32),
+        (1u32, 1_579_277u32, 4_699u32, 3_085u32),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let off = 0x40 + idx * 20;
+        ffx[off..off + 4].copy_from_slice(&k.to_le_bytes());
+        ffx[off + 4..off + 8].copy_from_slice(&20u32.to_le_bytes());
+        ffx[off + 8..off + 12].copy_from_slice(&pbytes.to_le_bytes());
+        ffx[off + 12..off + 16].copy_from_slice(&start.to_le_bytes());
+        ffx[off + 16..off + 20].copy_from_slice(&nsec.to_le_bytes());
+    }
+    fs::write(&ffx00, &ffx).unwrap();
+
+    let make_mast = |total_blocks: u32| -> Vec<u8> {
+        MasterBlock {
+            block_size_log2: BlockSize::B4096.log2(),
+            flags: 0,
+            format_minor: 1,
+            format_major: 2,
+            block_size: BlockSize::B4096,
+            total_blocks,
+            created_unix_us: 1_700_000_000_000_000,
+            build_id: "2175BA".to_string(),
+            meta0_block: 2,
+            meta1_block: 3,
+            jmet0_block: 4,
+            jmet1_block: 5,
+            crc32: 0,
+        }
+        .encode(None)
+        .unwrap()
+    };
+
+    // 1. Exact 1:1 unshrunk RelFS p1 -> BoneStockClean!
+    fs::write(&p1, make_mast(factory_p1_blocks)).unwrap();
+    assert_eq!(
+        probe_cmu_storage_from_paths_with_p1(
+            &emmc,
+            HARDWARE_EMMC_TOTAL_SECTORS,
+            Some(&p1),
+            Some(&boot1),
+            &ffx00,
+            true,
+        ),
+        CmuStorageState::BoneStockClean
+    );
+
+    // 2. Power cut between Step 1 (`relrs` Block 0 shrink commit) and Step 2 (4-part MBR commit):
+    //    2-part MBR + FactoryStock + shrunk RelFS p1 -> MUST classify as IncompleteRecovery!
+    fs::write(&p1, make_mast(factory_p1_blocks - 4096)).unwrap();
+    match probe_cmu_storage_from_paths_with_p1(
+        &emmc,
+        HARDWARE_EMMC_TOTAL_SECTORS,
+        Some(&p1),
+        Some(&boot1),
+        &ffx00,
+        true,
+    ) {
+        CmuStorageState::IncompleteRecovery { detail } => {
+            assert!(detail.contains("shrunk RelFS p1"), "got: {detail}");
+        }
+        other => panic!("expected IncompleteRecovery for shrunk RelFS p1, got {other:?}"),
+    }
 }
