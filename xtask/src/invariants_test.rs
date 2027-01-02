@@ -209,7 +209,7 @@ fn usb_wifi_drivers_and_firmware_pins_stay_consistent() {
 #[test]
 fn repo_has_zero_host_shell_or_python_scripts() {
     let root = repo_root();
-    const SOLE_ALLOWED_SH: &str = "boot/usb-bootstrapper/tweaks.sh";
+    const SOLE_ALLOWED_SH: &str = "boot/crates/mzd-bootstrap/assets/tweaks.sh";
     let mut violations = Vec::new();
     for ent in WalkDir::new(&root)
         .into_iter()
@@ -238,6 +238,19 @@ fn repo_has_zero_host_shell_or_python_scripts() {
         violations.is_empty(),
         "forbidden .sh/.script/.py files found outside {SOLE_ALLOWED_SH}:\n{}",
         violations.join("\n")
+    );
+}
+
+#[test]
+fn mzd_bootstrap_mit_kenatia_license_matches_root_verbatim() {
+    let root = repo_root();
+    let canonical = fs::read(root.join("LICENSES/MIT-Kenatia.txt"))
+        .expect("read root LICENSES/MIT-Kenatia.txt");
+    let vendored = fs::read(root.join("boot/crates/mzd-bootstrap/assets/MIT-Kenatia.txt"))
+        .expect("read boot/crates/mzd-bootstrap/assets/MIT-Kenatia.txt");
+    assert_eq!(
+        vendored, canonical,
+        "boot/crates/mzd-bootstrap/assets/MIT-Kenatia.txt drifted from LICENSES/MIT-Kenatia.txt"
     );
 }
 

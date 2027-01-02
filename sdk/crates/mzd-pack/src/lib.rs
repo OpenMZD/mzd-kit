@@ -23,13 +23,15 @@ mod verify;
 mod verify_strict;
 
 pub use base::{
-    check_lock_bundle_compatibility, write_lock_for_bundle, write_lock_for_bundle_and_layers,
+    check_lock_bundle_compatibility, extract_bootstrap_from_base, write_lock_for_bundle,
+    write_lock_for_bundle_and_layers,
 };
 pub use bsp::{
-    ArtifactReport, BaseBundleOptions, OwnedCpioEntry, SlotInitramfsOptions, Stage1PackOptions,
-    Stage1Report, decode_initramfs_stream, is_usb_wifi_firmware, pack_base_bundle,
-    pack_layer_tarball, pack_slot_initramfs, pack_stage1_bin, pack_stage2_overlay,
-    parse_all_newc_entries, verify_stage1_bin, verify_static_arm32_elf,
+    ArtifactReport, BOOTSTRAP_BIN_TAR_PATH, BaseBundleOptions, OwnedCpioEntry,
+    SlotInitramfsOptions, Stage1PackOptions, Stage1Report, decode_initramfs_stream,
+    is_usb_wifi_firmware, pack_base_bundle, pack_layer_tarball, pack_slot_initramfs,
+    pack_stage1_bin, pack_stage2_overlay, parse_all_newc_entries, verify_stage1_bin,
+    verify_static_arm32_elf,
 };
 pub use overlay::{
     append_compressed_overlay_to_initramfs, append_overlay_to_initramfs, build_guest_overlay_cpio,

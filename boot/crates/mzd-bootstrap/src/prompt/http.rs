@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
-const PROMPT_JS: &str = include_str!("../../../../usb-bootstrapper/mzd-oem-prompt.js");
+const PROMPT_JS: &str = include_str!("../../assets/mzd-oem-prompt.js");
 
 pub(super) fn spawn_http_server(
     server: Arc<Server>,

@@ -20,6 +20,7 @@ pub const ALL_TARGETS: &[&str] = &[
     "mzd-diag",
     "mzd-check",
     "mzd-boot",
+    "mzd-bootstrap",
     "mzd-carrier",
     "option-a2-ffx00",
     "mzd-cam",
@@ -123,7 +124,7 @@ fn audit_built_target(out_bin: &Path, target: &str, max_glibc: GlibcVersion) -> 
                 },
             )?
         }
-        "mzd-boot" | "mzd-carrier" | "option-a2-ffx00" => {
+        "mzd-boot" | "mzd-bootstrap" | "mzd-carrier" | "option-a2-ffx00" => {
             let l1 = check_elf_file_with_options(
                 out_bin,
                 ElfCheckOptions {
@@ -249,6 +250,15 @@ fn build_one_target_in_container(
             "armv7-unknown-linux-musleabihf",
             "mzd-boot-cli",
             "mzd-boot",
+            offline,
+        )?,
+        "mzd-bootstrap" => build_cargo_armhf_bin(
+            repo,
+            out_root,
+            target_dir,
+            "armv7-unknown-linux-musleabihf",
+            "mzd-bootstrap",
+            "mzd-bootstrap",
             offline,
         )?,
         "mzd-carrier" => build_cargo_armhf_bin(

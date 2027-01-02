@@ -6,18 +6,20 @@ edition = "2024"
 license.workspace = true
 repository.workspace = true
 rust-version = "1.88"
-publish = false
+homepage = "https://openmzd.github.io/mzd-kit/"
 description = "Static ARMv7 musl Stock Mazda Connect Gen-1 zero-mutation USB bootstrapper, native OEM Opera prompt server, and FAT32 USB stager"
+keywords = ["mazda", "automotive", "bootloader", "usb", "embedded"]
+categories = ["command-line-utilities", "embedded", "hardware-support"]
 
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
 flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs"] }
 libc.workspace = true
-mzd-boot-kexec = { path = "../mzd-boot-kexec" }
-mzd-boot-layout = { path = "../mzd-boot-layout" }
-mzd-carrier = { path = "../mzd-carrier" }
-mzd-option-a2-ffx00 = { path = "../mzd-option-a2-ffx00" }
+mzd-boot-kexec = { path = "../mzd-boot-kexec", version = "0.5.2" }
+mzd-boot-layout = { path = "../mzd-boot-layout", version = "0.5.2" }
+mzd-carrier = { path = "../mzd-carrier", version = "0.5.2" }
+mzd-option-a2-ffx00 = { path = "../mzd-option-a2-ffx00", version = "0.5.2" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

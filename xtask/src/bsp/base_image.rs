@@ -1107,6 +1107,7 @@ fn finalize_base_artifacts(
             stage1_bin: stage1_opt,
             stage2_overlay: stage2_opt,
             slot_initramfs: slot_opt,
+            bootstrap_bin: Some(out_dir.join("mzd-bootstrap")),
             proprietary_firmware_included: !allow_no_fw,
             out_bundle: out_bundle.clone(),
         })
@@ -1251,7 +1252,7 @@ pub fn run(repo: &Path, args: &BuildBaseArgs) -> Result<(), String> {
     armhf::run(
         repo,
         &BuildArmhfArgs {
-            targets: "mzdd,mzdctl,mzd-init,mzd-net,mzd-diag,mzd-boot,mzd-carrier,option-a2-ffx00,mzd-cam,mzd-vpu"
+            targets: "mzdd,mzdctl,mzd-init,mzd-net,mzd-diag,mzd-boot,mzd-bootstrap,mzd-carrier,option-a2-ffx00,mzd-cam,mzd-vpu"
                 .to_string(),
             out_dir: Some(out_dir.clone()),
             max_glibc: "2.34".to_string(),

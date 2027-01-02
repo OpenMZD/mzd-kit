@@ -8,9 +8,10 @@ use crate::PackError;
 use flate2::read::MultiGzDecoder;
 use flate2::{Compression, GzBuilder};
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Cursor, Read, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tar::{Archive, Builder, EntryType, Header};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, DateTime, ZipWriter};
@@ -330,6 +331,8 @@ fn is_precompressed_path(rel: &str) -> bool {
     .any(|ext| lower.ends_with(ext))
 }
 
+static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
 fn prepare_atomic_output(dest: &Path) -> Result<std::path::PathBuf, PackError> {
     if let Ok(meta) = fs::symlink_metadata(dest) {
         if meta.file_type().is_symlink() {
@@ -355,9 +358,50 @@ fn prepare_atomic_output(dest: &Path) -> Result<std::path::PathBuf, PackError> {
         .file_name()
         .and_then(|s| s.to_str())
         .ok_or_else(|| PackError::Safety(format!("invalid output filename: {}", dest.display())))?;
-    let tmp = dest.with_file_name(format!(".{fname}.tmp.{}", std::process::id()));
-    let _ = fs::remove_file(&tmp);
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dest.with_file_name(format!(".{fname}.tmp.{}.{seq}", std::process::id()));
     Ok(tmp)
+}
+
+/// Atomically write `bytes` to `dest` (creating parent dirs, refusing symlinks/directories,
+/// setting `unix_mode` on Unix before rename, and removing the staging file on error).
+pub(crate) fn write_file_atomic(
+    dest: &Path,
+    bytes: &[u8],
+    unix_mode: u32,
+) -> Result<(), PackError> {
+    let tmp = prepare_atomic_output(dest)?;
+    let res = (|| -> Result<(), PackError> {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| PackError::Io(format!("create {}: {e}", tmp.display())))?;
+        f.write_all(bytes)
+            .map_err(|e| PackError::Io(format!("write {}: {e}", tmp.display())))?;
+        f.flush()
+            .map_err(|e| PackError::Io(format!("flush {}: {e}", tmp.display())))?;
+        drop(f);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(unix_mode))
+                .map_err(|e| PackError::Io(format!("chmod {}: {e}", tmp.display())))?;
+        }
+        #[cfg(not(unix))]
+        let _ = unix_mode;
+        fs::rename(&tmp, dest).map_err(|e| {
+            PackError::Io(format!(
+                "rename {} -> {}: {e}",
+                tmp.display(),
+                dest.display()
+            ))
+        })
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
 }
 
 fn zip_entry_options(rel: &str, mode: u32) -> SimpleFileOptions {
@@ -378,7 +422,10 @@ fn write_zip_atomic(
 ) -> Result<(), PackError> {
     let tmp = prepare_atomic_output(out_zip)?;
     let res = (|| -> Result<(), PackError> {
-        let f = File::create(&tmp)
+        let f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
             .map_err(|e| PackError::Io(format!("create {}: {e}", tmp.display())))?;
         let mut zw = ZipWriter::new(f);
         write_entries(&mut zw)?;
