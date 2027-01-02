@@ -31,17 +31,13 @@ fn make_arm32_et_rel_elf(total_len: usize) -> Vec<u8> {
     b
 }
 
-fn make_cprxd_arm32_elf(with_dbus: bool, with_markers: bool) -> Vec<u8> {
+fn make_dynamic_arm32_elf() -> Vec<u8> {
     // Minimal ARM32 ET_DYN ELF with PT_LOAD (vaddr=0) + PT_DYNAMIC referencing dynstr.
     let dyn_off = 128u32;
     let str_off = 192u32;
     let mut strtab = vec![0u8];
     let lib_off = strtab.len() as u32;
-    if with_dbus {
-        strtab.extend_from_slice(b"libdbus-1.so.3\0");
-    } else {
-        strtab.extend_from_slice(b"libc.so.6\0");
-    }
+    strtab.extend_from_slice(b"libc.so.6\0");
     let total_len = (str_off as usize) + strtab.len() + 128;
     let mut b = vec![0u8; total_len];
     b[0..4].copy_from_slice(b"\x7fELF");
@@ -87,9 +83,6 @@ fn make_cprxd_arm32_elf(with_dbus: bool, with_markers: bool) -> Vec<u8> {
 
     let s = str_off as usize;
     b[s..s + strtab.len()].copy_from_slice(&strtab);
-    if with_markers {
-        b.extend_from_slice(b"ec884348-cd41-40a2-9727-575d50bf1fd3\0bluez_profiles_ready\0");
-    }
     b
 }
 
@@ -224,10 +217,10 @@ fn bsp_stage1_stage2_slot_base_bundle_and_guest_zip_strict_verify() {
     let tmp = TempDir::new("e2e");
     let base_bundle = build_synthetic_two_stage_base_bundle(tmp.path());
 
-    let cprxd_elf = make_cprxd_arm32_elf(true, true);
-    let layer_tar = tmp.path().join("cprxd-0.4.9.tar.zst");
+    let sidecar_elf = make_dynamic_arm32_elf();
+    let layer_tar = tmp.path().join("sidecar-0.4.9.tar.zst");
     write_layer_tar_zst(
-        &[("cprxd-0.4.9/usr/bin/cprxd", 0o755, &cprxd_elf)],
+        &[("sidecar-0.4.9/usr/bin/sidecard", 0o755, &sidecar_elf)],
         &layer_tar,
     );
 
@@ -235,8 +228,8 @@ fn bsp_stage1_stage2_slot_base_bundle_and_guest_zip_strict_verify() {
     let guest_rootfs = guest_dir.join("rootfs");
     fs::create_dir_all(guest_rootfs.join("etc/mzd/services.d")).unwrap();
     fs::write(
-        guest_rootfs.join("etc/mzd/services.d/cprxd.toml"),
-        "[service]\nname = \"cprxd\"\nexec = \"/usr/bin/cprxd\"\n\n[env]\nCPRX_HOMEKIT = \"/var/lib/greenlight/carplay/homekit.bin\"\nCPRX_NAME = \"{bt_alias}\"\n",
+        guest_rootfs.join("etc/mzd/services.d/sidecard.toml"),
+        "[service]\nname = \"sidecard\"\nexec = \"/usr/bin/sidecard\"\nlog_file = \"/tmp/sidecard.log\"\n\n[[dirs]]\npath = \"/run/sidecard\"\nmode = \"0750\"\n\n[env]\nSIDECAR_NAME = \"{bt_alias}\"\n",
     )
     .unwrap();
     let guest_bin = guest_dir.join("demo-app");
@@ -244,7 +237,7 @@ fn bsp_stage1_stage2_slot_base_bundle_and_guest_zip_strict_verify() {
     let guest_toml = guest_dir.join("mzd-guest.toml");
     fs::write(
         &guest_toml,
-        "schema = 1\nid = \"demo-app\"\nname = \"Demo\"\nentrypoint = \"/usr/bin/demo-app\"\nrootfs = \"rootfs\"\n\n[[layers]]\nid = \"cprxd\"\n",
+        "schema = 1\nid = \"demo-app\"\nname = \"Demo\"\nentrypoint = \"/usr/bin/demo-app\"\nrootfs = \"rootfs\"\n\n[[layers]]\nid = \"sidecard\"\n",
     )
     .unwrap();
     let lock_path = guest_dir.join("mzd-kit.lock");
@@ -252,7 +245,7 @@ fn bsp_stage1_stage2_slot_base_bundle_and_guest_zip_strict_verify() {
         &base_bundle,
         "0.4.9",
         "fastboot-emmc-boot1",
-        &[("cprxd".to_string(), layer_tar.clone())],
+        &[("sidecard".to_string(), layer_tar.clone())],
         &lock_path,
     )
     .unwrap();
@@ -265,7 +258,7 @@ fn bsp_stage1_stage2_slot_base_bundle_and_guest_zip_strict_verify() {
             lock_path: lock_path.clone(),
             binary_override: Some(guest_bin.clone()),
             base_bundle_override: Some(base_bundle),
-            layer_overrides: BTreeMap::from([("cprxd".to_string(), layer_tar.clone())]),
+            layer_overrides: BTreeMap::from([("sidecard".to_string(), layer_tar.clone())]),
             out_bundle: mzd_out.clone(),
             stage1_bin: None,
             stage2_overlay: None,
@@ -312,7 +305,7 @@ fn bsp_stage1_stage2_slot_base_bundle_and_guest_zip_strict_verify() {
         &bench_base,
         "0.4.9",
         "fastboot-emmc-boot1",
-        &[("cprxd".to_string(), layer_tar.clone())],
+        &[("sidecard".to_string(), layer_tar.clone())],
         &bench_lock,
     )
     .unwrap();
@@ -324,7 +317,7 @@ fn bsp_stage1_stage2_slot_base_bundle_and_guest_zip_strict_verify() {
             lock_path: bench_lock,
             binary_override: Some(guest_bin),
             base_bundle_override: Some(bench_base),
-            layer_overrides: BTreeMap::from([("cprxd".to_string(), layer_tar)]),
+            layer_overrides: BTreeMap::from([("sidecard".to_string(), layer_tar)]),
             out_bundle: bad_mzd.clone(),
             stage1_bin: None,
             stage2_overlay: None,
@@ -379,25 +372,32 @@ fn cpio_exact_walker_handles_embedded_trailer_and_rejects_trailing_garbage() {
 }
 
 #[test]
-fn strict_consumer_rejects_lobotomized_cprxd_and_zip_symlink_dest() {
+fn strict_consumer_rejects_invalid_sidecar_manifest_and_zip_symlink_dest() {
     let tmp = TempDir::new("strict-neg");
     let base_bundle = build_synthetic_two_stage_base_bundle(tmp.path());
 
-    let bad_cprxd_elf = make_cprxd_arm32_elf(false, true); // missing DT_NEEDED libdbus-1.so.3!
-    let layer_tar = tmp.path().join("cprxd-bad.tar.zst");
+    let sidecar_elf = make_dynamic_arm32_elf();
+    let layer_tar = tmp.path().join("aarxd.tar.zst");
     write_layer_tar_zst(
-        &[("cprxd-0.4.9/usr/bin/cprxd", 0o755, &bad_cprxd_elf)],
+        &[("aarxd-0.1.0/usr/bin/aarxd", 0o755, &sidecar_elf)],
         &layer_tar,
     );
 
     let guest_dir = tmp.path().join("guest");
-    fs::create_dir_all(&guest_dir).unwrap();
+    let guest_rootfs = guest_dir.join("rootfs");
+    fs::create_dir_all(guest_rootfs.join("etc/mzd/services.d")).unwrap();
+    // Quarantine escape into /run/mzd inside services.d/*.toml must fail strict verification!
+    fs::write(
+        guest_rootfs.join("etc/mzd/services.d/aarxd.toml"),
+        "[service]\nname = \"aarxd\"\nexec = \"/usr/bin/aarxd\"\n\n[[dirs]]\npath = \"/run/mzd/escape\"\nmode = \"0750\"\n",
+    )
+    .unwrap();
     let guest_bin = guest_dir.join("demo-app");
     fs::write(&guest_bin, make_static_arm32_elf(512)).unwrap();
     let guest_toml = guest_dir.join("mzd-guest.toml");
     fs::write(
         &guest_toml,
-        "schema = 1\nid = \"demo-app\"\nname = \"Demo\"\nentrypoint = \"/usr/bin/demo-app\"\n\n[[layers]]\nid = \"cprxd\"\n",
+        "schema = 1\nid = \"demo-app\"\nname = \"Demo\"\nentrypoint = \"/usr/bin/demo-app\"\nrootfs = \"rootfs\"\n\n[[layers]]\nid = \"aarxd\"\n",
     )
     .unwrap();
     let lock_path = guest_dir.join("mzd-kit.lock");
@@ -405,7 +405,7 @@ fn strict_consumer_rejects_lobotomized_cprxd_and_zip_symlink_dest() {
         &base_bundle,
         "0.4.9",
         "fastboot-emmc-boot1",
-        &[("cprxd".to_string(), layer_tar.clone())],
+        &[("aarxd".to_string(), layer_tar.clone())],
         &lock_path,
     )
     .unwrap();
@@ -418,7 +418,7 @@ fn strict_consumer_rejects_lobotomized_cprxd_and_zip_symlink_dest() {
             lock_path,
             binary_override: Some(guest_bin),
             base_bundle_override: Some(base_bundle),
-            layer_overrides: BTreeMap::from([("cprxd".to_string(), layer_tar)]),
+            layer_overrides: BTreeMap::from([("aarxd".to_string(), layer_tar)]),
             out_bundle: mzd_out.clone(),
             stage1_bin: None,
             stage2_overlay: None,
@@ -433,8 +433,8 @@ fn strict_consumer_rejects_lobotomized_cprxd_and_zip_symlink_dest() {
 
     let err = verify_mzd_bundle_file_strict(&mzd_out, false, true).unwrap_err();
     assert!(
-        err.to_string().contains("libdbus-1.so.3"),
-        "expected libdbus-1.so.3 failure, got: {err}"
+        err.to_string().contains("/run/mzd"),
+        "expected /run/mzd quarantine failure, got: {err}"
     );
 
     #[cfg(unix)]
@@ -509,7 +509,7 @@ fn base_bundle_packs_and_extracts_verified_bootstrap_bin() {
 
     // pack_base_bundle rejects a dynamically linked ARM32 ELF as bootstrap_bin.
     let bad_dyn_bs = tmp.path().join("bad-dyn-bootstrap");
-    fs::write(&bad_dyn_bs, make_cprxd_arm32_elf(false, false)).unwrap();
+    fs::write(&bad_dyn_bs, make_dynamic_arm32_elf()).unwrap();
     let bad_bundle_err = pack_base_bundle(&BaseBundleOptions {
         kit_version: "0.4.9".to_string(),
         profile: "sd-only".to_string(),
@@ -618,7 +618,7 @@ fn extract_bootstrap_fails_closed_on_tampered_unlisted_dynamic_or_symlink() {
 
     // 3. Valid SHA256SUMS for a dynamic ELF still fails goblin verify_static_arm32_elf.
     let mut dyn_map = entries;
-    let dyn_elf = make_cprxd_arm32_elf(false, false);
+    let dyn_elf = make_dynamic_arm32_elf();
     let dyn_sha = mzd_boot_kexec::sha256::Sha256::hash_bytes(&dyn_elf).to_hex();
     let sums_str = std::str::from_utf8(&dyn_map["mzd-kit-base-0.4.9/SHA256SUMS"]).unwrap();
     let replaced_sums: String = sums_str

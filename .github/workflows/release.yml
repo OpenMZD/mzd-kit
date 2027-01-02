@@ -274,7 +274,7 @@ jobs:
           if [ "$NEED_ETNAVIV" = "true" ]; then
             "$XTASK" build-etnaviv --image mzd-kernel-builder:release --rust-image mzd-rust-armhf:release \
               --out "${WORK_ROOT}/etnaviv-overlay" \
-              --cpio "${WORK_ROOT}/etnaviv-cpio/greenlight-etnaviv-overlay-lean.cpio.gz" \
+              --cpio "${WORK_ROOT}/etnaviv-cpio/mzd-etnaviv-overlay-lean.cpio.gz" \
               >"${LOG_DIR}/etnaviv.log" 2>&1 &
             PID_ETNAVIV=$!
           fi
@@ -315,7 +315,7 @@ jobs:
 
           if [ "$NEED_SYSROOT" = "true" ]; then
             pack_and_verify_overlay sysroot sysroot sysroot.tar.zst \
-              "sysroot/arm-tools/rootfs/etc/greenlight-sysroot-profile" \
+              "sysroot/arm-tools/rootfs/etc/mzd-sysroot-profile" \
               "sysroot/initramfs.cpio.gz"
           fi
           if [ "$NEED_ETNAVIV" = "true" ]; then
@@ -619,14 +619,14 @@ jobs:
           cargo build --locked -p xtask
           XTASK="${GITHUB_WORKSPACE}/target/debug/xtask"
 
-          export GREENLIGHT_CARGO_REG_VOL="${WORK_ROOT}/cargo-reg"
-          export GREENLIGHT_CARGO_GIT_VOL="${WORK_ROOT}/cargo-git"
+          export MZD_CARGO_REG_VOL="${WORK_ROOT}/cargo-reg"
+          export MZD_CARGO_GIT_VOL="${WORK_ROOT}/cargo-git"
           export MZD_CARGO_TARGET_DIR="${PASS_DIR}/cargo-target"
 
           docker run --rm \
             -v "${PASS_DIR}/src:/src:ro" \
-            -v "${GREENLIGHT_CARGO_REG_VOL}:/usr/local/cargo/registry" \
-            -v "${GREENLIGHT_CARGO_GIT_VOL}:/usr/local/cargo/git" \
+            -v "${MZD_CARGO_REG_VOL}:/usr/local/cargo/registry" \
+            -v "${MZD_CARGO_GIT_VOL}:/usr/local/cargo/git" \
             -v "${MZD_CARGO_TARGET_DIR}:/cargo-target" \
             -e CARGO_TARGET_DIR=/cargo-target \
             -w /src \

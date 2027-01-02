@@ -190,7 +190,7 @@ impl MzdCoreEngine {
         self.guest.set_connected_count(remaining_clients);
 
         let is_primary = self.guest.primary_guest_id() == Some(client_id);
-        let crashed_unready_guest = if self.cfg.virtual_cmu_profile {
+        let crashed_unready_guest = if self.is_virtual_cmu() {
             if is_primary {
                 let was_ready = self.guest.clear_primary_guest();
                 self.drm.on_primary_cleared();
@@ -338,7 +338,7 @@ impl MzdCoreEngine {
 
     #[inline]
     fn has_active_guest_for_drm(&self) -> bool {
-        if self.cfg.virtual_cmu_profile {
+        if self.is_virtual_cmu() {
             self.guest.primary_guest_id().is_some()
         } else {
             self.guest.connected_count() > 0

@@ -590,7 +590,7 @@ fn build_sysroot_inner(out_dir: &Path) -> Result<(), String> {
 
     fs::create_dir_all(stage_root.join("etc")).map_err(|e| format!("mkdir etc: {e}"))?;
     fs::write(
-        stage_root.join("etc/greenlight-sysroot-profile"),
+        stage_root.join("etc/mzd-sysroot-profile"),
         "suite=bookworm\narch=armhf\n",
     )
     .map_err(|e| format!("write sysroot profile: {e}"))?;

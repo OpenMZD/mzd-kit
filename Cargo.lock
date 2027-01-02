@@ -4266,7 +4266,10 @@ dependencies = [
  "mzd-pack",
  "mzd-protocol",
  "mzd-vm",
+ "proc-macro2",
+ "quote",
  "sha2 0.10.9",
+ "syn 2.0.119",
  "toml",
  "walkdir",
 ]

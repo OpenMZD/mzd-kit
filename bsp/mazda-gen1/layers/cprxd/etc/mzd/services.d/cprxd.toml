@@ -3,7 +3,8 @@
 #
 # Head-unit-agnostic `cprxd-layer-*.tar.zst` ships only the `cprxd` binary;
 # Guests compose their own `/etc/mzd/services.d/cprxd.toml` via `[guest] rootfs`
-# (never bundled in mzd-kit-base; enforced by `mzd-pack verify --strict-consumer`).
+# (never bundled in mzd-kit-base; pass `--require-initramfs-file etc/mzd/services.d/cprxd.toml`
+# to `mzd-pack verify --strict-consumer` in Guest CI/release builds).
 
 [service]
 name = "cprxd"
@@ -14,7 +15,6 @@ args = [
     "/run/cprxd",
     "--vpu-sock",
     "/run/mzd/vpu-stream.sock",
-    "--bt-coex-path=none",
     "--name",
     "{bt_alias}",
 ]
@@ -28,29 +28,29 @@ path = "/run/cprxd"
 mode = "0750"
 
 [[dirs]]
-path = "/var/lib/greenlight/carplay"
+path = "/var/lib/mzd/sidecars/cprxd"
 mode = "0700"
 skip_if_mode_matches = true
 
 [early_radio]
 enabled = true
 require_bluez_bonded = true
-require_json_store = "/var/lib/greenlight/carplay/homekit.bin"
+require_json_store = "/var/lib/mzd/sidecars/cprxd/homekit.bin"
 
 [wifi_ap]
-# 802.11 vendor-specific IE injected into hostapd beacon and assoc-resp frames
-# when this sidecar layer is installed.
-vendor_ie = "dd4400a0400000020022010b477265656e6c6967687400020b477265656e6c6967687400030b477265656e6c69676874000403{wlan_oui_hex}0606{bt_mac_hex}0706{wlan_mac_hex}"
+# 802.11 Apple CarPlay vendor-specific IE (00:A0:40, name/manufacturer/model = "OpenMZD")
+# injected into hostapd beacon and assoc-resp frames when this sidecar layer is installed.
+vendor_ie = "dd3b00a040000002002201084f70656e4d5a440002084f70656e4d5a440003084f70656e4d5a44000403{wlan_oui_hex}0606{bt_mac_hex}0706{wlan_mac_hex}"
 
 [env]
 CPRX_RUN_DIR = "/run/cprxd"
 CPRX_CONTROL_SOCK = "/run/cprxd/control.sock"
 CPRX_HID_SOCK = "/run/cprxd/hid.sock"
 CPRX_VPU_SOCK = "/run/mzd/vpu-stream.sock"
-CPRX_HOMEKIT = "/var/lib/greenlight/carplay/homekit.bin"
-CPRX_BT_CACHE = "/var/lib/greenlight/carplay/bt-last.txt"
+CPRX_HOMEKIT = "/var/lib/mzd/sidecars/cprxd/homekit.bin"
+# Mazda Connect Gen-1 MFi 2.0C auth coprocessor reset pin (GPIO1_IO16 = Linux GPIO 16).
+CPRX_MFI_RESET_GPIO = "16"
 CPRX_NAME = "{bt_alias}"
-CPRX_BT_ALIAS = "{bt_alias}"
 CPRX_BSSID = "{wlan_mac}"
 CPRX_BT_MAC = "{bt_adapter_mac}"
 CPRX_CHANNEL = "{wifi_channel}"

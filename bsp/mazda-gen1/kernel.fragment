@@ -1,4 +1,4 @@
-# Greenlight OS — Mainline Linux 7.x Kernel Configuration Fragment
+# OpenMZD mzd-kit — Mainline Linux 7.x Kernel Configuration Fragment
 # Target: Mazda Connect Gen-1 CMU (NXP i.MX6Q/Dual Cortex-A9 @ 996 MHz)
 #
 # ZERO-BRICK POLICY: Internal flash/fuse controllers (MTD/GPMI NAND, SPI NOR,
@@ -266,7 +266,7 @@ CONFIG_MT7921U=y
 CONFIG_MT7925U=y
 
 # Post-Drive Home Wi-Fi STA Firewall (iptables-legacy & iptables-nft + conntrack)
-# Required by greenlight-sync LinuxWifiPlatform (GREENLIGHT_STA_IN/OUT/FWD chains).
+# Enables Guest OS STA-mode outbound firewall chains cleanly.
 CONFIG_NETFILTER=y
 CONFIG_NETFILTER_ADVANCED=y
 CONFIG_NF_CONNTRACK=y

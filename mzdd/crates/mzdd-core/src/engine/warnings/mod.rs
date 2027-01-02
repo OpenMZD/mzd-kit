@@ -32,28 +32,40 @@ const WARNING_SOURCES: [(u32, u64); 5] = [
 pub(super) struct WarningController {
     vehicle_warnings: VehicleWarningsEvent,
     vehicle_warnings_raw: VehicleWarningsEvent,
+    #[cfg(feature = "sim")]
     vehicle_warnings_sim: VehicleWarningsEvent,
+    #[cfg(feature = "sim")]
     vehicle_warnings_sim_override_mask: u32,
     body_lighting_wipers: BodyLightingWipersEvent,
     body_washer_fluid_raw: u8,
     body_brake_fluid_raw: u8,
     body_headlight_fault_raw: bool,
     body_oil_pressure_raw: u8,
+    #[cfg(feature = "sim")]
     body_washer_fluid_sim: u8,
+    #[cfg(feature = "sim")]
     body_brake_fluid_sim: u8,
+    #[cfg(feature = "sim")]
     body_headlight_fault_sim: bool,
+    #[cfg(feature = "sim")]
     body_oil_pressure_sim: u8,
+    #[cfg(feature = "sim")]
     body_sim_source_mask: u32,
     rear_fog: RearFogSources,
     safety_adas: SafetyAdasEvent,
     safety_adas_raw_faults: u8,
+    #[cfg(feature = "sim")]
     safety_adas_sim_faults: u8,
+    #[cfg(feature = "sim")]
     safety_adas_sim_source_mask: u32,
     safety_tpms_display_raw: u8,
+    #[cfg(feature = "sim")]
     safety_tpms_display_sim: u8,
     safety_tpms_lamp_raw: u8,
+    #[cfg(feature = "sim")]
     safety_tpms_lamp_sim: u8,
     safety_tpms_buzzer_raw: u8,
+    #[cfg(feature = "sim")]
     safety_tpms_buzzer_sim: u8,
     safety_scbs_on_off: Option<bool>,
     safety_ica_type: Option<u8>,
@@ -74,28 +86,40 @@ impl WarningController {
         Self {
             vehicle_warnings: VehicleWarningsEvent::default(),
             vehicle_warnings_raw: VehicleWarningsEvent::default(),
+            #[cfg(feature = "sim")]
             vehicle_warnings_sim: VehicleWarningsEvent::default(),
+            #[cfg(feature = "sim")]
             vehicle_warnings_sim_override_mask: 0,
             body_lighting_wipers: BodyLightingWipersEvent::default(),
             body_washer_fluid_raw: 0,
             body_brake_fluid_raw: 0,
             body_headlight_fault_raw: false,
             body_oil_pressure_raw: 0,
+            #[cfg(feature = "sim")]
             body_washer_fluid_sim: 0,
+            #[cfg(feature = "sim")]
             body_brake_fluid_sim: 0,
+            #[cfg(feature = "sim")]
             body_headlight_fault_sim: false,
+            #[cfg(feature = "sim")]
             body_oil_pressure_sim: 0,
+            #[cfg(feature = "sim")]
             body_sim_source_mask: 0,
             rear_fog: RearFogSources::default(),
             safety_adas: SafetyAdasEvent::default(),
             safety_adas_raw_faults: 0,
+            #[cfg(feature = "sim")]
             safety_adas_sim_faults: 0,
+            #[cfg(feature = "sim")]
             safety_adas_sim_source_mask: 0,
             safety_tpms_display_raw: 0,
+            #[cfg(feature = "sim")]
             safety_tpms_display_sim: 0,
             safety_tpms_lamp_raw: 0,
+            #[cfg(feature = "sim")]
             safety_tpms_lamp_sim: 0,
             safety_tpms_buzzer_raw: 0,
+            #[cfg(feature = "sim")]
             safety_tpms_buzzer_sim: 0,
             safety_scbs_on_off: None,
             safety_ica_type: None,
@@ -168,6 +192,7 @@ impl WarningController {
         self.recompute_all_gates(now_ms, flight, out);
     }
 
+    #[cfg(feature = "sim")]
     pub(super) fn on_sim_acc_and_ignition(
         &mut self,
         acc_on: bool,
@@ -321,7 +346,10 @@ impl WarningController {
         if probe.is_empty() {
             return;
         }
-        self.vehicle_warnings_sim_override_mask &= !probe.valid_mask;
+        #[cfg(feature = "sim")]
+        {
+            self.vehicle_warnings_sim_override_mask &= !probe.valid_mask;
+        }
         self.vehicle_warnings_raw.merge_from(delta);
         let next = self.build_effective_vehicle_warnings(now_ms);
         if next != self.vehicle_warnings {
@@ -332,6 +360,7 @@ impl WarningController {
         self.record_edges(now_ms, flight);
     }
 
+    #[cfg(feature = "sim")]
     pub(super) fn sim_inject_vehicle_warnings(
         &mut self,
         ev: VehicleWarningsEvent,
@@ -441,6 +470,7 @@ impl WarningController {
             if (self.vehicle_warnings_raw.valid_mask & src) != 0 {
                 self.update_vehicle_warning_source_debounce(mask, allowed_bits, now_ms);
             }
+            #[cfg(feature = "sim")]
             if (self.vehicle_warnings_sim_override_mask & src) != 0 {
                 out.valid_mask |= src;
                 out.warning_bits_lo |= self.vehicle_warnings_sim.warning_bits_lo & mask;
@@ -450,7 +480,9 @@ impl WarningController {
                 } else if src == WARN_SRC_0102 {
                     out.epb_disp_raw = self.vehicle_warnings_sim.epb_disp_raw;
                 }
-            } else if (self.vehicle_warnings_raw.valid_mask & src) != 0 {
+                continue;
+            }
+            if (self.vehicle_warnings_raw.valid_mask & src) != 0 {
                 self.apply_debounced_vehicle_warning_source(src, mask, &mut out);
             }
         }
@@ -538,6 +570,7 @@ impl WarningController {
         }
     }
 
+    #[cfg(feature = "sim")]
     pub(super) fn seed_virtual_cmu_baseline(
         &mut self,
         body: BodyLightingWipersEvent,

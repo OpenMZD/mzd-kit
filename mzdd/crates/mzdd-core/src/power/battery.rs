@@ -43,6 +43,7 @@ impl BatteryMonitor {
     }
 
     /// Clear battery telemetry in virtual CMU simulator mode when `battery 0` is injected.
+    #[cfg(feature = "sim")]
     pub(crate) fn clear_for_sim(&mut self) {
         self.mv = None;
         self.ts_ms = None;

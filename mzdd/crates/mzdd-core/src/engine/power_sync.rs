@@ -268,6 +268,7 @@ impl MzdCoreEngine {
                 self.oem.settings.rearm_hud_boot_sync_after_sleep();
             }
             self.audio_sync.reset_on_acc_wake();
+            #[cfg(feature = "sim")]
             if let Some(sim_ready) = self.audio_sync.sim_tau_present() {
                 self.audio.tau_gate.set_session_ready_for_sim(sim_ready);
             }

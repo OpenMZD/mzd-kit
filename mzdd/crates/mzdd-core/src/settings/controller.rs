@@ -346,12 +346,14 @@ impl VehicleSettingsController {
     }
 
     /// Clear cached HUD type so simulator `--reset` drops stale J78 `HudTilt` gating cleanly.
+    #[cfg(feature = "sim")]
     pub fn reset_hud_type_for_sim(&mut self) {
         self.hud_type = None;
     }
 
     /// Synchronize one already-verified setting value in virtual CMU simulator mode (e.g.
     /// bidirectional `EnergyEconomy.dist_unit_cfg` <-> `DistanceUnitMiles` parity).
+    #[cfg(feature = "sim")]
     pub fn set_sim_value(
         &mut self,
         key: VehicleSettingKey,

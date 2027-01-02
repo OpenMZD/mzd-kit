@@ -34,6 +34,7 @@ pub(super) struct GuestSessionController {
     usb_bundle: Option<UsbBundleInfo>,
     dismissed_bundle_key: Option<String>,
     last_effective_reverse: bool,
+    #[cfg(feature = "sim")]
     sim_input_seq: u32,
 }
 
@@ -54,6 +55,7 @@ impl GuestSessionController {
             usb_bundle: None,
             dismissed_bundle_key: None,
             last_effective_reverse: init_rev,
+            #[cfg(feature = "sim")]
             sim_input_seq: 0,
         }
     }
@@ -137,6 +139,7 @@ impl GuestSessionController {
         HalEvent::WatchdogHeartbeat { seq, uptime_ms }
     }
 
+    #[cfg(feature = "sim")]
     #[inline]
     pub(super) fn next_sim_input_seq(&mut self) -> u32 {
         self.sim_input_seq = self.sim_input_seq.wrapping_add(1);

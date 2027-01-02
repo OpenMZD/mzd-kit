@@ -1,4 +1,4 @@
-# Greenlight OS: Opt-In Two-Stage Fast-Boot Kconfig Fragment (Issue #52)
+# OpenMZD mzd-kit: Opt-In Two-Stage Fast-Boot Kconfig Fragment
 #
 # Merged ON TOP OF bsp/mazda-gen1/kernel.fragment strictly for opt-in
 # `--fastboot-emmc-boot1` Two-Stage Fast-Boot builds. Default Phase 1/2A SD-only builds
@@ -7,7 +7,7 @@
 
 # Fast-Boot ATAG_INITRD2 -> FDT handoff + external Zstd/LZ4 initramfs support
 # CRITICAL: CMDLINE_EXTEND preserves DTB /chosen/bootargs (cma=128M rdinit=/init)
-# and appends IBC's type=2 cmdline (greenlight.direct_ibc=1 ...); NEVER use FROM_BOOTLOADER!
+# and appends IBC's type=2 cmdline; NEVER use FROM_BOOTLOADER!
 CONFIG_ARM_ATAG_DTB_COMPAT=y
 CONFIG_ARM_ATAG_DTB_COMPAT_CMDLINE_EXTEND=y
 # CONFIG_ARM_ATAG_DTB_COMPAT_CMDLINE_FROM_BOOTLOADER is not set

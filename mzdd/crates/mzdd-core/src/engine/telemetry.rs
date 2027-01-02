@@ -8,18 +8,22 @@ use crate::power::VIP_ALIVE_MAX_AGE_MS;
 use mzd_protocol::{
     GnssFixObservation, HalEvent, KeylessDriverEvent, ParkingSensorsEvent, PowertrainTelemetry,
     VehicleCapabilitiesEvent, VehicleClockEvent, VehicleDynamicsEvent, VehicleGear,
-    VEH_CAP_BLK_BF10, VEH_CAP_FEAT_BOSE,
 };
+#[cfg(feature = "sim")]
+use mzd_protocol::{VEH_CAP_BLK_BF10, VEH_CAP_FEAT_BOSE};
 
 /// Owns passive vehicle telemetry caches, composed clock/dynamics cadence trackers, VIP heartbeat
 /// recency, and the persisted `i-ELOOP` equipment latch.
 pub(super) struct TelemetryController {
+    #[cfg(feature = "sim")]
     allow_sim_inject: bool,
+    #[cfg(feature = "sim")]
     lock_gear_in_reverse: bool,
     bus_last_rx_ms: Option<u64>,
     speed_kph_x10: u16,
     steering_deg_x10: i16,
     gear: VehicleGear,
+    #[cfg(feature = "sim")]
     prev_non_reverse_gear: VehicleGear,
     parking_brake: bool,
     powertrain: PowertrainTelemetry,
@@ -33,14 +37,20 @@ pub(super) struct TelemetryController {
 }
 
 impl TelemetryController {
-    pub(super) fn new(ieloop_equipped: Option<bool>, allow_sim_inject: bool) -> Self {
+    pub(super) fn new(
+        ieloop_equipped: Option<bool>,
+        #[allow(unused_variables)] allow_sim_inject: bool,
+    ) -> Self {
         Self {
+            #[cfg(feature = "sim")]
             allow_sim_inject,
+            #[cfg(feature = "sim")]
             lock_gear_in_reverse: false,
             bus_last_rx_ms: None,
             speed_kph_x10: 0,
             steering_deg_x10: 0,
             gear: VehicleGear::Park,
+            #[cfg(feature = "sim")]
             prev_non_reverse_gear: VehicleGear::Park,
             parking_brake: true,
             powertrain: PowertrainTelemetry::default(),
@@ -114,10 +124,12 @@ impl TelemetryController {
     }
 
     pub(super) fn is_vip_alive(&self, now_ms: u64) -> bool {
-        self.allow_sim_inject
-            || self
-                .bus_last_rx_ms
-                .is_some_and(|t| now_ms.saturating_sub(t) <= VIP_ALIVE_MAX_AGE_MS)
+        #[cfg(feature = "sim")]
+        if self.allow_sim_inject {
+            return true;
+        }
+        self.bus_last_rx_ms
+            .is_some_and(|t| now_ms.saturating_sub(t) <= VIP_ALIVE_MAX_AGE_MS)
     }
 
     pub(super) fn record_bus_rx(&mut self, now_ms: u64) -> bool {
@@ -362,6 +374,7 @@ impl TelemetryController {
         out.hal_events.push(HalEvent::GnssFix(fix));
     }
 
+    #[cfg(feature = "sim")]
     pub(super) fn seed_virtual_cmu_baseline(
         &mut self,
         caps: VehicleCapabilitiesEvent,
@@ -377,6 +390,7 @@ impl TelemetryController {
         self.clock.seed_sim_baseline(clock);
     }
 
+    #[cfg(feature = "sim")]
     pub(super) fn sim_on_reverse_gear(&mut self, engaged: bool) {
         if engaged {
             if self.gear != VehicleGear::Reverse {
@@ -388,6 +402,7 @@ impl TelemetryController {
         }
     }
 
+    #[cfg(feature = "sim")]
     pub(super) fn sim_set_vehicle(
         &mut self,
         speed_kph_x10: u16,
@@ -409,18 +424,22 @@ impl TelemetryController {
         self.parking_brake = parking_brake;
     }
 
+    #[cfg(feature = "sim")]
     pub(super) fn sim_set_lock_gear_in_reverse(&mut self, lock: bool) {
         self.lock_gear_in_reverse = lock;
     }
 
+    #[cfg(feature = "sim")]
     pub(super) fn sim_set_vehicle_capabilities(&mut self, caps: VehicleCapabilitiesEvent) {
         self.vehicle_capabilities = caps;
     }
 
+    #[cfg(feature = "sim")]
     pub(super) fn sim_set_parking_sensors(&mut self, parking: ParkingSensorsEvent) {
         self.parking_sensors = parking;
     }
 
+    #[cfg(feature = "sim")]
     pub(super) fn sim_sync_amp_capability(&mut self, bose_amp: bool, out: &mut EngineStepOutput) {
         if self.vehicle_capabilities.has_block(VEH_CAP_BLK_BF10) {
             let prev = self.vehicle_capabilities;
@@ -437,6 +456,7 @@ impl TelemetryController {
         }
     }
 
+    #[cfg(feature = "sim")]
     pub(super) fn sim_inject_capabilities(
         &mut self,
         ev: VehicleCapabilitiesEvent,
@@ -455,6 +475,7 @@ impl TelemetryController {
         }
     }
 
+    #[cfg(feature = "sim")]
     pub(super) fn sim_inject_parking_sensors(
         &mut self,
         ev: ParkingSensorsEvent,
@@ -469,6 +490,7 @@ impl TelemetryController {
         }
     }
 
+    #[cfg(feature = "sim")]
     pub(super) fn sim_inject_dynamics(
         &mut self,
         ev: VehicleDynamicsEvent,
@@ -478,6 +500,7 @@ impl TelemetryController {
         self.dynamics.on_sim_inject(ev, now_ms, out);
     }
 
+    #[cfg(feature = "sim")]
     pub(super) fn sim_inject_powertrain(
         &mut self,
         delta: PowertrainTelemetry,
@@ -491,6 +514,7 @@ impl TelemetryController {
         out.hal_events.push(HalEvent::Powertrain(self.powertrain));
     }
 
+    #[cfg(feature = "sim")]
     pub(super) fn sim_inject_keyless_driver(
         &mut self,
         ev: KeylessDriverEvent,
@@ -505,6 +529,7 @@ impl TelemetryController {
         }
     }
 
+    #[cfg(feature = "sim")]
     pub(super) fn sim_inject_gnss_fix(
         &mut self,
         mut fix: GnssFixObservation,
@@ -518,6 +543,7 @@ impl TelemetryController {
         out.hal_events.push(HalEvent::GnssFix(fix));
     }
 
+    #[cfg(feature = "sim")]
     pub(super) fn sim_inject_vehicle_clock(
         &mut self,
         ev: VehicleClockEvent,

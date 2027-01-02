@@ -17,6 +17,7 @@ use mzd_protocol::{
 };
 
 impl WarningController {
+    #[cfg(feature = "sim")]
     pub(super) fn seed_body_and_safety_sim_baseline(
         &mut self,
         body: BodyLightingWipersEvent,
@@ -50,7 +51,10 @@ impl WarningController {
             return;
         }
         let prev = self.body_lighting_wipers;
-        self.body_sim_source_mask &= !delta.valid_mask;
+        #[cfg(feature = "sim")]
+        {
+            self.body_sim_source_mask &= !delta.valid_mask;
+        }
         if (delta.valid_mask & BODY_VALID_DOORS) != 0 {
             self.rear_fog.from_0122 = (delta.exterior_lamp_mask & EXT_LAMP_REAR_FOG) != 0;
         }
@@ -74,6 +78,7 @@ impl WarningController {
         }
     }
 
+    #[cfg(feature = "sim")]
     pub(in super::super) fn sim_inject_body_lighting(
         &mut self,
         ev: BodyLightingWipersEvent,
@@ -131,7 +136,10 @@ impl WarningController {
             return;
         }
         let prev = self.safety_adas;
-        self.safety_adas_sim_source_mask &= !delta.valid_mask;
+        #[cfg(feature = "sim")]
+        {
+            self.safety_adas_sim_source_mask &= !delta.valid_mask;
+        }
         if (delta.valid_mask & SAFETY_VALID_SCBS) != 0 {
             self.safety_adas_raw_faults = (self.safety_adas_raw_faults & !SAFETY_SCBS_FAULT_BITS)
                 | (delta.adas_fault_flags & SAFETY_SCBS_FAULT_BITS);
@@ -171,7 +179,10 @@ impl WarningController {
             return;
         }
         let prev = self.safety_adas;
-        self.safety_adas_sim_source_mask &= !SAFETY_VALID_SCBS;
+        #[cfg(feature = "sim")]
+        {
+            self.safety_adas_sim_source_mask &= !SAFETY_VALID_SCBS;
+        }
         let mut scbs_raw =
             safety.adas_fault_flags & (ADAS_FAULT_SCBS_UNAVAIL | ADAS_FAULT_SCBS_BLOCKED);
         if cam_overtemp_raw {
@@ -226,6 +237,7 @@ impl WarningController {
         }
     }
 
+    #[cfg(feature = "sim")]
     pub(in super::super) fn sim_inject_safety_adas(
         &mut self,
         ev: SafetyAdasEvent,
@@ -310,13 +322,14 @@ impl WarningController {
             );
         }
         *faults &= !group_mask;
+        #[cfg(feature = "sim")]
         if (self.safety_adas_sim_source_mask & source_bit) != 0 {
             *faults |= self.safety_adas_sim_faults & group_mask;
-        } else {
-            for &bit in bits {
-                if self.vwm_debounce.safety_adas_faults[bit.trailing_zeros() as usize].is_active() {
-                    *faults |= bit;
-                }
+            return;
+        }
+        for &bit in bits {
+            if self.vwm_debounce.safety_adas_faults[bit.trailing_zeros() as usize].is_active() {
+                *faults |= bit;
             }
         }
     }
@@ -353,24 +366,25 @@ impl WarningController {
             WARNING_RESET_DEBOUNCE_DEFAULT_MS,
             now_ms,
         );
+        #[cfg(feature = "sim")]
         if (self.safety_adas_sim_source_mask & SAFETY_VALID_TPMS) != 0 {
             self.safety_adas.tpms_display = self.safety_tpms_display_sim;
             self.safety_adas.tpms_lamp = self.safety_tpms_lamp_sim;
             self.safety_adas.tpms_buzzer = self.safety_tpms_buzzer_sim;
-        } else {
-            self.safety_adas.tpms_display = self
-                .vwm_debounce
-                .safety_tpms_display
-                .effective_value(raw_disp != 0, raw_disp);
-            self.safety_adas.tpms_lamp = self
-                .vwm_debounce
-                .safety_tpms_lamp
-                .effective_value(raw_lamp != 0, raw_lamp);
-            self.safety_adas.tpms_buzzer = self
-                .vwm_debounce
-                .safety_tpms_buzzer
-                .effective_value(raw_buzz != 0, raw_buzz);
+            return;
         }
+        self.safety_adas.tpms_display = self
+            .vwm_debounce
+            .safety_tpms_display
+            .effective_value(raw_disp != 0, raw_disp);
+        self.safety_adas.tpms_lamp = self
+            .vwm_debounce
+            .safety_tpms_lamp
+            .effective_value(raw_lamp != 0, raw_lamp);
+        self.safety_adas.tpms_buzzer = self
+            .vwm_debounce
+            .safety_tpms_buzzer
+            .effective_value(raw_buzz != 0, raw_buzz);
     }
 
     pub(super) fn recompute_safety_adas_gated(&mut self, now_ms: u64) {
@@ -447,10 +461,17 @@ impl WarningController {
                 WARNING_RESET_DEBOUNCE_DEFAULT_MS,
                 now_ms,
             );
-            if (self.body_sim_source_mask & BODY_VALID_LIGHTS_WIPERS) != 0 {
+            #[cfg(feature = "sim")]
+            let used_sim_lights = if (self.body_sim_source_mask & BODY_VALID_LIGHTS_WIPERS) != 0 {
                 self.body_lighting_wipers.washer_fluid_level = self.body_washer_fluid_sim;
                 self.body_lighting_wipers.brake_fluid_level = self.body_brake_fluid_sim;
+                true
             } else {
+                false
+            };
+            #[cfg(not(feature = "sim"))]
+            let used_sim_lights = false;
+            if !used_sim_lights {
                 self.body_lighting_wipers.washer_fluid_level = self
                     .vwm_debounce
                     .body_washer_fluid
@@ -480,6 +501,7 @@ impl WarningController {
                 WARNING_RESET_DEBOUNCE_DEFAULT_MS,
                 now_ms,
             );
+            #[cfg(feature = "sim")]
             let (hl_fault, oil_warn) = if (self.body_sim_source_mask & BODY_VALID_FBCM) != 0 {
                 (self.body_headlight_fault_sim, self.body_oil_pressure_sim)
             } else {
@@ -490,6 +512,13 @@ impl WarningController {
                         .effective_value(raw_oil != 0, raw_oil),
                 )
             };
+            #[cfg(not(feature = "sim"))]
+            let (hl_fault, oil_warn) = (
+                self.vwm_debounce.body_headlight_fault.is_active(),
+                self.vwm_debounce
+                    .body_oil_pressure
+                    .effective_value(raw_oil != 0, raw_oil),
+            );
             if hl_fault {
                 self.body_lighting_wipers.exterior_lamp_mask |= EXT_LAMP_HEADLIGHT_FAULT;
             } else {

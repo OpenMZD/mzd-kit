@@ -99,19 +99,25 @@ impl MzdCoreEngine {
                 &format!("eco_hw hydrated persisted ieloop_equipped={eq}"),
             );
         }
+        #[cfg(feature = "sim")]
+        let sim_inject = cfg.allow_sim_inject;
+        #[cfg(not(feature = "sim"))]
+        let sim_inject = false;
+        #[allow(unused_mut)]
         let mut power = PowerSupervisor::new(cfg.power);
+        #[cfg(feature = "sim")]
         if cfg.virtual_cmu_profile {
             power.set_can_sleep_gate(false);
         }
         let mut tuner = TunerController::with_region(cfg.region);
-        if !cfg.allow_sim_inject {
+        if !sim_inject {
             tuner.clear_hardware_station();
         }
         let early_boot_back = EarlyBootBackTrigger::new(cfg.boot.boot_menu_already_ran);
-        let bt = BluetoothController::new(&cfg.bt_adapter_name, cfg.allow_sim_inject);
+        let bt = BluetoothController::new(&cfg.bt_adapter_name, sim_inject);
         let warnings = WarningController::new(power.acc_on(), ieloop_equipped);
         let hud = HudController::new(hud_equipped, cfg.hw, cfg.region, cfg.oem_policy);
-        let telem = TelemetryController::new(ieloop_equipped, cfg.allow_sim_inject);
+        let telem = TelemetryController::new(ieloop_equipped, sim_inject);
 
         Self {
             cfg,
@@ -268,7 +274,26 @@ impl MzdCoreEngine {
 
     /// True when this engine runs under `mzd-vm`'s virtual CMU simulator profile.
     pub const fn is_virtual_cmu(&self) -> bool {
-        self.cfg.virtual_cmu_profile
+        #[cfg(feature = "sim")]
+        {
+            self.cfg.virtual_cmu_profile
+        }
+        #[cfg(not(feature = "sim"))]
+        {
+            false
+        }
+    }
+
+    #[inline]
+    pub(super) const fn allow_sim_inject(&self) -> bool {
+        #[cfg(feature = "sim")]
+        {
+            self.cfg.allow_sim_inject
+        }
+        #[cfg(not(feature = "sim"))]
+        {
+            false
+        }
     }
 
     /// Current observed vehicle shifter gear.
@@ -288,6 +313,7 @@ impl MzdCoreEngine {
 
     /// Virtual-CMU-only helper: keep observed gear at `Reverse` while staging a non-reverse
     /// destination gear via `SimInject::Vehicle` during active Reverse.
+    #[cfg(feature = "sim")]
     pub fn sim_set_lock_gear_in_reverse(&mut self, lock: bool) {
         if self.cfg.virtual_cmu_profile {
             self.telem.sim_set_lock_gear_in_reverse(lock);
@@ -295,6 +321,7 @@ impl MzdCoreEngine {
     }
 
     /// Virtual-CMU-only helper: replace latched `EvtVehicleCapabilities` state directly.
+    #[cfg(feature = "sim")]
     pub fn sim_set_vehicle_capabilities(&mut self, caps: VehicleCapabilitiesEvent) {
         if self.cfg.virtual_cmu_profile {
             self.telem.sim_set_vehicle_capabilities(caps);
@@ -302,6 +329,7 @@ impl MzdCoreEngine {
     }
 
     /// Virtual-CMU-only helper: replace latched `EvtParkingSensors` state directly.
+    #[cfg(feature = "sim")]
     pub fn sim_set_parking_sensors(&mut self, parking: ParkingSensorsEvent) {
         if self.cfg.virtual_cmu_profile {
             self.telem.sim_set_parking_sensors(parking);

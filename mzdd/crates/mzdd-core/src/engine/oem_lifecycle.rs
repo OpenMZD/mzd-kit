@@ -250,6 +250,7 @@ impl MzdCoreEngine {
                 if is_persisted_hud_key(resolved_id) {
                     out.persistence.hw_prefs = true;
                 }
+                #[cfg(feature = "sim")]
                 if self.cfg.virtual_cmu_profile
                     && resolved_id == VehicleSettingKey::DistanceUnitMiles
                 {
@@ -358,6 +359,7 @@ impl MzdCoreEngine {
         );
         out.bus_tx.push(bus_cmd);
         self.eco.arm_maint_release(kind, act.value_u8, now_ms);
+        #[cfg(feature = "sim")]
         if self.cfg.virtual_cmu_profile {
             self.apply_virtual_cmu_maintenance_action(kind, act.value_u8, out);
         }
@@ -494,7 +496,7 @@ impl MzdCoreEngine {
         if self.reboot_stock_interlock(now_ms) == InterlockBlock::None {
             self.flight
                 .record(now_ms, "lifecycle", "CmdEnterBootMenu ok");
-            if !self.cfg.virtual_cmu_profile {
+            if !self.is_virtual_cmu() {
                 out.persistence.guest_storage_sync = true;
                 self.request_or_arm_boot_menu(now_ms, out);
             }

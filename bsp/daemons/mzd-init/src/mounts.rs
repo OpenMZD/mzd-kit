@@ -19,6 +19,8 @@ pub const SHADER_MAX_BYTES: u64 = 32 * 1024 * 1024;
 
 const P4_BINDS: &[(&str, &str)] = &[
     ("bluetooth", "/var/lib/bluetooth"),
+    // Preserved for existing installed cars' `p4:/mzd-boot/persist/carplay/homekit.bin` pairings
+    // (`greenlight` compatibility); new Guest-neutral sidecars persist under `/var/lib/mzd/sidecars`.
     ("carplay", "/var/lib/greenlight/carplay"),
     ("mzd", "/var/lib/mzd"),
     ("shaders", SHADER_PERSIST_DIR),
@@ -77,6 +79,7 @@ pub fn mount_early_filesystems() {
         ("/var/lib/greenlight/carplay", 0o700),
         ("/var/lib/mzd/system", 0o700),
         ("/var/lib/mzd/guest", 0o700),
+        ("/var/lib/mzd/sidecars", 0o700),
         ("/var/lib/mzd/diag-queue", 0o700),
         ("/var/lib/misc", 0o755),
         (SHADER_PERSIST_DIR, 0o700),
@@ -156,6 +159,7 @@ pub fn mount_p4_persist(live_usb: bool) -> (bool, bool) {
         "mzd",
         "mzd/system",
         "mzd/guest",
+        "mzd/sidecars",
         "mzd/diag-queue",
         "shaders",
         "init",

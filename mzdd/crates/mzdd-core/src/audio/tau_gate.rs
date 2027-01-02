@@ -108,6 +108,7 @@ impl TauRouteGate {
     }
 
     /// Seed or override session TAU readiness strictly for virtual-CMU (`mzd-vm`) simulation.
+    #[cfg(feature = "sim")]
     #[inline]
     pub fn set_session_ready_for_sim(&mut self, ready: bool) {
         self.tau_session_ready = ready;

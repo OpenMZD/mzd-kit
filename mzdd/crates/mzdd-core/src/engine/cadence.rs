@@ -27,6 +27,7 @@ impl VehicleDynamicsTracker {
         self.current
     }
 
+    #[cfg(feature = "sim")]
     pub(super) fn seed_sim_baseline(&mut self, ev: VehicleDynamicsEvent) {
         self.current = ev;
         self.last_emitted = Some(ev);
@@ -91,6 +92,7 @@ impl VehicleDynamicsTracker {
         }
     }
 
+    #[cfg(feature = "sim")]
     pub(super) fn on_sim_inject(
         &mut self,
         ev: VehicleDynamicsEvent,
@@ -135,6 +137,7 @@ impl VehicleClockTracker {
         self.last_global_real_time_ds
     }
 
+    #[cfg(feature = "sim")]
     pub(super) fn seed_sim_baseline(&mut self, ev: VehicleClockEvent) {
         self.current = ev;
         self.last_emitted = Some(ev);
@@ -242,6 +245,7 @@ impl VehicleClockTracker {
         }
     }
 
+    #[cfg(feature = "sim")]
     pub(super) fn on_sim_inject(
         &mut self,
         mut ev: VehicleClockEvent,

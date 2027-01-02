@@ -18,6 +18,7 @@
 mod clients;
 mod outbound;
 mod persistence;
+#[cfg(feature = "sim")]
 mod sim_hook;
 mod staged_ack;
 mod wakeup;
@@ -28,6 +29,7 @@ mod tests;
 pub use clients::{ClientSlot, MAX_HAL_CLIENTS, MAX_SIM_HAL_CLIENTS};
 pub use outbound::{HAL_SOCK_BUF_BYTES, MAX_PENDING_FRAMES};
 pub use persistence::{sync_guest_directory, GUEST_READY_FILE};
+#[cfg(feature = "sim")]
 pub use sim_hook::{PreInjectSnapshot, SimCommandHook};
 pub use wakeup::{WakeupHandle, WakeupSignal};
 
@@ -409,32 +411,45 @@ impl MzdRuntimeServer {
     /// Deterministic virtual-clock variant of [`Self::poll_sockets`] for hardware-level &
     /// trace-replay test harnesses asserting exact `/run/mzd/*` timing without sleeping.
     pub fn poll_sockets_at(&mut self, now_ms: u64) -> EngineStepOutput {
+        #[cfg(feature = "sim")]
         let mut noop = sim_hook::NoopSimHook;
-        self.poll_sockets_with_sim_hook_at(now_ms, || {}, &mut noop)
+        self.poll_sockets_inner(
+            now_ms,
+            || {},
+            #[cfg(feature = "sim")]
+            &mut noop,
+        )
     }
 
     pub fn poll_sockets_with(&mut self, on_yield_drm: impl FnMut()) -> EngineStepOutput {
         let now_ms = self.monotonic_ms();
+        #[cfg(feature = "sim")]
         let mut noop = sim_hook::NoopSimHook;
-        self.poll_sockets_with_sim_hook_at(now_ms, on_yield_drm, &mut noop)
+        self.poll_sockets_inner(
+            now_ms,
+            on_yield_drm,
+            #[cfg(feature = "sim")]
+            &mut noop,
+        )
     }
 
     /// Poll sockets with a [`SimCommandHook`] controlling virtual-CMU `SimInject` validation,
     /// post-inject updates, and pre/post-`state.shm` camera synchronization.
+    #[cfg(feature = "sim")]
     pub fn poll_sockets_with_sim_hook(
         &mut self,
         on_yield_drm: impl FnMut(),
         sim_hook: &mut impl SimCommandHook,
     ) -> EngineStepOutput {
         let now_ms = self.monotonic_ms();
-        self.poll_sockets_with_sim_hook_at(now_ms, on_yield_drm, sim_hook)
+        self.poll_sockets_inner(now_ms, on_yield_drm, sim_hook)
     }
 
-    fn poll_sockets_with_sim_hook_at(
+    fn poll_sockets_inner(
         &mut self,
         now_ms: u64,
         mut on_yield_drm: impl FnMut(),
-        sim_hook: &mut impl SimCommandHook,
+        #[cfg(feature = "sim")] sim_hook: &mut impl SimCommandHook,
     ) -> EngineStepOutput {
         let mut agg = EngineStepOutput::default();
         let clients_before = self.clients.len();
@@ -447,7 +462,14 @@ impl MzdRuntimeServer {
 
         // 1. Poll & reap disconnected existing clients FIRST so freed slots at `max_clients`
         //    are immediately available to newcomers connecting in the same wakeup tick!
-        self.drain_and_reap_clients(0, now_ms, &mut agg, &mut on_yield_drm, sim_hook);
+        self.drain_and_reap_clients(
+            0,
+            now_ms,
+            &mut agg,
+            &mut on_yield_drm,
+            #[cfg(feature = "sim")]
+            sim_hook,
+        );
 
         // 2. Accept newly arriving input & HAL connections (queuing initial burst on WouldBlock).
         let first_new_idx = self.accept_new_clients(now_ms, &mut agg);
@@ -459,6 +481,7 @@ impl MzdRuntimeServer {
                 now_ms,
                 &mut agg,
                 &mut on_yield_drm,
+                #[cfg(feature = "sim")]
                 sim_hook,
             );
         }

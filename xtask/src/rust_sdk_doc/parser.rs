@@ -1,14 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Item-level Rust public API parser for `rust_sdk_doc`.
+//! `syn`-backed item-level Rust public API extractor for `rust_sdk_doc`.
 
-use super::lexer::{
-    collapse_ws, find_matching_delim, find_stmt_end_or_brace, find_top_level_comma, is_fn_prefix,
-    is_pub_root, parse_ident, skip_item, skip_ws_and_plain_comments, starts_with_kw,
-    strip_comments_in_snippet, PendingMeta,
-};
 use super::{write_doc_and_cfgs, ModuleApi, PubConst, PubFn, PubItemBlock, PubTypeAlias};
+use proc_macro2::{TokenStream, TokenTree};
+use quote::ToTokens;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use syn::{
+    Attribute, Expr, Fields, ImplItem, Item, ItemImpl, Lit, Meta, TraitItem, Type, Visibility,
+};
+
+#[derive(Default)]
+struct ItemMeta {
+    doc_first_line: Option<String>,
+    cfgs: Vec<String>,
+    derives: Vec<String>,
+    is_cfg_test: bool,
+}
 
 struct DeferredImpl {
     target_ty: String,
@@ -17,270 +25,192 @@ struct DeferredImpl {
     traits: Vec<String>,
 }
 
-struct ModuleParser<'a> {
-    src: &'a str,
+#[derive(Default)]
+struct ModuleCollector {
     api: ModuleApi,
     item_index: BTreeMap<String, usize>,
     deferred_impls: Vec<DeferredImpl>,
-    meta: PendingMeta,
 }
 
-impl<'a> ModuleParser<'a> {
-    fn new(src: &'a str) -> Self {
-        Self {
-            src,
-            api: ModuleApi::default(),
-            item_index: BTreeMap::new(),
-            deferred_impls: Vec::new(),
-            meta: PendingMeta::default(),
-        }
-    }
-
-    fn parse(mut self) -> ModuleApi {
-        let mut pos = 0usize;
-        while pos < self.src.len() {
-            pos = skip_ws_and_plain_comments(self.src, pos);
-            if pos >= self.src.len() {
-                break;
-            }
-            pos = self.step_item(pos);
-        }
-
-        for imp in self.deferred_impls {
-            if let Some(&idx) = self.item_index.get(&imp.target_ty) {
-                self.api.items[idx].impl_consts.extend(imp.consts);
-                self.api.items[idx].impl_fns.extend(imp.fns);
-                self.api.items[idx].trait_impls.extend(imp.traits);
-            }
-        }
-        self.api
-    }
-
-    fn step_item(&mut self, pos: usize) -> usize {
-        let rest = &self.src[pos..];
-
-        // Outer doc comment `///`
-        if rest.starts_with("///") && !rest.starts_with("////") {
-            let line_end = rest.find('\n').map_or(self.src.len(), |n| pos + n);
-            self.meta.push_doc(&self.src[pos + 3..line_end]);
-            return if line_end < self.src.len() {
-                line_end + 1
-            } else {
-                self.src.len()
-            };
-        }
-
-        // Attribute `#[...]` or inner `#![...]`
-        if rest.starts_with("#![") {
-            let close = find_matching_delim(self.src, pos + 2, b'[', b']');
-            return (close + 1).min(self.src.len());
-        }
-        if rest.starts_with("#[") {
-            let close = find_matching_delim(self.src, pos + 1, b'[', b']');
-            let end = (close + 1).min(self.src.len());
-            self.meta.push_attr(&self.src[pos..end]);
-            return end;
-        }
-
-        // Skip entire `#[cfg(test)]` item/module.
-        if self.meta.is_cfg_test {
-            self.meta.clear();
-            return skip_item(self.src, pos);
-        }
-
-        if starts_with_kw(rest, "impl")
-            || (starts_with_kw(rest, "unsafe")
-                && starts_with_kw(rest["unsafe".len()..].trim_start(), "impl"))
-        {
-            return self.parse_impl_block(pos);
-        }
-
-        // Non-public items (including `pub(crate)`, `use`, `fn`, `struct`, `const _: () = ...`, macros)
-        if !is_pub_root(rest) {
-            self.meta.clear();
-            return skip_item(self.src, pos);
-        }
-
-        self.parse_pub_item(pos)
-    }
-
-    fn parse_impl_block(&mut self, pos: usize) -> usize {
-        let m = self.meta.take();
-        let (brace_pos, delim) = find_stmt_end_or_brace(self.src, pos);
-        if delim != Some(b'{') {
-            return skip_item(self.src, pos);
-        }
-        let close = find_matching_delim(self.src, brace_pos, b'{', b'}');
-        let header = collapse_ws(&self.src[pos..brace_pos]);
-        let body = &self.src[brace_pos + 1..close];
-        if let Some((target_ty, trait_note)) = parse_impl_target(&header) {
-            if let Some(note) = trait_note {
-                let full_note = if m.cfgs.is_empty() {
-                    note
-                } else {
-                    format!("{} {note}", m.cfgs.join(" "))
-                };
-                self.deferred_impls.push(DeferredImpl {
-                    target_ty,
-                    consts: Vec::new(),
-                    fns: Vec::new(),
-                    traits: vec![full_note],
-                });
-            } else {
-                let (consts, fns) = parse_impl_members(body, &m.cfgs);
-                if !consts.is_empty() || !fns.is_empty() {
-                    self.deferred_impls.push(DeferredImpl {
-                        target_ty,
-                        consts,
-                        fns,
-                        traits: Vec::new(),
-                    });
+impl ModuleCollector {
+    fn visit_items(&mut self, src: &str, items: &[Item]) {
+        for item in items {
+            match item {
+                Item::Impl(imp) => self.visit_impl(src, imp),
+                Item::Const(c) if is_pub_root(&c.vis) => {
+                    let m = extract_meta(&c.attrs, src);
+                    if !m.is_cfg_test {
+                        let sig = format_const(src, &c.vis, &c.ty, &c.expr);
+                        self.api.consts.push(PubConst {
+                            cfgs: m.cfgs,
+                            doc: m.doc_first_line,
+                            sig,
+                        });
+                    }
                 }
+                Item::Type(t) if is_pub_root(&t.vis) => {
+                    let m = extract_meta(&t.attrs, src);
+                    if !m.is_cfg_test {
+                        let sig = format!("{};", collapse_ws(slice_between(src, &t.vis, &t.ty)));
+                        self.api.types.push(PubTypeAlias {
+                            cfgs: m.cfgs,
+                            doc: m.doc_first_line,
+                            sig,
+                        });
+                    }
+                }
+                Item::Fn(f) if is_pub_root(&f.vis) => {
+                    let m = extract_meta(&f.attrs, src);
+                    if !m.is_cfg_test {
+                        let sig = collapse_ws(slice_between(src, &f.vis, &f.sig));
+                        self.api.free_fns.push(PubFn {
+                            cfgs: m.cfgs,
+                            doc: m.doc_first_line,
+                            sig,
+                        });
+                    }
+                }
+                Item::Struct(s) if is_pub_root(&s.vis) => {
+                    let m = extract_meta(&s.attrs, src);
+                    if !m.is_cfg_test {
+                        let body = format_struct(src, s);
+                        self.push_item(
+                            s.ident.to_string(),
+                            "struct",
+                            m.cfgs,
+                            m.derives,
+                            m.doc_first_line,
+                            body,
+                        );
+                    }
+                }
+                Item::Enum(e) if is_pub_root(&e.vis) => {
+                    let m = extract_meta(&e.attrs, src);
+                    if !m.is_cfg_test {
+                        let body = format_enum(src, e);
+                        self.push_item(
+                            e.ident.to_string(),
+                            "enum",
+                            m.cfgs,
+                            m.derives,
+                            m.doc_first_line,
+                            body,
+                        );
+                    }
+                }
+                Item::Trait(t) if is_pub_root(&t.vis) => {
+                    let m = extract_meta(&t.attrs, src);
+                    if !m.is_cfg_test {
+                        let body = format_trait(src, t);
+                        self.push_item(
+                            t.ident.to_string(),
+                            "trait",
+                            m.cfgs,
+                            Vec::new(),
+                            m.doc_first_line,
+                            body,
+                        );
+                    }
+                }
+                Item::Mod(m) if is_pub_root(&m.vis) => {
+                    let meta = extract_meta(&m.attrs, src);
+                    if !meta.is_cfg_test {
+                        if let Some((_, sub_items)) = &m.content {
+                            let mut sub = ModuleCollector::default();
+                            sub.visit_items(src, sub_items);
+                            let sub_api = sub.finish();
+                            if !sub_api.is_empty() {
+                                self.api.sub_modules.push((m.ident.to_string(), sub_api));
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
         }
-        (close + 1).min(self.src.len())
     }
 
-    fn parse_pub_item(&mut self, pos: usize) -> usize {
-        let after_pub = self.src[pos + "pub".len()..].trim_start();
-
-        // Skip `pub use ...;` re-exports (they're documented in their defining modules).
-        if starts_with_kw(after_pub, "use") {
-            self.meta.clear();
-            return skip_item(self.src, pos);
+    fn visit_impl(&mut self, src: &str, imp: &ItemImpl) {
+        let m = extract_meta(&imp.attrs, src);
+        if m.is_cfg_test {
+            return;
         }
-
-        // `pub mod foo { ... }` (inline public submodule like `pub mod tlv_tags`)
-        if starts_with_kw(after_pub, "mod") {
-            return self.parse_pub_mod(pos, after_pub);
-        }
-
-        let m = self.meta.take();
-
-        if is_pub_const_item(after_pub) {
-            return self.parse_pub_const(pos, m);
-        }
-        if starts_with_kw(after_pub, "type") {
-            let (end, _) = find_stmt_end_or_brace(self.src, pos);
-            let sig = format!("{};", collapse_ws(&self.src[pos..end]));
-            self.api.types.push(PubTypeAlias {
-                cfgs: m.cfgs,
-                doc: m.doc_first_line,
-                sig,
+        let Some(target_ty) = type_base_ident(&imp.self_ty) else {
+            return;
+        };
+        if let Some((_, trait_path, _)) = &imp.trait_ {
+            let Some(seg) = trait_path.segments.last() else {
+                return;
+            };
+            let short_base = seg.ident.to_string();
+            if !matches!(
+                short_base.as_str(),
+                "AsRawFd" | "DrmMasterControl" | "TryFrom" | "Default"
+            ) {
+                return;
+            }
+            let short_trait = if seg.arguments.is_empty() {
+                short_base
+            } else {
+                format!(
+                    "{short_base}{}",
+                    collapse_ws(slice_node(src, &seg.arguments))
+                )
+            };
+            let note = format!("impl {short_trait} for {target_ty}");
+            let full_note = if m.cfgs.is_empty() {
+                note
+            } else {
+                format!("{} {note}", m.cfgs.join(" "))
+            };
+            self.deferred_impls.push(DeferredImpl {
+                target_ty,
+                consts: Vec::new(),
+                fns: Vec::new(),
+                traits: vec![full_note],
             });
-            return (end + 1).min(self.src.len());
-        }
-        if is_fn_prefix(after_pub) {
-            return self.parse_pub_free_fn(pos, m);
-        }
-        if starts_with_kw(after_pub, "struct") {
-            return self.parse_pub_struct(pos, after_pub, m);
-        }
-        if starts_with_kw(after_pub, "enum") {
-            return self.parse_pub_enum(pos, after_pub, m);
-        }
-        if starts_with_kw(after_pub, "trait") {
-            return self.parse_pub_trait(pos, after_pub, m);
+            return;
         }
 
-        skip_item(self.src, pos)
-    }
-
-    fn parse_pub_mod(&mut self, pos: usize, after_pub: &str) -> usize {
-        let mod_name = parse_ident(after_pub["mod".len()..].trim_start()).to_string();
-        let (end, delim) = find_stmt_end_or_brace(self.src, pos);
-        self.meta.clear();
-        if delim == Some(b'{') {
-            let close = find_matching_delim(self.src, end, b'{', b'}');
-            let sub = parse_module_api(&self.src[end + 1..close]);
-            if !sub.is_empty() {
-                self.api.sub_modules.push((mod_name, sub));
+        let mut consts = Vec::new();
+        let mut fns = Vec::new();
+        for member in &imp.items {
+            match member {
+                ImplItem::Const(c) if is_pub_root(&c.vis) => {
+                    let mut cm = extract_meta(&c.attrs, src);
+                    if !cm.is_cfg_test {
+                        let mut cfgs = m.cfgs.clone();
+                        cfgs.append(&mut cm.cfgs);
+                        consts.push(PubConst {
+                            cfgs,
+                            doc: cm.doc_first_line,
+                            sig: format_const(src, &c.vis, &c.ty, &c.expr),
+                        });
+                    }
+                }
+                ImplItem::Fn(f) if is_pub_root(&f.vis) => {
+                    let mut fm = extract_meta(&f.attrs, src);
+                    if !fm.is_cfg_test {
+                        let mut cfgs = m.cfgs.clone();
+                        cfgs.append(&mut fm.cfgs);
+                        fns.push(PubFn {
+                            cfgs,
+                            doc: fm.doc_first_line,
+                            sig: collapse_ws(slice_between(src, &f.vis, &f.sig)),
+                        });
+                    }
+                }
+                _ => {}
             }
-            (close + 1).min(self.src.len())
-        } else {
-            (end + 1).min(self.src.len())
         }
-    }
-
-    fn parse_pub_const(&mut self, pos: usize, m: PendingMeta) -> usize {
-        let (end, delim) = find_stmt_end_or_brace(self.src, pos);
-        let next_pos = if delim == Some(b';') {
-            end + 1
-        } else {
-            skip_item(self.src, pos)
-        };
-        let sig = format_pub_const(&self.src[pos..end.min(self.src.len())]);
-        self.api.consts.push(PubConst {
-            cfgs: m.cfgs,
-            doc: m.doc_first_line,
-            sig,
-        });
-        next_pos
-    }
-
-    fn parse_pub_free_fn(&mut self, pos: usize, m: PendingMeta) -> usize {
-        let (end, delim) = find_stmt_end_or_brace(self.src, pos);
-        let sig = collapse_ws(&self.src[pos..end]);
-        self.api.free_fns.push(PubFn {
-            cfgs: m.cfgs,
-            doc: m.doc_first_line,
-            sig,
-        });
-        advance_after_fn(self.src, end, delim)
-    }
-
-    fn parse_pub_struct(&mut self, pos: usize, after_pub: &str, m: PendingMeta) -> usize {
-        let name = parse_ident(after_pub["struct".len()..].trim_start()).to_string();
-        let (end, delim) = find_stmt_end_or_brace(self.src, pos);
-        let (body, next_pos) = match delim {
-            Some(b';') => (format!("{};", collapse_ws(&self.src[pos..end])), end + 1),
-            Some(b'{') => {
-                let close = find_matching_delim(self.src, end, b'{', b'}');
-                let header = collapse_ws(&self.src[pos..end]);
-                let fields_str = format_struct_fields(&self.src[end + 1..close]);
-                let rendered = if fields_str.is_empty() {
-                    format!("{header} {{}}")
-                } else {
-                    format!("{header} {{\n{fields_str}}}")
-                };
-                (rendered, (close + 1).min(self.src.len()))
-            }
-            _ => (collapse_ws(&self.src[pos..end]), self.src.len()),
-        };
-        self.push_item(name, "struct", m.cfgs, m.derives, m.doc_first_line, body);
-        next_pos
-    }
-
-    fn parse_pub_enum(&mut self, pos: usize, after_pub: &str, m: PendingMeta) -> usize {
-        let name = parse_ident(after_pub["enum".len()..].trim_start()).to_string();
-        let (end, delim) = find_stmt_end_or_brace(self.src, pos);
-        let (body, next_pos) = if delim == Some(b'{') {
-            let close = find_matching_delim(self.src, end, b'{', b'}');
-            let header = collapse_ws(&self.src[pos..end]);
-            let variants_str = format_enum_variants(&self.src[end + 1..close]);
-            let rendered = format!("{header} {{\n{variants_str}}}");
-            (rendered, (close + 1).min(self.src.len()))
-        } else {
-            (collapse_ws(&self.src[pos..end]), skip_item(self.src, pos))
-        };
-        self.push_item(name, "enum", m.cfgs, m.derives, m.doc_first_line, body);
-        next_pos
-    }
-
-    fn parse_pub_trait(&mut self, pos: usize, after_pub: &str, m: PendingMeta) -> usize {
-        let name = parse_ident(after_pub["trait".len()..].trim_start()).to_string();
-        let (end, delim) = find_stmt_end_or_brace(self.src, pos);
-        let (body, next_pos) = if delim == Some(b'{') {
-            let close = find_matching_delim(self.src, end, b'{', b'}');
-            let header = collapse_ws(&self.src[pos..end]);
-            let methods_str = format_trait_body(&self.src[end + 1..close]);
-            let rendered = format!("{header} {{\n{methods_str}}}");
-            (rendered, (close + 1).min(self.src.len()))
-        } else {
-            (collapse_ws(&self.src[pos..end]), skip_item(self.src, pos))
-        };
-        self.push_item(name, "trait", m.cfgs, Vec::new(), m.doc_first_line, body);
-        next_pos
+        if !consts.is_empty() || !fns.is_empty() {
+            self.deferred_impls.push(DeferredImpl {
+                target_ty,
+                consts,
+                fns,
+                traits: Vec::new(),
+            });
+        }
     }
 
     fn push_item(
@@ -306,293 +236,278 @@ impl<'a> ModuleParser<'a> {
         });
         self.item_index.insert(name, idx);
     }
-}
 
-pub(super) fn parse_module_api(src: &str) -> ModuleApi {
-    ModuleParser::new(src).parse()
-}
-
-fn is_pub_const_item(after_pub: &str) -> bool {
-    starts_with_kw(after_pub, "const")
-        && !starts_with_kw(after_pub["const".len()..].trim_start(), "fn")
-        && !starts_with_kw(after_pub["const".len()..].trim_start(), "unsafe")
-}
-
-fn advance_after_fn(src: &str, end: usize, delim: Option<u8>) -> usize {
-    match delim {
-        Some(b'{') => (find_matching_delim(src, end, b'{', b'}') + 1).min(src.len()),
-        Some(b';') => (end + 1).min(src.len()),
-        _ => src.len(),
-    }
-}
-
-fn format_pub_const(raw: &str) -> String {
-    // Keep concise single-line scalar values (e.g. `= 1 << 2`, `= 64`, `= "MZD_RUN_DIR"`),
-    // and elide multi-line arrays / raw shader strings (`pub const NAME: Type;`).
-    if let Some((lhs, rhs)) = raw.split_once('=') {
-        let lhs_clean = collapse_ws(lhs);
-        let rhs_trim = rhs.trim();
-        let is_short_scalar = !rhs_trim.contains('\n')
-            && !rhs_trim.starts_with("&[")
-            && !rhs_trim.starts_with('[')
-            && !rhs_trim.starts_with("r#")
-            && rhs_trim.len() <= 48;
-        if is_short_scalar {
-            format!("{lhs_clean} = {rhs_trim};")
-        } else {
-            format!("{lhs_clean};")
+    fn finish(mut self) -> ModuleApi {
+        for imp in self.deferred_impls {
+            if let Some(&idx) = self.item_index.get(&imp.target_ty) {
+                self.api.items[idx].impl_consts.extend(imp.consts);
+                self.api.items[idx].impl_fns.extend(imp.fns);
+                self.api.items[idx].trait_impls.extend(imp.traits);
+            }
         }
-    } else {
-        format!("{};", collapse_ws(raw))
+        self.api
     }
 }
 
-/// Parse an `impl` header into `(TargetTypeName, Option<NotableTraitSummary>)`.
-/// Surfaces high-signal trait impls (`AsRawFd`, `DrmMasterControl`, `TryFrom<...>`, manual `Default`)
-/// while omitting noisy internal trait impls (`Display`, `Drop`, `Error`, etc.).
-fn parse_impl_target(header: &str) -> Option<(String, Option<String>)> {
-    let rest = header.strip_prefix("unsafe ").unwrap_or(header);
-    let rest = rest.strip_prefix("impl")?.trim_start();
-    // Skip optional generic `<...>` on `impl<...>`
-    let after_gen = if rest.starts_with('<') {
-        let mut depth = 0usize;
-        let mut idx = 0usize;
-        for (i, ch) in rest.char_indices() {
-            match ch {
-                '<' => depth += 1,
-                '>' => {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        idx = i + 1;
-                        break;
+pub(super) fn parse_module_files(files: &[(String, String)]) -> Result<ModuleApi, String> {
+    let mut collector = ModuleCollector::default();
+    for (label, src) in files {
+        let parsed = syn::parse_file(src).map_err(|e| format!("failed to parse {label}: {e}"))?;
+        collector.visit_items(src, &parsed.items);
+    }
+    Ok(collector.finish())
+}
+
+#[cfg(test)]
+pub(super) fn parse_module_api(src: &str) -> ModuleApi {
+    let parsed = syn::parse_file(src).expect("valid Rust sample");
+    let mut collector = ModuleCollector::default();
+    collector.visit_items(src, &parsed.items);
+    collector.finish()
+}
+
+pub(super) fn extract_mod_cfgs(
+    label: &str,
+    lib_src: &str,
+) -> Result<BTreeMap<String, Vec<String>>, String> {
+    let parsed = syn::parse_file(lib_src).map_err(|e| format!("failed to parse {label}: {e}"))?;
+    let mut map = BTreeMap::new();
+    for item in parsed.items {
+        if let Item::Mod(m) = item {
+            if is_pub_root(&m.vis) {
+                let meta = extract_meta(&m.attrs, lib_src);
+                if !meta.is_cfg_test && !meta.cfgs.is_empty() {
+                    map.insert(m.ident.to_string(), meta.cfgs);
+                }
+            }
+        }
+    }
+    Ok(map)
+}
+
+fn is_pub_root(vis: &Visibility) -> bool {
+    matches!(vis, Visibility::Public(_))
+}
+
+fn type_base_ident(ty: &Type) -> Option<String> {
+    match ty {
+        Type::Path(tp) => tp.path.segments.last().map(|s| s.ident.to_string()),
+        Type::Group(g) => type_base_ident(&g.elem),
+        _ => None,
+    }
+}
+
+fn extract_meta(attrs: &[Attribute], src: &str) -> ItemMeta {
+    let mut meta = ItemMeta::default();
+    for attr in attrs {
+        if attr.path().is_ident("doc") {
+            if meta.doc_first_line.is_none() {
+                if let Meta::NameValue(nv) = &attr.meta {
+                    if let Expr::Lit(el) = &nv.value {
+                        if let Lit::Str(ls) = &el.lit {
+                            if let Some(first) =
+                                ls.value().lines().map(str::trim).find(|l| !l.is_empty())
+                            {
+                                meta.doc_first_line = Some(first.to_string());
+                            }
+                        }
                     }
                 }
-                _ => {}
+            }
+            continue;
+        }
+        let compact = collapse_ws(slice_node(src, attr));
+        if compact.contains("cfg(test)") {
+            meta.is_cfg_test = true;
+        } else if compact.starts_with("#[cfg(") {
+            meta.cfgs.push(compact);
+        } else if compact.starts_with("#[derive(") {
+            meta.derives.push(compact);
+        }
+    }
+    meta
+}
+
+fn format_const(src: &str, vis: &Visibility, ty: &Type, expr: &Expr) -> String {
+    let lhs = collapse_ws(slice_between(src, vis, ty));
+    let rhs = slice_node(src, expr).trim();
+    let is_short_scalar = !rhs.contains('\n')
+        && !rhs.starts_with("&[")
+        && !rhs.starts_with('[')
+        && !rhs.starts_with("r#")
+        && rhs.len() <= 48;
+    if is_short_scalar {
+        format!("{lhs} = {rhs};")
+    } else {
+        format!("{lhs};")
+    }
+}
+
+fn format_struct(src: &str, s: &syn::ItemStruct) -> String {
+    match &s.fields {
+        Fields::Named(fields) => {
+            let start = token_bounds(s.vis.to_token_stream()).map_or(0, |(a, _)| a);
+            let brace_start = fields.brace_token.span.open().byte_range().start;
+            let header = collapse_ws(&src[start..brace_start]);
+            let mut body = String::new();
+            let mut has_private = false;
+            for f in &fields.named {
+                let m = extract_meta(&f.attrs, src);
+                if is_pub_root(&f.vis) {
+                    write_doc_and_cfgs(&mut body, "    ", m.doc_first_line.as_deref(), &m.cfgs);
+                    let field_sig = collapse_ws(slice_between(src, &f.vis, &f.ty));
+                    let _ = writeln!(body, "    {field_sig},");
+                } else {
+                    has_private = true;
+                }
+            }
+            if has_private {
+                body.push_str("    /* private fields */\n");
+            }
+            if body.is_empty() {
+                format!("{header} {{}}")
+            } else {
+                format!("{header} {{\n{body}}}")
             }
         }
-        rest[idx..].trim_start()
-    } else {
-        rest
+        Fields::Unnamed(_) | Fields::Unit => {
+            let start = token_bounds(s.vis.to_token_stream()).map_or(0, |(a, _)| a);
+            let end = s
+                .semi_token
+                .map(|semi| semi.span.byte_range().start)
+                .or_else(|| token_bounds(s.to_token_stream()).map(|(_, b)| b))
+                .unwrap_or(src.len());
+            format!("{};", collapse_ws(&src[start..end]))
+        }
+    }
+}
+
+fn format_enum(src: &str, e: &syn::ItemEnum) -> String {
+    let start = token_bounds(e.vis.to_token_stream()).map_or(0, |(a, _)| a);
+    let brace_start = e.brace_token.span.open().byte_range().start;
+    let header = collapse_ws(&src[start..brace_start]);
+    let mut variants = String::new();
+    for v in &e.variants {
+        let m = extract_meta(&v.attrs, src);
+        write_doc_and_cfgs(&mut variants, "    ", m.doc_first_line.as_deref(), &m.cfgs);
+        let v_start = v.ident.span().byte_range().start;
+        let v_end = if let Some((_, expr)) = &v.discriminant {
+            token_bounds(expr.to_token_stream()).map_or(v_start, |(_, b)| b)
+        } else if !matches!(v.fields, Fields::Unit) {
+            token_bounds(v.fields.to_token_stream()).map_or(v_start, |(_, b)| b)
+        } else {
+            v.ident.span().byte_range().end
+        };
+        let cleaned = strip_comments(&src[v_start..v_end]);
+        let rendered = collapse_ws(&cleaned);
+        let _ = writeln!(variants, "    {rendered},");
+    }
+    format!("{header} {{\n{variants}}}")
+}
+
+fn format_trait(src: &str, t: &syn::ItemTrait) -> String {
+    let start = token_bounds(t.vis.to_token_stream()).map_or(0, |(a, _)| a);
+    let brace_start = t.brace_token.span.open().byte_range().start;
+    let header = collapse_ws(&src[start..brace_start]);
+    let mut methods = String::new();
+    for item in &t.items {
+        if let TraitItem::Fn(f) = item {
+            let m = extract_meta(&f.attrs, src);
+            write_doc_and_cfgs(&mut methods, "    ", m.doc_first_line.as_deref(), &m.cfgs);
+            let _ = writeln!(methods, "    {};", collapse_ws(slice_node(src, &f.sig)));
+        }
+    }
+    format!("{header} {{\n{methods}}}")
+}
+
+fn token_bounds(ts: TokenStream) -> Option<(usize, usize)> {
+    fn visit(stream: TokenStream, bounds: &mut Option<(usize, usize)>) {
+        for tt in stream {
+            let r = tt.span().byte_range();
+            *bounds = Some(match *bounds {
+                Some((s, e)) => (s.min(r.start), e.max(r.end)),
+                None => (r.start, r.end),
+            });
+            if let TokenTree::Group(g) = tt {
+                visit(g.stream(), bounds);
+            }
+        }
+    }
+    let mut bounds = None;
+    visit(ts, &mut bounds);
+    bounds
+}
+
+fn slice_node<'a>(src: &'a str, node: &impl ToTokens) -> &'a str {
+    let Some((s, e)) = token_bounds(node.to_token_stream()) else {
+        return "";
     };
+    src.get(s..e).unwrap_or("")
+}
 
-    if let Some((trait_part, for_part)) = after_gen.split_once(" for ") {
-        let trait_clean = trait_part.trim();
-        let target_base = extract_type_ident(for_part.trim())?;
-        // Strip module prefix only before any `<...>` generic list (e.g. `core::convert::TryFrom<u8>` -> `TryFrom<u8>`).
-        let (short_base, short_trait) = match trait_clean.find('<') {
-            Some(lt) => {
-                let base = trait_clean[..lt].trim();
-                let sb = base.rsplit("::").next().unwrap_or(base);
-                (sb, format!("{sb}{}", &trait_clean[lt..]))
+fn slice_between<'a>(src: &'a str, first: &impl ToTokens, last: &impl ToTokens) -> &'a str {
+    let Some((s, _)) = token_bounds(first.to_token_stream()) else {
+        return "";
+    };
+    let Some((_, e)) = token_bounds(last.to_token_stream()) else {
+        return "";
+    };
+    src.get(s..e).unwrap_or("")
+}
+
+fn collapse_ws(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_space = false;
+    for ch in s.chars() {
+        if ch.is_whitespace() {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+                prev_space = true;
             }
-            None => {
-                let sb = trait_clean.rsplit("::").next().unwrap_or(trait_clean);
-                (sb, sb.to_string())
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out.replace("( ", "(")
+        .replace(", )", ")")
+        .replace(" )", ")")
+        .replace(", }", " }")
+}
+
+fn strip_comments(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        if bytes[pos] == b'/' && bytes.get(pos + 1) == Some(&b'/') {
+            while pos < bytes.len() && bytes[pos] != b'\n' {
+                pos += 1;
             }
-        };
-        if matches!(
-            short_base,
-            "AsRawFd" | "DrmMasterControl" | "TryFrom" | "Default"
-        ) {
-            return Some((
-                target_base.to_string(),
-                Some(format!("impl {short_trait} for {target_base}")),
-            ));
-        }
-        return None;
-    }
-
-    let target_base = extract_type_ident(after_gen)?;
-    Some((target_base.to_string(), None))
-}
-
-fn extract_type_ident(s: &str) -> Option<&str> {
-    let trimmed = s.trim_start();
-    let base = trimmed
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != ':')
-        .next()?;
-    let ident = base.rsplit("::").next()?;
-    if ident.is_empty() {
-        None
-    } else {
-        Some(ident)
-    }
-}
-
-fn consume_doc_or_attr(body: &str, pos: usize, meta: &mut PendingMeta) -> Option<usize> {
-    let rest = &body[pos..];
-    if rest.starts_with("///") && !rest.starts_with("////") {
-        let line_end = rest.find('\n').map_or(body.len(), |n| pos + n);
-        meta.push_doc(&body[pos + 3..line_end]);
-        return Some(if line_end < body.len() {
-            line_end + 1
-        } else {
-            body.len()
-        });
-    }
-    if rest.starts_with("#[") {
-        let close = find_matching_delim(body, pos + 1, b'[', b']');
-        let end = (close + 1).min(body.len());
-        meta.push_attr(&body[pos..end]);
-        return Some(end);
-    }
-    None
-}
-
-fn parse_impl_members(body: &str, outer_cfgs: &[String]) -> (Vec<PubConst>, Vec<PubFn>) {
-    let mut consts = Vec::new();
-    let mut fns = Vec::new();
-    let mut pos = 0usize;
-    let mut meta = PendingMeta::default();
-
-    while pos < body.len() {
-        pos = skip_ws_and_plain_comments(body, pos);
-        if pos >= body.len() {
-            break;
-        }
-        if let Some(next_pos) = consume_doc_or_attr(body, pos, &mut meta) {
-            pos = next_pos;
             continue;
         }
-        let rest = &body[pos..];
-        if meta.is_cfg_test || !is_pub_root(rest) {
-            meta.clear();
-            pos = skip_item(body, pos);
-            continue;
-        }
-        let mut m = meta.take();
-        let mut combined_cfgs = outer_cfgs.to_vec();
-        combined_cfgs.append(&mut m.cfgs);
-
-        let after_pub = rest["pub".len()..].trim_start();
-        if is_pub_const_item(after_pub) {
-            let (end, delim) = find_stmt_end_or_brace(body, pos);
-            let sig = format_pub_const(&body[pos..end.min(body.len())]);
-            consts.push(PubConst {
-                cfgs: combined_cfgs,
-                doc: m.doc_first_line,
-                sig,
-            });
-            pos = if delim == Some(b';') {
-                (end + 1).min(body.len())
-            } else {
-                skip_item(body, pos)
-            };
-            continue;
-        }
-        if is_fn_prefix(after_pub) {
-            let (end, delim) = find_stmt_end_or_brace(body, pos);
-            let sig = collapse_ws(&body[pos..end]);
-            fns.push(PubFn {
-                cfgs: combined_cfgs,
-                doc: m.doc_first_line,
-                sig,
-            });
-            pos = advance_after_fn(body, end, delim);
-            continue;
-        }
-        pos = skip_item(body, pos);
-    }
-
-    (consts, fns)
-}
-
-fn format_struct_fields(body: &str) -> String {
-    let mut out = String::new();
-    let mut has_private = false;
-    let mut pos = 0usize;
-    let mut meta = PendingMeta::default();
-
-    while pos < body.len() {
-        pos = skip_ws_and_plain_comments(body, pos);
-        if pos >= body.len() {
-            break;
-        }
-        if let Some(next_pos) = consume_doc_or_attr(body, pos, &mut meta) {
-            pos = next_pos;
-            continue;
-        }
-
-        // Scan to next top-level comma.
-        let field_end = find_top_level_comma(body, pos);
-        let raw_field = body[pos..field_end].trim();
-        let m = meta.take();
-        if !raw_field.is_empty() {
-            if is_pub_root(raw_field) {
-                write_doc_and_cfgs(&mut out, "    ", m.doc_first_line.as_deref(), &m.cfgs);
-                let _ = writeln!(out, "    {},", collapse_ws(raw_field));
-            } else {
-                has_private = true;
+        if bytes[pos] == b'/' && bytes.get(pos + 1) == Some(&b'*') {
+            pos += 2;
+            let mut depth = 1usize;
+            while pos + 1 < bytes.len() && depth > 0 {
+                if bytes[pos] == b'/' && bytes[pos + 1] == b'*' {
+                    depth += 1;
+                    pos += 2;
+                } else if bytes[pos] == b'*' && bytes[pos + 1] == b'/' {
+                    depth -= 1;
+                    pos += 2;
+                } else {
+                    pos += 1;
+                }
             }
-        }
-        pos = if field_end < body.len() {
-            field_end + 1
-        } else {
-            body.len()
-        };
-    }
-
-    if has_private {
-        out.push_str("    /* private fields */\n");
-    }
-    out
-}
-
-fn format_enum_variants(body: &str) -> String {
-    let mut out = String::new();
-    let mut pos = 0usize;
-    let mut meta = PendingMeta::default();
-
-    while pos < body.len() {
-        pos = skip_ws_and_plain_comments(body, pos);
-        if pos >= body.len() {
-            break;
-        }
-        if let Some(next_pos) = consume_doc_or_attr(body, pos, &mut meta) {
-            pos = next_pos;
             continue;
         }
-
-        let var_end = find_top_level_comma(body, pos);
-        let raw_var = body[pos..var_end].trim();
-        let m = meta.take();
-        if !raw_var.is_empty() {
-            write_doc_and_cfgs(&mut out, "    ", m.doc_first_line.as_deref(), &m.cfgs);
-            let cleaned = strip_comments_in_snippet(raw_var);
-            let rendered = collapse_ws(&cleaned)
-                .replace(", }", " }")
-                .replace("( ", "(")
-                .replace(", )", ")");
-            let _ = writeln!(out, "    {rendered},");
-        }
-        pos = if var_end < body.len() {
-            var_end + 1
-        } else {
-            body.len()
-        };
-    }
-    out
-}
-
-fn format_trait_body(body: &str) -> String {
-    let mut out = String::new();
-    let mut pos = 0usize;
-    let mut meta = PendingMeta::default();
-
-    while pos < body.len() {
-        pos = skip_ws_and_plain_comments(body, pos);
-        if pos >= body.len() {
-            break;
-        }
-        if let Some(next_pos) = consume_doc_or_attr(body, pos, &mut meta) {
-            pos = next_pos;
-            continue;
-        }
-        let m = meta.take();
-        let (end, delim) = find_stmt_end_or_brace(body, pos);
-        write_doc_and_cfgs(&mut out, "    ", m.doc_first_line.as_deref(), &m.cfgs);
-        let _ = writeln!(out, "    {};", collapse_ws(&body[pos..end]));
-        pos = advance_after_fn(body, end, delim);
+        let ch = s[pos..].chars().next().expect("valid utf-8");
+        out.push(ch);
+        pos += ch.len_utf8();
     }
     out
 }

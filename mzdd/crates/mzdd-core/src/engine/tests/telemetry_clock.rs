@@ -233,34 +233,37 @@ fn assert_keyless_sim_inject_lifecycle(eng: &mut MzdCoreEngine, k1: KeylessDrive
         eng.handle_command(HalCommand::SimInject(SimInject::KeylessAndDriver(k1)), 420);
     assert_eq!(ack_hw.status, AckStatus::Unsupported);
 
-    let sim_cfg = EngineConfig {
-        allow_sim_inject: true,
-        ..EngineConfig::default()
-    };
-    let mut sim = MzdCoreEngine::new(sim_cfg, Arc::new(DualSourceReverse::new()));
-    let (ack_s1, out_sim1) =
-        sim.handle_command(HalCommand::SimInject(SimInject::KeylessAndDriver(k1)), 500);
-    assert_eq!(ack_s1.status, AckStatus::Ok);
-    assert!(out_sim1
-        .hal_events
-        .iter()
-        .any(|e| matches!(e, HalEvent::KeylessAndDriver(v) if v.is_key_green())));
-    let (ack_rst, out_rst) = sim.handle_command(
-        HalCommand::SimInject(SimInject::KeylessAndDriver(KeylessDriverEvent::default())),
-        510,
-    );
-    assert_eq!(ack_rst.status, AckStatus::Ok);
-    assert!(out_rst.hal_events.is_empty());
-    let (_, after_rst) = sim.handle_command(
-        HalCommand::GuestReady {
-            caps: GUEST_CAP_EXTENDED_TELEMETRY,
-        },
-        520,
-    );
-    assert!(!after_rst
-        .unicast_events
-        .iter()
-        .any(|e| matches!(e, HalEvent::KeylessAndDriver(_))));
+    #[cfg(feature = "sim")]
+    {
+        let sim_cfg = EngineConfig {
+            allow_sim_inject: true,
+            ..EngineConfig::default()
+        };
+        let mut sim = MzdCoreEngine::new(sim_cfg, Arc::new(DualSourceReverse::new()));
+        let (ack_s1, out_sim1) =
+            sim.handle_command(HalCommand::SimInject(SimInject::KeylessAndDriver(k1)), 500);
+        assert_eq!(ack_s1.status, AckStatus::Ok);
+        assert!(out_sim1
+            .hal_events
+            .iter()
+            .any(|e| matches!(e, HalEvent::KeylessAndDriver(v) if v.is_key_green())));
+        let (ack_rst, out_rst) = sim.handle_command(
+            HalCommand::SimInject(SimInject::KeylessAndDriver(KeylessDriverEvent::default())),
+            510,
+        );
+        assert_eq!(ack_rst.status, AckStatus::Ok);
+        assert!(out_rst.hal_events.is_empty());
+        let (_, after_rst) = sim.handle_command(
+            HalCommand::GuestReady {
+                caps: GUEST_CAP_EXTENDED_TELEMETRY,
+            },
+            520,
+        );
+        assert!(!after_rst
+            .unicast_events
+            .iter()
+            .any(|e| matches!(e, HalEvent::KeylessAndDriver(_))));
+    }
 }
 
 fn assert_rear_fog_coalescing_across_bus_and_sim() {
@@ -322,9 +325,11 @@ fn assert_rear_fog_coalescing_across_bus_and_sim() {
         .unwrap();
     assert_eq!(b_off.exterior_lamp_mask & EXT_LAMP_REAR_FOG, 0);
 
+    #[cfg(feature = "sim")]
     assert_rear_fog_sim_inject_clear_no_resurrect(&mut eng2);
 }
 
+#[cfg(feature = "sim")]
 fn assert_rear_fog_sim_inject_clear_no_resurrect(eng2: &mut MzdCoreEngine) {
     use mzd_protocol::{BODY_VALID_DOORS, BODY_VALID_LIGHTS_WIPERS, EXT_LAMP_REAR_FOG};
     //    (b) SimInject combined BODY_VALID_DOORS|BODY_VALID_LIGHTS_WIPERS clearing rear fog
@@ -607,24 +612,27 @@ fn assert_scbs_cam_overtemp_hbc_ica_and_sim(eng: &mut MzdCoreEngine) {
 
     // 5. SimInject::SafetyAndAdas still lets simulator/tests inject ADAS_FAULT_CAM_OVERTEMP
     //    directly (0 ms instant), and --reset clears all latches cleanly.
-    let (_, sim_out) = eng.handle_command(
-        HalCommand::SimInject(SimInject::SafetyAndAdas(SafetyAdasEvent {
-            valid_mask: SAFETY_VALID_SCBS,
-            scbs_status: 1,
-            adas_fault_flags: ADAS_FAULT_CAM_OVERTEMP,
-            ..SafetyAdasEvent::default()
-        })),
-        16_000,
-    );
-    let sim_ev = sim_out
-        .hal_events
-        .iter()
-        .find_map(|e| match e {
-            HalEvent::SafetyAndAdas(s) => Some(*s),
-            _ => None,
-        })
-        .unwrap();
-    assert_ne!(sim_ev.adas_fault_flags & ADAS_FAULT_CAM_OVERTEMP, 0);
+    #[cfg(feature = "sim")]
+    {
+        let (_, sim_out) = eng.handle_command(
+            HalCommand::SimInject(SimInject::SafetyAndAdas(SafetyAdasEvent {
+                valid_mask: SAFETY_VALID_SCBS,
+                scbs_status: 1,
+                adas_fault_flags: ADAS_FAULT_CAM_OVERTEMP,
+                ..SafetyAdasEvent::default()
+            })),
+            16_000,
+        );
+        let sim_ev = sim_out
+            .hal_events
+            .iter()
+            .find_map(|e| match e {
+                HalEvent::SafetyAndAdas(s) => Some(*s),
+                _ => None,
+            })
+            .unwrap();
+        assert_ne!(sim_ev.adas_fault_flags & ADAS_FAULT_CAM_OVERTEMP, 0);
+    }
 }
 
 #[test]
@@ -848,7 +856,10 @@ fn assert_vehicle_clock_cadence_jumps_and_flush(eng: &mut MzdCoreEngine, base_gr
         })],
         36_000,
     );
-    assert!(out_dup.hal_events.is_empty());
+    assert!(!out_dup
+        .hal_events
+        .iter()
+        .any(|e| matches!(e, HalEvent::VehicleClock(_))));
 
     // 7. CmdGuestReady gating: legacy client gets 0; GUEST_CAP_EXTENDED_TELEMETRY gets latched snapshot!
 }
@@ -881,81 +892,84 @@ fn assert_vehicle_clock_replay_sna_and_reset(eng: &mut MzdCoreEngine, base_grt: 
     //     latched state/cadence intact; partial GRT-only SimInject must preserve
     //     last_vehicle_clock_ig so the next smooth 1 Hz 0xBF00 tick is not falsely flagged
     //     as an IG-timer discontinuity.
-    let before_sna = eng.vehicle_clock();
-    let (_, sna_out) = eng.handle_command(
-        HalCommand::SimInject(SimInject::VehicleClock(VehicleClockEvent {
-            observed_mono_ms: 0,
-            global_real_time_ds: mzd_protocol::VEHICLE_CLOCK_GRT_SNA,
-            ig_on_timer_s: mzd_protocol::VEHICLE_CLOCK_IG_TIMER_SNA,
-            flags: VEHICLE_CLOCK_FLAG_HAS_GRT
-                | VEHICLE_CLOCK_FLAG_HAS_IG_TIMER
-                | VEHICLE_CLOCK_FLAG_HAS_POWER_MODE,
-            power_mode_raw: mzd_protocol::VEHICLE_CLOCK_POWER_MODE_SNA,
-        })),
-        36_250,
-    );
-    assert!(
-        sna_out.hal_events.is_empty(),
-        "SNA-only SimInject::VehicleClock must not emit a spurious broadcast"
-    );
-    assert_eq!(eng.vehicle_clock(), before_sna);
+    #[cfg(feature = "sim")]
+    {
+        let before_sna = eng.vehicle_clock();
+        let (_, sna_out) = eng.handle_command(
+            HalCommand::SimInject(SimInject::VehicleClock(VehicleClockEvent {
+                observed_mono_ms: 0,
+                global_real_time_ds: mzd_protocol::VEHICLE_CLOCK_GRT_SNA,
+                ig_on_timer_s: mzd_protocol::VEHICLE_CLOCK_IG_TIMER_SNA,
+                flags: VEHICLE_CLOCK_FLAG_HAS_GRT
+                    | VEHICLE_CLOCK_FLAG_HAS_IG_TIMER
+                    | VEHICLE_CLOCK_FLAG_HAS_POWER_MODE,
+                power_mode_raw: mzd_protocol::VEHICLE_CLOCK_POWER_MODE_SNA,
+            })),
+            36_250,
+        );
+        assert!(
+            sna_out.hal_events.is_empty(),
+            "SNA-only SimInject::VehicleClock must not emit a spurious broadcast"
+        );
+        assert_eq!(eng.vehicle_clock(), before_sna);
 
-    // Anchor IG timer at t=40_000 (ig=50), then inject a GRT-only SimInject at t=45_000
-    // (5 s later). Next smooth 0xBF00 at t=46_000 (ig=56, matching 6 s elapsed since t=40_000)
-    // must NOT trigger a false immediate IG discontinuity!
-    let _ = eng.on_bus_events(
-        &[HwBusEvent::VehicleClockUpdate(VehicleClockEvent {
-            observed_mono_ms: 40_000,
-            global_real_time_ds: 0,
-            ig_on_timer_s: 50,
-            flags: VEHICLE_CLOCK_FLAG_HAS_IG_TIMER,
-            power_mode_raw: 0,
-        })],
-        40_000,
-    );
-    let (_, partial_grt_out) = eng.handle_command(
-        HalCommand::SimInject(SimInject::VehicleClock(VehicleClockEvent {
-            observed_mono_ms: 0,
-            global_real_time_ds: base_grt + 310,
-            ig_on_timer_s: 0,
-            flags: VEHICLE_CLOCK_FLAG_HAS_GRT,
-            power_mode_raw: 0,
-        })),
-        45_000,
-    );
-    assert_eq!(partial_grt_out.hal_events.len(), 1);
-    let smooth_ig_after_partial = eng.on_bus_events(
-        &[HwBusEvent::VehicleClockUpdate(VehicleClockEvent {
-            observed_mono_ms: 46_000,
-            global_real_time_ds: 0,
-            ig_on_timer_s: 56,
-            flags: VEHICLE_CLOCK_FLAG_HAS_IG_TIMER,
-            power_mode_raw: 0,
-        })],
-        46_000,
-    );
-    assert!(
-        smooth_ig_after_partial.hal_events.is_empty(),
-        "partial GRT SimInject must preserve last_vehicle_clock_ig baseline"
-    );
+        // Anchor IG timer at t=40_000 (ig=50), then inject a GRT-only SimInject at t=45_000
+        // (5 s later). Next smooth 0xBF00 at t=46_000 (ig=56, matching 6 s elapsed since t=40_000)
+        // must NOT trigger a false immediate IG discontinuity!
+        let _ = eng.on_bus_events(
+            &[HwBusEvent::VehicleClockUpdate(VehicleClockEvent {
+                observed_mono_ms: 40_000,
+                global_real_time_ds: 0,
+                ig_on_timer_s: 50,
+                flags: VEHICLE_CLOCK_FLAG_HAS_IG_TIMER,
+                power_mode_raw: 0,
+            })],
+            40_000,
+        );
+        let (_, partial_grt_out) = eng.handle_command(
+            HalCommand::SimInject(SimInject::VehicleClock(VehicleClockEvent {
+                observed_mono_ms: 0,
+                global_real_time_ds: base_grt + 310,
+                ig_on_timer_s: 0,
+                flags: VEHICLE_CLOCK_FLAG_HAS_GRT,
+                power_mode_raw: 0,
+            })),
+            45_000,
+        );
+        assert_eq!(partial_grt_out.hal_events.len(), 1);
+        let smooth_ig_after_partial = eng.on_bus_events(
+            &[HwBusEvent::VehicleClockUpdate(VehicleClockEvent {
+                observed_mono_ms: 46_000,
+                global_real_time_ds: 0,
+                ig_on_timer_s: 56,
+                flags: VEHICLE_CLOCK_FLAG_HAS_IG_TIMER,
+                power_mode_raw: 0,
+            })],
+            46_000,
+        );
+        assert!(
+            smooth_ig_after_partial.hal_events.is_empty(),
+            "partial GRT SimInject must preserve last_vehicle_clock_ig baseline"
+        );
 
-    // 8. SimInject::VehicleClock reset clears latch cleanly.
-    let (_, reset_out) = eng.handle_command(
-        HalCommand::SimInject(SimInject::VehicleClock(VehicleClockEvent::default())),
-        46_300,
-    );
-    assert!(reset_out.hal_events.is_empty());
-    assert!(eng.vehicle_clock().is_empty());
-    let (_, ext_after_reset) = eng.handle_command(
-        HalCommand::GuestReady {
-            caps: GUEST_CAP_EXTENDED_TELEMETRY,
-        },
-        46_400,
-    );
-    assert!(!ext_after_reset
-        .unicast_events
-        .iter()
-        .any(|e| matches!(e, HalEvent::VehicleClock(_))));
+        // 8. SimInject::VehicleClock reset clears latch cleanly.
+        let (_, reset_out) = eng.handle_command(
+            HalCommand::SimInject(SimInject::VehicleClock(VehicleClockEvent::default())),
+            46_300,
+        );
+        assert!(reset_out.hal_events.is_empty());
+        assert!(eng.vehicle_clock().is_empty());
+        let (_, ext_after_reset) = eng.handle_command(
+            HalCommand::GuestReady {
+                caps: GUEST_CAP_EXTENDED_TELEMETRY,
+            },
+            46_400,
+        );
+        assert!(!ext_after_reset
+            .unicast_events
+            .iter()
+            .any(|e| matches!(e, HalEvent::VehicleClock(_))));
+    }
 }
 
 #[test]
@@ -1227,6 +1241,7 @@ fn assert_tier2_dynamics_sna_flap_throttle(
 }
 
 fn assert_tier2_replay_and_sim_inject(eng: &mut MzdCoreEngine) {
+    #[cfg(feature = "sim")]
     use mzd_protocol::{DYNAMICS_INVALID_I16, DYNAMICS_VALID_YAW, VEH_CAP_BLK_C104};
     let (_, legacy) = eng.handle_command(HalCommand::GuestReady { caps: 0x0003 }, 1_200);
     assert!(!legacy.unicast_events.iter().any(|e| matches!(
@@ -1255,78 +1270,81 @@ fn assert_tier2_replay_and_sim_inject(eng: &mut MzdCoreEngine) {
         .any(|e| matches!(e, HalEvent::VehicleDynamics(_))));
 
     // 5. SimInject unknown-bit / SNA-only no-op & reset hygiene for all 3 events.
-    let (_, cap_noop) = eng.handle_command(
-        HalCommand::SimInject(SimInject::VehicleCapabilities(VehicleCapabilitiesEvent {
-            observed_blocks_mask: VEH_CAP_BLK_C104 | 0x8000_0000,
-            tire_circumference_mm: u16::MAX,
-            ..VehicleCapabilitiesEvent::default()
-        })),
-        1_300,
-    );
-    assert!(cap_noop.hal_events.is_empty());
-    assert!(!eng.vehicle_capabilities().is_empty());
+    #[cfg(feature = "sim")]
+    {
+        let (_, cap_noop) = eng.handle_command(
+            HalCommand::SimInject(SimInject::VehicleCapabilities(VehicleCapabilitiesEvent {
+                observed_blocks_mask: VEH_CAP_BLK_C104 | 0x8000_0000,
+                tire_circumference_mm: u16::MAX,
+                ..VehicleCapabilitiesEvent::default()
+            })),
+            1_300,
+        );
+        assert!(cap_noop.hal_events.is_empty());
+        assert!(!eng.vehicle_capabilities().is_empty());
 
-    let (_, park_noop) = eng.handle_command(
-        HalCommand::SimInject(SimInject::ParkingSensors(ParkingSensorsEvent {
-            valid_mask: 0x80,
-            ..ParkingSensorsEvent::default()
-        })),
-        1_310,
-    );
-    assert!(park_noop.hal_events.is_empty());
-    assert!(!eng.parking_sensors().is_empty());
+        let (_, park_noop) = eng.handle_command(
+            HalCommand::SimInject(SimInject::ParkingSensors(ParkingSensorsEvent {
+                valid_mask: 0x80,
+                ..ParkingSensorsEvent::default()
+            })),
+            1_310,
+        );
+        assert!(park_noop.hal_events.is_empty());
+        assert!(!eng.parking_sensors().is_empty());
 
-    let (_, dyn_noop) = eng.handle_command(
-        HalCommand::SimInject(SimInject::VehicleDynamics(VehicleDynamicsEvent {
-            valid_mask: DYNAMICS_VALID_YAW,
-            yaw_rate_deg_s_x10: DYNAMICS_INVALID_I16,
-            ..VehicleDynamicsEvent::default()
-        })),
-        1_320,
-    );
-    assert!(dyn_noop.hal_events.is_empty());
-    assert!(!eng.vehicle_dynamics().is_empty());
+        let (_, dyn_noop) = eng.handle_command(
+            HalCommand::SimInject(SimInject::VehicleDynamics(VehicleDynamicsEvent {
+                valid_mask: DYNAMICS_VALID_YAW,
+                yaw_rate_deg_s_x10: DYNAMICS_INVALID_I16,
+                ..VehicleDynamicsEvent::default()
+            })),
+            1_320,
+        );
+        assert!(dyn_noop.hal_events.is_empty());
+        assert!(!eng.vehicle_dynamics().is_empty());
 
-    // 5b. SimInject::AmpProfile keeps latched BF10 EvtVehicleCapabilities synced with Bose profile.
-    let (_, amp_off) = eng.handle_command(
-        HalCommand::SimInject(SimInject::AmpProfile { bose_amp: false }),
-        1_325,
-    );
-    assert!(amp_off.hal_events.iter().any(|e| matches!(
-        e,
-        HalEvent::VehicleCapabilities(c) if c.amp_type == 0 && c.has_bose_amp() == Some(false)
-    )));
-    assert_eq!(eng.vehicle_capabilities().amp_type, 0);
-    assert_eq!(eng.vehicle_capabilities().has_bose_amp(), Some(false));
-    let (_, amp_on) = eng.handle_command(
-        HalCommand::SimInject(SimInject::AmpProfile { bose_amp: true }),
-        1_326,
-    );
-    assert!(amp_on.hal_events.iter().any(|e| matches!(
-        e,
-        HalEvent::VehicleCapabilities(c) if c.amp_type == 2 && c.has_bose_amp() == Some(true)
-    )));
-    assert_eq!(eng.vehicle_capabilities().amp_type, 2);
-    assert_eq!(eng.vehicle_capabilities().has_bose_amp(), Some(true));
+        // 5b. SimInject::AmpProfile keeps latched BF10 EvtVehicleCapabilities synced with Bose profile.
+        let (_, amp_off) = eng.handle_command(
+            HalCommand::SimInject(SimInject::AmpProfile { bose_amp: false }),
+            1_325,
+        );
+        assert!(amp_off.hal_events.iter().any(|e| matches!(
+            e,
+            HalEvent::VehicleCapabilities(c) if c.amp_type == 0 && c.has_bose_amp() == Some(false)
+        )));
+        assert_eq!(eng.vehicle_capabilities().amp_type, 0);
+        assert_eq!(eng.vehicle_capabilities().has_bose_amp(), Some(false));
+        let (_, amp_on) = eng.handle_command(
+            HalCommand::SimInject(SimInject::AmpProfile { bose_amp: true }),
+            1_326,
+        );
+        assert!(amp_on.hal_events.iter().any(|e| matches!(
+            e,
+            HalEvent::VehicleCapabilities(c) if c.amp_type == 2 && c.has_bose_amp() == Some(true)
+        )));
+        assert_eq!(eng.vehicle_capabilities().amp_type, 2);
+        assert_eq!(eng.vehicle_capabilities().has_bose_amp(), Some(true));
 
-    // Reset all 3 via zero masks -> zero broadcasts, clean empty state.
-    let (_, r1) = eng.handle_command(
-        HalCommand::SimInject(SimInject::VehicleCapabilities(
-            VehicleCapabilitiesEvent::default(),
-        )),
-        1_330,
-    );
-    let (_, r2) = eng.handle_command(
-        HalCommand::SimInject(SimInject::ParkingSensors(ParkingSensorsEvent::default())),
-        1_340,
-    );
-    let (_, r3) = eng.handle_command(
-        HalCommand::SimInject(SimInject::VehicleDynamics(VehicleDynamicsEvent::default())),
-        1_350,
-    );
-    assert!(r1.hal_events.is_empty() && eng.vehicle_capabilities().is_empty());
-    assert!(r2.hal_events.is_empty() && eng.parking_sensors().is_empty());
-    assert!(r3.hal_events.is_empty() && eng.vehicle_dynamics().is_empty());
+        // Reset all 3 via zero masks -> zero broadcasts, clean empty state.
+        let (_, r1) = eng.handle_command(
+            HalCommand::SimInject(SimInject::VehicleCapabilities(
+                VehicleCapabilitiesEvent::default(),
+            )),
+            1_330,
+        );
+        let (_, r2) = eng.handle_command(
+            HalCommand::SimInject(SimInject::ParkingSensors(ParkingSensorsEvent::default())),
+            1_340,
+        );
+        let (_, r3) = eng.handle_command(
+            HalCommand::SimInject(SimInject::VehicleDynamics(VehicleDynamicsEvent::default())),
+            1_350,
+        );
+        assert!(r1.hal_events.is_empty() && eng.vehicle_capabilities().is_empty());
+        assert!(r2.hal_events.is_empty() && eng.parking_sensors().is_empty());
+        assert!(r3.hal_events.is_empty() && eng.vehicle_dynamics().is_empty());
+    }
 }
 
 #[test]

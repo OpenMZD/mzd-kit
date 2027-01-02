@@ -6,10 +6,11 @@ use crate::flight::FlightRecorder;
 use crate::hud::HudTxController;
 use crate::tuner::{OemBusTxPolicy, OemControls};
 use mzd_protocol::{
-    CapabilitySupport, HalEvent, HudStatusEvent, VehicleRegion, HUD_OWNER_NONE,
-    HUD_TYPE_COLOR_COMBINER, HUD_TYPE_J78_WINDSHIELD, HUD_TYPE_MONO_COMBINER, HUD_TYPE_NONE,
+    CapabilitySupport, HalEvent, HudStatusEvent, VehicleRegion, HUD_OWNER_NONE, HUD_TYPE_NONE,
     HUD_VALID_ACTIVE, HUD_VALID_EQUIPPED, HUD_VALID_OWNER, HUD_VALID_TSR, HUD_VALID_TYPE,
 };
+#[cfg(feature = "sim")]
+use mzd_protocol::{HUD_TYPE_COLOR_COMBINER, HUD_TYPE_J78_WINDSHIELD, HUD_TYPE_MONO_COMBINER};
 
 pub(super) struct HudEquipmentUpdate {
     pub(super) equipped: Option<bool>,
@@ -43,9 +44,12 @@ pub(super) struct HudController {
     hw_has_hud: bool,
     hud_live_tx_forced: bool,
     region: VehicleRegion,
+    #[cfg(feature = "sim")]
     default_hud_support: CapabilitySupport,
+    #[cfg(feature = "sim")]
     default_hud_live_tx: bool,
     status: HudStatusEvent,
+    #[cfg(feature = "sim")]
     type_sim_override: Option<u8>,
     tsr_mode: Option<u8>,
     tsr_status: Option<u8>,
@@ -63,7 +67,7 @@ impl HudController {
         equipped: Option<bool>,
         hw: EngineHardwareCaps,
         region: VehicleRegion,
-        default_policy: OemBusTxPolicy,
+        #[allow(unused_variables)] default_policy: OemBusTxPolicy,
     ) -> Self {
         let mut status = HudStatusEvent::default();
         if let Some(eq) = equipped {
@@ -79,9 +83,12 @@ impl HudController {
             hw_has_hud: hw.has_hud,
             hud_live_tx_forced: hw.hud_live_tx_forced,
             region,
+            #[cfg(feature = "sim")]
             default_hud_support: default_policy.hud_support,
+            #[cfg(feature = "sim")]
             default_hud_live_tx: default_policy.hud_live_tx,
             status,
+            #[cfg(feature = "sim")]
             type_sim_override: None,
             tsr_mode: None,
             tsr_status: None,
@@ -100,6 +107,7 @@ impl HudController {
         self.status
     }
 
+    #[cfg(feature = "sim")]
     pub(super) fn seed_virtual_cmu_baseline(&mut self, status: HudStatusEvent) {
         self.status = status;
         self.equipped = Some(status.equipped != 0);
@@ -157,7 +165,11 @@ impl HudController {
             ev.active = u8::from(act);
             has_any = true;
         }
-        if let Some(sim_t) = self.type_sim_override {
+        #[cfg(feature = "sim")]
+        let sim_override = self.type_sim_override;
+        #[cfg(not(feature = "sim"))]
+        let sim_override: Option<u8> = None;
+        if let Some(sim_t) = sim_override {
             ev.valid_mask |= HUD_VALID_TYPE;
             ev.hud_type = sim_t;
             has_any = true;
@@ -305,6 +317,7 @@ impl HudController {
         if let Some(t) = hud_type {
             self.hud_type = Some(t);
         }
+        #[cfg(feature = "sim")]
         if equipped.is_some() || hud_type.is_some() {
             self.type_sim_override = None;
         }
@@ -365,6 +378,7 @@ impl HudController {
         self.sync_status_from_hw(oem, out);
     }
 
+    #[cfg(feature = "sim")]
     fn apply_sim_equipped(&mut self, probe: &HudStatusEvent, oem: &mut OemControls) {
         let eq = probe.equipped != 0;
         self.equipped = Some(eq);
@@ -407,6 +421,7 @@ impl HudController {
         }
     }
 
+    #[cfg(feature = "sim")]
     pub(super) fn on_sim_inject(
         &mut self,
         ev: HudStatusEvent,

@@ -117,6 +117,7 @@ impl EmitGate {
         }
     }
 
+    #[cfg(feature = "sim")]
     fn clear_dirty(&mut self) {
         self.dirty = false;
     }
@@ -222,6 +223,7 @@ impl EcoMaintenanceState {
 
     /// Merge (or replace if `ev.is_empty()`) the cached `EvtEnergyEconomy` snapshot in simulator
     /// mode (`CmdSimInject`).
+    #[cfg(feature = "sim")]
     pub fn set_sim_eco(&mut self, ev: EnergyEconomyEvent) -> EnergyEconomyEvent {
         if ev.is_empty() {
             self.eco = EnergyEconomyEvent::default();
@@ -234,6 +236,7 @@ impl EcoMaintenanceState {
 
     /// Merge (or reset if `ev.is_empty()`) the cached `EvtMaintenance` snapshot in simulator mode
     /// (`CmdSimInject`).
+    #[cfg(feature = "sim")]
     pub fn set_sim_maint(&mut self, ev: MaintenanceEvent) -> MaintenanceEvent {
         if ev.is_empty() {
             self.maint = MaintenanceEvent {

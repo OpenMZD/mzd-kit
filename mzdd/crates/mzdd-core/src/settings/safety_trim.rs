@@ -68,6 +68,7 @@ pub(super) struct SafetyTrimState {
 }
 
 impl SafetyTrimState {
+    #[cfg(feature = "sim")]
     pub(super) fn seed_virtual_cmu_na_gt(&mut self) {
         self.destination_region = Some(2); // North America (US)
         self.pcs_mrcc_type = Some(7); // DRSS + SBS + MRCC

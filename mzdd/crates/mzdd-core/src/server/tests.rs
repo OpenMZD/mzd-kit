@@ -8,16 +8,18 @@ use crate::engine::EngineConfig;
 use crate::reverse::DualSourceReverse;
 use mzd_protocol::{
     AckStatus, AudioStream, BodyLightingWipersEvent, HalClient, HalCommand, HalEvent, HalFrame,
-    InputClient, KeylessDriverEvent, MzdFlags, MzdInputEvent, NightModePolicy, ParkingSensorsEvent,
-    ReverseSource, RotaryId, SafetyAdasEvent, SimInject, StateShmReader, VehicleCapabilitiesEvent,
-    VehicleClockEvent, VehicleDynamicsEvent, VehicleSettingKey, VehicleSettingValue,
-    VehicleWarningsEvent, BODY_VALID_DOORS, DOOR_AJAR_DRIVER, DYNAMICS_VALID_YAW,
-    GUEST_CAP_BOOT_UI, GUEST_CAP_EXTENDED_TELEMETRY, GUEST_CAP_REVERSE_RENDER,
-    HUD_TYPE_COLOR_COMBINER, KEYLESS_VALID_STATUS, KEY_FLAG_GREEN, OCCUPANT_BUCKLE_DRIVER,
-    PARKING_STATUS_ACTIVE, PARKING_VALID_SONAR_0114, SAFETY_VALID_RCM, VEHICLE_CLOCK_FLAG_HAS_GRT,
+    InputClient, KeylessDriverEvent, MzdInputEvent, NightModePolicy, ParkingSensorsEvent, RotaryId,
+    SafetyAdasEvent, StateShmReader, VehicleCapabilitiesEvent, VehicleClockEvent,
+    VehicleDynamicsEvent, VehicleSettingKey, VehicleSettingValue, VehicleWarningsEvent,
+    BODY_VALID_DOORS, DOOR_AJAR_DRIVER, DYNAMICS_VALID_YAW, GUEST_CAP_BOOT_UI,
+    GUEST_CAP_EXTENDED_TELEMETRY, GUEST_CAP_REVERSE_RENDER, HUD_TYPE_COLOR_COMBINER,
+    KEYLESS_VALID_STATUS, KEY_FLAG_GREEN, OCCUPANT_BUCKLE_DRIVER, PARKING_STATUS_ACTIVE,
+    PARKING_VALID_SONAR_0114, SAFETY_VALID_RCM, VEHICLE_CLOCK_FLAG_HAS_GRT,
     VEHICLE_CLOCK_FLAG_HAS_IG_TIMER, VEHICLE_CLOCK_FLAG_HAS_POWER_MODE, VEH_CAP_BLK_BF10,
     VEH_CAP_FEAT_BOSE, WARN_MIL, WARN_SRC_0157,
 };
+#[cfg(feature = "sim")]
+use mzd_protocol::{MzdFlags, ReverseSource, SimInject};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::RawFd;
 use std::thread;
@@ -46,6 +48,7 @@ fn shrink_sock_buffers_for_backpressure(fd: RawFd, bytes: libc::c_int) {
     }
 }
 
+#[cfg(feature = "sim")]
 fn assert_single_brightness_ack_and_display(hal: &mut HalClient) {
     // Regression check: 1 SetBrightness command must emit EXACTLY 1 Ack + 1 Display event.
     hal.send_cmd(10, true, HalCommand::SetBrightness { percent: 75 })
@@ -74,6 +77,7 @@ fn assert_single_brightness_ack_and_display(hal: &mut HalClient) {
     hal.set_nonblocking(false).expect("blocking");
 }
 
+#[cfg(feature = "sim")]
 #[test]
 fn end_to_end_binary_state_shm_input_sock_and_hal_sock_roundtrip() {
     let dir = unique_tmp_dir("e2e");
@@ -1694,6 +1698,7 @@ fn utility_bt_info_handshake_never_arms_crash_loop_banner_with_zero_guests() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[cfg(feature = "sim")]
 #[test]
 fn tuner_state_capability_gating_shields_legacy_guest_on_replay_and_live_transitions() {
     use mzd_protocol::{RadioBand, TunerState, GUEST_CAP_TUNER_STATE};
@@ -1801,6 +1806,7 @@ fn tuner_state_capability_gating_shields_legacy_guest_on_replay_and_live_transit
     let _ = fs::remove_dir_all(&base);
 }
 
+#[cfg(feature = "sim")]
 #[test]
 fn deferred_apply_staged_ack_delivers_honest_failure_and_success_and_rejects_duplicate() {
     use mzd_protocol::{HalAck, SimInject, UsbUpdateMode};

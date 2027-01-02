@@ -876,20 +876,23 @@ fn ieloop_passive_promotion_persists_and_hydrates_frame1_across_cold_boot() {
     );
     assert_eq!(ack_hw.status, AckStatus::Unsupported);
 
-    let sim_cfg = EngineConfig {
-        allow_sim_inject: true,
-        ..EngineConfig::default()
-    };
-    let mut sim_eng = MzdCoreEngine::new(sim_cfg, Arc::new(DualSourceReverse::new()));
-    let (ack_sim, out_sim) = sim_eng.handle_command(
-        HalCommand::SimInject(SimInject::EnergyEconomy(snap2)),
-        2_100,
-    );
-    assert_eq!(ack_sim.status, AckStatus::Ok);
-    assert!(out_sim
-        .hal_events
-        .iter()
-        .any(|e| matches!(e, HalEvent::EnergyEconomy(v) if *v == snap2)));
+    #[cfg(feature = "sim")]
+    {
+        let sim_cfg = EngineConfig {
+            allow_sim_inject: true,
+            ..EngineConfig::default()
+        };
+        let mut sim_eng = MzdCoreEngine::new(sim_cfg, Arc::new(DualSourceReverse::new()));
+        let (ack_sim, out_sim) = sim_eng.handle_command(
+            HalCommand::SimInject(SimInject::EnergyEconomy(snap2)),
+            2_100,
+        );
+        assert_eq!(ack_sim.status, AckStatus::Ok);
+        assert!(out_sim
+            .hal_events
+            .iter()
+            .any(|e| matches!(e, HalEvent::EnergyEconomy(v) if *v == snap2)));
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -996,9 +999,11 @@ fn hud_status_and_vehicle_warnings_engine_lifecycle_owner_replay_and_sim_inject(
     assert_vehicle_warnings_per_source_merge_and_debounce(&mut eng);
 
     // 3. Invalid SimInject payloads are silent no-ops; valid SimInject + zero-mask reset work.
+    #[cfg(feature = "sim")]
     assert_hud_and_warnings_sim_inject_lifecycle(&mut eng);
 
     // Verified-policy engine matching `mzd-vm` virtual CMU HUD profile
+    #[cfg(feature = "sim")]
     assert_verified_hud_sim_inject_settings_parity(&mut eng);
 
     // 4. Persisted hw-prefs hud_equipped=Some(false) hydrates initial hud_status cleanly.
@@ -1087,6 +1092,7 @@ fn assert_vehicle_warnings_per_source_merge_and_debounce(eng: &mut MzdCoreEngine
     );
 }
 
+#[cfg(feature = "sim")]
 fn assert_hud_and_warnings_sim_inject_lifecycle(eng: &mut MzdCoreEngine) {
     use mzd_protocol::{HudGuidanceSource, HUD_TYPE_COLOR_COMBINER, WARN_MIL};
     let (_, hud_bad) = eng.handle_command(
@@ -1185,6 +1191,7 @@ fn assert_hud_and_warnings_sim_inject_lifecycle(eng: &mut MzdCoreEngine) {
     assert_hud_sim_inject_equipped_toggles_and_reset(eng);
 }
 
+#[cfg(feature = "sim")]
 fn assert_hud_sim_inject_equipped_toggles_and_reset(eng: &mut MzdCoreEngine) {
     use mzd_protocol::{HUD_OWNER_NONE, HUD_TYPE_NONE};
     // Injecting --equipped off without --type normalizes hud_type to HUD_TYPE_NONE and
@@ -1268,6 +1275,7 @@ fn assert_hud_sim_inject_equipped_toggles_and_reset(eng: &mut MzdCoreEngine) {
     assert!(warn_rst.hal_events.is_empty() && eng.vehicle_warnings().is_empty());
 }
 
+#[cfg(feature = "sim")]
 const BASE_HUD_SETTING_KEYS: [mzd_protocol::VehicleSettingKey; 5] = [
     mzd_protocol::VehicleSettingKey::HudHeight,
     mzd_protocol::VehicleSettingKey::HudBrightness,
@@ -1276,12 +1284,14 @@ const BASE_HUD_SETTING_KEYS: [mzd_protocol::VehicleSettingKey; 5] = [
     mzd_protocol::VehicleSettingKey::HudCalibration,
 ];
 
+#[cfg(feature = "sim")]
 fn has_all_base_hud_settings(h: &HalHello) -> bool {
     BASE_HUD_SETTING_KEYS
         .iter()
         .all(|k| h.vehicle_settings.iter().any(|d| d.key_id == *k))
 }
 
+#[cfg(feature = "sim")]
 fn has_any_hud_setting(h: &HalHello) -> bool {
     BASE_HUD_SETTING_KEYS
         .iter()
@@ -1289,6 +1299,7 @@ fn has_any_hud_setting(h: &HalHello) -> bool {
         .any(|k| h.vehicle_settings.iter().any(|d| d.key_id == *k))
 }
 
+#[cfg(feature = "sim")]
 fn assert_verified_hud_sim_inject_settings_parity(eng: &mut MzdCoreEngine) {
     use mzd_protocol::HUD_TYPE_NONE;
     let mut v_cfg = EngineConfig {
@@ -1346,6 +1357,7 @@ fn assert_verified_hud_sim_inject_settings_parity(eng: &mut MzdCoreEngine) {
     assert_verified_hud_off_reset_and_tsr_isolation(&mut v_eng, eng);
 }
 
+#[cfg(feature = "sim")]
 fn assert_verified_hud_off_reset_and_tsr_isolation(
     v_eng: &mut MzdCoreEngine,
     eng: &mut MzdCoreEngine,

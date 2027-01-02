@@ -110,7 +110,9 @@ jobs:
         run: |
           cargo fmt --all -- --check
           cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo clippy --locked -p mzdd-core --no-default-features --all-targets -- -D warnings
           cargo test --locked --workspace
+          cargo test --locked -p mzdd-core --no-default-features
           cargo run --locked -p xtask -- docs --check
 
       - name: Verify Crates.io Packaging & Topological Dependency Closure (Dry-Run)

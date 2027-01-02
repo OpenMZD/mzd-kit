@@ -648,10 +648,9 @@ fn stage_mesa_config_firmware_and_init(stage: &Path, allow_no_fw: bool) -> Resul
     let _ = fs::remove_file(&imx_dri);
     fs::hard_link(&etna_dri, &imx_dri).map_err(|e| format!("hard_link imx-drm_dri.so: {e}"))?;
 
-    let mesa_prof_src = Path::new("/etnaviv/usr/share/greenlight/mesa-profile.txt");
-    let prof_meta = fs::symlink_metadata(mesa_prof_src).map_err(|_| {
-        "missing required /etnaviv/usr/share/greenlight/mesa-profile.txt".to_string()
-    })?;
+    let mesa_prof_src = Path::new("/etnaviv/usr/share/mzd/mesa-profile.txt");
+    let prof_meta = fs::symlink_metadata(mesa_prof_src)
+        .map_err(|_| "missing required /etnaviv/usr/share/mzd/mesa-profile.txt".to_string())?;
     if prof_meta.file_type().is_symlink() || !prof_meta.is_file() {
         return Err("mesa-profile.txt must be a regular non-symlink file".to_string());
     }
@@ -923,7 +922,7 @@ fn build_kernel_slot_init_and_kexec(
         (
             "nxp/imx/imx6q-mazda-cmu-fastboot.dtb",
             "imx6q-mazda-cmu-fastboot.dtb",
-            format!("zImage-7.3.7-greenlight-{image_tag}-fastboot-lz4"),
+            format!("zImage-7.3.7-mzd-{image_tag}-fastboot-lz4"),
         )
     } else {
         let ir_src = initramfs_kernel_src
@@ -940,7 +939,7 @@ fn build_kernel_slot_init_and_kexec(
         (
             "nxp/imx/imx6q-mazda-cmu.dtb",
             "imx6q-mazda-cmu.dtb",
-            format!("zImage-7.3.7-greenlight-{image_tag}"),
+            format!("zImage-7.3.7-mzd-{image_tag}"),
         )
     };
     run_status(&mut kbuild_make(&["olddefconfig"]), "kernel olddefconfig")?;
@@ -989,7 +988,7 @@ fn build_base_inner(image_tag: &str, fastboot: bool, allow_no_fw: bool) -> Resul
     stage_initramfs_dirs_and_bins(&root_canon, ovl, stage)?;
     stage_mesa_config_firmware_and_init(stage, allow_no_fw)?;
 
-    let bench_mode = std::env::var("GREENLIGHT_BENCH_MODE").ok().as_deref() == Some("1");
+    let bench_mode = std::env::var("MZD_BENCH_MODE").ok().as_deref() == Some("1");
     populate_and_verify_initramfs_elfs(stage, ovl, &root_canon, bench_mode)?;
 
     let cpio_bytes = write_reproducible_newc_cpio(
@@ -1050,17 +1049,14 @@ fn finalize_base_artifacts(
 
     let (zimage, dtb, initramfs, profile) = if args.flags.fastboot_emmc_boot1 {
         (
-            out_dir.join(format!(
-                "zImage-7.3.7-greenlight-{}-fastboot-lz4",
-                args.image_tag
-            )),
+            out_dir.join(format!("zImage-7.3.7-mzd-{}-fastboot-lz4", args.image_tag)),
             out_dir.join("imx6q-mazda-cmu-fastboot.dtb"),
             out_dir.join(format!("initramfs-{}-fastboot.cpio.zst", args.image_tag)),
             "fastboot-emmc-boot1",
         )
     } else {
         (
-            out_dir.join(format!("zImage-7.3.7-greenlight-{}", args.image_tag)),
+            out_dir.join(format!("zImage-7.3.7-mzd-{}", args.image_tag)),
             out_dir.join("imx6q-mazda-cmu.dtb"),
             out_dir.join(format!("initramfs-{}.cpio.gz", args.image_tag)),
             "sd-only",
@@ -1134,7 +1130,7 @@ fn launch_base_kernel_docker(inp: &DockerKernelInputs<'_>) -> Result<(), String>
         .kernel_vol
         .clone()
         .or_else(|| {
-            std::env::var("GREENLIGHT_KERNEL_VOL")
+            std::env::var("MZD_KERNEL_VOL")
                 .ok()
                 .filter(|s| !s.is_empty())
         })
@@ -1173,10 +1169,10 @@ fn launch_base_kernel_docker(inp: &DockerKernelInputs<'_>) -> Result<(), String>
         .args(["-e", &format!("HOST_UID={uid}")])
         .args(["-e", &format!("HOST_GID={gid}")]);
     for passthrough in [
-        "GREENLIGHT_BENCH_MODE",
-        "GREENLIGHT_BENCH_ETH0_IP",
-        "GREENLIGHT_BENCH_ETH0_GW",
-        "GREENLIGHT_CMDLINE_EXTRA",
+        "MZD_BENCH_MODE",
+        "MZD_BENCH_ETH0_IP",
+        "MZD_BENCH_ETH0_GW",
+        "MZD_CMDLINE_EXTRA",
     ] {
         if let Ok(v) = std::env::var(passthrough) {
             if !v.is_empty() {
@@ -1199,13 +1195,13 @@ pub fn run(repo: &Path, args: &BuildBaseArgs) -> Result<(), String> {
     }
 
     let out_dir = ensure_safe_out_dir(
-        &env_or(&args.out_dir, "GREENLIGHT_OUT_DIR", repo.join("build/out")),
+        &env_or(&args.out_dir, "MZD_OUT_DIR", repo.join("build/out")),
         "--out-dir",
         true,
     )?;
     let sysroot_dir = fs::canonicalize(env_or(
         &args.sysroot_dir,
-        "GREENLIGHT_SYSROOT_DIR",
+        "MZD_SYSROOT_DIR",
         repo.join("work/sysroot"),
     ))
     .map_err(|e| format!("sysroot dir missing: {e}"))?;
@@ -1223,7 +1219,7 @@ pub fn run(repo: &Path, args: &BuildBaseArgs) -> Result<(), String> {
     .map_err(|e| format!("slim-radio overlay dir missing: {e}"))?;
 
     let blobs_dir = args.blobs_dir.clone().or_else(|| {
-        std::env::var("GREENLIGHT_BLOBS_DIR")
+        std::env::var("MZD_BLOBS_DIR")
             .ok()
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)

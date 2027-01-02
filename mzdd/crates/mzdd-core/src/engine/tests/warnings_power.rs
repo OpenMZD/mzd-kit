@@ -22,6 +22,7 @@ fn warning_allowable_gating_boot_koeo_5s_fallback_shutdown_trim_and_sim_isolatio
     assert_warning_trim_restore_and_hev_gates(&mut eng);
     assert_warning_stall_keyoff_and_acc_clear(&mut eng);
     assert_warning_debounce_edge_cases(&mut eng);
+    #[cfg(feature = "sim")]
     assert_warning_sim_inject_bypass_and_reclaim(&mut eng);
 }
 
@@ -553,6 +554,7 @@ fn assert_warning_debounce_edge_cases(eng: &mut MzdCoreEngine) {
     assert_eq!(eng.vehicle_warnings().active_warning_bits(), 0);
 }
 
+#[cfg(feature = "sim")]
 fn assert_warning_sim_inject_bypass_and_reclaim(eng: &mut MzdCoreEngine) {
     // 6. SimInject bypasses live-CAN allowable & debounce gates deterministically (0 ms) across
     //    all 3 channels and survives subsequent IgnitionCtrlRaw(0) / tick(), while fresh
@@ -756,22 +758,28 @@ fn assert_0120_tpms_hev_glitch_and_sim_inject(eng: &mut MzdCoreEngine) {
     assert!(!eng.safety_adas().is_tpms_warning());
 
     // SimInject::SafetyAndAdas sets all 3 0x0120 TPMS fields instantaneously even with ACC off!
-    let _ = eng.on_gpio106_acc(false, 16_000);
-    let (_, sim_tpms) = eng.handle_command(
-        HalCommand::SimInject(SimInject::SafetyAndAdas(SafetyAdasEvent {
-            valid_mask: SAFETY_VALID_TPMS,
-            tpms_lamp: 1,
-            tpms_display: 2,
-            tpms_buzzer: 1,
-            ..SafetyAdasEvent::default()
-        })),
-        16_010,
-    );
-    assert!(sim_tpms.hal_events.iter().any(|e| matches!(
-        e,
-        HalEvent::SafetyAndAdas(s)
-            if s.is_tpms_warning() && s.tpms_lamp == 1 && s.tpms_display == 2 && s.tpms_buzzer == 1
-    )));
+    #[cfg(feature = "sim")]
+    {
+        let _ = eng.on_gpio106_acc(false, 16_000);
+        let (_, sim_tpms) = eng.handle_command(
+            HalCommand::SimInject(SimInject::SafetyAndAdas(SafetyAdasEvent {
+                valid_mask: SAFETY_VALID_TPMS,
+                tpms_lamp: 1,
+                tpms_display: 2,
+                tpms_buzzer: 1,
+                ..SafetyAdasEvent::default()
+            })),
+            16_010,
+        );
+        assert!(sim_tpms.hal_events.iter().any(|e| matches!(
+            e,
+            HalEvent::SafetyAndAdas(s)
+                if s.is_tpms_warning()
+                    && s.tpms_lamp == 1
+                    && s.tpms_display == 2
+                    && s.tpms_buzzer == 1
+        )));
+    }
 }
 
 fn assert_stealth_prewake_ig_expiry_and_race() {
@@ -1548,6 +1556,7 @@ fn reverse_preempting_acc_off_quiesce_resumes_graceful_fade_on_reverse_exit() {
     assert!(pd.bus_tx.contains(&HwBusCommand::PowerdownReady));
 }
 
+#[cfg(feature = "sim")]
 #[test]
 fn virtual_cmu_acc_off_then_door_unlock_wake_enters_prewake() {
     // Virtual CMU (`mzd-vm`, virtual_cmu_profile=true): Acc(false) enters Quiescing(AccOff)
@@ -1589,6 +1598,7 @@ fn virtual_cmu_acc_off_then_door_unlock_wake_enters_prewake() {
     )));
 }
 
+#[cfg(feature = "sim")]
 #[test]
 fn virtual_cmu_powering_down_door_wake_recovers_while_real_hw_rejects_quiescing() {
     // 1. Virtual CMU: PoweringDown(AccOff) -> DoorUnlockWake recovers PreWake + POWER_HOLD_ACTIVE,

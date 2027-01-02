@@ -19,23 +19,20 @@ impl ModuleSpec {
         }
     }
 
-    pub(super) fn read_sources(&self, src_root: &Path) -> Result<String, String> {
-        if self.files.is_empty() {
-            let full = src_root.join(self.display_path);
-            return fs::read_to_string(&full)
-                .map_err(|e| format!("failed to read {}: {e}", full.display()));
-        }
-        let mut combined = String::new();
-        for rel in self.files {
+    pub(super) fn read_files(&self, src_root: &Path) -> Result<Vec<(String, String)>, String> {
+        let rels: &[&str] = if self.files.is_empty() {
+            std::slice::from_ref(&self.display_path)
+        } else {
+            self.files
+        };
+        let mut out = Vec::with_capacity(rels.len());
+        for rel in rels {
             let full = src_root.join(rel);
-            let part = fs::read_to_string(&full)
+            let content = fs::read_to_string(&full)
                 .map_err(|e| format!("failed to read {}: {e}", full.display()))?;
-            combined.push_str(&part);
-            if !combined.ends_with('\n') {
-                combined.push('\n');
-            }
+            out.push(((*rel).to_string(), content));
         }
-        Ok(combined)
+        Ok(out)
     }
 }
 

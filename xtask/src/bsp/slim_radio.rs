@@ -509,7 +509,7 @@ fn build_slim_radio_inner(
         "usr/sbin",
         "usr/libexec",
         "lib/arm-linux-gnueabihf",
-        "usr/share/greenlight",
+        "usr/share/mzd",
     ] {
         let _ = fs::remove_dir_all(out_dir.join(sub));
     }
@@ -557,7 +557,7 @@ fn build_slim_radio_inner(
 
     let profile_path = out_dir.join(SLIM_RADIO_PROFILE_REL);
     fs::create_dir_all(profile_path.parent().unwrap())
-        .map_err(|e| format!("mkdir greenlight: {e}"))?;
+        .map_err(|e| format!("mkdir usr/share/mzd: {e}"))?;
     let profile = format!(
         "schema=7\ndbus={DBUS_VER}\nbluez={BLUEZ_VER}\nhostapd={WPA_VER}\nhostapd_tls=internal\nhostapd_debug_file=yes\nwpa_supplicant={WPA_VER}\nwpa_supplicant_tls=openssl-{OPENSSL_VER}-static\nwpa_supplicant_features=wpa2-psk,wpa3-sae,ieee80211w,eap-tls,eap-tlsv1.3,pkcs12,eap-peap,eap-mschapv2,domain-suffix-match\nopenssh={OPENSSH_VER}\nopenssh_openssl={OPENSSL_VER}\nopenssh_zlib=no\nopenssh_sandbox=no\n"
     );
@@ -596,7 +596,7 @@ fn require_tokens(
     Ok(())
 }
 
-pub const SLIM_RADIO_PROFILE_REL: &str = "usr/share/greenlight/slim-radio-profile.txt";
+pub const SLIM_RADIO_PROFILE_REL: &str = "usr/share/mzd/slim-radio-profile.txt";
 const REQUIRED_SLIM_RADIO_SCHEMA: &str = "schema=7";
 const REQUIRED_HOSTAPD_DEBUG_FILE: &str = "hostapd_debug_file=yes";
 

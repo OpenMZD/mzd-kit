@@ -4,6 +4,7 @@
 
 use super::outbound::{configure_hal_sock_buffers, OutboundQueue, SendOutcome, MAX_PENDING_FRAMES};
 use super::persistence::sync_guest_directory;
+#[cfg(feature = "sim")]
 use super::sim_hook::{PreInjectSnapshot, SimCommandHook};
 #[cfg(target_os = "linux")]
 use super::wakeup::{epoll_add_fd, epoll_del_fd};
@@ -311,7 +312,7 @@ impl MzdRuntimeServer {
         now_ms: u64,
         agg: &mut EngineStepOutput,
         on_yield_drm: &mut impl FnMut(),
-        sim_hook: &mut impl SimCommandHook,
+        #[cfg(feature = "sim")] sim_hook: &mut impl SimCommandHook,
     ) -> bool {
         let IncomingCommand { id, want_ack, cmd } = incoming;
         let is_lifecycle = is_guest_lifecycle_command(&cmd);
@@ -326,6 +327,7 @@ impl MzdRuntimeServer {
             HalCommand::GuestReady { caps } => Some(caps),
             _ => None,
         };
+        #[cfg(feature = "sim")]
         let sim_meta = if self.engine.is_virtual_cmu() {
             if let HalCommand::SimInject(ref inj) = cmd {
                 if let Err(err_ack) = sim_hook.pre_sim_inject(&self.engine, inj) {
@@ -348,6 +350,7 @@ impl MzdRuntimeServer {
         let (mut ack, mut step) = self
             .engine
             .handle_command_from_peer(cmd, peer_pid, cid, now_ms);
+        #[cfg(feature = "sim")]
         if let Some((pre, inj)) = sim_meta {
             if ack.status == AckStatus::Ok {
                 sim_hook.post_sim_inject(&mut self.engine, &inj, &pre, now_ms, &mut step);
@@ -387,8 +390,10 @@ impl MzdRuntimeServer {
         }
         let defer_ack = is_apply_staged
             && self.defer_apply_staged_ack_if_needed(cid, id, want_ack, &mut ack, &mut step);
+        #[cfg(feature = "sim")]
         sim_hook.before_shm_publish(&self.engine, now_ms);
         self.publish_shm_at(now_ms);
+        #[cfg(feature = "sim")]
         sim_hook.after_shm_publish(&self.engine, now_ms);
         let mut send_ok = true;
         for ev in step.unicast_events.drain(..) {
@@ -444,7 +449,7 @@ impl MzdRuntimeServer {
         now_ms: u64,
         agg: &mut EngineStepOutput,
         on_yield_drm: &mut impl FnMut(),
-        sim_hook: &mut impl SimCommandHook,
+        #[cfg(feature = "sim")] sim_hook: &mut impl SimCommandHook,
     ) {
         let mut dead_indices = Vec::new();
         for idx in start_idx..self.clients.len() {
@@ -457,6 +462,7 @@ impl MzdRuntimeServer {
                             now_ms,
                             agg,
                             on_yield_drm,
+                            #[cfg(feature = "sim")]
                             sim_hook,
                         ) {
                             dead_indices.push(idx);
