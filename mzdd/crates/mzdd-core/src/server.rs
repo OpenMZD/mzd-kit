@@ -414,9 +414,8 @@ impl MzdRuntimeServer {
     }
 
     pub fn poll_sockets_with(&mut self, on_yield_drm: impl FnMut()) -> EngineStepOutput {
-        let now_ms = self.monotonic_ms();
         let mut noop = sim_hook::NoopSimHook;
-        self.poll_sockets_with_sim_hook_at(now_ms, on_yield_drm, &mut noop)
+        self.poll_sockets_with_sim_hook(on_yield_drm, &mut noop)
     }
 
     /// Poll sockets with both a pre-SHM DRM-yield hook and a linearizable pre-ACK hook (used by
@@ -426,9 +425,8 @@ impl MzdRuntimeServer {
         on_yield_drm: impl FnMut(),
         on_pre_ack: impl FnMut(&MzdCoreEngine, u64),
     ) -> EngineStepOutput {
-        let now_ms = self.monotonic_ms();
         let mut hook = sim_hook::PreAckFnHook(on_pre_ack);
-        self.poll_sockets_with_sim_hook_at(now_ms, on_yield_drm, &mut hook)
+        self.poll_sockets_with_sim_hook(on_yield_drm, &mut hook)
     }
 
     /// Poll sockets with a [`SimCommandHook`] controlling virtual-CMU `SimInject` validation,
@@ -439,7 +437,19 @@ impl MzdRuntimeServer {
         sim_hook: &mut impl SimCommandHook,
     ) -> EngineStepOutput {
         let now_ms = self.monotonic_ms();
-        self.poll_sockets_with_sim_hook_at(now_ms, on_yield_drm, sim_hook)
+        let agg = self.poll_sockets_with_sim_hook_at(now_ms, on_yield_drm, sim_hook);
+        if agg
+            .bus_tx
+            .contains(&crate::bus::HwBusCommand::PowerdownReady)
+        {
+            // Re-anchor strictly after any synchronous `syncfs(2)` inside
+            // `flush_guest_storage_before_ack()` so a slow flush cannot collapse `0x0051='1'`
+            // and `0x0043='0'` into the same reactor step.
+            self.engine
+                .power
+                .mark_powerdown_signaled_at(self.monotonic_ms());
+        }
+        agg
     }
 
     fn poll_sockets_with_sim_hook_at(

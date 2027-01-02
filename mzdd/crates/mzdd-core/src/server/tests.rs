@@ -1949,6 +1949,7 @@ fn socket_powerdown_ready_reanchors_before_same_step_tick_after_slow_syncfs() {
     use crate::power::{
         ACC_OFF_DEBOUNCE_MS, POWERDOWN_HOLD_RELEASE_DELAY_MS, PUBLIC_CAN_STATE_SLEEP,
     };
+    use std::sync::atomic::Ordering;
 
     let base = unique_tmp_dir("pd-reanchor");
     let run = base.join("run");
@@ -1966,6 +1967,7 @@ fn socket_powerdown_ready_reanchors_before_same_step_tick_after_slow_syncfs() {
         MzdCoreEngine::new(cfg, Arc::new(DualSourceReverse::new())),
     )
     .unwrap();
+    let clock = srv.clock_offset_handle();
     let mut cli = HalClient::connect(&run.join(HAL_SOCK_FILE)).unwrap();
     let _ = srv.poll_sockets();
     assert!(matches!(cli.recv().expect("hello"), HalFrame::Hello(_)));
@@ -1973,11 +1975,14 @@ fn socket_powerdown_ready_reanchors_before_same_step_tick_after_slow_syncfs() {
         assert!(matches!(cli.recv().expect("init evt"), HalFrame::Event(_)));
     }
 
-    // Enter Quiescing(AccOff) with PublicCanStatus == Sleep(2) already observed.
+    // Enter Quiescing(AccOff) with PublicCanStatus == Sleep(2) using strictly monotonic clock.
     let t0 = srv.monotonic_ms();
     let _ = srv.engine.on_gpio106_acc(false, t0);
-    let q0 = t0 + ACC_OFF_DEBOUNCE_MS;
+    clock.fetch_add(ACC_OFF_DEBOUNCE_MS, Ordering::AcqRel);
+    let q0 = srv.monotonic_ms();
     let _ = srv.engine.tick(q0);
+    clock.fetch_add(10, Ordering::AcqRel);
+    let t_can = srv.monotonic_ms();
     let _ = srv.engine.on_bus_events(
         &[HwBusEvent::VipPowerDiag(
             VipPowerDiagEvent::PublicCanStatus {
@@ -1985,42 +1990,39 @@ fn socket_powerdown_ready_reanchors_before_same_step_tick_after_slow_syncfs() {
                 aux: 0,
             },
         )],
-        q0 + 10,
+        t_can,
     );
 
-    // Guest sends CmdPowerdownReady over socket (`poll_sockets_with` runs synchronous syncfs).
+    // Guest sends CmdPowerdownReady over socket; simulate a >= 100 ms synchronous syncfs stall
+    // inside `poll_sockets_with_hooks` and verify production code re-anchors before returning.
     cli.send_cmd(301, true, HalCommand::PowerdownReady).unwrap();
-    let agg = srv.poll_sockets_with(|| {});
+    let stall_ms = POWERDOWN_HOLD_RELEASE_DELAY_MS + 50;
+    let t_before_poll = srv.monotonic_ms();
+    let agg = srv.poll_sockets_with_hooks(
+        || {},
+        |_, _| {
+            clock.fetch_add(stall_ms, Ordering::AcqRel);
+        },
+    );
     assert_eq!(agg.bus_tx, vec![HwBusCommand::PowerdownReady]);
     assert!(!agg.bus_tx.contains(&HwBusCommand::PowerHold(false)));
 
-    // Simulate synchronous `flush_guest_storage_before_ack()` taking >= 100 ms before reactor's
-    // post-poll `now_ms` sample & same-step `engine.tick(now_ms)`: re-anchoring prevents
-    // collapsing `0x0051='1'` and `0x0043='0'` into the same reactor step.
-    let now_after_syncfs = srv
+    let deadline = srv
         .engine
         .power
         .quiesce_deadline_ms()
-        .expect("awaiting 100 ms hold release")
-        + 50;
-    if agg.bus_tx.contains(&HwBusCommand::PowerdownReady) {
-        srv.engine
-            .power
-            .mark_powerdown_signaled_at(now_after_syncfs);
-    }
-    let same_step = srv.engine.tick(now_after_syncfs);
+        .expect("awaiting 100 ms hold release");
+    assert!(
+        deadline - POWERDOWN_HOLD_RELEASE_DELAY_MS >= t_before_poll + stall_ms,
+        "poll_sockets_with_sim_hook must re-anchor post-syncfs (deadline={deadline}, before={t_before_poll}, stall={stall_ms})"
+    );
+    let same_step = srv.engine.tick(t_before_poll + stall_ms);
     assert!(
         !same_step.bus_tx.contains(&HwBusCommand::PowerHold(false)),
         "PowerHold(false) must not collapse into the same step as PowerdownReady"
     );
-    assert!(srv
-        .engine
-        .tick(now_after_syncfs + POWERDOWN_HOLD_RELEASE_DELAY_MS - 1)
-        .bus_tx
-        .is_empty());
-    let release = srv
-        .engine
-        .tick(now_after_syncfs + POWERDOWN_HOLD_RELEASE_DELAY_MS);
+    assert!(srv.engine.tick(deadline - 1).bus_tx.is_empty());
+    let release = srv.engine.tick(deadline);
     assert_eq!(release.bus_tx, vec![HwBusCommand::PowerHold(false)]);
 
     drop(srv);
