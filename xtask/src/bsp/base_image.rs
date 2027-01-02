@@ -316,7 +316,7 @@ fn stage_ovl_userspace(root_canon: &Path, ovl: &Path) -> Result<(), String> {
             copy_file_mode(&src, &ovl.join("lib/arm-linux-gnueabihf").join(nss), 0o755)?;
         }
     }
-    for b in ["mzd-vpu", "mzd-cam", "mzd-persist", "mzdctl"] {
+    for b in ["mzd-vpu", "mzd-cam", "mzdctl"] {
         copy_file_mode(
             &Path::new("/preview").join(b),
             &ovl.join("usr/bin").join(b),
@@ -485,7 +485,6 @@ fn stage_initramfs_dirs_and_bins(
         "usr/bin/media-ctl",
         "usr/bin/mzd-vpu",
         "usr/bin/mzd-cam",
-        "usr/bin/mzd-persist",
         "usr/bin/mzdctl",
     ] {
         copy_file_mode(&ovl.join(rel), &stage.join(rel), 0o755)?;
@@ -1252,7 +1251,7 @@ pub fn run(repo: &Path, args: &BuildBaseArgs) -> Result<(), String> {
     armhf::run(
         repo,
         &BuildArmhfArgs {
-            targets: "mzdd,mzdctl,mzd-persist,mzd-init,mzd-net,mzd-diag,mzd-boot,mzd-carrier,option-a2-ffx00,mzd-cam,mzd-vpu"
+            targets: "mzdd,mzdctl,mzd-init,mzd-net,mzd-diag,mzd-boot,mzd-carrier,option-a2-ffx00,mzd-cam,mzd-vpu"
                 .to_string(),
             out_dir: Some(out_dir.clone()),
             max_glibc: "2.34".to_string(),

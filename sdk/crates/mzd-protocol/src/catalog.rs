@@ -447,8 +447,8 @@ const EV_VPU_DMABUF: VerificationEvidence = VerificationEvidence {
 };
 
 const EV_PERSIST_STORAGE: VerificationEvidence = VerificationEvidence {
-    file: "bsp/daemons/mzd-persist/tests/persistence_tests.rs",
-    symbol: "fn atomic_bluez_and_carplay_vaults_sync_dedup_preserve_0600_and_recover_from_backup",
+    file: "mzdd/crates/mzdd-core/src/server/tests.rs",
+    symbol: "fn sync_guest_storage_command_flushes_before_ack_fails_loudly_on_symlink_and_honors_volatile_memory",
 };
 
 const EV_LIFECYCLE_REVERT: VerificationEvidence = VerificationEvidence {
@@ -1219,7 +1219,7 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
             direction: CapabilityDirection::Bidirectional,
             status: VerificationStatus::VerifiedOnCar,
             notes: "Save small preferences like themes and radio presets into a dedicated folder that survives sudden key-offs cleanly. Keep bulky logs, maps, and caches on a removable SD card or USB drive to protect internal flash.",
-            tech_note: "`mzd-persist` syncs `$MZD_GUEST_DIR` atomically on Live-USB, while installed Two-Stage cars persist directly to `mmcblk0p4` ext4 (`CmdSyncGuestStorage` `0x0164`); see `docs/HARDWARE_GUIDANCE.md`.",
+            tech_note: "Installed Two-Stage cars persist `$MZD_GUEST_DIR` directly on `mmcblk0p4` ext4 (`p4:/mzd-boot/persist/mzd`, flushed by `mzdd` via `CmdSyncGuestStorage` `0x0164` and quiesced read-only on ACC-OFF), while Live-USB Try-Once is intentionally volatile/zero-write; see `docs/HARDWARE_GUIDANCE.md`.",
             wire_ref: WireRef::Protocol {
                 label: "PROTOCOL_V1 §9",
                 protocol_anchor: "9-guest-storage-varlibmzdguestid--migration-map",

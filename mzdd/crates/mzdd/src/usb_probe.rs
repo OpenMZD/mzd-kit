@@ -247,7 +247,7 @@ pub(super) fn read_regular_bounded(path: &Path, max_bytes: usize) -> Result<Vec<
     Ok(buf)
 }
 
-/// Returns `true` for short-lived internal mountpoints managed by `mzd-diag` or `mzd-persist`
+/// Returns `true` for short-lived internal mountpoints managed by `mzd-diag` or Live-USB boot
 /// that `mzdd` must never adopt as a persistent bundle mount.
 pub fn is_ignored_transient_mount(mnt: &str) -> bool {
     mnt == "/mnt/liveusb" || mnt.starts_with("/mnt/liveusb/") || mnt.starts_with("/tmp/mzd-diag-")
@@ -459,7 +459,7 @@ impl UsbBundleProbe {
             }
 
             // Release usb-fat32.lock before spawning `mzd-boot verify-bundle` so SHA-256 hashing
-            // never stalls `mzd-diag` or `mzd-persist` ACC-OFF bursts.
+            // never stalls `mzd-diag` ACC-OFF bursts.
             #[cfg(target_os = "linux")]
             drop(lock_guard);
 

@@ -3196,7 +3196,7 @@ cargo run --release --bin mzd-pack -- pack \
                 <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" data-from-cap="power-and-storage" title="Open PROTOCOL_V1 §4 &amp; §6.1 in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
-            <article class="cap-card" data-status="car" data-search="power &amp; storage crash-safe user settings verified on car verified on car save small preferences like themes and radio presets into a dedicated folder that survives sudden key-offs cleanly. keep bulky logs, maps, and caches on a removable sd card or usb drive to protect internal flash. `mzd-persist` syncs `$mzd_guest_dir` atomically on live-usb, while installed two-stage cars persist directly to `mmcblk0p4` ext4 (`cmdsyncgueststorage` `0x0164`); see `docs/hardware_guidance.md`. car ↔ os">
+            <article class="cap-card" data-status="car" data-search="power &amp; storage crash-safe user settings verified on car verified on car save small preferences like themes and radio presets into a dedicated folder that survives sudden key-offs cleanly. keep bulky logs, maps, and caches on a removable sd card or usb drive to protect internal flash. installed two-stage cars persist `$mzd_guest_dir` directly on `mmcblk0p4` ext4 (`p4:/mzd-boot/persist/mzd`, flushed by `mzdd` via `cmdsyncgueststorage` `0x0164` and quiesced read-only on acc-off), while live-usb try-once is intentionally volatile/zero-write; see `docs/hardware_guidance.md`. car ↔ os">
               <div class="cap-card-meta">
                 <span class="cap-badge dot-car" title="Verified on car"><span class="cap-dot" aria-hidden="true"></span>Verified on car</span>
                 <span class="cap-dir-chip" title="Two-way: read state and send controls">Car ↔ OS</span>
@@ -3206,7 +3206,7 @@ cargo run --release --bin mzd-pack -- pack \
               <div class="cap-card-foot">
                 <details class="cap-tech">
                   <summary>Technical details</summary>
-                  <p class="cap-tech-body"><code>mzd-persist</code> syncs <code>$MZD_GUEST_DIR</code> atomically on Live-USB, while installed Two-Stage cars persist directly to <code>mmcblk0p4</code> ext4 (<code>CmdSyncGuestStorage</code> <code>0x0164</code>); see <code>docs/HARDWARE_GUIDANCE.md</code>.</p>
+                  <p class="cap-tech-body">Installed Two-Stage cars persist <code>$MZD_GUEST_DIR</code> directly on <code>mmcblk0p4</code> ext4 (<code>p4:/mzd-boot/persist/mzd</code>, flushed by <code>mzdd</code> via <code>CmdSyncGuestStorage</code> <code>0x0164</code> and quiesced read-only on ACC-OFF), while Live-USB Try-Once is intentionally volatile/zero-write; see <code>docs/HARDWARE_GUIDANCE.md</code>.</p>
                 </details>
                 <a class="cap-spec-link" href="#endpoints" data-api-anchor="#endpoints" data-from-cap="power-and-storage" title="Open PROTOCOL_V1 §9 in API Reference">Wire spec &rarr;</a>
               </div>
@@ -3998,7 +3998,7 @@ cargo run --release --bin mzd-pack -- pack \
             <line x1="440" y1="138" x2="440" y2="158" stroke="#38bdf8" stroke-width="1.5" marker-end="url(#arr)"/>
 
             <rect x="16" y="159" width="848" height="58" rx="9" fill="#11161f" stroke="#22c55e" stroke-width="1.4"/>
-            <text x="32" y="182" fill="#e6edf5" font-family="ui-monospace,monospace" font-size="13" font-weight="700">Layer 1: OpenMZD/mzd-kit (optional mzdd · mzd-cam · mzd-vpu · mzd-persist · mzd-boot · libmzd)</text>
+            <text x="32" y="182" fill="#e6edf5" font-family="ui-monospace,monospace" font-size="13" font-weight="700">Layer 1: OpenMZD/mzd-kit (optional mzdd · mzd-cam · mzd-vpu · mzd-boot · libmzd)</text>
             <text x="32" y="202" fill="#93a3b8" font-family="sans-serif" font-size="11.5">Unbrickable boot/USB boundary · safe defaults (DO_WDI, Reverse, VIP SPI, PWM, Bose/TAU, CODA960, ADV7182, ACC-OFF) · clean libmzd HAL</text>
           </svg>
         </div>
@@ -4010,7 +4010,7 @@ cargo run --release --bin mzd-pack -- pack \
           </div>
           <div class="card">
             <h4><span class="badge b-green">LIVE</span> <code>bsp/</code>: Mainline 7.3.7 Base OS</h4>
-            <p>Hard-RO eMMC Patch <code>0010</code> (<code>MAZDA_P4_PARTNO = 4</code>), Mesa <code>24.0.9</code> tmpfs shader cache, <code>mzd-vpu</code> (CODA960 H.264), <code>mzd-cam</code> (ADV7182 m2m VDIC), <code>mzd-persist</code> (Live-USB) / <code>p4:/mzd-boot/persist/</code> (Two-Stage), and reproducible <code>mzd-kit-base</code> builder.</p>
+            <p>Hard-RO eMMC Patch <code>0010</code> (<code>MAZDA_P4_PARTNO = 4</code>), Mesa <code>24.0.9</code> tmpfs shader cache, <code>mzd-vpu</code> (CODA960 H.264), <code>mzd-cam</code> (ADV7182 m2m VDIC), <code>p4:/mzd-boot/persist/</code> (Two-Stage; volatile Live-USB Try-Once), and reproducible <code>mzd-kit-base</code> builder.</p>
           </div>
           <div class="card">
             <h4><span class="badge b-green">LIVE</span> <code>mzdd/</code>: Optional HAL Daemon &amp; <code>libmzd</code></h4>
@@ -4104,7 +4104,7 @@ cargo run --release --bin mzd-pack -- pack \
               </tr>
               <tr>
                 <td class="mono">/var/lib/mzd/guest/&lt;id&gt;/</td>
-                <td><code>mzd-persist</code></td>
+                <td><code>mzd-init</code> / <code>mzdd</code></td>
                 <td>Crash-safe directory</td>
                 <td class="num">Sync &le; 250 ms</td>
                 <td>Isolated Guest state (<code>MZD_DRM_DEVICE</code> exposes KMS node)</td>

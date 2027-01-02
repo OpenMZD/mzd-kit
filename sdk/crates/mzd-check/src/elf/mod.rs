@@ -33,7 +33,7 @@ impl fmt::Display for GlibcVersion {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ElfCheckOptions {
     pub max_glibc: GlibcVersion,
-    /// When `true`, audit a Layer-1 daemon (`mzdd`, `mzd-persist`): still enforces ARMv7-A
+    /// When `true`, audit a Layer-1 daemon (`mzdd`, `mzd-init`, `mzd-net`): still enforces ARMv7-A
     /// hard-float, `GLIBC <= max_glibc`, zero `libatomic`, zero X11, and zero-brick device bans
     /// (`/dev/spidev0`, `/dev/mtd`, `/dev/dri/card0`), while allowing Layer-1 VIP SPI / `boot1`.
     pub layer1_daemon: bool,

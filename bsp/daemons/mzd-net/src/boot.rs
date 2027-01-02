@@ -214,15 +214,6 @@ fn ensure_wifi_psk(run_init: &Path) -> Result<String, String> {
         let _ = write_atomic(&run_psk, format!("{p}\n").as_bytes(), 0o600);
         return Ok(p);
     }
-    if Path::new("/usr/bin/mzd-persist").exists() {
-        let _ = run_quiet(
-            Path::new("/usr/bin/mzd-persist"),
-            &["wifi-psk", "--out", &run_psk.to_string_lossy()],
-        );
-        if let Some(p) = read_first_line(&run_psk, 128).filter(|s| validate_wifi_psk(s)) {
-            return Ok(p);
-        }
-    }
     let mut f = File::open("/dev/urandom").map_err(|e| e.to_string())?;
     let (mut buf, mut psk) = ([0u8; 40], String::with_capacity(20));
     const ABC: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";

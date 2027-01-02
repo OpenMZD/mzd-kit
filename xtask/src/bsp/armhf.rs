@@ -15,7 +15,6 @@ use std::process::Command;
 pub const ALL_TARGETS: &[&str] = &[
     "mzdd",
     "mzdctl",
-    "mzd-persist",
     "mzd-init",
     "mzd-net",
     "mzd-diag",
@@ -115,7 +114,7 @@ fn parse_glibc(raw: &str) -> Result<GlibcVersion, String> {
 
 fn audit_built_target(out_bin: &Path, target: &str, max_glibc: GlibcVersion) -> Result<(), String> {
     let rep = match target {
-        "mzdd" | "mzd-persist" | "mzd-init" | "mzd-net" | "mzd-diag" | "mzd-cam" | "mzd-vpu" => {
+        "mzdd" | "mzd-init" | "mzd-net" | "mzd-diag" | "mzd-cam" | "mzd-vpu" => {
             check_elf_file_with_options(
                 out_bin,
                 ElfCheckOptions {
@@ -233,8 +232,8 @@ fn build_one_target_in_container(
     max_glibc: GlibcVersion,
 ) -> Result<(), String> {
     match target {
-        "mzdd" | "mzdctl" | "mzd-persist" | "mzd-init" | "mzd-net" | "mzd-diag" | "mzd-cam"
-        | "mzd-vpu" | "mzd-check" => build_cargo_armhf_bin(
+        "mzdd" | "mzdctl" | "mzd-init" | "mzd-net" | "mzd-diag" | "mzd-cam" | "mzd-vpu"
+        | "mzd-check" => build_cargo_armhf_bin(
             repo,
             out_root,
             target_dir,

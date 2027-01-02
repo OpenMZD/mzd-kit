@@ -1986,17 +1986,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "mzd-persist"
-version = "0.5.2"
-dependencies = [
- "crc32fast",
- "libc",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "mzd-protocol"
 version = "0.5.2"
 dependencies = [
