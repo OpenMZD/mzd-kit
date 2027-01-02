@@ -149,8 +149,8 @@ pub fn ensure_dev_node_major_minor(
 /// Ensure `dev_path` exists as a verified non-symlink block or char device matching the
 /// `major:minor` published in `sysfs_dev_path`.
 ///
-/// Single source of truth shared across `LiveUsbScanner`, `LiveScratchScanner`, and Stock `3.0.35`
-/// Stage 2 PID-1 (`option-a2-ffx00`):
+/// Single source of truth shared across `LiveUsbScanner` and Stock `3.0.35` Stage 2 PID-1
+/// (`option-a2-ffx00`):
 /// - Returns `Ok(false)` when `sysfs_dev_path` does not exist (device/partition absent).
 /// - On `CONFIG_DEVTMPFS=y` (Linux 7), verifies non-symlink + exact device kind + exact `rdev`
 ///   and returns `Ok(true)` with zero `mknodat` syscalls.

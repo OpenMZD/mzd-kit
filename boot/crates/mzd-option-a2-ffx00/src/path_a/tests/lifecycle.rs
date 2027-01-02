@@ -14,7 +14,7 @@ use crate::sha256::{Digest, Sha256};
 use crate::{
     FFX_ERASED_FILL_BYTE, FFX00_TOTAL_SECTORS, LINUX7_KERNEL_START_SECTOR,
     LINUX7_MAX_END_SECTOR_EXCL, OptionA2Error, STOCK_PROTECTED_FIRST_SECTOR,
-    STOCK_PROTECTED_SECTOR_COUNT, write_atomic_regular_backup,
+    STOCK_PROTECTED_SECTOR_COUNT, revert_to_factory_from_bytes, write_atomic_regular_backup,
 };
 use mzd_boot_layout::mzb1_io::{read_mzb1_from_boot1, update_mzb1_atomic_on_boot1};
 use mzd_boot_layout::os_meta::{
@@ -274,12 +274,11 @@ fn real_relfs_end_to_end_shrink_install_swap_and_zero_usb_grow_restore() {
     .unwrap();
     assert!(swap2.mzd_boot_flash.unwrap().step1_reverted_to_stock_first);
 
-    // 3. True Zero-USB Restore Factory: exact MBR-before-grow ordering -> relrs CoW grow ->
-    //    strict 1:1 verify -> /dev/ffx00 revert + tail scrub -> boot1 scrub!
+    // 3. True Zero-USB Restore Factory (`INV-05`): /dev/ffx00 Sector 0 revert FIRST (< 5 ms) ->
+    //    exact factory 2-part MBR -> relrs CoW grow -> strict 1:1 verify -> tail + boot1 scrub!
     let uninst_rep = execute_path_a_uninstall(
         &mut ops,
         &PathAUninstallOptions {
-            os_name: "Greenlight 0.5.0".to_string(),
             expected_stock_sha256: Some(stock_sha),
             stock_toob_fallback: None,
         },
@@ -331,6 +330,15 @@ fn assert_uninstall_ordering(events: &[LoopbackOpEvent], factory_p1_bytes: u64) 
         .iter()
         .position(|e| matches!(e, LoopbackOpEvent::UnmountP3P4))
         .expect("UnmountP3P4");
+    let pos_s0_revert = events
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                LoopbackOpEvent::Progress(PathAProgressPhase::UpdatingBootloader, _)
+            )
+        })
+        .expect("UpdatingBootloader /dev/ffx00 Sector 0 revert first (INV-05)");
     let pos_mbr = events
         .iter()
         .position(|e| {
@@ -340,10 +348,11 @@ fn assert_uninstall_ordering(events: &[LoopbackOpEvent], factory_p1_bytes: u64) 
                     p1_bytes,
                     p3_sectors: 0,
                     p4_sectors: 0,
+                    ffx00_is_factory_stock: true,
                 } if *p1_bytes == factory_p1_bytes
             )
         })
-        .expect("factory 2-part WriteMbr");
+        .expect("factory 2-part WriteMbr MUST observe /dev/ffx00 already reverted to FactoryStock");
     let pos_grow = events
         .iter()
         .position(|e| {
@@ -353,27 +362,52 @@ fn assert_uninstall_ordering(events: &[LoopbackOpEvent], factory_p1_bytes: u64) 
             )
         })
         .expect("RestoringMazda grow progress");
-    let pos_ffx = events
+    let pos_finalize = events
         .iter()
         .position(|e| {
             matches!(
                 e,
-                LoopbackOpEvent::Progress(PathAProgressPhase::UpdatingBootloader, _)
+                LoopbackOpEvent::Progress(PathAProgressPhase::Finalizing, _)
             )
         })
-        .expect("UpdatingBootloader /dev/ffx00 revert");
+        .expect("Finalizing /dev/ffx00 tail + boot1 scrub");
     assert!(
-        pos_umount < pos_mbr,
-        "p3/p4 must unmount before factory MBR write"
+        pos_umount < pos_s0_revert,
+        "p3/p4 must unmount before Sector 0 revert"
+    );
+    assert!(
+        pos_s0_revert < pos_mbr,
+        "INV-05: /dev/ffx00 Sector 0 MUST revert to Stock BEFORE 2-part MBR deletes p3/p4"
     );
     assert!(
         pos_mbr < pos_grow,
         "factory MBR MUST commit BEFORE relrs grow"
     );
     assert!(
-        pos_grow < pos_ffx,
-        "p1 MUST be grown & verified BEFORE /dev/ffx00 revert"
+        pos_grow < pos_finalize,
+        "p1 MUST be grown & verified BEFORE tail + boot1 scrub"
     );
+}
+
+fn simulate_step1_sector0_revert(
+    ffx00: &Path,
+    factory_s0: &[u8; 512],
+    stock_sha: Digest,
+    auth: WriteSafetyAuth,
+) {
+    revert_to_factory_from_bytes(
+        ffx00,
+        factory_s0,
+        &crate::RevertOptions {
+            expected_stock_sha256: Some(stock_sha),
+            restore_erased_fill: false,
+            boot1_path: None,
+            scrub_boot1: false,
+            dry_run: false,
+            auth,
+        },
+    )
+    .expect("simulate INV-05 Step 1 Sector 0 revert");
 }
 
 #[test]
@@ -477,17 +511,17 @@ fn power_cut_idempotency_after_relrs_block0_commit_and_after_mbr_commit_and_duri
     );
     assert_relfs_entries_identical(&p1_img, &orig_entries, target_p1_bytes);
 
-    // --- Case C: Restore Factory WITHOUT p3:/mzd-boot/factory/mbr-factory.bin ---
-    //     + simulated power cut right after factory MBR restore BEFORE relrs grow!
+    // --- Case C: Power cut AFTER INV-05 Step 1 (Sector 0 reverted to Stock) + Step 2
+    //     (factory 2-part MBR restored) BEFORE relrs grow & tail/boot1 scrub! ---
     fs::remove_file(p3_dir.join(FACTORY_MBR_REL_PATH)).unwrap();
-    // Simulate Step 1 completed (factory MBR restored + p1 expanded back to 64 MiB), then power cut!
+    simulate_step1_sector0_revert(&ffx00, &factory_s0, stock_sha_b, ops.write_auth());
     ops.write_mbr_and_verify(&factory_mbr).unwrap();
     assert_eq!(fs::metadata(&p1_img).unwrap().len(), factory_p1_bytes);
     assert_eq!(
         Volume::open(&p1_img).unwrap().master.volume_bytes(),
         target_p1_bytes
     );
-    // Wipe p3 completely so Sector 0 must resolve from boot1 MZF1!
+    // Wipe p3 completely so Sector 0 is preserved from live Stock & boot1 fill from MZF1!
     fs::remove_dir_all(&p3_dir).unwrap();
     fs::create_dir_all(&p3_dir).unwrap();
     ops.events.clear();
@@ -495,13 +529,13 @@ fn power_cut_idempotency_after_relrs_block0_commit_and_after_mbr_commit_and_duri
     let rep_c = execute_path_a_uninstall(
         &mut ops,
         &PathAUninstallOptions {
-            os_name: "Greenlight".to_string(),
             expected_stock_sha256: Some(stock_sha_b),
             stock_toob_fallback: None,
         },
     )
-    .expect("idempotent Zero-USB Restore retry after factory MBR restore must grow p1 & finish");
+    .expect("idempotent Zero-USB Restore retry after Sector 0 + MBR restore must grow p1 & finish");
     assert!(rep_c.resumed_from_partial);
+    assert!(rep_c.preserved_live_factory_sector0);
     assert!(rep_c.boot1_scrubbed);
     assert_factory_zero_diff(
         &ops,
@@ -563,7 +597,6 @@ fn restore_factory_without_p3_mbr_file_reconstructs_exact_factory_mbr_matching_p
     let un_rep = execute_path_a_uninstall(
         &mut ops,
         &PathAUninstallOptions {
-            os_name: "Greenlight".to_string(),
             expected_stock_sha256: Some(stock_sha),
             stock_toob_fallback: None,
         },
@@ -766,7 +799,6 @@ fn post_up_zero_usb_restore_factory_preserves_live_newer_stock_sector0_and_grows
     let rep = execute_path_a_uninstall(
         &mut ops,
         &PathAUninstallOptions {
-            os_name: "Greenlight".to_string(),
             expected_stock_sha256: None,
             stock_toob_fallback: None,
         },
@@ -797,5 +829,287 @@ fn post_up_zero_usb_restore_factory_preserves_live_newer_stock_sector0_and_grows
     assert_relfs_entries_identical(&p1_img, &orig_entries, factory_p1_bytes);
     assert!(rep.boot1_scrubbed);
     assert!(fs::read(&boot1).unwrap().iter().all(|&b| b == 0xff));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn restore_factory_never_pairs_two_part_mbr_with_stage1_and_recovers_after_sector0_cut() {
+    use mzd_boot_layout::classifier::{
+        Boot1ProbeState, CmuStorageSnapshot, CmuStorageState, Ffx00ToobKind, classify_cmu_storage,
+        classify_ffx00_toob,
+    };
+
+    let root = make_temp_test_root("inv05-no-stage1-2part");
+    let factory_layout = compact_test_factory_layout();
+    let policy = compact_test_shrink_policy();
+    let factory_p1_bytes = factory_layout.p1.size_bytes(512).unwrap();
+    let factory_mbr = make_synthetic_factory_mbr(&factory_layout);
+
+    let mbr_file = root.join("mmcblk0.mbr");
+    fs::write(&mbr_file, factory_mbr).unwrap();
+    let p1_img = root.join("mmcblk0p1.relfs");
+    let orig_entries = build_real_relfs_p1_image(&p1_img, (factory_p1_bytes / 4096) as u32);
+    let ffx00 = root.join("ffx00.img");
+    let (factory_s0, stock_sha) = make_synthetic_ffx00(&ffx00);
+    let boot1 = root.join("mmcblk0boot1.img");
+    fs::write(&boot1, vec![0x00u8; 512 * 1024]).unwrap();
+    let p3_dir = root.join("p3_stage2");
+    let p4_dir = root.join("p4_os");
+    fs::create_dir_all(&p3_dir).unwrap();
+    fs::create_dir_all(&p4_dir).unwrap();
+    let (bundle_install, _, _) = build_lifecycle_mzd_triplet(&root);
+
+    let mut ops = LoopbackPathAOps::new(
+        factory_layout.disk,
+        mbr_file.clone(),
+        p1_img.clone(),
+        p3_dir.clone(),
+        Some(p4_dir.clone()),
+        ffx00.clone(),
+        boot1.clone(),
+    );
+    execute_path_a_install(
+        &mut ops,
+        &PathAInstallOptions {
+            policy,
+            bundle_path: bundle_install,
+            expected_stock_sha256: Some(stock_sha),
+        },
+    )
+    .unwrap();
+
+    // Simulate power cut immediately AFTER Step 1 (Sector 0 reverted to Stock, 4-part MBR intact):
+    simulate_step1_sector0_revert(&ffx00, &factory_s0, stock_sha, ops.write_auth());
+    let post_step1_class = classify_cmu_storage(&CmuStorageSnapshot {
+        emmc_total_sectors: mzd_boot_layout::HARDWARE_EMMC_TOTAL_SECTORS,
+        emmc_mbr: Some(read_prefix_512(&mbr_file).unwrap()),
+        boot1: Boot1ProbeState::HasMzb1,
+        ffx00_total_sectors: Some(FFX00_TOTAL_SECTORS),
+        ffx00_sector0: Some(read_prefix_512(&ffx00).unwrap()),
+    });
+    assert!(matches!(
+        post_step1_class,
+        CmuStorageState::IncompleteRecovery { .. }
+    ));
+    assert_eq!(
+        classify_ffx00_toob(&read_prefix_512(&ffx00).unwrap(), FFX00_TOTAL_SECTORS).unwrap(),
+        Ffx00ToobKind::FactoryStock,
+        "after Step 1, IBC already boots native Stock Mazda Connect!"
+    );
+
+    ops.events.clear();
+    let rep = execute_path_a_uninstall(
+        &mut ops,
+        &PathAUninstallOptions {
+            expected_stock_sha256: Some(stock_sha),
+            stock_toob_fallback: None,
+        },
+    )
+    .expect("Restore Factory retry after Step 1 Sector 0 cut must succeed");
+    assert!(rep.preserved_live_factory_sector0);
+    // Invariant: NEVER write a 2-part MBR while /dev/ffx00 is Stage1TwoEntry!
+    for ev in &ops.events {
+        if let LoopbackOpEvent::WriteMbr {
+            p3_sectors: 0,
+            p4_sectors: 0,
+            ffx00_is_factory_stock,
+            ..
+        } = ev
+        {
+            assert!(
+                *ffx00_is_factory_stock,
+                "INV-05 violation: 2-part MBR written while /dev/ffx00 still pointed to Stage 1!"
+            );
+        }
+    }
+    assert_factory_zero_diff(
+        &ops,
+        &factory_mbr,
+        &factory_s0,
+        stock_sha,
+        &orig_entries,
+        factory_p1_bytes,
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn preflight_partial_two_stage_rejects_mismatched_mzb1_zero_writes() {
+    use crate::mzf1::write_mzb1_guarded;
+    use mzd_boot_layout::mzb1::{MZB1_STAGE1_ABI_V2, Mzb1ControlBlock};
+
+    let root = make_temp_test_root("preflight-mzb1-mismatch");
+    let factory_layout = compact_test_factory_layout();
+    let policy = compact_test_shrink_policy();
+    let factory_p1_bytes = factory_layout.p1.size_bytes(512).unwrap();
+    let factory_mbr = make_synthetic_factory_mbr(&factory_layout);
+    let plan = plan_two_stage_install(&factory_layout, 1024 * 1024, &policy).unwrap();
+    let shrunk_p1_bytes = plan.installed.p1.size_bytes(512).unwrap();
+    let patched_mbr = patch_two_stage_mbr_sector(&factory_mbr, &plan, &policy).unwrap();
+    let (bundle_install, _, _) = build_lifecycle_mzd_triplet(&root);
+
+    let mbr_file = root.join("mmcblk0.mbr");
+    let p1_img = root.join("mmcblk0p1.relfs");
+    let ffx00 = root.join("ffx00.img");
+    let boot1 = root.join("mmcblk0boot1.img");
+    let p3_dir = root.join("p3");
+    let p4_dir = root.join("p4");
+    fs::create_dir_all(&p3_dir).unwrap();
+    fs::create_dir_all(&p4_dir).unwrap();
+
+    fs::write(&mbr_file, patched_mbr).unwrap();
+    let _orig = build_real_relfs_p1_image(&p1_img, (factory_p1_bytes / 4096) as u32);
+    shrink_volume(
+        &p1_img,
+        shrunk_p1_bytes,
+        &ResizeOptions {
+            dry_run: false,
+            record_write_log: false,
+            no_truncate: false,
+        },
+    )
+    .unwrap();
+    let p1_shrunk_sha = Sha256::hash_bytes(&fs::read(&p1_img).unwrap());
+    let (_s0_a, stock_sha_a) = make_synthetic_ffx00(&ffx00);
+    fs::write(&boot1, vec![0x00u8; 512 * 1024]).unwrap();
+    let bad_mzb1 = Mzb1ControlBlock {
+        seq: 1,
+        min_stage1_abi: MZB1_STAGE1_ABI_V2,
+        p3_start_lba: plan.installed.p3.start_sector + 8192, // deliberately wrong LBA!
+        p3_sectors: plan.installed.p3.sector_count,
+        p4_start_lba: plan.installed.p4.start_sector,
+        p4_sectors: plan.installed.p4.sector_count,
+        ..Mzb1ControlBlock::default()
+    };
+    write_mzb1_guarded(&boot1, &bad_mzb1, true).unwrap();
+
+    let mut ops_a = LoopbackPathAOps::new(
+        factory_layout.disk,
+        mbr_file.clone(),
+        p1_img.clone(),
+        p3_dir,
+        Some(p4_dir),
+        ffx00,
+        boot1,
+    );
+    let err_a = execute_path_a_install(
+        &mut ops_a,
+        &PathAInstallOptions {
+            policy,
+            bundle_path: bundle_install,
+            expected_stock_sha256: Some(stock_sha_a),
+        },
+    )
+    .expect_err("partial 4-part MBR with mismatched MZB1 geometry MUST fail closed");
+    assert!(matches!(err_a, OptionA2Error::SafetyInterlock(_)));
+    assert!(!ops_a.writes_started, "must fail before any write");
+    assert_eq!(
+        Sha256::hash_bytes(&fs::read(&p1_img).unwrap()),
+        p1_shrunk_sha
+    );
+    assert_eq!(read_prefix_512(&mbr_file).unwrap(), patched_mbr);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn preflight_factory_mbr_refreshes_stale_mzf1_and_rejects_disagreeing_slots() {
+    use crate::mzf1::{Mzf1Anchor, ensure_mzf1_anchor, read_mzf1_anchor};
+
+    let root = make_temp_test_root("preflight-mzf1-refresh");
+    let factory_layout = compact_test_factory_layout();
+    let policy = compact_test_shrink_policy();
+    let factory_p1_bytes = factory_layout.p1.size_bytes(512).unwrap();
+    let factory_mbr = make_synthetic_factory_mbr(&factory_layout);
+    let plan = plan_two_stage_install(&factory_layout, 1024 * 1024, &policy).unwrap();
+    let shrunk_p1_bytes = plan.installed.p1.size_bytes(512).unwrap();
+    let (bundle_install, _, _) = build_lifecycle_mzd_triplet(&root);
+
+    let mbr_file = root.join("mmcblk0.mbr");
+    let p1_img = root.join("mmcblk0p1.relfs");
+    let ffx00 = root.join("ffx00.img");
+    let boot1 = root.join("mmcblk0boot1.img");
+    let p3_dir = root.join("p3");
+    let p4_dir = root.join("p4");
+    fs::create_dir_all(&p3_dir).unwrap();
+    fs::create_dir_all(&p4_dir).unwrap();
+
+    // --- Subtest A: Factory 2-part MBR + stale pre-.up MZF1 (fill=0xFF) -> refreshes MZF1 cleanly! ---
+    fs::write(&mbr_file, factory_mbr).unwrap();
+    let orig_b = build_real_relfs_p1_image(&p1_img, (factory_p1_bytes / 4096) as u32);
+    let (stale_s0, stale_stock_sha) = make_synthetic_ffx00(&root.join("stale_s0.img"));
+    let (newer_s0, newer_stock_sha, _newer_layout) = super::make_synthetic_newer_post_up_ffx00(
+        &ffx00,
+        b"console=ttymxc1,115200\0\0",
+        0x55,
+        0xAB,
+    );
+    fs::write(&boot1, vec![0xffu8; 512 * 1024]).unwrap();
+    ensure_mzf1_anchor(&boot1, &stale_s0, stale_stock_sha, true, false).unwrap();
+
+    let mut ops_b = LoopbackPathAOps::new(
+        factory_layout.disk,
+        mbr_file.clone(),
+        p1_img.clone(),
+        p3_dir.clone(),
+        Some(p4_dir.clone()),
+        ffx00.clone(),
+        boot1.clone(),
+    );
+    execute_path_a_install(
+        &mut ops_b,
+        &PathAInstallOptions {
+            policy,
+            bundle_path: bundle_install.clone(),
+            expected_stock_sha256: Some(newer_stock_sha),
+        },
+    )
+    .expect("factory MBR install with stale pre-.up MZF1 must refresh MZF1 preserving 0xFF fill");
+    let refreshed = read_mzf1_anchor(&boot1).unwrap().expect("refreshed MZF1");
+    assert_eq!(refreshed.anchor.factory_sector0, newer_s0);
+    assert_eq!(refreshed.anchor.stock_protected_sha256, newer_stock_sha);
+    assert_eq!(refreshed.anchor.boot1_factory_fill, 0xff);
+    assert_relfs_entries_identical(&p1_img, &orig_b, shrunk_p1_bytes);
+
+    // --- Subtest B: Factory 2-part MBR + disagreeing corrupt MZF1 slots MUST fail closed (0 writes) ---
+    fs::write(&mbr_file, factory_mbr).unwrap();
+    let _orig_c = build_real_relfs_p1_image(&p1_img, (factory_p1_bytes / 4096) as u32);
+    let p1_c_sha = Sha256::hash_bytes(&fs::read(&p1_img).unwrap());
+    let (_s0_c, stock_sha_c) = make_synthetic_ffx00(&ffx00);
+    let mut b1_bad = vec![0x00u8; 512 * 1024];
+    let anch_a = Mzf1Anchor::new(stale_s0, Digest([0x11; 32]), 0x00).unwrap();
+    let anch_b = Mzf1Anchor::new(newer_s0, Digest([0x22; 32]), 0x00).unwrap();
+    b1_bad[crate::mzf1::MZF1_SLOT_A_OFFSET as usize
+        ..crate::mzf1::MZF1_SLOT_A_OFFSET as usize + crate::mzf1::MZF1_RECORD_LEN]
+        .copy_from_slice(&anch_a.encode());
+    b1_bad[crate::mzf1::MZF1_SLOT_B_OFFSET as usize
+        ..crate::mzf1::MZF1_SLOT_B_OFFSET as usize + crate::mzf1::MZF1_RECORD_LEN]
+        .copy_from_slice(&anch_b.encode());
+    fs::write(&boot1, &b1_bad).unwrap();
+
+    let mut ops_c = LoopbackPathAOps::new(
+        factory_layout.disk,
+        mbr_file.clone(),
+        p1_img.clone(),
+        p3_dir,
+        Some(p4_dir),
+        ffx00,
+        boot1,
+    );
+    let err_c = execute_path_a_install(
+        &mut ops_c,
+        &PathAInstallOptions {
+            policy,
+            bundle_path: bundle_install,
+            expected_stock_sha256: Some(stock_sha_c),
+        },
+    )
+    .expect_err("disagreeing MZF1 slots must fail closed in preflight with zero writes");
+    assert!(matches!(
+        err_c,
+        OptionA2Error::IntegrityMismatch(_) | OptionA2Error::SafetyInterlock(_)
+    ));
+    assert!(!ops_c.writes_started);
+    assert_eq!(Sha256::hash_bytes(&fs::read(&p1_img).unwrap()), p1_c_sha);
+    assert_eq!(read_prefix_512(&mbr_file).unwrap(), factory_mbr);
     let _ = fs::remove_dir_all(&root);
 }

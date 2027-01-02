@@ -121,7 +121,6 @@ pub(super) fn execute_restore_factory(
         &mut fb_prog,
     );
     let opts = PathAUninstallOptions {
-        os_name: os_name.to_string(),
         expected_stock_sha256: hw.paths.expected_stock_sha256,
         stock_toob_fallback: s0_fallback,
     };

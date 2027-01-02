@@ -33,8 +33,8 @@ pub use carrier_args::{
     build_stage2_wdog_reset_args, sanitize_stock_cmdline_fallback, select_stage2_os_data_dev,
 };
 pub use session::{
-    Stage2HardwareOps, build_initial_menu_state, resolve_os_update_progress, run_stage2_session,
-    update_phase_label,
+    Stage2HardwareOps, build_initial_menu_state, build_initial_menu_state_for_storage,
+    resolve_os_update_progress, run_stage2_session, update_phase_label,
 };
 pub use storage_probe::{probe_boot1_state, probe_cmu_storage_from_paths};
 

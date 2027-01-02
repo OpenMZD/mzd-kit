@@ -764,6 +764,7 @@ pub(super) enum LoopbackOpEvent {
         p1_bytes: u64,
         p3_sectors: u64,
         p4_sectors: u64,
+        ffx00_is_factory_stock: bool,
     },
     FormatP3,
     FormatP4,
@@ -855,10 +856,20 @@ impl PathAOps for LoopbackPathAOps {
         f.sync_all()
             .map_err(|e| OptionA2Error::Io(format!("sync p1_img: {e}")))?;
 
+        let ffx00_is_factory_stock = read_prefix_512(&self.ffx00)
+            .ok()
+            .and_then(|s0| {
+                let len = fs::metadata(&self.ffx00).ok()?.len();
+                let total_sec = u32::try_from(len / 512).ok()?;
+                mzd_boot_layout::classifier::classify_ffx00_toob(&s0, total_sec).ok()
+            })
+            .is_some_and(|k| k == mzd_boot_layout::classifier::Ffx00ToobKind::FactoryStock);
+
         self.events.push(LoopbackOpEvent::WriteMbr {
             p1_bytes,
             p3_sectors,
             p4_sectors,
+            ffx00_is_factory_stock,
         });
         Ok(())
     }

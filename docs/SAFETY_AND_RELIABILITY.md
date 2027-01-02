@@ -51,8 +51,8 @@ Two-Stage `mzd-boot` flashes a tiny **`~77 KiB`** (hard-capped at `<= 96 KiB`) b
 4. **Step 3: Single Atomic 512 B FlashFX Pro Sector-0 Flip (`Stage B`):**
    - Writes the new 512-byte 2-entry `TOOB` table to Sector 0 (executed by FlashFX Pro's copy-on-write FTL as a single atomic logical sector commit) followed immediately by `fsync` + `ioctl(BLKFLSBUF)` + Sector-0 SHA-256 readback + final protected-Stock re-hash.
 
-> **On Restore Factory, the order guarantees zero-USB power-cut recovery (`execute_path_a_uninstall`):**
-> The exact factory 2-partition MBR is restored **first** (expanding `p1` and removing `p3`/`p4`), then `relrs` grows `p1` in place via Copy-on-Write and strictly verifies `1:1` volume-to-partition integrity (`backing_size_bytes == master.volume_bytes()`). **Only after `p1` is grown and verified** is `/dev/ffx00` Sector 0 reverted back to the verified factory Stock `TOOB` (or preserved if live Sector 0 is already newer valid `FactoryStock` post-`.up`), tail sectors refilled with `0xFE`, and `mmcblk0boot1` scrubbed back to its exact recorded factory fill (`0x00`/`0xFF`, `PARTITION_ACCESS = 0`).
+> **On Restore Factory, the order preserves `INV-05` zero-brick power-cut safety (`execute_path_a_uninstall`):**
+> `/dev/ffx00` Sector 0 is atomically restored **ONLY first** (`< 5 ms`, preserving live valid `FactoryStock` if post-`.up`) strictly **before** writing the 2-part factory MBR (so IBC immediately boots native Stock Mazda Connect independent of `p3`/`p4` and can never strand Stage 1 in a `-ENOENT` loop). Next, the exact factory 2-partition MBR is restored (`p1` expanded, `p3`/`p4` removed), `relrs` grows `p1` in place via Copy-on-Write with strict `1:1` verification (`backing_size_bytes == master.volume_bytes()`), and finally the `/dev/ffx00` tail is refilled with `0xFE` and `mmcblk0boot1` is scrubbed back to its exact recorded factory fill (`0x00`/`0xFF`, `PARTITION_ACCESS = 0`).
 
 ### 1.3 Millisecond-by-Millisecond Power-Loss Timeline
 
@@ -98,14 +98,14 @@ SINGLE-SLOT OS UPDATE OR OS SWITCH (~10-25 s; 0 writes to p1, p2, p3, or /dev/ff
   [100%]       MZB1 v2 arm trial_pending=1 Dual-sector 1<->5 CRC-32 + seq;  New OS runs 3-strike trial; failing 3x drops straight
                (boot1 opposite sector)     previous sector stays intact     to Stage 2 Recovery (12 s auto-boot to Stock).
 
-RESTORE FACTORY (~5 s; ZERO USB REQUIRED; 0-byte-diff bone-stock)
+RESTORE FACTORY (~5 s; ZERO USB REQUIRED; INV-05 0-byte-diff bone-stock)
   [Phase 1]    Load factory MBR + S0 to    0 bytes changed on car           Stage 1 still active; retry Restore Factory anytime.
-               RAM, verify p1, umount p3/4
-  [Phase 2]    Restore 512 B factory MBR   Stage 1 still active on ffx00;   Hold Back -> Restore Factory detects factory MBR
-               FIRST + relrs CoW grow p1   p2 untouched; p1 grown via CoW   (and grown p1) and finishes idempotently (zero USB).
-  [Phase 3]    ONLY AFTER p1 verified 1:1: Sector 0 restored (or live       Boots 100% bone-stock Mazda Connect (0-byte diff).
-               revert ffx00 S0 + tail +    FactoryStock preserved post-.up)
-               scrub boot1 (PART_ACCESS=0)
+               RAM, dry-run verify, umount
+  [Phase 2]    Restore Sector 0 -> Stock   Car already boots native Stock!  Boots native Stock Mazda Connect; plugging in any USB
+               ONLY FIRST (< 5 ms), then   Never pairs Stage 1 with 2-part  opens Stage 2 (Back -> Restore Factory) to finish
+               2-part MBR + relrs CoW grow MBR; p2 untouched                grow & scrub idempotently.
+  [Phase 3]    ONLY AFTER p1 verified 1:1: Tail wiped 0xFE, boot1 scrubbed  Boots 100% bone-stock Mazda Connect (0-byte diff).
+               scrub ffx00 tail + boot1    (PARTITION_ACCESS = 0)
 ```
 
 For full recovery steps (including the ultimate fallback via an official Mazda `.up` firmware package if a USB stick were ever physically lost) see **[`docs/FACTORY_RECOVERY.md`](FACTORY_RECOVERY.md)**.

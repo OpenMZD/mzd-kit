@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Path A progress phases, dynamic throughput-calibrated ETA smoothing, and monotonic visual
-//! redraw / serial-heartbeat coalescing.
+//! Path A progress phases and monotonic visual redraw / serial-heartbeat coalescing.
 
 use std::time::Instant;
 
@@ -30,93 +29,6 @@ impl PathAProgressPhase {
             Self::UpdatingBootloader => "Updating bootloader",
             Self::Finalizing => "Finishing up",
             Self::Done => "Complete",
-        }
-    }
-}
-
-/// Format a real dynamic ETA string from measured throughput.
-pub fn format_dynamic_eta(done_bytes: u64, total_bytes: u64, elapsed_secs: f64) -> Option<String> {
-    if total_bytes == 0 || done_bytes == 0 || elapsed_secs < 1.5 {
-        return None;
-    }
-    if done_bytes >= total_bytes {
-        return Some("Finishing up...".to_string());
-    }
-    let rate = (done_bytes as f64) / elapsed_secs;
-    if rate <= 1.0 {
-        return None;
-    }
-    let rem_s = (((total_bytes - done_bytes) as f64) / rate).ceil() as u64;
-    if rem_s < 45 {
-        Some("Less than 1 min remaining".to_string())
-    } else {
-        let mins = rem_s.div_ceil(60);
-        Some(format!("About {mins} min remaining"))
-    }
-}
-
-/// Smooths raw dynamic ETA estimates with minute-boundary hysteresis (`+15 s` step-up margin)
-/// so minute buckets never oscillate when burst eMMC throughput fluctuates slightly.
-#[derive(Debug, Default, Clone)]
-pub struct EtaSmoother {
-    /// Last emitted minute bucket: `None` = not yet shown, `Some(0)` = `< 1 min`,
-    /// `Some(n)` (`n >= 1`) = `"About {n} min remaining"`.
-    last_bucket: Option<u64>,
-}
-
-impl EtaSmoother {
-    /// Margin in seconds required above a bucket's upper bound before stepping UP a minute.
-    pub const STEP_UP_HYSTERESIS_SECS: u64 = 15;
-
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn format(
-        &mut self,
-        done_bytes: u64,
-        total_bytes: u64,
-        elapsed_secs: f64,
-    ) -> Option<String> {
-        if total_bytes == 0 || done_bytes == 0 || elapsed_secs < 1.5 {
-            return None;
-        }
-        if done_bytes >= total_bytes {
-            self.last_bucket = Some(0);
-            return Some("Finishing up...".to_string());
-        }
-        let rate = (done_bytes as f64) / elapsed_secs;
-        if rate <= 1.0 {
-            return None;
-        }
-        let rem_s = (((total_bytes - done_bytes) as f64) / rate).ceil() as u64;
-        Some(self.format_remaining_secs(rem_s))
-    }
-
-    pub fn format_remaining_secs(&mut self, rem_s: u64) -> String {
-        let raw_bucket = if rem_s < 45 { 0 } else { rem_s.div_ceil(60) };
-        let bucket = match self.last_bucket {
-            None => raw_bucket,
-            Some(prev) if raw_bucket == prev => prev,
-            Some(prev) if raw_bucket > prev => {
-                let upper_bound = if prev == 0 {
-                    44
-                } else {
-                    prev.saturating_mul(60)
-                };
-                if rem_s > upper_bound.saturating_add(Self::STEP_UP_HYSTERESIS_SECS) {
-                    raw_bucket
-                } else {
-                    prev
-                }
-            }
-            Some(_) => raw_bucket,
-        };
-        self.last_bucket = Some(bucket);
-        if bucket == 0 {
-            "Less than 1 min remaining".to_string()
-        } else {
-            format!("About {bucket} min remaining")
         }
     }
 }

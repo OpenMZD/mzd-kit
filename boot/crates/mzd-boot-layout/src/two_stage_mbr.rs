@@ -566,9 +566,10 @@ pub fn restore_factory_mbr_sector_from_two_stage(
     Ok(*factory_backup_sector0)
 }
 
-/// Deterministically reconstruct a verified factory 2-partition (`p1`+`p2`) MBR sector from an
-/// installed 4-partition Two-Stage MBR when `p3:/mzd-boot/factory/mbr-factory.bin` was not yet
-/// finalized (e.g., power cut right after MBR patch before `p3` staging).
+/// Deterministically reconstruct a factory 2-partition (`p1`+`p2`) MBR sector from an installed
+/// 4-partition Two-Stage MBR as a fallback matching `MMC04G` geometry when
+/// `p3:/mzd-boot/factory/mbr-factory.bin` is absent (e.g., power cut right after MBR patch before
+/// `p3` staging).
 ///
 /// Preserves bytes `0..446`, the exact raw 16-byte `p2` entry (`462..478`, INV-02), and `0x55AA`,
 /// expands `p1` from `p1.start_sector` to `disk.total_sectors`, zeroes `p3`/`p4`, and validates

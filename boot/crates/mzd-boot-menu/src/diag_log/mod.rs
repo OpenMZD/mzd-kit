@@ -8,9 +8,8 @@
 //!   non-symlink `MZD_DRIVE_DIAG` marker file exists at that FAT32 partition's root.
 //!   An unarmed USB drive is NEVER remounted RW (literally zero filesystem writes).
 //! - **Zero UI stall:** Periodic ~5 s flushes run on a background worker thread off the
-//!   VIP SPI Commander thread, mutually exclusive with `LiveUsbScanner` and
-//!   `LiveScratchScanner`, plus a final blocking flush + `fsync` + `sync` + RCU-safe
-//!   unmount right before `WDOG1` warm reset / kexec.
+//!   VIP SPI Commander thread, mutually exclusive with `LiveUsbScanner`, plus a final
+//!   blocking flush + `fsync` + `sync` + RCU-safe unmount right before `WDOG1` warm reset / kexec.
 //! - **Bounded size & symlink-safe:** Appends across boots and rotates
 //!   `mzd-boot.log` -> `mzd-boot.log.prev` when size would exceed `4 MiB`
 //!   (`4_194_304` B, preserving up to `8 MiB` total Stage 2 history across dozens

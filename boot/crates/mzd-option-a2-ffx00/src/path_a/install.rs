@@ -18,7 +18,7 @@ use super::{
     MzdBootFlashReport, PathAInstallOptions, PathAInstallReport, PathAOps, PathAProgressPhase,
     lerp_pct, map_relrs_error, map_relrs_progress,
 };
-use crate::mzf1::write_mzb1_guarded;
+use crate::mzf1::{refresh_mzf1_anchor_from_live_stock, write_mzb1_guarded};
 use crate::{
     DEFAULT_STAGE1_CMDLINE, OptionA2Error, Stage1InstallOptions, install_stage1_toob_bytes,
 };
@@ -143,6 +143,16 @@ pub fn execute_path_a_install<O: PathAOps>(
         ..Mzb1ControlBlock::default()
     };
     write_mzb1_guarded(&boot1, &init_mzb1, ops.write_auth().allow_regular_file)?;
+
+    if pre.mzf1_needs_refresh {
+        let _ = refresh_mzf1_anchor_from_live_stock(
+            &boot1,
+            &pre.factory_s0,
+            pre.live_stock_sha,
+            ops.write_auth().allow_regular_file,
+            false,
+        )?;
+    }
 
     // Flash ~80 KiB MZD1 v2 Stage 1 SPL + mirrored MZF1 anchor (`EXT_CSD[179] = 0` restored),
     // flipping `/dev/ffx00` Sector 0 last!

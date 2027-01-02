@@ -684,7 +684,6 @@ fn two_stage_four_partition_install_ab_swap_bootloader_update_and_zero_usb_unins
     let un_rep = execute_path_a_uninstall(
         &mut ops,
         &PathAUninstallOptions {
-            os_name: "Greenlight".to_string(),
             expected_stock_sha256: Some(stock_sha),
             stock_toob_fallback: None,
         },

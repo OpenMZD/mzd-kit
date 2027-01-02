@@ -111,7 +111,7 @@ Zero writes to Mazda's permanent factory bootloader chip, factory **Mazda Connec
 3. **Wait for the calm progress screen to complete:**
    - **First-time Install** runs all upfront read-only Storage Guards (`>= 11.0 V`), the `mtd0..mtd3` allowlist preflight, and a read-only `relrs` dry-run shrink check before writing a single byte, then shrinks `p1` in place via Copy-on-Write (`relrs`) and creates `p3` + `p4` once alongside Mazda Connect in **`~30 seconds`** across NA, 4A, and EU (with live `%`, smooth ETA, and optional OS-sourced `install_tips`). Just leave the car on and keep the USB stick plugged in until `Install Complete`.
    - **All future updates & switches** take only **`~10–25 seconds`** via power-cut-safe atomic `os.next → os` swap on `mmcblk0p4` with **0 Mazda `p1` / NAND writes** (plus only **`~2 s`** when updating Stage 1 itself via the 3-step Stock-first overwrite)!
-   - Installing or updating automatically sets the **`★` default** to your newly installed system. When **`Install Complete`** appears, **unplug the USB stick first** (which unlocks **`Restart`**) and press **`OK`** to boot straight into your new system!
+   - Installing or updating automatically sets the **`★` default** to your newly installed system. When **`Install Complete`** appears, it restarts automatically after `3 s` (or immediately on Commander **`OK`**) straight into your new system!
 
 ---
 
@@ -142,7 +142,7 @@ That opens standalone, minimalist monochrome **`mzd-boot`** (full guide: [`docs/
 You do **not** need to run **Restore Factory** first:
 1. Put the new release on a FAT32 USB stick and plug it in while parked (choosing **`Install`** on the 1-screen popup reboots cleanly in `~2 s` straight to `mzd-boot`'s confirm screen) or live inside the **`Hold Back`** `mzd-boot` menu.
 2. Confirm **`Install`** on the confirmation screen (showing **`Current → New`**, **`Cancel`** focused by default).
-3. It stages cleanly into `p4:/mzd-boot/os.next/`, SHA-256 verifies, performs a power-cut-safe 2-rename atomic swap (`os → os.prev`, `os.next → os`) in **`~10–25 seconds`** with **0 Mazda `p1` / NAND writes** (`/dev/ffx00` skipped whenever Stage 1's hash already matches, or `~2 s` via the 3-step Stock-first overwrite when updating Stage 1; `★` default updates automatically), then requires unplugging USB before **`Restart`**.
+3. It stages cleanly into `p4:/mzd-boot/os.next/`, SHA-256 verifies, performs a power-cut-safe 2-rename atomic swap (`os → os.prev`, `os.next → os`) in **`~10–25 seconds`** with **0 Mazda `p1` / NAND writes** (`/dev/ffx00` skipped whenever Stage 1's hash already matches, or `~2 s` via the 3-step Stock-first overwrite when updating Stage 1; `★` default updates automatically), then restarts automatically after `3 s` (or immediately on **`OK`**).
 
 ### Selling the Car / Returning to 100% Bone-Stock (**Restore Factory**, Zero USB / Zero Laptop Needed)
 
@@ -151,11 +151,12 @@ You do **not** need to run **Restore Factory** first:
 2. **Hold `Back` while booting**: or choose **`Boot Options…`** / **`Restore Factory`** from Settings (which reboots cleanly in `~2 s` straight to Stage 2 `mzd-boot`; pressing **`Exit`** / **`Cancel`** returns straight back to your default system via instant `WDOG1` reset).
 3. Select **`Restore Factory`** → on **`Restore Factory?`** (`Removes <Name> <Ver> and mzd-boot.`, `No USB required · ~5 sec`, **`Cancel`** focused by default), confirm **`Restore Factory`** (requires `>= 11.0 V`).
 4. Wait **`~5 seconds`** while **`Restoring Factory`** displays live progress (**`Do not turn off the car.`**).
-5. **There is no "empty `mzd-boot`" half-state.** In strict power-cut-safe order, `mzd-boot`:
-   1. Loads your verified factory MBR + factory `/dev/ffx00` Sector 0 (preserving live newer `FactoryStock` if an official `.up` was applied) into RAM, verifies `p1` clean via `relrs`, and unmounts `p3`/`p4`.
-   2. Restores the exact `512 B` factory `mmcblk0` MBR (`p1` expanded back to factory sector count, `p3`/`p4` removed, `p2` untouched) and syncs the kernel partition table **first**.
-   3. Grows `mmcblk0p1` in place via Copy-on-Write (`relrs`) back to its exact factory size and verifies strict `1:1` volume-to-partition integrity.
-   4. **Only after `p1` is grown and verified:** restores factory `/dev/ffx00` Sector 0 (or preserves live newer `FactoryStock`), refills `/dev/ffx00` tail past the live Stock window to `0xFE`, and scrubs `mmcblk0boot1` back to its exact recorded factory fill (`0x00`/`0xFF`, `PARTITION_ACCESS = 0`).
+5. **There is no "empty `mzd-boot`" half-state.** In strict power-cut-safe order (`INV-05`), `mzd-boot`:
+   1. Loads your verified factory MBR + factory `/dev/ffx00` Sector 0 (preserving live newer `FactoryStock` if an official `.up` was applied) into RAM, dry-run verifies Stock hash + `p1` clean via `relrs`, and unmounts `p3`/`p4`.
+   2. Atomically restores `/dev/ffx00` Sector 0 **ONLY first** (`< 5 ms`, no-op if already `FactoryStock`), so the car already boots native **Mazda Connect** directly off `/dev/ffx00` independent of `p3`/`p4`.
+   3. Restores the exact `512 B` factory `mmcblk0` MBR (`p1` expanded back to factory sector count, `p3`/`p4` removed, `p2` untouched) and syncs the kernel partition table.
+   4. Grows `mmcblk0p1` in place via Copy-on-Write (`relrs`) back to its exact factory size and verifies strict `1:1` volume-to-partition integrity.
+   5. Refills `/dev/ffx00` tail past the live Stock window to `0xFE`, and scrubs `mmcblk0boot1` back to its exact recorded factory fill (`0x00`/`0xFF`, `PARTITION_ACCESS = 0`).
 6. **`Factory Restored`** appears and restarts straight into **100% bone-stock Mazda Connect (0 bytes different across every chip and partition).**
 
 #### If You Only Ever Used "Try from USB" (USB Bootstrap Hook Only)
@@ -186,7 +187,7 @@ Every storage chip and partition on a Gen-1 Mazda Connect CMU, compared side by 
 | **Dedicated Custom OS partition** *(`mmcblk0p4`, `ext4`)* | `512–1,968 MiB` *(by region)* | **Not created** | **Single OS slot (`os/`) + atomic `os.next/` headroom + `persist/`** *(rootfs mounted `ro`; Patch `0010` LBA fence)* | Removed completely (`p1` expanded back) |
 | **Unused eMMC auxiliary slot** *(`mmcblk0boot1`: untouched by Stock)* | `1–4 MiB` | **0 bytes changed** | **Atomic `MZB1 v2` (`mzb_w = 0` steady-state) + mirrored `MZF1` factory anchor** | Scrubbed to exact recorded factory fill (`0x00`/`0xFF`), `PARTITION_ACCESS = 0` |
 | **Factory Mazda Connect kernel & initrd** *(NAND `/dev/ffx00` Stock `TOOB` window)* | `3.99 MiB` | **0 bytes changed** | **0 bytes changed** *(dynamically probed & SHA-256 verified before & after)* | Never touched |
-| **Boot pointer & empty flash tail** *(NAND `/dev/ffx00` Sector 0 + dynamic tail)* | `512 B` + `~17.8 MiB` | **0 bytes changed** | **Tiny `~77 KiB` Stage 1 `mzd-boot` ONLY (`1.85–2.06 s` flash; 3-step Stock-first updates)** | Restored **after** `p1` is grown & verified (or live newer Stock Sector 0 preserved); tail wiped back to exact `0xFE` fill |
+| **Boot pointer & empty flash tail** *(NAND `/dev/ffx00` Sector 0 + dynamic tail)* | `512 B` + `~17.8 MiB` | **0 bytes changed** | **Tiny `~77 KiB` Stage 1 `mzd-boot` ONLY (`1.85–2.06 s` flash; 3-step Stock-first updates)** | Sector 0 restored **first** (`< 5 ms`, or live newer Stock Sector 0 preserved); tail wiped back to exact `0xFE` fill after `p1` grow |
 | **Mazda Connect startup script** *(`/dev/ffx01p1` `/jci/scripts/`)* | RelFS | **1 isolated block in `stage_1.sh` + hook + `.mzd-boot-orig` backup** | **0 bytes changed** | Byte-exact `.mzd-boot-orig` restored; hook & backup deleted |
 
 ### Automated Offline & Real-Silicon Proof

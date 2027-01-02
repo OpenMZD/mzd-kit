@@ -1432,5 +1432,106 @@ fn post_up_confirm_install_back_reaches_main_menu_and_bone_stock_exits_to_caller
         );
         assert_eq!(state.confirm_return_to, ReturnScreen::ExitToCaller);
         assert!(state.is_first_time_install);
+        assert!(!state.allow_uninstall);
+    }
+}
+
+#[test]
+fn incomplete_recovery_confirm_install_back_reaches_main_menu_and_restore_factory() {
+    use mzd_boot_layout::RegionProfile;
+    use mzd_boot_menu::state::{MainMenuItem, ReturnScreen};
+
+    let usb_bundle = sample_usb_bundle("Greenlight", "2.1.0");
+    let cfg = Stage2SessionConfig {
+        initial_screen: Stage2InitialScreen::ConfirmInstall,
+        cancel_exits_to_stock: true,
+        detected_region: RegionProfile::Na,
+        ..Stage2SessionConfig::default()
+    };
+
+    // Case 1: Interrupted Restore Factory (2-part MBR + Stock Sector 0 + p4 deleted so
+    // `os_meta: None` + residual MZB1 on boot1) -> `IncompleteRecovery`.
+    // Case 2: Interrupted first-time Install (4-part MBR committed before p3/p4/MZB1 so
+    // `store.load()` returns `Ok(None)`) -> `IncompleteRecovery`.
+    let mut interrupted_restore_store = InMemoryBootControlStore::with_state(Stage2BootSnapshot {
+        os_meta: None,
+        default_os: DefaultOs::Custom,
+        trial_pending: false,
+        boot_attempts: 0,
+        max_attempts: 3,
+        mzd_boot_sha256: None,
+        ffx00_is_factory_stock: true,
+    });
+    let mut interrupted_install_store = InMemoryBootControlStore::empty();
+
+    for (label, store, detail) in [
+        (
+            "interrupted_restore",
+            &mut interrupted_restore_store,
+            "2-partition MBR with Stock TOOB but residual MZB1 on boot1",
+        ),
+        (
+            "interrupted_install",
+            &mut interrupted_install_store,
+            "4-partition eMMC without finalized Stage 1 + MZB1 commit",
+        ),
+    ] {
+        let mut hw = ScriptedStage2Hw::new();
+        hw.storage_state = CmuStorageState::IncompleteRecovery {
+            detail: detail.to_string(),
+        };
+        let b = usb_bundle.clone();
+        hw.steps.push_back(Box::new(move |state, _store| {
+            assert!(
+                state.allow_uninstall,
+                "{label}: allow_uninstall MUST stay enabled on IncompleteRecovery"
+            );
+            assert_eq!(
+                state.confirm_return_to,
+                ReturnScreen::MainWithUsb,
+                "{label}: Back from ConfirmInstall MUST reach MainWithUsb"
+            );
+            state.set_usb_bundles(vec![b.clone()]);
+            state.apply_initial_screen(InitialScreen::ConfirmInstall);
+            assert_eq!(
+                state.screen,
+                Screen::ConfirmInstall {
+                    focus: 0,
+                    return_to: ReturnScreen::MainWithUsb,
+                }
+            );
+            // Back -> MainWithUsb -> rotate to RestoreFactory (index 2) -> ConfirmUninstall -> OK
+            assert_eq!(state.handle_input(MenuInput::Back), MenuAction::None);
+            assert_eq!(state.screen, Screen::MainWithUsb { focus: 0 });
+            let items = state.main_menu_items();
+            let rf_idx = items
+                .iter()
+                .position(|i| *i == MainMenuItem::RestoreFactory)
+                .expect("RestoreFactory MUST be listed in MainWithUsb");
+            for _ in 0..rf_idx {
+                assert_eq!(state.handle_input(MenuInput::RotateCw), MenuAction::None);
+            }
+            assert_eq!(state.handle_input(MenuInput::OkPress), MenuAction::None);
+            assert!(matches!(state.screen, Screen::ConfirmUninstall { .. }));
+            // Default focus on ConfirmUninstall is Cancel (0); rotate CW to Restore Factory (1)
+            assert_eq!(state.handle_input(MenuInput::RotateCw), MenuAction::None);
+            Stage2MenuRunResult {
+                action: state.handle_input(MenuInput::OkPress),
+                usb_dev: None,
+                last_battery_mv: Some(12_400),
+            }
+        }));
+        // ActionComplete -> Restart
+        hw.push_inputs(vec![MenuInput::OkPress], None);
+
+        let exit = run_stage2_session(&cfg, store, &mut hw).expect("incomplete recovery session");
+        assert_eq!(exit, Stage2ExitReason::RestartRequested, "{label}");
+        assert!(
+            hw.actions_log
+                .iter()
+                .any(|a| a.starts_with("restore_factory:")),
+            "{label}: Restore Factory action must execute cleanly (got {:?})",
+            hw.actions_log
+        );
     }
 }

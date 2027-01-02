@@ -60,7 +60,7 @@ Stock `3.0.35` rootfs includes `/sbin/mkfs.ext4`, `/sbin/e2fsck`, `/sbin/fdisk` 
 - **Direct RO Inspection & Dry-Run Preflight:** Opens `/dev/mmcblk0p1` read-only via `relrs::volume::Volume::open` + `inspect_report(false)` (verifying `!has_corrupt_backup_slot`, no `relfs.ko` mount of `p1` needed), computes `(live_data_blocks + live_metadata_blocks) * block_size` + regional `74.x` floor (`NA >= 920` / `4A >= 1,980` / `EU >= 2,415 MiB`), and runs `relrs::resize::shrink_volume(..., ResizeOptions { dry_run: true, record_write_log: false, no_truncate: true })` before any write to any partition.
 - **Exact MBR-to-`MAST` `1:1` Geometry Ordering (Empirically Required by Datalight `fsck.relfs -V:3`):**
   - **Install (Shrink):** Run `relrs::resize::shrink_volume_with_progress(..., no_truncate: true)` FIRST -> commit 4-part MBR (`p1 = new_blocks * 8` sectors, `p2` bit-exact immutable, `p3` `16 MiB`, `p4` remainder) + `BLKPG` sync -> verify `Volume::open("/dev/mmcblk0p1")` sees exact `backing_size_bytes == master.volume_bytes()`.
-  - **Restore Factory (Grow, Zero USB):** Restore exact factory 2-part MBR + `BLKPG` sync FIRST -> run `relrs::resize::grow_volume_with_progress(..., no_truncate: true)` -> verify `Volume::open("/dev/mmcblk0p1")` sees exact `backing_size_bytes == master.volume_bytes()` BEFORE reverting `/dev/ffx00` Sector 0 & scrubbing `boot1`.
+  - **Restore Factory (Grow, Zero USB, `INV-05`):** Restore `/dev/ffx00` Sector 0 **ONLY first** (`< 5 ms`, no-op if already `FactoryStock`) -> restore exact factory 2-part MBR + `BLKPG` sync -> run `relrs::resize::grow_volume_with_progress(..., no_truncate: true)` -> verify `Volume::open("/dev/mmcblk0p1")` sees exact `backing_size_bytes == master.volume_bytes()` -> scrub `/dev/ffx00` tail & `boot1` (`PARTITION_ACCESS=0`).
 - **Conservative Shrink Policy (`ShrinkPolicy::for_region`):** Retains `+5%` overhead + `16 MiB` fixed metadata + `32 MiB` hard safety floor (and up to `256 MiB` Stock update cushion when space permits), clamping gracefully only to preserve `16 MiB` `p3` and `p4 >= 512 MiB`.
 
 ---
@@ -136,9 +136,10 @@ mmcblk0p4 (512–1,968 MiB ext4, ONLY writable user-area partition under Patch 0
    - Write 4-partition MBR (`p1` = exact `new_blocks * 8` sectors, `p2` bit-identical, `p3` `16 MiB` + `p4` remainder) + `BLKPG` partition sync, and strictly verify `Volume::open("/dev/mmcblk0p1")` sees exact `backing_size_bytes == master.volume_bytes()`.
    - Format `p3` and `p4` as `ext4`, populate `p3:/mzd-boot/factory/*`, populate `p4:/mzd-boot/os/{boot,rootfs,meta.toml}`, and commit `MZB1 v2` (`InstallComplete` → `trial_pending = 1`) + write-once `MZF1` on `boot1`.
    - Flash `~77 KiB` Stage 1 (`MZD1 abi_ver=2`) into `/dev/ffx00` tail (`1.85–2.06 s`), run `fsync` + `ioctl(BLKFLSBUF)` SHA-256 readback, and flip Sector 0 **last**.
-   - Require physical USB removal on `ActionComplete` before enabling `Restart`.
-3. **Zero-USB 100% Bone-Stock Restore Factory (`~5 s`, 0-Byte Diff):**
-   - Load verified factory MBR (`p3:/mzd-boot/factory/mbr-factory.bin`, or deterministic reconstruction matching immutable `p2`) + verified factory `/dev/ffx00` Sector 0 (preserving live valid `FactoryStock` if post-`.up`) into RAM; verify `Volume::open(p1)` clean; unmount `p3`/`p4`.
-   - Restore exact `512 B` factory 2-part MBR (`p1` expanded, `p3`/`p4` removed, `p2` untouched) + `BLKPG` sync **first**.
+   - `Install Complete` auto-restarts into the newly installed OS after `3 s` (or immediately on Commander `OK`).
+3. **Zero-USB 100% Bone-Stock Restore Factory (`~5 s`, 0-Byte Diff, `INV-05`):**
+   - Load verified factory MBR (`p3:/mzd-boot/factory/mbr-factory.bin`, or deterministic fallback reconstruction matching immutable `p2`) + verified factory `/dev/ffx00` Sector 0 (preserving live valid `FactoryStock` if post-`.up`) into RAM; dry-run verify Stock hash and `Volume::open(p1)` clean; unmount `p3`/`p4`.
+   - Restore `/dev/ffx00` Sector 0 **ONLY first** (`< 5 ms`, no-op if already `FactoryStock`) so IBC immediately boots native Stock Mazda Connect independent of `p3`/`p4`.
+   - Restore exact `512 B` factory 2-part MBR (`p1` expanded, `p3`/`p4` removed, `p2` untouched) + `BLKPG` sync.
    - Run `relrs::resize::grow_volume_with_progress("/dev/mmcblk0p1", factory_p1_bytes, no_truncate: true)` and strictly verify `Volume::open` `1:1` `backing_size_bytes == master.volume_bytes()`.
-   - **Only after `p1` is grown & verified:** restore factory `/dev/ffx00` Sector 0 (or preserve live valid `FactoryStock`) + scrub `/dev/ffx00` tail past live `stock_protected_end_excl`, then scrub `boot1` back to exact recorded factory fill (`PARTITION_ACCESS=0`).
+   - Scrub `/dev/ffx00` tail past live `stock_protected_end_excl` to `0xFE` and scrub `boot1` back to exact recorded factory fill (`PARTITION_ACCESS=0`). (`Factory Restored` auto-restarts in `3 s` when Zero-USB, or gates removal only if a USB stick is attached.)

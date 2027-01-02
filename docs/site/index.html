@@ -2370,11 +2370,11 @@ cargo run --release --bin mzd-pack -- pack \
         </div>
         <div class="benefit-card">
           <h3>Live USB hotplug: First Install (<code>~30 s</code>) &amp; ~10&ndash;25&nbsp;s Atomic Swaps</h3>
-          <p>First-time install passes all 4 read-only Storage Guards (<code>&ge; 11.0 V</code>) + a read-only <code>relrs</code> dry-run check, shrinks <code>p1</code> in place via CoW off a <strong>read-only</strong> USB stick, and creates <code>p3</code>/<code>p4</code> once in <strong><code>~30 s</code></strong> across NA/4A/EU (zero 3&nbsp;GB scratch). Later single-slot updates stage into <code>os.next/</code> and perform a power-cut-safe atomic swap in <strong>~10&ndash;25&nbsp;s</strong> with <strong>0 Mazda <code>p1</code> / NAND writes</strong>, unlocking <strong>Restart</strong> only after USB unplug.</p>
+          <p>First-time install passes all 4 read-only Storage Guards (<code>&ge; 11.0 V</code>) + a read-only <code>relrs</code> dry-run check, shrinks <code>p1</code> in place via CoW off a <strong>read-only</strong> USB stick, and creates <code>p3</code>/<code>p4</code> once in <strong><code>~30 s</code></strong> across NA/4A/EU (zero 3&nbsp;GB scratch). Later single-slot updates stage into <code>os.next/</code> and perform a power-cut-safe atomic swap in <strong>~10&ndash;25&nbsp;s</strong> with <strong>0 Mazda <code>p1</code> / NAND writes</strong>, auto-restarting into your new OS in <code>3 s</code>.</p>
         </div>
         <div class="benefit-card">
           <h3>Zero-USB Restore Factory (<code>~5 s</code>, 0-byte diff)</h3>
-          <p><strong>Never use Restore Factory just to update or switch: just plug in the new USB drive. It swaps cleanly in seconds without touching Mazda&rsquo;s storage.</strong> When selling the car, select <strong>Restore Factory</strong> (<strong>no USB drive or laptop needed</strong>, <code>&ge; 11.0 V</code>): <code>mzd-boot</code> restores the factory 2-part MBR, grows <code>p1</code> back in place via <code>relrs</code> CoW, verifies 1:1 volume integrity, reverts <code>/dev/ffx00</code> &amp; scrubs <code>boot1</code> in <strong><code>~5 s</code></strong>, and restarts straight into 100% bone-stock Mazda Connect.</p>
+          <p><strong>Never use Restore Factory just to update or switch: just plug in the new USB drive. It swaps cleanly in seconds without touching Mazda&rsquo;s storage.</strong> When selling the car, select <strong>Restore Factory</strong> (<strong>no USB drive or laptop needed</strong>, <code>&ge; 11.0 V</code>): <code>mzd-boot</code> restores <code>/dev/ffx00</code> Sector&nbsp;0 first (<code>&lt; 5 ms</code>), restores the factory 2-part MBR, grows <code>p1</code> back in place via <code>relrs</code> CoW, scrubs tail &amp; <code>boot1</code> in <strong><code>~5 s</code></strong>, and restarts straight into 100% bone-stock Mazda Connect.</p>
         </div>
       </div>
 
@@ -3583,9 +3583,9 @@ cargo run --release --bin mzd-pack -- pack \
                 <td><code>recover_interrupted_os_swap()</code> promotes complete <code>os.next</code> or restores intact <code>os.prev</code>; 3 failed trial boots fall back to Stage&nbsp;2 / Stock.</td>
               </tr>
               <tr>
-                <td><strong>Zero-USB Restore Factory (<code>~5 s</code>)</strong><br><span style="color:var(--dim);font-size:12px;">Factory 2-part MBR <strong>first</strong> &rarr; <code>relrs</code> CoW grow &rarr; 1:1 verify &rarr; <code>/dev/ffx00</code> revert &amp; <code>boot1</code> scrub</span></td>
-                <td>Stage&nbsp;1 stays active until <code>p1</code> is grown &amp; verified 1:1; then bone-stock restored</td>
-                <td>If interrupted pre-revert: <strong>Hold Back</strong> &rarr; <strong>Restore Factory</strong> resumes idempotently (zero USB). Post-revert: boots 100% bone-stock Mazda Connect.</td>
+                <td><strong>Zero-USB Restore Factory (<code>~5 s</code>, <code>INV-05</code>)</strong><br><span style="color:var(--dim);font-size:12px;"><code>/dev/ffx00</code> Sector&nbsp;0 <strong>ONLY first</strong> (<code>&lt; 5 ms</code>) &rarr; 2-part MBR &rarr; <code>relrs</code> CoW grow &rarr; tail &amp; <code>boot1</code> scrub</span></td>
+                <td>Car boots native Stock Mazda Connect from Step&nbsp;1 onward; never pairs Stage&nbsp;1 with a 2-part MBR</td>
+                <td>If interrupted mid-grow: boots Stock Mazda Connect; plugging in any USB opens Stage&nbsp;2 (<strong>Back</strong> &rarr; <strong>Restore Factory</strong>) to finish idempotently.</td>
               </tr>
             </tbody>
           </table>
@@ -3722,7 +3722,7 @@ cargo run --release --bin mzd-pack -- pack \
         <div class="grid-3">
           <div class="card">
             <h4><span class="badge b-green">GUARD #1</span> Upfront <code>boot1</code> Clean-Canvas Check</h4>
-            <p><code>verify_boot1_clean_canvas()</code> runs read-only before mounting USB RW or writing <code>journal.toml</code>, refusing unknown non-blank (<code>CMU-B1-01</code>) or undersized <code>boot1</code> (<code>CMU-B1-02</code>).</p>
+            <p><code>verify_boot1_clean_canvas()</code> runs read-only before mutating any internal partition, refusing unknown non-blank (<code>CMU-B1-01</code>) or undersized <code>boot1</code> (<code>CMU-B1-02</code>).</p>
           </div>
           <div class="card">
             <h4><span class="badge b-green">GUARD #2</span> Dynamic <code>/dev/ffx00</code> Stock Ceiling</h4>

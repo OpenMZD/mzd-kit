@@ -123,7 +123,7 @@ impl ErrorScreenKind {
                 "Your car was not modified. Restart and try again."
             }
             Self::OperationInterrupted { .. } => {
-                "Your Mazda system is safe. Restart to return to mzd-boot and retry cleanly."
+                "Your Mazda Connect data is safe. Restart to return to Mazda Connect or mzd-boot and retry cleanly."
             }
             Self::LowBatteryPreWrite { .. } => {
                 "Car battery is below 11.0 V. Start the engine and try again. No changes were made."

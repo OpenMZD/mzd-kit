@@ -22,7 +22,7 @@ Every invariant below is **fail-closed**: if any precondition cannot be verified
   - `new_p1_sectors <= factory.p1.sector_count`
   - `p3_sectors == 32_768` (`16 MiB` fixed Stage 2 RO) and `p4_sectors >= min_p4_sectors` (default `512 MiB` minimum so live `os/` + atomic `os.next/` staging + persistent state always fit safely)
 - If live `mmcblk0p1` usage leaves less than `512 MiB` for `p4` after conservative RelFS overhead + safety margin + `16 MiB` `p3`, planning **fails closed** with a clear diagnostic and refuses installation.
-- In-place RelFS shrink and grow execute exclusively via `relrs` (`default-features = false`, `#![forbid(unsafe_code)]`, `no_truncate: true`) against `/dev/mmcblk0p1` (or loopback test images), requiring clean `!has_corrupt_backup_slot`, read-only dry-run preflight before any partition write, and strict post-MBR `1:1` `backing_size_bytes == master.volume_bytes()` verification (`shrink -> 4-part MBR -> verify` on Install; `2-part factory MBR -> grow -> verify -> /dev/ffx00 revert` on Restore Factory).
+- In-place RelFS shrink and grow execute exclusively via `relrs` (`default-features = false`, `#![forbid(unsafe_code)]`, `no_truncate: true`) against `/dev/mmcblk0p1` (or loopback test images), requiring clean `!has_corrupt_backup_slot`, read-only dry-run preflight before any partition write, and strict post-MBR `1:1` `backing_size_bytes == master.volume_bytes()` verification (`shrink -> 4-part MBR -> verify` on Install; `/dev/ffx00` Sector 0 revert first -> `2-part factory MBR -> grow -> verify -> tail & boot1 scrub` on Restore Factory).
 
 ## INV-04: Sector Alignment & Bounds Checking
 - Every modified/created partition (`new_p1`, `p3`, `p4`) is aligned to `4 MiB` (`8,192`-sector) boundaries while preserving `factory.p1.start_sector` intact.
@@ -31,7 +31,7 @@ Every invariant below is **fail-closed**: if any precondition cannot be verified
 
 ## INV-05: Stage-0 Atomic Commit Ordering
 - All payload writes (relocated `resources`, `mmcblk0p3` Stage 2/factory store, `mmcblk0p4:/mzd-boot/os/`, `/dev/ffx00` tail Stage 1 SPL) must complete and pass full physical read-back SHA-256 verification (`fsync` + `ioctl(BLKFLSBUF)`) **before** flipping `/dev/ffx00` Sector 0.
-- On uninstall (`Restore Factory`), the factory 2-part MBR + in-place `relrs` grow + strict `1:1` `Volume::open` check complete **before** reverting `/dev/ffx00` Sector 0 so any mid-restore power cut keeps Stage 1 (`Hold Back` → `Restore Factory`) reachable to resume idempotently without USB media.
+- On uninstall (`Restore Factory`), factory `/dev/ffx00` Sector 0 is restored **ONLY first** (`< 5 ms`, preserving live valid `FactoryStock` if post-`.up`) strictly **before** writing the 2-part factory MBR (which removes `p3`/`p4`) so IBC immediately boots native Stock Mazda Connect independent of `p3`/`p4`, never stranding Stage 1 in a `-ENOENT` loop; only after the 2-part MBR + in-place `relrs` grow + strict `1:1` `Volume::open` verification succeed are the `/dev/ffx00` tail and `mmcblk0boot1` scrubbed.
 
 ## INV-06: Renesas VIP MCU Watchdog Keepalive
 - Stock Mazda's Renesas VIP MCU resets the i.MX6Q CPU after `~20 s` without valid SPI `0x0030` heartbeat traffic.

@@ -2,8 +2,8 @@
 //! `.mzd` OS bundle payload validation, `relrs` read-only install preflight, `p4` crash-recovery
 //! swap reconciliation, cmdline sanitization, and filesystem durability helpers.
 
-use super::{OsSwapRecovery, PathAInstallOptions, PathAOps, map_relrs_error, read_prefix_512};
-use crate::mzf1::read_mzb1_guarded;
+use super::{OsSwapRecovery, PathAInstallOptions, PathAOps, map_relrs_error};
+use crate::mzf1::{read_mzb1_guarded, read_mzf1_anchor, refresh_mzf1_anchor_from_live_stock};
 use crate::sha256::{Digest, Sha256};
 use crate::tar_stream::{MAX_CPIO_ZST_COMPRESSED_BYTES, verify_cpio_zst_reader};
 use crate::{
@@ -412,6 +412,8 @@ pub(super) enum RelFsInstallAction {
 pub(super) struct UpfrontInstallPreflight {
     pub(super) raw_factory_mbr: [u8; 512],
     pub(super) factory_s0: [u8; 512],
+    pub(super) live_stock_sha: Digest,
+    pub(super) mzf1_needs_refresh: bool,
     pub(super) installed_layout: TwoStageMbrLayout,
     pub(super) mbr_plan: Option<TwoStageInstallPlan>,
     pub(super) target_p1_bytes: u64,
@@ -478,11 +480,25 @@ pub(super) fn run_upfront_install_preflight<O: PathAOps>(
     ops.unmount_p1_if_mounted()?;
 
     // Verify /dev/ffx00 Sector 0 is valid FactoryStock (never overwrite an already-installed Stage 1
-    // via first-time install!).
-    let factory_s0 = read_prefix_512(ops.ffx00_path())?;
-    let ffx_bytes = crate::probe_ffx00_size_bytes(ops.ffx00_path())?;
-    let ffx_sectors = (ffx_bytes / (SECTOR_SIZE as u64)) as u32;
-    crate::validate_factory_sector0_for_total(&factory_s0, ffx_sectors)?;
+    // via first-time install!) and hash live protected Stock sectors strictly read-only upfront.
+    let opened_ffx = crate::ffx_io::open_target(ops.ffx00_path(), false, None)?;
+    let mut factory_s0 = [0u8; SECTOR_SIZE];
+    crate::ffx_io::read_exact_at_offset(&opened_ffx.file, &mut factory_s0, 0)?;
+    let (_tbl, ffx_layout) =
+        crate::validate_factory_sector0_for_total(&factory_s0, opened_ffx.total_sectors)?;
+    let live_stock_sha = crate::ffx_io::hash_stock_protected_range(
+        &opened_ffx.file,
+        ffx_layout.stock_protected_end_excl,
+    )?;
+    drop(opened_ffx);
+    if let Some(expected) = opts.expected_stock_sha256
+        && live_stock_sha != expected
+    {
+        return Err(OptionA2Error::IntegrityMismatch(format!(
+            "Stock protected sectors 1..={} SHA-256 mismatch before install: got {live_stock_sha}, expected {expected}",
+            ffx_layout.stock_protected_last_sector_incl()
+        )));
+    }
 
     let geom = ops.disk_geometry();
     let cur_mbr = ops.read_mbr()?;
@@ -492,11 +508,13 @@ pub(super) fn run_upfront_install_preflight<O: PathAOps>(
     // Block 0 commit before 4-part MBR commit).
     if let Ok(factory_mbr) = parse_factory_mbr_sector(&cur_mbr, geom) {
         return preflight_factory_mbr_install(
+            ops,
             &boot1,
             &p1_dev,
             cur_mbr,
             factory_mbr,
             factory_s0,
+            live_stock_sha,
             geom,
             opts,
         );
@@ -505,7 +523,15 @@ pub(super) fn run_upfront_install_preflight<O: PathAOps>(
     // Path 2: Power cut AFTER 4-part MBR commit BEFORE Stage 1 Sector 0 commit!
     if let Ok(installed) = parse_two_stage_mbr_sector(&cur_mbr, geom) {
         return preflight_partial_two_stage_mbr_install(
-            ops, &boot1, &p1_dev, &cur_mbr, installed, factory_s0, geom, opts,
+            ops,
+            &boot1,
+            &p1_dev,
+            &cur_mbr,
+            installed,
+            factory_s0,
+            live_stock_sha,
+            geom,
+            opts,
         );
     }
 
@@ -514,16 +540,71 @@ pub(super) fn run_upfront_install_preflight<O: PathAOps>(
     ))
 }
 
-fn preflight_factory_mbr_install(
+/// Strictly read-only preflight inspection of `MZF1` on `boot1` BEFORE any mutation to `p1`/MBR.
+/// Returns `Ok(true)` if an existing stale/torn pre-`.up` `MZF1` needs a fill-preserving refresh
+/// in Step 5, `Ok(false)` if `MZF1` is absent or already matches live Stock, and `Err` fail-closed
+/// if `MZF1` is corrupt/inconsistent.
+fn preflight_check_mzf1_state(
+    boot1: &Path,
+    factory_s0: &[u8; SECTOR_SIZE],
+    live_stock_sha: Digest,
+    allow_regular_file: bool,
+) -> Result<bool, OptionA2Error> {
+    match read_mzf1_anchor(boot1) {
+        Ok(None) => Ok(false),
+        Ok(Some(loaded)) => {
+            if loaded.anchor.factory_sector0 == *factory_s0
+                && loaded.anchor.stock_protected_sha256 == live_stock_sha
+            {
+                Ok(false)
+            } else {
+                // Stale pre-`.up` MZF1 (e.g. interrupted Restore followed by official `.up`):
+                // validate fill-preserving refresh dry-run upfront with zero writes!
+                let _ = refresh_mzf1_anchor_from_live_stock(
+                    boot1,
+                    factory_s0,
+                    live_stock_sha,
+                    allow_regular_file,
+                    true,
+                )?;
+                Ok(true)
+            }
+        }
+        Err(OptionA2Error::IntegrityMismatch(_)) => {
+            // Torn MZF1 refresh where Slot A != Slot B: dry-run validates whether one slot matches
+            // live Stock + identical fill (recoverable) and fails closed otherwise!
+            let _ = refresh_mzf1_anchor_from_live_stock(
+                boot1,
+                factory_s0,
+                live_stock_sha,
+                allow_regular_file,
+                true,
+            )?;
+            Ok(true)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn preflight_factory_mbr_install<O: PathAOps>(
+    ops: &O,
     boot1: &Path,
     p1_dev: &Path,
     cur_mbr: [u8; 512],
     factory_mbr: mzd_boot_layout::FactoryMbrLayout,
     factory_s0: [u8; 512],
+    live_stock_sha: Digest,
     geom: mzd_boot_layout::DiskGeometry,
     opts: &PathAInstallOptions,
 ) -> Result<UpfrontInstallPreflight, OptionA2Error> {
     crate::preflight::verify_boot1_clean_canvas(boot1, true)?;
+    let mzf1_needs_refresh = preflight_check_mzf1_state(
+        boot1,
+        &factory_s0,
+        live_stock_sha,
+        ops.write_auth().allow_regular_file,
+    )?;
     let (vol, _report, used_p1_bytes) = inspect_relfs_volume_ro(p1_dev)?;
     let block_size = u64::from(vol.master.block_size.bytes());
     let plan = plan_two_stage_install(&factory_mbr, used_p1_bytes.max(block_size), &opts.policy)
@@ -569,6 +650,8 @@ fn preflight_factory_mbr_install(
     Ok(UpfrontInstallPreflight {
         raw_factory_mbr: cur_mbr,
         factory_s0,
+        live_stock_sha,
+        mzf1_needs_refresh,
         installed_layout: plan.installed,
         mbr_plan: Some(plan),
         target_p1_bytes,
@@ -585,6 +668,7 @@ fn preflight_partial_two_stage_mbr_install<O: PathAOps>(
     cur_mbr: &[u8; 512],
     installed: mzd_boot_layout::two_stage_mbr::TwoStageMbrLayout,
     factory_s0: [u8; 512],
+    live_stock_sha: Digest,
     geom: mzd_boot_layout::DiskGeometry,
     opts: &PathAInstallOptions,
 ) -> Result<UpfrontInstallPreflight, OptionA2Error> {
@@ -600,20 +684,51 @@ fn preflight_partial_two_stage_mbr_install<O: PathAOps>(
             "existing shrunk p1 ({target_p1_bytes} B) is below required regional floor ({min_p1_bytes} B)"
         )));
     }
-    // Allow either clean boot1 or an already-written MZB1 v2 from an interrupted Step 6.
-    let boot1_clean = crate::preflight::verify_boot1_clean_canvas(boot1, true).is_ok();
-    let boot1_has_matching_mzb1 = read_mzb1_guarded(boot1, ops.write_auth().allow_regular_file)?
-        .is_some_and(|arb| {
-            arb.block.p3_start_lba == installed.p3.start_sector
+
+    // Strictly verify `boot1`: accept cleanly blank `0x00`/`0xFF` OR an already-written `MZB1 v2`
+    // whose `p3`/`p4` geometry matches `installed` (plus valid/refreshable `MZF1`). Propagate any
+    // non-`SafetyInterlock` I/O or validation error loudly instead of swallowing it!
+    let allow_regular = ops.write_auth().allow_regular_file;
+    let boot1_blank = match crate::preflight::verify_boot1_clean_canvas(boot1, false) {
+        Ok(_) => true,
+        Err(OptionA2Error::SafetyInterlock(_)) => false,
+        Err(e) => return Err(e),
+    };
+    let mzf1_needs_refresh = if boot1_blank {
+        false
+    } else {
+        // Still enforce boot1 >= 512 KiB and no unrecognized non-MZB1/MZF1 garbage!
+        crate::preflight::verify_boot1_clean_canvas(boot1, true)?;
+        let mzb1 = read_mzb1_guarded(boot1, allow_regular)?;
+        if let Some(ref arb) = mzb1 {
+            let geom_matches = arb.block.p3_start_lba == installed.p3.start_sector
                 && arb.block.p3_sectors == installed.p3.sector_count
                 && arb.block.p4_start_lba == installed.p4.start_sector
-                && arb.block.p4_sectors == installed.p4.sector_count
-        });
-    if !boot1_clean && !boot1_has_matching_mzb1 {
-        return Err(OptionA2Error::SafetyInterlock(
-            "boot1 contains unexpected non-factory data on partial 4-partition MBR".to_string(),
-        ));
-    }
+                && arb.block.p4_sectors == installed.p4.sector_count;
+            if !geom_matches {
+                return Err(OptionA2Error::SafetyInterlock(format!(
+                    "boot1 MZB1 geometry (p3={}..+{}, p4={}..+{}) does not match partial 4-partition MBR (p3={}..+{}, p4={}..+{})",
+                    arb.block.p3_start_lba,
+                    arb.block.p3_sectors,
+                    arb.block.p4_start_lba,
+                    arb.block.p4_sectors,
+                    installed.p3.start_sector,
+                    installed.p3.sector_count,
+                    installed.p4.start_sector,
+                    installed.p4.sector_count,
+                )));
+            }
+        }
+        let mzf1_refresh =
+            preflight_check_mzf1_state(boot1, &factory_s0, live_stock_sha, allow_regular)?;
+        let has_mzf1 = mzf1_refresh || read_mzf1_anchor(boot1)?.is_some();
+        if mzb1.is_none() && !has_mzf1 {
+            return Err(OptionA2Error::SafetyInterlock(
+                "boot1 contains unexpected non-factory data on partial 4-partition MBR".to_string(),
+            ));
+        }
+        mzf1_refresh
+    };
 
     let (vol, _report, _used) = inspect_relfs_volume_ro(p1_dev)?;
     if vol.backing_size_bytes != vol.master.volume_bytes()
@@ -629,6 +744,8 @@ fn preflight_partial_two_stage_mbr_install<O: PathAOps>(
     Ok(UpfrontInstallPreflight {
         raw_factory_mbr,
         factory_s0,
+        live_stock_sha,
+        mzf1_needs_refresh,
         installed_layout: installed,
         mbr_plan: None,
         target_p1_bytes,

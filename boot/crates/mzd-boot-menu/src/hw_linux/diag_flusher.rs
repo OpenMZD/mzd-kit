@@ -12,7 +12,7 @@ type DiagFlushJobResult = (Result<crate::diag_log::FlushOutcome, String>, Vec<St
 /// Non-blocking ~5 s periodic USB diagnostic log flusher (`mzd-drive-logs/mzd-boot.log`).
 /// Strictly opt-in (`MZD_DRIVE_DIAG` regular non-symlink file on a removable FAT32 USB drive),
 /// runs off the VIP SPI Commander thread via [`NonBlockingJob`], and stays mutually exclusive
-/// with `LiveUsbScanner` and `LiveScratchScanner`.
+/// with `LiveUsbScanner`.
 pub(super) struct LiveDiagLogFlusher {
     ignored_devs: Vec<String>,
     in_flight: Option<NonBlockingJob<DiagFlushJobResult>>,

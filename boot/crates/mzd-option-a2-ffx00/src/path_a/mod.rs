@@ -19,17 +19,18 @@
 //!    `rename(os.next -> os)` + dir `fsync` -> optionally updates Stage 1 (`0` NAND writes when
 //!    SHA-256 matches!) -> commits `MZB1 v2` (`trial_pending = true`, `default_os = custom`,
 //!    `next_action = InstallComplete`) -> cleans `os.prev`.
-//! 3. **Zero-USB Factory Restore (`~5 s`, zero USB required):**
-//!    Loads verified factory MBR (`p3:/mzd-boot/factory/mbr-factory.bin` or bit-exact deterministic
+//! 3. **Zero-USB Factory Restore (`~5 s`, zero USB required, `INV-05` power-cut safe):**
+//!    Loads verified factory MBR (`p3:/mzd-boot/factory/mbr-factory.bin` or deterministic fallback
 //!    reconstruction matching immutable `p2`) + verified factory `/dev/ffx00` Sector 0 (preserving
 //!    live valid `FactoryStock` Sector 0 if post-`.up`) into RAM -> verifies `Volume::open(p1)`
 //!    clean -> unmounts `p3`/`p4` ->
-//!    (1) Restores exact factory 2-partition MBR + partition sync FIRST,
-//!    (2) Grows `p1` in place via `relrs::resize::grow_volume_with_progress`,
-//!    (3) Strictly verifies `Volume::open` exact `1:1` `backing_size_bytes == master.volume_bytes()`,
-//!    (4) ONLY AFTER `p1` is grown & verified: restores factory `/dev/ffx00` Sector 0 (or preserves
-//!    live `FactoryStock`) + scrubs `/dev/ffx00` tail past live `stock_protected_end_excl`,
-//!    then scrubs `mmcblk0boot1` to `boot1_factory_fill` (`EXT_CSD[179] = 0` restored).
+//!    (1) Atomically restores `/dev/ffx00` Sector 0 **ONLY** first (`< 5 ms`, no-op if already
+//!    `FactoryStock`, so IBC immediately boots Stock Mazda Connect independent of `p3`/`p4`),
+//!    (2) Restores exact factory 2-partition MBR + partition sync,
+//!    (3) Grows `p1` in place via `relrs::resize::grow_volume_with_progress` and strictly verifies
+//!    `Volume::open` exact `1:1` `backing_size_bytes == master.volume_bytes()`,
+//!    (4) Scrubs `/dev/ffx00` tail past live `stock_protected_end_excl` and scrubs `mmcblk0boot1`
+//!    to `boot1_factory_fill` (`EXT_CSD[179] = 0` restored).
 
 mod install;
 mod payloads;
@@ -45,9 +46,7 @@ pub use install::execute_path_a_install;
 pub use payloads::{
     p3_stage2_overlay_matches_sha256, recover_interrupted_os_swap, sanitize_two_stage_slot_cmdline,
 };
-pub use progress::{
-    EtaSmoother, PathAProgressPhase, ProgressEmitKind, ProgressEmitThrottle, format_dynamic_eta,
-};
+pub use progress::{PathAProgressPhase, ProgressEmitKind, ProgressEmitThrottle};
 pub use staging::stage_two_stage_p3_factory_files;
 pub use uninstall::execute_path_a_uninstall;
 pub use update::{
@@ -200,7 +199,6 @@ pub struct PathAUninstallReport {
 /// Options controlling Zero-USB `relrs` in-place grow Restore Factory.
 #[derive(Debug, Clone)]
 pub struct PathAUninstallOptions {
-    pub os_name: String,
     pub expected_stock_sha256: Option<Digest>,
     pub stock_toob_fallback: Option<PathBuf>,
 }

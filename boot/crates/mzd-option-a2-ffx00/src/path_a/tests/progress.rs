@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Unit tests for `ProgressEmitThrottle` and `EtaSmoother`.
+//! Unit tests for `ProgressEmitThrottle`.
 
-use crate::path_a::{EtaSmoother, PathAProgressPhase, ProgressEmitKind, ProgressEmitThrottle};
+use crate::path_a::{PathAProgressPhase, ProgressEmitKind, ProgressEmitThrottle};
 use std::time::{Duration, Instant};
 
 #[test]
@@ -136,18 +136,6 @@ fn progress_emit_throttle_enforces_500ms_visual_cadence_and_eta_hysteresis() {
         ),
         ProgressEmitKind::FullUiAndSerial
     );
-
-    // EtaSmoother hysteresis: 100 rapid 240 s <-> 245 s oscillations hold "About 4 min remaining"!
-    let mut sm = EtaSmoother::new();
-    assert_eq!(sm.format_remaining_secs(240), "About 4 min remaining");
-    for i in 0..100u64 {
-        let rem = if i % 2 == 0 { 242 } else { 239 };
-        assert_eq!(sm.format_remaining_secs(rem), "About 4 min remaining");
-    }
-    assert_eq!(sm.format_remaining_secs(256), "About 5 min remaining");
-    assert_eq!(sm.format_remaining_secs(44), "Less than 1 min remaining");
-    assert_eq!(sm.format_remaining_secs(59), "Less than 1 min remaining");
-    assert_eq!(sm.format_remaining_secs(60), "About 1 min remaining");
 
     // Monotonic pct latch MUST prevent `22% -> 9%` backward percentage jumps!
     let mut mono = ProgressEmitThrottle::new();
