@@ -169,9 +169,6 @@ impl AudioController {
         st: AmpStatus2Snapshot,
         now_ms: u64,
     ) -> Option<AmpStatus2Outcome> {
-        if let Some(m) = st.system_mute {
-            self.amp.sys_mute = m;
-        }
         if let Some(a) = st.bthf_vol_active {
             self.amp.groups.bthf = a;
         }

@@ -212,17 +212,6 @@ impl MzdCoreEngine {
             .recompute_all_gates(now_ms, &mut self.flight, out);
     }
 
-    fn handle_bus_door_unlock_wake(&mut self, now_ms: u64, out: &mut EngineStepOutput) {
-        let acts = self.power.on_door_unlock(now_ms);
-        if !acts.is_empty() {
-            self.flight
-                .record(now_ms, "power", "prewake source=vip_unlock");
-        }
-        self.apply_power_actions(acts, now_ms, out);
-        out.hal_events.push(HalEvent::DoorUnlockWake);
-        out.hal_events.push(self.power.to_hal_event(now_ms));
-    }
-
     fn handle_bus_reverse_raw(&mut self, raw: bool, now_ms: u64, out: &mut EngineStepOutput) {
         if let Some(latched) = self.vip_debouncer.update(raw, now_ms) {
             self.dual_rev.set_vip(latched);
@@ -366,7 +355,6 @@ impl MzdCoreEngine {
         match ev {
             E::BusHello => self.handle_bus_hello(t, o),
             E::VbsReady => self.handle_bus_vbs_ready(t),
-            E::HeartbeatRequest => {}
             E::Input(inp) => self.process_input(*inp, t, o),
             E::VipSwitchRaw {
                 msg_id: m,
@@ -384,7 +372,6 @@ impl MzdCoreEngine {
             E::WasherLevelEquipped(e) => self.warnings.on_washer_lvl_equipped(*e, t, f, o),
             E::SafeShutdown => self.handle_bus_safe_sd(t, o, nl),
             E::BatteryMv(mv) => self.handle_bus_battery_mv(*mv, t, o, nl),
-            E::DoorUnlockWake => self.handle_bus_door_unlock_wake(t, o),
             E::HudEquipment {
                 equipped,
                 active,
@@ -545,14 +532,5 @@ impl MzdCoreEngine {
             }
         }
         changed.then(|| self.tuner.to_hal_event())
-    }
-
-    pub fn on_rds_update(&mut self, update: &crate::rds::RdsMetadataUpdate) -> Option<HalEvent> {
-        if self.tuner.bus_tx_enabled && !self.fm_station_active() {
-            return None;
-        }
-        self.tuner
-            .apply_rds_update(update)
-            .then(|| self.tuner.to_hal_event())
     }
 }

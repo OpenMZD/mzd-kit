@@ -6,20 +6,14 @@ use crate::rds::{RdsGroupDecoder, RdsMetadataUpdate, RdsRawGroup};
 use crate::settings::{SettingWriteContext, VehicleSettingsController, VehicleSettingsStep};
 use mzd_protocol::{
     AckStatus, CapabilitySupport, HalEvent, HudGuidanceSource, RadioBand, VehicleRegion,
-    VehicleSettingDescriptor, VehicleSettingKey, VehicleSettingValue, AM_NA_MAX_KHZ, AM_NA_MIN_KHZ,
-    AM_NA_STEP_KHZ, FM_NA_MAX_KHZ, FM_NA_MIN_KHZ, FM_NA_STEP_KHZ,
+    VehicleSettingDescriptor, VehicleSettingKey, VehicleSettingValue, AM_NA_MIN_KHZ,
+    AM_NA_STEP_KHZ, FM_NA_MIN_KHZ, FM_NA_STEP_KHZ,
 };
 
 pub const FM_MIN_KHZ: u32 = FM_NA_MIN_KHZ;
-pub const FM_MAX_KHZ: u32 = FM_NA_MAX_KHZ;
 pub const FM_STEP_KHZ: u32 = FM_NA_STEP_KHZ;
 pub const AM_MIN_KHZ: u32 = AM_NA_MIN_KHZ;
-pub const AM_MAX_KHZ: u32 = AM_NA_MAX_KHZ;
 pub const AM_STEP_KHZ: u32 = AM_NA_STEP_KHZ;
-
-pub const fn is_valid_frequency(band: RadioBand, freq_khz: u32) -> bool {
-    band.is_valid_frequency(VehicleRegion::NorthAmerica, freq_khz)
-}
 
 #[derive(Debug, Clone)]
 pub struct TunerController {

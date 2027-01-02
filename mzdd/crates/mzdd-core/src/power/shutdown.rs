@@ -12,10 +12,6 @@ use mzd_protocol::{
 };
 
 impl PowerSupervisor {
-    pub fn on_safe_shutdown(&mut self, now_ms: u64) -> Vec<PowerAction> {
-        self.on_safe_shutdown_with_reverse(now_ms, false)
-    }
-
     /// Handle VIP `MSG_SAFE_SHUTDOWN` (`0x00e1`) using [`SafeShutdownLatch`] and [`PowerLifecycle`].
     pub fn on_safe_shutdown_with_reverse(
         &mut self,
@@ -90,11 +86,6 @@ impl PowerSupervisor {
             return self.finish_powerdown();
         }
         Vec::new()
-    }
-
-    pub fn set_client_power_hold(&mut self, hold: bool, now_ms: u64) -> Vec<PowerAction> {
-        self.set_client_power_hold_checked(hold, now_ms, false)
-            .unwrap_or_default()
     }
 
     /// Assert or release Guest `CmdPowerHold` (fail-closed `InhibitedByReverse` on release in Reverse).
@@ -225,11 +216,6 @@ impl PowerSupervisor {
             };
             self.hw_power_hold = held;
         }
-    }
-
-    pub fn on_guest_powerdown_ready(&mut self, now_ms: u64) -> Vec<PowerAction> {
-        self.on_guest_powerdown_ready_checked(now_ms, false)
-            .unwrap_or_default()
     }
 
     /// Guest confirmed `$MZD_GUEST_DIR` flush complete (`CmdPowerdownReady`) at monotonic `now_ms`.

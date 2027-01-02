@@ -3,10 +3,6 @@
 
 /// Maximum Mazda Gen-1 LVDS UART1 backlight PWM value (`0..=10000`, `0.01%` duty units).
 pub const LVDS_BRIGHTNESS_MAX: u16 = 10_000;
-/// Verbatim Stock Mazda `74.00.324A` Day default (`DP0`, step `0` = `5000`).
-pub const DEFAULT_DAY_BRIGHTNESS: u16 = 5_000;
-/// Verbatim Stock Mazda `74.00.324A` Night default (`NP0`, step `0` = `150`).
-pub const DEFAULT_NIGHT_BRIGHTNESS: u16 = 150;
 /// FMVSS 111 minimum visible Night Reverse camera backlight (Stock `NP0` floor `233`).
 pub const REVERSE_MIN_NIGHT_PWM: u16 = 233;
 /// FMVSS 111 minimum visible Day Reverse camera backlight (Stock `DM5` floor `1500`).
@@ -65,11 +61,7 @@ pub fn percent_to_stock_pwm(percent: u8, night_mode: bool, reverse: bool) -> u16
     let frac = scaled - (idx as u32 * 100);
     let lo = u32::from(curve[idx]);
     let hi = u32::from(curve[idx + 1]);
-    let raw = if hi >= lo {
-        lo + ((hi - lo) * frac + 50) / 100
-    } else {
-        lo - ((lo - hi) * frac + 50) / 100
-    } as u16;
+    let raw = (lo + ((hi - lo) * frac + 50) / 100) as u16;
     if reverse {
         let floor = if night_mode {
             REVERSE_MIN_NIGHT_PWM
@@ -139,10 +131,6 @@ impl Default for TransientScaleState {
 impl TransientScaleState {
     pub(super) fn cur_x1000(&self) -> u32 {
         self.cur_x1000
-    }
-
-    pub(super) fn target_pct(&self) -> u8 {
-        (self.target_x1000 / 1_000) as u8
     }
 
     pub(super) fn is_ramping(&self) -> bool {

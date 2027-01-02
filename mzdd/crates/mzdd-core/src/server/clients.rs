@@ -45,11 +45,6 @@ impl ClientSlot {
         }
     }
 
-    /// Number of encoded outbound frames currently queued behind socket backpressure.
-    pub fn pending_write_count(&self) -> usize {
-        self.outbound.len()
-    }
-
     /// True when at least one outbound frame is waiting for `POLLOUT` / `EPOLLOUT`.
     pub fn has_pending_writes(&self) -> bool {
         self.outbound.has_pending()

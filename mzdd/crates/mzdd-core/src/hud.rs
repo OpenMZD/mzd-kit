@@ -21,7 +21,6 @@ pub const HUD_DIST_UNIT_NONE: u8 = 0;
 pub const HUD_DIST_UNIT_METERS: u8 = 1;
 pub const HUD_DIST_UNIT_MILES: u8 = 2;
 pub const HUD_DIST_UNIT_KILOMETERS: u8 = 3;
-pub const HUD_DIST_UNIT_YARDS: u8 = 4;
 pub const HUD_DIST_UNIT_FEET: u8 = 5;
 
 // Wire speed-limit units (`svcjcinavi.so @ 0x5cd60..0x5cdb0` remapped table)
@@ -117,6 +116,17 @@ fn roundabout_exit_heuristic_to_dir_icon(lht: bool, exit_number: u32) -> u8 {
     roundabout_angle_to_dir_icon(lht, deg)
 }
 
+#[inline]
+fn parse_roundabout_side(rest: &str) -> Option<(bool, &str)> {
+    let (side, value) = rest.split_once(':')?;
+    let lht = match side.trim() {
+        "R" | "r" => false,
+        "L" | "l" => true,
+        _ => return None,
+    };
+    Some((lht, value.trim()))
+}
+
 /// Map a normalized maneuver string from [`mzd_protocol::HalCommand::SetHudNav`] to its exact
 /// Mazda Gen-1 ADD HUD `dirIcon` wire code (`0..=60`, `0` = Clear / None).
 pub fn map_maneuver_to_dir_icon(maneuver: &str) -> u8 {
@@ -148,53 +158,22 @@ pub fn map_maneuver_to_dir_icon(maneuver: &str) -> u8 {
         _ => {}
     }
 
-    if let Some(rest) = s.strip_prefix("RoundaboutAngle:") {
-        let mut parts = rest.splitn(2, ':');
-        let Some(side) = parts.next() else {
-            return 0;
-        };
-        let Some(deg_s) = parts.next() else {
-            return 0;
-        };
-        let lht = match side.trim() {
-            "R" | "r" => false,
-            "L" | "l" => true,
-            _ => return 0,
-        };
-        if let Ok(deg) = deg_s.trim().parse::<i16>() {
-            return roundabout_angle_to_dir_icon(lht, deg);
-        }
-        return 0;
+    if let Some((lht, deg_s)) = s
+        .strip_prefix("RoundaboutAngle:")
+        .and_then(parse_roundabout_side)
+    {
+        return deg_s
+            .parse::<i16>()
+            .map_or(0, |deg| roundabout_angle_to_dir_icon(lht, deg));
     }
 
-    if let Some(rest) = s.strip_prefix("RoundaboutExit:") {
-        let mut parts = rest.splitn(2, ':');
-        let Some(side) = parts.next() else {
-            return 0;
-        };
-        let Some(n_s) = parts.next() else {
-            return 0;
-        };
-        let lht = match side.trim() {
-            "R" | "r" => false,
-            "L" | "l" => true,
-            _ => return 0,
-        };
-        if let Ok(n) = n_s.trim().parse::<u32>() {
-            return roundabout_exit_heuristic_to_dir_icon(lht, n);
-        }
-        return 0;
-    }
-
-    // Legacy Rust `Debug` formatting fallback: `"RoundaboutExit { exit_number: n }"`
-    if let Some(rest) = s.strip_prefix("RoundaboutExit") {
-        if let Some(pos) = rest.find("exit_number:") {
-            let after = rest[pos + "exit_number:".len()..].trim();
-            let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
-            if let Ok(n) = digits.parse::<u32>() {
-                return roundabout_exit_heuristic_to_dir_icon(false, n);
-            }
-        }
+    if let Some((lht, n_s)) = s
+        .strip_prefix("RoundaboutExit:")
+        .and_then(parse_roundabout_side)
+    {
+        return n_s
+            .parse::<u32>()
+            .map_or(0, |n| roundabout_exit_heuristic_to_dir_icon(lht, n));
     }
 
     0

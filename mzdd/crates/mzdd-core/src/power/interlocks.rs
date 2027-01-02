@@ -178,11 +178,6 @@ impl EarlyBootBackTrigger {
         }
     }
 
-    pub fn disarm(&mut self) {
-        self.armed = false;
-        self.back_pressed_since_ms = None;
-    }
-
     fn check_hold_elapsed(&mut self, now_ms: u64) -> bool {
         if let Some(t0) = self.back_pressed_since_ms {
             if now_ms.saturating_sub(t0) >= EARLY_BOOT_BACK_HOLD_MS {

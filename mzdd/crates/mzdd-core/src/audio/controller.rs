@@ -38,7 +38,6 @@ pub struct AmpStatus2Outcome {
 #[derive(Debug, Clone)]
 pub struct AudioController {
     pub(super) bose_amp: bool,
-    pub(super) eq_live_tx_enabled: bool,
     pub(super) mic_enabled: bool,
     pub(super) volumes: VolumeBank,
     pub(super) focus: AudioFocusState,
@@ -59,7 +58,6 @@ impl AudioController {
         }
         Self {
             bose_amp,
-            eq_live_tx_enabled: true,
             mic_enabled: false,
             volumes: VolumeBank::new(stealth_muted),
             focus: AudioFocusState::default(),
@@ -416,7 +414,7 @@ impl AudioController {
         }
         let clamped = param.clamp(value);
         self.eq.insert(param, clamped);
-        if self.eq_live_tx_enabled && !self.volumes.stealth_muted {
+        if !self.volumes.stealth_muted {
             self.pending_eq_tx
                 .insert(param, (clamped, now_ms.saturating_add(EQ_TX_SETTLE_MS)));
             Ok(Some(HwBusCommand::TauEq {
@@ -429,7 +427,7 @@ impl AudioController {
     }
 
     pub fn eq_descriptors(&self) -> Vec<AudioEqDescriptor> {
-        AudioEqParam::canonical_descriptors(self.bose_amp, self.eq_live_tx_enabled)
+        AudioEqParam::canonical_descriptors(self.bose_amp, true)
     }
 
     pub fn is_ducked(&self) -> bool {

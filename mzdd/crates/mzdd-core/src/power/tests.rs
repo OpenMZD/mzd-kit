@@ -310,7 +310,7 @@ fn safe_shutdown_ignores_lagging_can_ignition_frames() {
     let mut ss = PowerSupervisor::new(PowerConfig::default());
     let _ = ss.on_gpio106_acc(true, 100, false);
     let _ = ss.on_battery_sample(11_400, 900, false);
-    assert!(ss.on_safe_shutdown(1_000).is_empty());
+    assert!(ss.on_safe_shutdown_with_reverse(1_000, false).is_empty());
     assert_eq!(
         ss.safe_shutdown(),
         SafeShutdownLatch::PendingCrankDebounce { armed_at_ms: 1_000 }
@@ -332,7 +332,7 @@ fn safe_shutdown_ignores_lagging_can_ignition_frames() {
         prewake_timeout_ms: PREWAKE_DEFAULT_HOLD_MS,
         init_acc_on: false,
     });
-    let ss_pw_acts = ss_pw.on_safe_shutdown(1_000);
+    let ss_pw_acts = ss_pw.on_safe_shutdown_with_reverse(1_000, false);
     assert_eq!(ss_pw.safe_shutdown(), SafeShutdownLatch::Confirmed);
     assert!(ss_pw.is_quiescing());
     assert!(ss_pw_acts.contains(&PowerAction::EmitShutdown {
@@ -370,7 +370,7 @@ fn starter_crank_rides_through_koeo_low_voltage_and_transient_safe_shutdown() {
     let mut p2 = PowerSupervisor::new(PowerConfig::default());
     let _ = p2.on_battery_sample(11_463, 1_000, false);
     assert!(p2.on_gpio106_acc(false, 2_000, false).is_empty());
-    assert!(p2.on_safe_shutdown(2_100).is_empty());
+    assert!(p2.on_safe_shutdown_with_reverse(2_100, false).is_empty());
     assert!(p2.is_safe_shutdown_pending());
     assert!(p2.tick(3_000, false).is_empty());
     let rec2 = p2.on_gpio106_acc(true, 3_200, false);
@@ -384,7 +384,7 @@ fn starter_crank_rides_through_koeo_low_voltage_and_transient_safe_shutdown() {
     // (b2) Transient 0x00E1 while ACC stays ON & voltage recovers (> 11.5 V) cancels at +3 s.
     let mut p2b = PowerSupervisor::new(PowerConfig::default());
     let _ = p2b.on_battery_sample(11_400, 1_000, false);
-    assert!(p2b.on_safe_shutdown(2_000).is_empty());
+    assert!(p2b.on_safe_shutdown_with_reverse(2_000, false).is_empty());
     let _ = p2b.on_battery_sample(14_100, 3_500, false);
     assert!(p2b
         .tick(2_000 + SAFE_SHUTDOWN_CRANK_DEBOUNCE_MS - 1, false)
@@ -402,7 +402,7 @@ fn genuine_safe_shutdown_and_park_fire_in_all_phases() {
     let mut p3 = PowerSupervisor::new(PowerConfig::default());
     let _ = p3.on_battery_sample(12_600, 1_000, false);
     assert!(p3.on_gpio106_acc(false, 2_000, false).is_empty());
-    assert!(p3.on_safe_shutdown(2_100).is_empty());
+    assert!(p3.on_safe_shutdown_with_reverse(2_100, false).is_empty());
     assert!(p3.tick(4_999, false).is_empty());
     assert_eq!(
         p3.tick(5_000, false),
@@ -419,7 +419,7 @@ fn genuine_safe_shutdown_and_park_fire_in_all_phases() {
         init_acc_on: false,
     });
     assert_eq!(
-        p4.on_safe_shutdown(1_000),
+        p4.on_safe_shutdown_with_reverse(1_000, false),
         vec![PowerAction::EmitShutdown {
             reason: ShutdownReason::LowVoltage,
             deadline_ms: GUEST_QUIESCE_BUDGET_MS,
@@ -429,7 +429,7 @@ fn genuine_safe_shutdown_and_park_fire_in_all_phases() {
     // 0x00E1 during Running with sustained <= 11.5 V -> LowVoltage at +3 s.
     let mut p5 = PowerSupervisor::new(PowerConfig::default());
     let _ = p5.on_battery_sample(11_200, 1_000, false);
-    assert!(p5.on_safe_shutdown(2_000).is_empty());
+    assert!(p5.on_safe_shutdown_with_reverse(2_000, false).is_empty());
     assert!(p5.tick(4_999, false).is_empty());
     assert_eq!(
         p5.tick(5_000, false),
@@ -441,14 +441,14 @@ fn genuine_safe_shutdown_and_park_fire_in_all_phases() {
 
     // 0x00E1 during post-drive PowerHold (after 3 s AccOffDebounce) -> immediate LowVoltage.
     let mut p6 = PowerSupervisor::new(PowerConfig::default());
-    let _ = p6.set_client_power_hold(true, 100);
+    let _ = p6.set_client_power_hold_checked(true, 100, false).unwrap();
     let _ = p6.on_battery_sample(12_600, 200, false);
     assert!(p6.on_gpio106_acc(false, 1_000, false).is_empty());
     assert_eq!(p6.power_phase(), PowerPhase::AccOffDebounce);
     assert!(p6.tick(1_000 + ACC_OFF_DEBOUNCE_MS, false).is_empty());
     assert_eq!(p6.power_phase(), PowerPhase::PowerHold);
     assert_eq!(
-        p6.on_safe_shutdown(4_500),
+        p6.on_safe_shutdown_with_reverse(4_500, false),
         vec![PowerAction::EmitShutdown {
             reason: ShutdownReason::LowVoltage,
             deadline_ms: GUEST_QUIESCE_BUDGET_MS,
@@ -473,7 +473,9 @@ fn genuine_safe_shutdown_and_park_fire_in_all_phases() {
 fn safe_shutdown_fails_closed_without_fresh_healthy_battery_and_tracks_ignition() {
     // Absent battery fails closed to LowVoltage at +3 s.
     let mut p_nobatt = PowerSupervisor::new(PowerConfig::default());
-    assert!(p_nobatt.on_safe_shutdown(2_000).is_empty());
+    assert!(p_nobatt
+        .on_safe_shutdown_with_reverse(2_000, false)
+        .is_empty());
     assert!(p_nobatt.tick(4_999, false).is_empty());
     assert_eq!(
         p_nobatt.tick(5_000, false),
@@ -487,7 +489,9 @@ fn safe_shutdown_fails_closed_without_fresh_healthy_battery_and_tracks_ignition(
     // Stale battery (> BATTERY_MAX_AGE_MS) fails closed to LowVoltage at +3 s.
     let mut p_stale = PowerSupervisor::new(PowerConfig::default());
     let _ = p_stale.on_battery_sample(12_600, 1_000, false);
-    assert!(p_stale.on_safe_shutdown(20_000).is_empty());
+    assert!(p_stale
+        .on_safe_shutdown_with_reverse(20_000, false)
+        .is_empty());
     assert!(p_stale.tick(22_999, false).is_empty());
     assert_eq!(
         p_stale.tick(23_000, false),
@@ -515,7 +519,7 @@ fn safe_shutdown_fails_closed_without_fresh_healthy_battery_and_tracks_ignition(
     // Pending 0x00E1 preserves change-driven Start -> Run updates without cancelling 0x00E1.
     let mut p_ign = PowerSupervisor::new(PowerConfig::default());
     let _ = p_ign.on_ignition(IgnitionState::Start, 1_000);
-    assert!(p_ign.on_safe_shutdown(2_000).is_empty());
+    assert!(p_ign.on_safe_shutdown_with_reverse(2_000, false).is_empty());
     assert!(p_ign.on_ignition(IgnitionState::Run, 2_500).is_empty());
     assert_eq!(p_ign.ignition, IgnitionState::Run);
     assert!(p_ign.is_safe_shutdown_pending());
@@ -595,7 +599,7 @@ fn power_lifecycle_preserves_stealth_dark_across_reverse_pause_and_guest_ack() {
     // Dying-alternator Quiescing while acc_on == true never regresses to AccOffDebounce on ACC OFF.
     let mut alt = PowerSupervisor::new(PowerConfig::default());
     let _ = alt.on_battery_sample(11_200, 1_000, false);
-    assert!(alt.on_safe_shutdown(2_000).is_empty());
+    assert!(alt.on_safe_shutdown_with_reverse(2_000, false).is_empty());
     assert_eq!(alt.tick(5_000, false).len(), 1);
     assert!(alt.acc_on() && alt.is_quiescing());
     assert!(alt.on_gpio106_acc(false, 5_050, false).is_empty());
@@ -631,7 +635,9 @@ fn door_unlock_blocked_in_prewake_power_hold_quiescing_powering_down_and_safe_sh
         prewake_timeout_ms: PREWAKE_DEFAULT_HOLD_MS,
         init_acc_on: true,
     });
-    let _ = ph.set_client_power_hold(true, 1_000);
+    let _ = ph
+        .set_client_power_hold_checked(true, 1_000, false)
+        .unwrap();
     let _ = ph.on_gpio106_acc(false, 2_000, false);
     assert!(ph.on_door_unlock(2_500).is_empty() && ph.power_phase() == PowerPhase::AccOffDebounce);
     assert!(ph.tick(2_000 + ACC_OFF_DEBOUNCE_MS, false).is_empty());
@@ -647,7 +653,7 @@ fn door_unlock_blocked_in_prewake_power_hold_quiescing_powering_down_and_safe_sh
         prewake_timeout_ms: PREWAKE_DEFAULT_HOLD_MS,
         init_acc_on: true,
     });
-    let _ = ss.on_safe_shutdown(1_000);
+    let _ = ss.on_safe_shutdown_with_reverse(1_000, false);
     let _ = ss.on_gpio106_acc(false, 1_500, false);
     assert!(ss.on_door_unlock(1_600).is_empty() && ss.power_phase() == PowerPhase::AccOffDebounce);
 
@@ -715,7 +721,7 @@ fn quiesce_flush_only_arms_on_acc_off_and_retract_preserves_original_deadline() 
         prewake_timeout_ms: PREWAKE_DEFAULT_HOLD_MS,
         init_acc_on: false,
     });
-    assert!(!lv.on_safe_shutdown(1_000).is_empty());
+    assert!(!lv.on_safe_shutdown_with_reverse(1_000, false).is_empty());
     lv.begin_quiesce_flush();
     let lv_rel = lv.on_guest_powerdown_ready_checked(1_010, false).unwrap();
     assert_eq!(
@@ -764,7 +770,7 @@ fn sim_door_unlock_allows_acc_off_quiescing_and_powering_down() {
     let mut pd = PowerSupervisor::new(sim_cfg);
     pd.set_can_sleep_gate(false);
     let _ = pd.on_sim_acc_changed(false, IgnitionState::Off, 1_000, false, true);
-    let _ = pd.on_guest_powerdown_ready(1_010);
+    let _ = pd.on_guest_powerdown_ready_checked(1_010, false).unwrap();
     assert_eq!(pd.power_phase(), PowerPhase::PoweringDown);
     assert!(!pd.is_power_hold_active());
     assert!(pd.on_door_unlock(1_200).is_empty());
@@ -795,14 +801,14 @@ fn sim_door_unlock_rejects_power_hold_low_voltage_safe_shutdown_and_deferred_rev
     };
 
     let mut ph = PowerSupervisor::new(sim_cfg);
-    let _ = ph.set_client_power_hold(true, 500);
+    let _ = ph.set_client_power_hold_checked(true, 500, false).unwrap();
     let _ = ph.on_sim_acc_changed(false, IgnitionState::Off, 1_000, false, true);
     assert_eq!(ph.power_phase(), PowerPhase::PowerHold);
     assert!(ph.on_sim_door_unlock(1_100).is_empty());
 
     let mut ss = PowerSupervisor::new(sim_cfg);
     let _ = ss.on_sim_acc_changed(false, IgnitionState::Off, 1_000, false, true);
-    let _ = ss.on_safe_shutdown(1_050);
+    let _ = ss.on_safe_shutdown_with_reverse(1_050, false);
     assert!(ss.on_sim_door_unlock(1_100).is_empty());
 
     let mut rev_def = PowerSupervisor::new(sim_cfg);
@@ -818,7 +824,9 @@ fn sim_door_unlock_rejects_power_hold_low_voltage_safe_shutdown_and_deferred_rev
     // LowVoltage quiesce (even if voltage recovers above cutoff and safe_shutdown was never seen)
     // MUST still reject on_sim_door_unlock because reason != ShutdownReason::AccOff.
     let mut lv_reason = PowerSupervisor::new(sim_cfg);
-    let _ = lv_reason.set_client_power_hold(true, 100);
+    let _ = lv_reason
+        .set_client_power_hold_checked(true, 100, false)
+        .unwrap();
     let _ = lv_reason.on_sim_acc_changed(false, IgnitionState::Off, 200, false, true);
     let _ = lv_reason.on_battery_sample(LOW_BATTERY_CUTOFF_MV - 100, 300, false);
     let _ = lv_reason.on_battery_sample(LOW_BATTERY_CUTOFF_MV - 100, 400, false);
@@ -833,13 +841,15 @@ fn power_hold_rides_through_starter_crank_and_anchors_deadline_to_acc_off() {
     // 1. Pre-armed CmdPowerHold(true) MUST still ride through a < 3 s starter-crank ACC drop
     //    (including transient 0x00E1 + crank voltage dip) without entering PowerHold or blanking!
     let mut crank = PowerSupervisor::new(PowerConfig::default());
-    let _ = crank.set_client_power_hold(true, 100);
+    let _ = crank
+        .set_client_power_hold_checked(true, 100, false)
+        .unwrap();
     let _ = crank.on_battery_sample(12_500, 200, false);
     assert!(crank.on_gpio106_acc(false, 1_000, false).is_empty());
     assert_eq!(crank.power_phase(), PowerPhase::AccOffDebounce);
     assert_eq!(crank.display_power_mode(), DisplayPowerMode::Awake);
     assert!(!crank.is_post_drive_hold_active());
-    assert!(crank.on_safe_shutdown(1_200).is_empty());
+    assert!(crank.on_safe_shutdown_with_reverse(1_200, false).is_empty());
     assert!(crank.on_battery_sample(11_400, 1_300, false).1.is_empty());
     assert_eq!(crank.power_phase(), PowerPhase::AccOffDebounce);
     assert!(crank.tick(2_100, false).is_empty());
@@ -852,7 +862,7 @@ fn power_hold_rides_through_starter_crank_and_anchors_deadline_to_acc_off() {
     // 2. Genuine ACC OFF: transitions AccOffDebounce -> PowerHold at +3 s, with deadline anchored
     //    strictly to acc_off_since_ms (t=10_000 -> expires at 60_000, NEVER 63_000!).
     let mut p = PowerSupervisor::new(PowerConfig::default());
-    let _ = p.set_client_power_hold(true, 500);
+    let _ = p.set_client_power_hold_checked(true, 500, false).unwrap();
     let _ = p.on_battery_sample(12_600, 9_500, false);
     assert!(p.on_gpio106_acc(false, 10_000, false).is_empty());
     assert_eq!(p.power_phase(), PowerPhase::AccOffDebounce);
@@ -882,7 +892,9 @@ fn power_hold_after_reverse_release_stays_anchored_to_acc_off_deadline() {
     // Reverse held across ACC OFF for 15 s still anchors PowerHold deadline to acc_off_since_ms,
     // and Reverse held >= 50 s exits straight to Quiescing(AccOff) on Reverse release.
     let mut rev_mid = PowerSupervisor::new(PowerConfig::default());
-    let _ = rev_mid.set_client_power_hold(true, 100);
+    let _ = rev_mid
+        .set_client_power_hold_checked(true, 100, false)
+        .unwrap();
     let _ = rev_mid.on_battery_sample(12_600, 9_500, true);
     let _ = rev_mid.on_gpio106_acc(false, 10_000, true);
     let _ = rev_mid.on_battery_sample(12_600, 24_500, true);
@@ -903,7 +915,9 @@ fn power_hold_after_reverse_release_stays_anchored_to_acc_off_deadline() {
     );
 
     let mut rev_over = PowerSupervisor::new(PowerConfig::default());
-    let _ = rev_over.set_client_power_hold(true, 100);
+    let _ = rev_over
+        .set_client_power_hold_checked(true, 100, false)
+        .unwrap();
     let _ = rev_over.on_battery_sample(12_600, 9_500, true);
     let _ = rev_over.on_gpio106_acc(false, 10_000, true);
     let _ = rev_over.on_battery_sample(12_600, 64_500, true);
@@ -927,7 +941,8 @@ fn quiesce_fade_gating_honors_250ms_ceiling_and_never_delays_low_voltage_or_ther
     p.set_quiesce_fade_pending(true);
     assert!(p.awaiting_quiesce_fade());
     assert!(p
-        .on_guest_powerdown_ready(1_000 + ACC_OFF_DEBOUNCE_MS + 10)
+        .on_guest_powerdown_ready_checked(1_000 + ACC_OFF_DEBOUNCE_MS + 10, false)
+        .unwrap()
         .is_empty());
     assert!(p.tick(1_000 + ACC_OFF_DEBOUNCE_MS + 200, false).is_empty());
     p.poll_quiesce_fade(true);
@@ -948,7 +963,8 @@ fn quiesce_fade_gating_honors_250ms_ceiling_and_never_delays_low_voltage_or_ther
     let _ = p_cap.on_public_can_status(PUBLIC_CAN_STATE_SLEEP, false);
     p_cap.set_quiesce_fade_pending(true);
     assert!(p_cap
-        .on_guest_powerdown_ready(1_000 + ACC_OFF_DEBOUNCE_MS + 20)
+        .on_guest_powerdown_ready_checked(1_000 + ACC_OFF_DEBOUNCE_MS + 20, false)
+        .unwrap()
         .is_empty());
     let t_cap = 1_000 + ACC_OFF_DEBOUNCE_MS + u64::from(GUEST_QUIESCE_BUDGET_MS);
     assert_eq!(
@@ -969,7 +985,7 @@ fn quiesce_fade_gating_honors_250ms_ceiling_and_never_delays_low_voltage_or_ther
             "{reason:?} must never arm fade_pending"
         );
         assert_eq!(
-            em.on_guest_powerdown_ready(5_010),
+            em.on_guest_powerdown_ready_checked(5_010, false).unwrap(),
             vec![
                 PowerAction::SignalPowerdownReady,
                 PowerAction::SetPowerHold(false),
@@ -1185,7 +1201,7 @@ fn can_sleep_recovery_and_emergency_bypass() {
         .is_empty());
     assert!(em.is_awaiting_can_sleep());
     assert_eq!(
-        em.on_safe_shutdown(q0 + 30),
+        em.on_safe_shutdown_with_reverse(q0 + 30, false),
         vec![
             PowerAction::SignalPowerdownReady,
             PowerAction::SetPowerHold(false),

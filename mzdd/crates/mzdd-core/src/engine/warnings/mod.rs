@@ -544,10 +544,7 @@ impl WarningController {
         safety: SafetyAdasEvent,
         warnings: VehicleWarningsEvent,
     ) {
-        self.body_lighting_wipers = body;
-        self.body_sim_source_mask = body.valid_mask;
-        self.safety_adas = safety;
-        self.safety_adas_sim_source_mask = safety.valid_mask;
+        self.seed_body_and_safety_sim_baseline(body, safety);
         self.vehicle_warnings = warnings;
         self.vehicle_warnings_sim = warnings;
         self.vehicle_warnings_sim_override_mask = warnings.valid_mask;

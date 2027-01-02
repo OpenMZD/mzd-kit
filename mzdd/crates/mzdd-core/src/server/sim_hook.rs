@@ -46,11 +46,3 @@ pub trait SimCommandHook {
 pub(super) struct NoopSimHook;
 
 impl SimCommandHook for NoopSimHook {}
-
-pub(super) struct PreAckFnHook<F>(pub(super) F);
-
-impl<F: FnMut(&MzdCoreEngine, u64)> SimCommandHook for PreAckFnHook<F> {
-    fn after_shm_publish(&mut self, engine: &MzdCoreEngine, now_ms: u64) {
-        (self.0)(engine, now_ms);
-    }
-}

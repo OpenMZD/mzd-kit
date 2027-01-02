@@ -189,11 +189,6 @@ impl PowerSupervisor {
     }
 
     #[inline]
-    pub const fn battery_ts_ms(&self) -> Option<u64> {
-        self.battery.ts_ms()
-    }
-
-    #[inline]
     pub fn is_battery_fresh(&self, now_ms: u64) -> bool {
         self.battery.is_fresh(now_ms)
     }
@@ -201,11 +196,6 @@ impl PowerSupervisor {
     #[inline]
     pub fn is_battery_fresh_and_safe(&self, now_ms: u64) -> bool {
         self.battery.is_fresh_and_safe(now_ms)
-    }
-
-    #[inline]
-    pub const fn is_battery_calibrated(&self) -> bool {
-        self.battery.is_calibrated()
     }
 
     #[inline]
