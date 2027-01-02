@@ -28,6 +28,8 @@ mod storage_probe;
 mod tests;
 
 pub use boot_store::{BootControlStore, Mzb1BootControlStore, Stage2BootSnapshot};
+#[cfg(any(target_os = "linux", test))]
+pub(crate) use boot_store::{BootStockTransition, resolve_boot_stock_transition};
 pub use carrier_args::{
     StockCmdlineSource, build_stage2_boot_stock_args, build_stage2_try_usb_args,
     build_stage2_wdog_reset_args, sanitize_stock_cmdline_fallback, select_stage2_os_data_dev,

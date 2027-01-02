@@ -1535,3 +1535,150 @@ fn incomplete_recovery_confirm_install_back_reaches_main_menu_and_restore_factor
         );
     }
 }
+
+#[test]
+fn boot_stock_transition_respects_live_ffx00_and_never_rearms_zombie_mzb1() {
+    use crate::sha256::Sha256;
+    use mzd_boot_layout::mzb1::MZB1_STAGE1_ABI_V2;
+
+    let tmp = TempDir::new("boot-stock-transition");
+    let data_dir = tmp.path().join("p4");
+    let p3_dir = tmp.path().join("p3");
+    let boot1 = tmp.path().join("boot1.img");
+    let ffx_stock = tmp.path().join("ffx00-stock.img");
+    let ffx_stage1 = tmp.path().join("ffx00-stage1.img");
+    let ffx_missing = tmp.path().join("ffx00-missing.img");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(&p3_dir).unwrap();
+
+    // Build real synthetic FactoryStock and Stage 1 2-entry `/dev/ffx00` images.
+    let mut stock_bytes = vec![0xfeu8; crate::FFX00_TOTAL_BYTES as usize];
+    stock_bytes[0..4].copy_from_slice(&0x424f_4f54u32.to_le_bytes());
+    stock_bytes[4..8].copy_from_slice(&3u32.to_le_bytes());
+    for (idx, (k, pbytes, start, nsec)) in [
+        (0u32, 2_404_776u32, 1u32, 4_697u32),
+        (2u32, 125u32, 4_698u32, 1u32),
+        (1u32, 1_579_277u32, 4_699u32, 3_085u32),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let off = 0x40 + idx * 20;
+        stock_bytes[off..off + 4].copy_from_slice(&k.to_le_bytes());
+        stock_bytes[off + 4..off + 8].copy_from_slice(&20u32.to_le_bytes());
+        stock_bytes[off + 8..off + 12].copy_from_slice(&pbytes.to_le_bytes());
+        stock_bytes[off + 12..off + 16].copy_from_slice(&start.to_le_bytes());
+        stock_bytes[off + 16..off + 20].copy_from_slice(&nsec.to_le_bytes());
+    }
+    fs::write(&ffx_stock, &stock_bytes).unwrap();
+
+    let mut stage1_bytes = stock_bytes;
+    let s1_s0 = crate::build_option_a2_toob_sector(78_548, 154, 23).unwrap();
+    stage1_bytes[..512].copy_from_slice(&s1_s0);
+    fs::write(&ffx_stage1, &stage1_bytes).unwrap();
+
+    let zimg = p3_dir.join("stock-zimage");
+    let initrd = p3_dir.join("stock-initrd");
+
+    // 1. Live FactoryStock `/dev/ffx00` + valid MZB1 (`next_action = None`):
+    //    MUST reboot directly with ZERO writes to `boot1` (no zombie `BootStock` armed!).
+    fs::write(&boot1, vec![0u8; 512 * 1024]).unwrap();
+    write_mzb1_atomic_to_boot1(
+        &boot1,
+        &Mzb1ControlBlock {
+            seq: 1,
+            min_stage1_abi: MZB1_STAGE1_ABI_V2,
+            next_action: Mzb1NextAction::None,
+            ..Mzb1ControlBlock::default()
+        },
+        true,
+    )
+    .unwrap();
+    let boot1_before_sha = Sha256::hash_bytes(&fs::read(&boot1).unwrap());
+    let mut store = Mzb1BootControlStore::new(
+        &data_dir,
+        Some(boot1.clone()),
+        Some(ffx_stock.clone()),
+        true,
+        false,
+    );
+    assert_eq!(
+        resolve_boot_stock_transition(&ffx_stock, &mut store, &zimg, &initrd, true).unwrap(),
+        BootStockTransition::RebootToStock
+    );
+    assert_eq!(
+        Sha256::hash_bytes(&fs::read(&boot1).unwrap()),
+        boot1_before_sha,
+        "FactoryStock /dev/ffx00 must NOT write Mzb1NextAction::BootStock to boot1"
+    );
+    assert_eq!(store.consume_next_action(), None);
+
+    // 2. Pre-existing stale `Mzb1NextAction::BootStock` + live FactoryStock `/dev/ffx00`:
+    //    `consume_next_action()` clears `BootStock` -> `resolve_boot_stock_transition` returns
+    //    `RebootToStock` without re-arming -> next Stage 2 launch sees `None` (self-healed!).
+    store
+        .set_mzb1_next_action(Mzb1NextAction::BootStock)
+        .unwrap();
+    assert_eq!(
+        store.consume_next_action(),
+        Some(Stage2BootIntent::BootStock)
+    );
+    assert_eq!(
+        resolve_boot_stock_transition(&ffx_stock, &mut store, &zimg, &initrd, true).unwrap(),
+        BootStockTransition::RebootToStock
+    );
+    assert_eq!(
+        store.read_mzb1().unwrap().unwrap().block.next_action,
+        Mzb1NextAction::None,
+        "FactoryStock path must self-heal stale BootStock without re-arming"
+    );
+    assert_eq!(store.consume_next_action(), None);
+
+    // 3. Installed Stage 1 `/dev/ffx00` + valid MZB1 -> arms `BootStock` and returns RebootToStock.
+    assert_eq!(
+        resolve_boot_stock_transition(&ffx_stage1, &mut store, &zimg, &initrd, true).unwrap(),
+        BootStockTransition::RebootToStock
+    );
+    assert_eq!(
+        store.read_mzb1().unwrap().unwrap().block.next_action,
+        Mzb1NextAction::BootStock
+    );
+
+    // 4. Installed Stage 1 `/dev/ffx00` + NO MZB1 + missing p3 images MUST fail closed EVEN when
+    //    `has_p3_or_p4 == false` (never blindly reboot into non-FactoryStock `/dev/ffx00`!).
+    let mut empty_store = Mzb1BootControlStore::new(&data_dir, None, None, true, false);
+    let err_stage1 =
+        resolve_boot_stock_transition(&ffx_stage1, &mut empty_store, &zimg, &initrd, false)
+            .expect_err("proven non-FactoryStock /dev/ffx00 without MZB1 or p3 must fail closed");
+    assert!(err_stage1.contains("Stage 2 factory Stock images missing"));
+    assert!(!err_stage1.contains("probe failed"));
+
+    // 5. Installed Stage 1 `/dev/ffx00` + NO MZB1 + p3 stock images present -> KexecP3Stock.
+    fs::write(&zimg, b"zimg").unwrap();
+    fs::write(&initrd, b"initrd").unwrap();
+    assert_eq!(
+        resolve_boot_stock_transition(&ffx_stage1, &mut empty_store, &zimg, &initrd, true).unwrap(),
+        BootStockTransition::KexecP3Stock
+    );
+    fs::remove_file(&zimg).unwrap();
+    fs::remove_file(&initrd).unwrap();
+
+    // 6. `/dev/ffx00` probe error + NO MZB1 + missing p3 images:
+    //    - `has_p3_or_p4 == false` -> Bone-Stock fallback `RebootToStock`
+    //    - `has_p3_or_p4 == true`  -> fail closed propagating the `/dev/ffx00` probe error!
+    assert_eq!(
+        resolve_boot_stock_transition(&ffx_missing, &mut empty_store, &zimg, &initrd, false)
+            .unwrap(),
+        BootStockTransition::RebootToStock
+    );
+    let err_probe =
+        resolve_boot_stock_transition(&ffx_missing, &mut empty_store, &zimg, &initrd, true)
+            .expect_err(
+                "ffx00 probe failure with p3/p4 present and missing images must fail closed",
+            );
+    assert!(err_probe.contains("Stage 2 factory Stock images missing"));
+    assert!(
+        err_probe.contains("probe failed:"),
+        "expected /dev/ffx00 probe error propagated, got: {err_probe}"
+    );
+}

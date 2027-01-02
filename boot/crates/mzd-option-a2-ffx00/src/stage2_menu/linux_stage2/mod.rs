@@ -409,29 +409,19 @@ impl Stage2HardwareOps for LinuxStage2Hardware {
     }
 
     fn boot_stock_mazda_connect(&mut self, store: &mut dyn BootControlStore) -> Result<(), String> {
-        // When Stage 1 MZB1 is active, prefer clean 150 ms Stage 1 cold-boot into Stock!
-        if store.prepare_stage1_boot_stock()? {
-            return self.reboot_system();
-        }
-
         let zimg = self.paths.p3_dir.join(STAGE2_STOCK_ZIMAGE_REL);
         let initrd = self.paths.p3_dir.join(STAGE2_STOCK_INITRD_REL);
-        if !zimg.is_file() || !initrd.is_file() {
-            // On a Bone-Stock car OR an interrupted pre-p3 install where `/dev/ffx00` Sector 0
-            // still holds untouched valid `FactoryStock` Mazda Connect, a clean reboot boots
-            // Stock directly without needing `p3:/mzd-boot/factory/stock-{zimage,initrd}`!
-            if (!Path::new("/sys/block/mmcblk0/mmcblk0p3/dev").exists()
-                && !Path::new("/sys/block/mmcblk0/mmcblk0p4/dev").exists())
-                || crate::probe_live_factory_stock_sector0(&self.paths.ffx00_path)
-                    .is_ok_and(|opt| opt.is_some())
-            {
-                return self.reboot_system();
-            }
-            return Err(format!(
-                "Stage 2 factory Stock images missing ({}, {})",
-                zimg.display(),
-                initrd.display()
-            ));
+        let has_p3_or_p4 = Path::new("/sys/block/mmcblk0/mmcblk0p3/dev").exists()
+            || Path::new("/sys/block/mmcblk0/mmcblk0p4/dev").exists();
+        match super::resolve_boot_stock_transition(
+            &self.paths.ffx00_path,
+            store,
+            &zimg,
+            &initrd,
+            has_p3_or_p4,
+        )? {
+            super::BootStockTransition::RebootToStock => return self.reboot_system(),
+            super::BootStockTransition::KexecP3Stock => {}
         }
         let cmdline_file = self.paths.p3_dir.join(STAGE2_STOCK_CMDLINE_REL);
         let cmdline_file_ok = fs::symlink_metadata(&cmdline_file)
