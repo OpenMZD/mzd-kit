@@ -523,10 +523,15 @@ fn base_bundle_packs_and_extracts_verified_bootstrap_bin() {
     let base_bundle = build_synthetic_two_stage_base_bundle(tmp.path());
     let expected_bs = fs::read(tmp.path().join("mzd-bootstrap")).unwrap();
 
-    // Verify manifest.json records bootstrap_bin at bootstrap/mzd-bootstrap.
+    // Verify manifest.json records bootstrap_bin at bootstrap/mzd-bootstrap with mode 0755.
     let raw = fs::read(&base_bundle).unwrap();
-    let entries = mzd_pack::archive::parse_base_tarball_bytes(&raw).unwrap();
-    let manifest_text = std::str::from_utf8(&entries["mzd-kit-base-0.4.9/manifest.json"]).unwrap();
+    let files = mzd_pack::archive::parse_tarball_files_bytes(&raw).unwrap();
+    assert_eq!(
+        files["mzd-kit-base-0.4.9/bootstrap/mzd-bootstrap"].mode,
+        0o755
+    );
+    let manifest_text =
+        std::str::from_utf8(&files["mzd-kit-base-0.4.9/manifest.json"].data).unwrap();
     let manifest: serde_json::Value = serde_json::from_str(manifest_text).unwrap();
     assert_eq!(
         manifest["components"]["bootstrap_bin"]["path"],
@@ -663,6 +668,21 @@ fn extract_bootstrap_fails_closed_on_tampered_unlisted_dynamic_or_symlink() {
     let err = extract_bootstrap_from_base(&unlisted_tar, &unlisted_out).unwrap_err();
     assert!(err.to_string().contains("SHA256SUMS"), "got: {err}");
     assert!(!unlisted_out.exists());
+
+    // 2b. Any unlisted non-bootstrap entry in the base tarball also fails closed (1:1 SHA256SUMS).
+    let mut extra_unlisted = entries.clone();
+    extra_unlisted.insert(
+        "mzd-kit-base-0.4.9/extra/unlisted.bin".to_string(),
+        b"rogue".to_vec(),
+    );
+    let extra_tar = write_custom_base("extra-unlisted.tar.zst", &extra_unlisted);
+    let extra_out = tmp.path().join("extra-unlisted-bs");
+    let err = extract_bootstrap_from_base(&extra_tar, &extra_out).unwrap_err();
+    assert!(
+        err.to_string().contains("extra/unlisted.bin") && err.to_string().contains("SHA256SUMS"),
+        "got: {err}"
+    );
+    assert!(!extra_out.exists());
 
     // 3. Valid SHA256SUMS for a dynamic ELF still fails goblin verify_static_arm32_elf.
     let mut dyn_map = entries;

@@ -334,6 +334,10 @@ fn is_precompressed_path(rel: &str) -> bool {
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn prepare_atomic_output(dest: &Path) -> Result<std::path::PathBuf, PackError> {
+    let fname = dest
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| PackError::Safety(format!("invalid output filename: {}", dest.display())))?;
     if let Ok(meta) = fs::symlink_metadata(dest) {
         if meta.file_type().is_symlink() {
             return Err(PackError::Safety(format!(
@@ -341,9 +345,9 @@ fn prepare_atomic_output(dest: &Path) -> Result<std::path::PathBuf, PackError> {
                 dest.display()
             )));
         }
-        if meta.is_dir() {
+        if !meta.is_file() {
             return Err(PackError::Safety(format!(
-                "refusing to overwrite directory: {}",
+                "refusing to overwrite non-regular destination: {}",
                 dest.display()
             )));
         }
@@ -354,42 +358,43 @@ fn prepare_atomic_output(dest: &Path) -> Result<std::path::PathBuf, PackError> {
         fs::create_dir_all(parent)
             .map_err(|e| PackError::Io(format!("mkdir {}: {e}", parent.display())))?;
     }
-    let fname = dest
-        .file_name()
-        .and_then(|s| s.to_str())
-        .ok_or_else(|| PackError::Safety(format!("invalid output filename: {}", dest.display())))?;
     let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = dest.with_file_name(format!(".{fname}.tmp.{}.{seq}", std::process::id()));
     Ok(tmp)
 }
 
-/// Atomically write `bytes` to `dest` (creating parent dirs, refusing symlinks/directories,
-/// setting `unix_mode` on Unix before rename, and removing the staging file on error).
+fn create_atomic_tmp(dest: &Path) -> Result<(std::path::PathBuf, File), PackError> {
+    let tmp = prepare_atomic_output(dest)?;
+    let f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(|e| PackError::Io(format!("create {}: {e}", tmp.display())))?;
+    Ok((tmp, f))
+}
+
+/// Atomically write `bytes` to `dest` (creating parent dirs, refusing symlinks/non-regular files,
+/// setting `unix_mode` on the open fd on Unix before rename, and removing the staging file on error).
 pub(crate) fn write_file_atomic(
     dest: &Path,
     bytes: &[u8],
     unix_mode: u32,
 ) -> Result<(), PackError> {
-    let tmp = prepare_atomic_output(dest)?;
+    let (tmp, mut f) = create_atomic_tmp(dest)?;
     let res = (|| -> Result<(), PackError> {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-            .map_err(|e| PackError::Io(format!("create {}: {e}", tmp.display())))?;
         f.write_all(bytes)
             .map_err(|e| PackError::Io(format!("write {}: {e}", tmp.display())))?;
         f.flush()
             .map_err(|e| PackError::Io(format!("flush {}: {e}", tmp.display())))?;
-        drop(f);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            fs::set_permissions(&tmp, fs::Permissions::from_mode(unix_mode))
+            f.set_permissions(fs::Permissions::from_mode(unix_mode))
                 .map_err(|e| PackError::Io(format!("chmod {}: {e}", tmp.display())))?;
         }
         #[cfg(not(unix))]
         let _ = unix_mode;
+        drop(f);
         fs::rename(&tmp, dest).map_err(|e| {
             PackError::Io(format!(
                 "rename {} -> {}: {e}",
@@ -420,13 +425,8 @@ fn write_zip_atomic(
     out_zip: &Path,
     write_entries: impl FnOnce(&mut ZipWriter<File>) -> Result<(), PackError>,
 ) -> Result<(), PackError> {
-    let tmp = prepare_atomic_output(out_zip)?;
+    let (tmp, f) = create_atomic_tmp(out_zip)?;
     let res = (|| -> Result<(), PackError> {
-        let f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-            .map_err(|e| PackError::Io(format!("create {}: {e}", tmp.display())))?;
         let mut zw = ZipWriter::new(f);
         write_entries(&mut zw)?;
         zw.finish()

@@ -6,6 +6,7 @@ license.workspace = true
 repository.workspace = true
 rust-version = "1.88"
 homepage = "https://openmzd.github.io/mzd-kit/"
+readme = "README.md"
 description = "Zero-brick Stock Linux 3.0.35 OS-agnostic carrier chainloader (mzd-carrier), GLK2 stager, kexec-stock & bt-addr for Mazda Connect Gen-1"
 keywords = ["mazda", "automotive", "bootloader", "kexec", "embedded"]
 categories = ["embedded", "hardware-support", "os::linux-apis"]

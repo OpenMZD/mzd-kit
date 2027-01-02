@@ -7,6 +7,7 @@ license.workspace = true
 repository.workspace = true
 rust-version = "1.88"
 homepage = "https://openmzd.github.io/mzd-kit/"
+readme = "README.md"
 description = "Static ARMv7 musl Stock Mazda Connect Gen-1 zero-mutation USB bootstrapper, native OEM Opera prompt server, and FAT32 USB stager"
 keywords = ["mazda", "automotive", "bootloader", "usb", "embedded"]
 categories = ["command-line-utilities", "embedded", "hardware-support"]

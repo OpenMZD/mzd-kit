@@ -51,9 +51,7 @@ fn extract_base_meta_from_raw_entries(entries: &BTreeMap<String, Vec<u8>>) -> Ba
     meta
 }
 
-fn verify_base_sha256sums(
-    normalized: &BTreeMap<String, Vec<u8>>,
-) -> Result<BTreeSet<String>, PackError> {
+fn verify_base_sha256sums(normalized: &BTreeMap<String, Vec<u8>>) -> Result<(), PackError> {
     let sums_bytes = normalized
         .get("SHA256SUMS")
         .ok_or_else(|| PackError::Integrity("base bundle missing SHA256SUMS".to_string()))?;
@@ -68,6 +66,11 @@ fn verify_base_sha256sums(
         let (hex, rel) = line
             .split_once("  ")
             .ok_or_else(|| PackError::Integrity(format!("malformed SHA256SUMS line `{line}`")))?;
+        if rel == "SHA256SUMS" {
+            return Err(PackError::Integrity(
+                "base bundle SHA256SUMS must not self-reference SHA256SUMS".to_string(),
+            ));
+        }
         let expected = Digest::from_hex(hex).map_err(|_| {
             PackError::Integrity(format!("invalid SHA-256 hex in SHA256SUMS: `{hex}`"))
         })?;
@@ -91,12 +94,18 @@ fn verify_base_sha256sums(
             "base bundle SHA256SUMS verified fewer than 3 components".to_string(),
         ));
     }
-    Ok(verified)
+    for rel in normalized.keys() {
+        if rel != "SHA256SUMS" && !verified.contains(rel) {
+            return Err(PackError::Integrity(format!(
+                "base bundle entry `{rel}` is not covered by SHA256SUMS"
+            )));
+        }
+    }
+    Ok(())
 }
 
 struct VerifiedBaseTarball {
     entries: BTreeMap<String, Vec<u8>>,
-    verified_paths: BTreeSet<String>,
     inferred_prefix_ver: Option<String>,
 }
 
@@ -123,11 +132,10 @@ fn normalize_and_verify_base_tarball(raw_bundle: &[u8]) -> Result<VerifiedBaseTa
         }
     }
 
-    // Fail-closed verification of SHA256SUMS inside the base bundle.
-    let verified_paths = verify_base_sha256sums(&normalized)?;
+    // Fail-closed 1:1 verification of SHA256SUMS inside the base bundle.
+    verify_base_sha256sums(&normalized)?;
     Ok(VerifiedBaseTarball {
         entries: normalized,
-        verified_paths,
         inferred_prefix_ver,
     })
 }
@@ -169,7 +177,6 @@ pub(crate) fn extract_and_verify_base(
     let VerifiedBaseTarball {
         entries: mut normalized,
         inferred_prefix_ver,
-        ..
     } = normalize_and_verify_base_tarball(&raw_bundle)?;
 
     let mut base_meta = normalized
@@ -252,11 +259,6 @@ pub fn extract_bootstrap_from_base(
                 "base bundle missing `{BOOTSTRAP_BIN_TAR_PATH}` (requires mzd-kit-base >= 0.6.0)"
             ))
         })?;
-    if !verified.verified_paths.contains(BOOTSTRAP_BIN_TAR_PATH) {
-        return Err(PackError::Integrity(format!(
-            "base bundle `{BOOTSTRAP_BIN_TAR_PATH}` is not covered by SHA256SUMS"
-        )));
-    }
     verify_static_arm32_elf(bytes, BOOTSTRAP_BIN_TAR_PATH)?;
     write_file_atomic(out_path, bytes, 0o755)?;
     Ok(ArtifactReport {
