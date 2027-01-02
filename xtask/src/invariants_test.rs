@@ -130,16 +130,26 @@ fn dts_and_kconfig_enforce_zero_brick_hardware_locks() {
     );
 
     // TLV320AIC310x pop-free line-out invariants (OpenMZD/mzd-kit#56):
-    // never route unwired HPLOUT/HPROUT; enforce 1.65 V OCM, Reg 42 = 0x48, and hot line-out.
+    // never route unwired HPLOUT/HPROUT; explicitly disable unwired HP/mono DAPM pins;
+    // enforce 1.65 V OCM, Reg 42 = 0x48, and hot line-out.
+    let routing_start = sd_dts
+        .find("simple-audio-card,routing =")
+        .expect("sd-only DTS missing simple-audio-card,routing");
+    let routing_block = &sd_dts[routing_start
+        ..routing_start
+            + sd_dts[routing_start..]
+                .find(';')
+                .expect("unterminated simple-audio-card,routing")];
     for unused_hp in ["\"HPLOUT\"", "\"HPROUT\""] {
         assert!(
-            !sd_dts.contains(unused_hp),
-            "sd-only DTS must not route unwired headphone pin {unused_hp}"
+            !routing_block.contains(unused_hp),
+            "simple-audio-card,routing must not route unwired headphone pin {unused_hp}"
         );
     }
     for req in [
         "ai3x-ocmv = <2>;",
         "ai3x-pop-reduction = <0x48>;",
+        "ai3x-disabled-pins = \"HPLOUT\", \"HPROUT\", \"HPLCOM\", \"HPRCOM\", \"MONO_LOUT\";",
         "ai3x-keep-line-out-powered;",
     ] {
         assert!(
@@ -153,8 +163,10 @@ fn dts_and_kconfig_enforce_zero_brick_hardware_locks() {
     .expect("missing 0031 TLV320AIC310x pop-reduction kernel patch");
     for needle in [
         "ai3x-pop-reduction",
+        "ai3x-disabled-pins",
         "ai3x-keep-line-out-powered",
         "HPOUT_POP_REDUCTION",
+        "snd_soc_dapm_disable_pin(dapm, pin)",
         "snd_soc_dapm_set_idle_bias(dapm, true);",
     ] {
         assert!(
