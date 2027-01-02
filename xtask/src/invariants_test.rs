@@ -128,6 +128,40 @@ fn dts_and_kconfig_enforce_zero_brick_hardware_locks() {
         p0026.contains("if (wl->active_sta_count && (wl->ap_fw_ps_map || wl->ap_ps_map))"),
         "0026 patch must gate AP TX watchdog deferral on active PS stations"
     );
+
+    // TLV320AIC310x pop-free line-out invariants (OpenMZD/mzd-kit#56):
+    // never route unwired HPLOUT/HPROUT; enforce 1.65 V OCM, Reg 42 = 0x48, and hot line-out.
+    for unused_hp in ["\"HPLOUT\"", "\"HPROUT\""] {
+        assert!(
+            !sd_dts.contains(unused_hp),
+            "sd-only DTS must not route unwired headphone pin {unused_hp}"
+        );
+    }
+    for req in [
+        "ai3x-ocmv = <2>;",
+        "ai3x-pop-reduction = <0x48>;",
+        "ai3x-keep-line-out-powered;",
+    ] {
+        assert!(
+            sd_dts.contains(req),
+            "sd-only DTS missing TLV320AIC310x pop-reduction property `{req}`"
+        );
+    }
+    let p0031 = fs::read_to_string(
+        patches_dir.join("0031-asoc-tlv320aic3x-keep-lineout-hot-and-pop-reduction.patch"),
+    )
+    .expect("missing 0031 TLV320AIC310x pop-reduction kernel patch");
+    for needle in [
+        "ai3x-pop-reduction",
+        "ai3x-keep-line-out-powered",
+        "HPOUT_POP_REDUCTION",
+        "snd_soc_dapm_set_idle_bias(dapm, true);",
+    ] {
+        assert!(
+            p0031.contains(needle),
+            "0031 patch missing required token `{needle}`"
+        );
+    }
 }
 
 #[test]
