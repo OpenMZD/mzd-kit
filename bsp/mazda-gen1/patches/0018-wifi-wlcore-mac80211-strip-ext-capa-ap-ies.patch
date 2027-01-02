@@ -1,5 +1,5 @@
 From: mzd-kit <mzd-kit@local>
-Subject: [PATCH] wifi: wlcore/mac80211: suppress default ext_capa bits and strip 0x3b IE in AP templates
+Subject: [PATCH] wifi: wlcore: suppress default ext_capa bits and strip 0x3b IE in AP templates
 
 Mainline Linux 7.x mac80211 advertises 8-byte Extended Capabilities
 (WLAN_EXT_CAPA8_OPMODE_NOTIF / WLAN_EXT_CAPA1_EXT_CHANNEL_SWITCHING) by
@@ -12,10 +12,14 @@ implement VHT operating-mode notifications or eCSA, whereas hostapd's
 IEEE 802.11u interworking=1 relies on IE 0x7f (Extended Capabilities, bit 31
 WLAN_EXT_CAPA4_INTERWORKING_ENABLED) alongside IE 0x6b so iOS wireless
 projection recognizes the isolated in-vehicle AP and avoids periodic 160 ms
-off-channel roaming/PS blackouts. Suppress mac80211 default extended
-capabilities (OPMODE_NOTIF / eCSA) and strip only IE 0x3b when programming
-WL128x CMD_TEMPL_AP_BEACON and CMD_TEMPL_AP_PROBE_RESPONSE templates,
-preserving hostapd-emitted IE 0x7f intact on the wire.
+off-channel roaming/PS blackouts.
+
+Clear wiphy->extended_capabilities strictly inside wlcore's
+wl1271_init_ieee80211() (leaving global net/mac80211 untouched so external
+5 GHz USB Wi-Fi drivers like rtw88/rtw89/mt76 keep full VHT/HE/eCSA
+extended capabilities intact on wlan1+) and strip only IE 0x3b when
+programming WL128x CMD_TEMPL_AP_BEACON and CMD_TEMPL_AP_PROBE_RESPONSE
+templates, preserving hostapd-emitted IE 0x7f intact on the wire.
 ---
 diff --git a/drivers/net/wireless/ti/wlcore/cmd.c b/drivers/net/wireless/ti/wlcore/cmd.c
 --- a/drivers/net/wireless/ti/wlcore/cmd.c
@@ -49,30 +53,22 @@ diff --git a/drivers/net/wireless/ti/wlcore/cmd.c b/drivers/net/wireless/ti/wlco
  
  	ret = wl1271_cmd_send(wl, CMD_SET_TEMPLATE, cmd, sizeof(*cmd), 0);
  	if (ret < 0) {
-diff --git a/net/mac80211/main.c b/net/mac80211/main.c
---- a/net/mac80211/main.c
-+++ b/net/mac80211/main.c
-@@ -969,12 +969,11 @@
- 	wiphy->ht_capa_mod_mask = &mac80211_ht_capa_mod_mask;
- 	wiphy->vht_capa_mod_mask = &mac80211_vht_capa_mod_mask;
+diff --git a/drivers/net/wireless/ti/wlcore/main.c b/drivers/net/wireless/ti/wlcore/main.c
+--- a/drivers/net/wireless/ti/wlcore/main.c
++++ b/drivers/net/wireless/ti/wlcore/main.c
+@@ -6344,6 +6344,15 @@
  
--	local->ext_capa[7] = WLAN_EXT_CAPA8_OPMODE_NOTIF;
-+	/* GREENLIGHT_NO_EXT_CAPA */ local->ext_capa[7] = 0;
+ 	wl->hw->max_rx_aggregation_subframes = wl->conf.ht.rx_ba_win_size;
  
- 	wiphy->extended_capabilities = local->ext_capa;
- 	wiphy->extended_capabilities_mask = local->ext_capa;
--	wiphy->extended_capabilities_len =
--		ARRAY_SIZE(local->ext_capa);
-+	wiphy->extended_capabilities_len = 0; /* GREENLIGHT_NO_EXT_CAPA */
++	/*
++	 * TI WL1285Q 802.11n firmware does not implement mac80211's default
++	 * VHT OPMODE_NOTIF / eCSA extended capabilities; suppress them
++	 * strictly on wlcore so external 5 GHz USB radios keep full ext_capa.
++	 */
++	wl->hw->wiphy->extended_capabilities = NULL;
++	wl->hw->wiphy->extended_capabilities_mask = NULL;
++	wl->hw->wiphy->extended_capabilities_len = 0;
++
+ 	return 0;
+ }
  
- 	INIT_LIST_HEAD(&local->interfaces);
- 	INIT_LIST_HEAD(&local->mon_list);
-@@ -1497,7 +1496,7 @@
- 
- 	/* mac80211 supports eCSA, if the driver supports STA CSA at all */
- 	if (ieee80211_hw_check(&local->hw, CHANCTX_STA_CSA))
--		local->ext_capa[0] |= WLAN_EXT_CAPA1_EXT_CHANNEL_SWITCHING;
-+		/* GREENLIGHT_NO_EXT_CAPA */ (void)0;
- 
- 	/* mac80211 supports multi BSSID, if the driver supports it */
- 	if (ieee80211_hw_check(&local->hw, SUPPORTS_MULTI_BSSID)) {
