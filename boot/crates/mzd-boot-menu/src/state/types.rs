@@ -221,49 +221,44 @@ impl ErrorScreenKind {
     }
 }
 
-/// Verified `#38` Stage 1 + `#37` Stage 2 two-stage bootloader payloads bundled on a USB stick.
+/// Verified bootloader (`boot/loader.bin` + `boot/recovery.cpio.*` + optional
+/// `boot/early-init.cpio.*`) payloads bundled inside an `.mzd` OS bundle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TwoStageBundleInfo {
-    pub stage1_bin_path: PathBuf,
     pub stage1_bin_sha256: String,
     pub stage1_version: String,
-    pub stage2_overlay_path: PathBuf,
     pub stage2_overlay_sha256: String,
-    pub slot_initramfs_path: Option<PathBuf>,
     pub slot_initramfs_sha256: Option<String>,
 }
 
-/// Verified USB OS bundle currently plugged in.
+/// Verified `.mzd` OS bundle currently plugged in.
+///
+/// Intentionally stores ONLY `bundle_path: PathBuf` (never an open `File` / `ZipArchive`)
+/// so single-stick RO -> RW unmount never hits `-EBUSY`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UsbBundleInfo {
-    pub bundle_dir: PathBuf,
-    /// Optional stable slug identifier from `cmu-boot.toml` (`id = "greenlight"`).
+    pub bundle_path: PathBuf,
+    /// Optional stable slug identifier from `manifest.toml` (`id = "greenlight"`).
     pub id: Option<String>,
     pub name: String,
     pub version: Option<String>,
-    pub kernel_path: PathBuf,
     pub kernel_sha256: String,
-    pub dtb_path: PathBuf,
     pub dtb_sha256: String,
-    pub initramfs_path: Option<PathBuf>,
     pub initramfs_sha256: Option<String>,
-    /// Optional verified `#37 + #38` Two-Stage bootloader payloads (`stage1_bin` + `stage2_overlay`).
+    /// Optional verified bootloader (`boot/loader.bin` + `boot/recovery.cpio.*`) metadata.
     pub two_stage: Option<TwoStageBundleInfo>,
-    /// Optional precomputed SHA-256 of `rootfs.tar` from `cmu-boot.toml` / `SHA256SUMS`.
-    pub rootfs_tar_sha256: Option<String>,
     pub cmdline: Option<String>,
-    /// Deterministic SHA-256 of the standalone `mzd-boot` payload bundled on this USB stick
-    /// (Stage 1 `MZD1` SHA-256 for Two-Stage bundles).
+    /// Deterministic SHA-256 of the bundled bootloader (`boot/loader.bin`).
     pub bundled_mzd_boot_sha256: Option<String>,
-    /// Optional short ASCII version of the bundled `mzd-boot` (e.g. `"1.0.0"`).
+    /// Optional short ASCII version of the bundled bootloader (e.g. `"1.0.0"`).
     pub bundled_mzd_boot_version: Option<String>,
-    /// Optional OS-sourced first-time install tips loaded from `boot/install-tips.txt` (or
-    /// `install-tips.txt` beside `cmu-boot.toml`). Displayed strictly on full multi-minute
-    /// first-time installs, never on fast upgrades or Restore Factory.
+    /// Optional OS-sourced first-time install tips from inline `manifest.toml` `install_tips`.
+    /// Displayed strictly on full multi-minute first-time installs, never on fast upgrades or
+    /// Restore Factory.
     pub install_tips: Vec<String>,
     /// Upfront rootfs extractability error (`None` when the bundle carries an extractable
     /// `.cpio.zst` or SVR4 `newc` `.cpio` initramfs; `Some(reason)` when incompatible for
-    /// internal eMMC install/update so Stage 2 can surface `E-UPD-ROOTFS` immediately).
+    /// internal eMMC install/update).
     pub rootfs_install_error: Option<String>,
 }
 
@@ -293,13 +288,18 @@ impl UsbBundleInfo {
         }
     }
 
-    /// Return the effective OS rootfs identity SHA-256 (`rootfs.tar` when present, otherwise
-    /// unified `initramfs` archive SHA-256) for same-OS non-release upgrade transition detection.
+    /// Return the effective OS rootfs identity SHA-256 (`os/initramfs.cpio.*`) for same-OS
+    /// non-release upgrade transition detection.
     pub fn effective_rootfs_sha256(&self) -> Option<&str> {
-        self.rootfs_tar_sha256
-            .as_deref()
-            .or(self.initramfs_sha256.as_deref())
+        self.initramfs_sha256.as_deref()
     }
+}
+
+/// Whether [`Screen::UsbPicker`] is choosing an `.mzd` OS bundle to Try Once or Install/Upgrade.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsbPickerIntent {
+    Try,
+    Install,
 }
 
 /// Requested initial screen when launching standalone `mzd-boot menu`
@@ -338,9 +338,13 @@ pub enum ReturnScreen {
     Recovery,
     MainWithUsb,
     ParkedPopup,
+    /// Return to `Screen::UsbPicker` (install flow) after cancelling `ConfirmInstall`.
+    UsbPicker {
+        from_caller: bool,
+    },
     /// Direct entry via `--initial-screen confirm-install|confirm-restore`:
     /// `Cancel` / `Back` exits directly back to the caller's OS (`BootInstalled`
-    /// when a Path A OS is installed, or `BootStock` on first-time install from Stock).
+    /// when a custom OS is installed, or `BootStock` on first-time install from Stock).
     ExitToCaller,
 }
 
@@ -461,9 +465,15 @@ pub enum Screen {
         countdown_s: u8,
         paused: bool,
     },
-    /// Screen 3: Main menu with live USB OS stick plugged in (keeps `Uninstall <Name>` visible).
+    /// Screen 3: Main menu with live USB OS stick plugged in (keeps `Restore Factory` visible).
     MainWithUsb { focus: usize },
-    /// Screen 4: Confirm Uninstall (`Cancel` focused by default -> `Uninstall`, gated by 3 GB USB/SD).
+    /// OS bundle picker shown when a USB drive carries 2..=8 verified `*.mzd` files.
+    UsbPicker {
+        focus: usize,
+        intent: UsbPickerIntent,
+        return_to: ReturnScreen,
+    },
+    /// Screen 4: Confirm Uninstall (`Cancel` focused by default -> `Restore Factory`, gated by 3 GB USB/SD).
     ConfirmUninstall {
         focus: usize,
         return_to: ReturnScreen,
@@ -510,7 +520,7 @@ pub enum MenuInput {
     Favorite,
     Preempt,
     Tick1s,
-    UsbInserted(Box<UsbBundleInfo>),
+    UsbInserted(Vec<UsbBundleInfo>),
     UsbRemoved,
     /// Live removable USB/SD (`>= 3 GiB` writable) scratch media change for Option 2A Uninstall.
     ScratchMediaChanged(Option<ScratchMedia>),

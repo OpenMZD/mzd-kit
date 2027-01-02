@@ -12,7 +12,7 @@ use crate::pid1_helper::{
     REEXEC_RESUME_PATH, ReexecResumePlan, ReexecResumeSource, USB_REEXEC_SENTINEL_PATH,
     USB_REEXEC_STAGED_BIN_PATH, UsbReexecDecision, build_usb_reexec_argv,
     compute_relative_bundle_subpath, is_usb_reexec_active, save_reexec_resume_atomic,
-    stage_verified_overlay_mzd_boot_for_reexec,
+    stage_verified_mzd_overlay_for_reexec,
 };
 use crate::stage2_menu::error_report::{
     ERR_UPD_RESUME, ERR_UPD_STAGED_MISSING, ERR_UPD_VERIFY, ERR_UPD_VIP,
@@ -26,7 +26,7 @@ use mzd_boot_menu::diag_log::{PRE_REEXEC_LOG_PATH, is_removable_sd_dev_path};
 use mzd_boot_menu::hw_linux::{
     authorize_usb_devices_best_effort, build_usb_bundle_info_from_report,
 };
-use mzd_boot_menu::mzd_boot_kexec::kexec::verify_os_bundle;
+use mzd_boot_menu::mzd_boot_kexec::kexec::verify_mzd_bundle;
 use mzd_boot_menu::state::UsbBundleInfo;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -94,56 +94,8 @@ pub(super) fn on_stage2_error(
     stop_vip_and_log(vip);
 }
 
-fn find_verified_bundle_subdir(root: &Path) -> Result<PathBuf, (&'static str, String)> {
-    let root_meta = fs::symlink_metadata(root).map_err(|e| {
-        (
-            ERR_UPD_STAGED_MISSING,
-            format!(
-                "staged update directory {} unavailable: {e}",
-                root.display()
-            ),
-        )
-    })?;
-    if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
-        return Err((
-            ERR_UPD_STAGED_MISSING,
-            format!(
-                "refusing symlink or non-directory staged update root {}",
-                root.display()
-            ),
-        ));
-    }
-    let root_manifest = root.join("cmu-boot.toml");
-    if let Ok(m) = fs::symlink_metadata(&root_manifest)
-        && !m.file_type().is_symlink()
-        && m.file_type().is_file()
-    {
-        return Ok(root.to_path_buf());
-    }
-    let boot_dir = root.join("boot");
-    if let Ok(bm) = fs::symlink_metadata(&boot_dir)
-        && !bm.file_type().is_symlink()
-        && bm.file_type().is_dir()
-    {
-        let boot_manifest = boot_dir.join("cmu-boot.toml");
-        if let Ok(m) = fs::symlink_metadata(&boot_manifest)
-            && !m.file_type().is_symlink()
-            && m.file_type().is_file()
-        {
-            return Ok(boot_dir);
-        }
-    }
-    Err((
-        ERR_UPD_STAGED_MISSING,
-        format!(
-            "staged update {} missing regular cmu-boot.toml",
-            root.display()
-        ),
-    ))
-}
-
-/// Locate and SHA-256-verify `p4:/mzd-boot/staged-update/` (or `.../boot`) using the exact same
-/// `verify_os_bundle` pipeline used for USB sticks, holding VIP keepalive across full-bundle hash.
+/// Locate and SHA-256-verify `p4:/mzd-boot/staged-update.mzd` using the exact same
+/// `verify_mzd_bundle` pipeline used for USB sticks, holding VIP keepalive across full-bundle hash.
 pub(super) fn prepare_staged_update_bundle(
     hw: &mut LinuxStage2Hardware,
 ) -> Result<UsbBundleInfo, (&'static str, String)> {
@@ -156,15 +108,32 @@ pub(super) fn prepare_staged_update_bundle(
                 )
             })?;
     let res = (|| {
-        let staged_root = hw.paths.data_dir.join(STAGED_UPDATE_REL_PATH);
-        let bundle_dir = find_verified_bundle_subdir(&staged_root)?;
-        let rep = verify_os_bundle(&bundle_dir).map_err(|e| {
+        let staged_path = hw.paths.data_dir.join(STAGED_UPDATE_REL_PATH);
+        let meta = fs::symlink_metadata(&staged_path).map_err(|e| {
             (
-                ERR_UPD_VERIFY,
-                format!("staged update verification failed: {e}"),
+                ERR_UPD_STAGED_MISSING,
+                format!(
+                    "staged OS bundle {} unavailable: {e}",
+                    staged_path.display()
+                ),
             )
         })?;
-        Ok(build_usb_bundle_info_from_report(bundle_dir, rep))
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err((
+                ERR_UPD_STAGED_MISSING,
+                format!(
+                    "refusing symlink or non-regular staged OS bundle {}",
+                    staged_path.display()
+                ),
+            ));
+        }
+        let rep = verify_mzd_bundle(&staged_path).map_err(|e| {
+            (
+                ERR_UPD_VERIFY,
+                format!("staged OS bundle verification failed: {e}"),
+            )
+        })?;
+        Ok(build_usb_bundle_info_from_report(staged_path, rep))
     })();
     let stats = stop_vip_and_log(Some(vip));
     if stats.illumination.desired_lvds_brightness.is_some() {
@@ -278,23 +247,26 @@ pub(super) fn prepare_resumed_usb_bundle(
         }
 
         let mount_dir = mount_usb_dev_ro(hw, dev).map_err(|e| (ERR_UPD_RESUME, e))?;
-        let bundle_dir = if plan.bundle_rel.is_empty() {
-            mount_dir
-        } else {
-            mount_dir.join(&plan.bundle_rel)
-        };
-        let rep = match verify_os_bundle(&bundle_dir) {
+        if plan.bundle_rel.is_empty() {
+            hw.active_usb = None;
+            return Err((
+                ERR_UPD_RESUME,
+                "resumed USB plan missing relative .mzd bundle filename".to_string(),
+            ));
+        }
+        let bundle_path = mount_dir.join(&plan.bundle_rel);
+        let rep = match verify_mzd_bundle(&bundle_path) {
             Ok(r) => r,
             Err(e) => {
                 hw.active_usb = None;
                 return Err((
                     ERR_UPD_VERIFY,
-                    format!("resumed USB bundle verification failed: {e}"),
+                    format!("resumed USB OS bundle verification failed: {e}"),
                 ));
             }
         };
         Ok((
-            build_usb_bundle_info_from_report(bundle_dir, rep),
+            build_usb_bundle_info_from_report(bundle_path, rep),
             PathBuf::from(dev),
         ))
     })();
@@ -305,11 +277,11 @@ pub(super) fn prepare_resumed_usb_bundle(
     res
 }
 
-fn infer_usb_mount_root(hw: &LinuxStage2Hardware, bundle_dir: &Path) -> PathBuf {
+fn infer_usb_mount_root(hw: &LinuxStage2Hardware, bundle_path: &Path) -> PathBuf {
     if let Some((_, mnt)) = hw.active_usb_ro_mount() {
         return mnt.to_path_buf();
     }
-    bundle_ro_mount_root(bundle_dir)
+    bundle_ro_mount_root(bundle_path)
 }
 
 fn build_reexec_resume_plan(
@@ -321,12 +293,12 @@ fn build_reexec_resume_plan(
             let Some(usb_dev) = req.usb_dev.and_then(|p| p.to_str()) else {
                 return Err("USB self-reexec skipped: missing usb_dev block path".to_string());
             };
-            let mount_root = infer_usb_mount_root(hw, &req.bundle.bundle_dir);
-            let rel = compute_relative_bundle_subpath(&mount_root, &req.bundle.bundle_dir)?;
+            let mount_root = infer_usb_mount_root(hw, &req.bundle.bundle_path);
+            let rel = compute_relative_bundle_subpath(&mount_root, &req.bundle.bundle_path)?;
             (Some(usb_dev.to_string()), rel)
         }
         ReexecResumeSource::Staged => {
-            let rel = compute_relative_bundle_subpath(&hw.paths.data_dir, &req.bundle.bundle_dir)?;
+            let rel = compute_relative_bundle_subpath(&hw.paths.data_dir, &req.bundle.bundle_path)?;
             (None, rel)
         }
     };
@@ -383,11 +355,12 @@ fn rollback_after_execve_failure(
     }
 }
 
-/// Event-driven self-reexec: when an already-verified USB bundle or `p4:/mzd-boot/staged-update/`
-/// carries a `stage2-overlay.cpio.gz` whose `/mzd-boot` SHA-256 differs from `/proc/self/exe`,
-/// hold VIP keepalive across overlay TOCTOU verify + staging, persist the RAM diag ring +
-/// `/run/mzd-boot-resume.toml` to tmpfs, blank LVDS cleanly dark, unmount filesystems, stop VIP
-/// keepalive right after a fresh heartbeat, and `execve` in place as PID 1.
+/// Event-driven self-reexec: when an already-verified USB `.mzd` bundle or
+/// `p4:/mzd-boot/staged-update.mzd` carries a `boot/recovery.cpio.*` whose `/mzd-boot` SHA-256
+/// differs from `/proc/self/exe`, hold VIP keepalive across recovery TOCTOU verify + staging,
+/// persist the RAM diag ring + `/run/mzd-boot-resume.toml` to tmpfs, blank LVDS cleanly dark,
+/// unmount filesystems, stop VIP keepalive right after a fresh heartbeat, and `execve` in place
+/// as PID 1.
 pub(super) fn maybe_reexec_from_bundle(
     hw: &mut LinuxStage2Hardware,
     req: &SelfReexecRequest<'_>,
@@ -413,10 +386,9 @@ pub(super) fn maybe_reexec_from_bundle(
     let vip_guard = VipKeepaliveGuard::start()
         .map_err(|e| SelfReexecError::Skipped(format!("VIP keepalive start failed: {e}")))?;
 
-    let decision = match stage_verified_overlay_mzd_boot_for_reexec(
-        &req.bundle.bundle_dir,
-        &ts.stage2_overlay_path,
-        &ts.stage2_overlay_sha256,
+    let decision = match stage_verified_mzd_overlay_for_reexec(
+        &req.bundle.bundle_path,
+        Some(&ts.stage2_overlay_sha256),
         &self_exe,
         staged_bin,
         sentinel,

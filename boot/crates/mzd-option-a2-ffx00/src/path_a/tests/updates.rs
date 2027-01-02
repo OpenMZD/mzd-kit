@@ -3,20 +3,18 @@
 //! 4-partition update, LZ4 initramfs, and monotonic update progress tests.
 
 use super::{
-    MockPathAOps, make_synthetic_factory_mbr, make_synthetic_ffx00,
-    make_synthetic_two_stage_payload, make_synthetic_zimage_dtb, make_test_rootfs_cpio,
-    seed_staged_os,
+    MockPathAOps, TestMzdBundleSpec, build_test_mzd_bundle, make_synthetic_boot_pair,
+    make_synthetic_early_init_zst, make_synthetic_factory_mbr, make_synthetic_ffx00,
+    make_synthetic_zimage_bytes, seed_staged_os_from_mzd,
 };
-use crate::cpio::{CPIO_MODE_DIR, CPIO_MODE_REG_EXEC, CpioEntry};
+use crate::cpio::{CPIO_MODE_DIR, CPIO_MODE_REG_EXEC, CpioEntry, build_newc_archive};
 use crate::path_a::payloads::classify_slot_initramfs_filename;
-use crate::path_a::staging::stage_os_boot_files;
 use crate::path_a::*;
 use crate::scratch::ScratchMediaKind;
 use crate::sha256::{Digest, Sha256};
 use crate::tar_stream::hash_dir_tree;
 use crate::{
-    ARM_ZIMAGE_MAGIC_LE, FDT_MAGIC_BE, OptionA2Error, WriteSafetyAuth,
-    inspect_installed_stage1_mzd1, write_atomic_regular_backup,
+    OptionA2Error, WriteSafetyAuth, inspect_installed_stage1_mzd1, write_atomic_regular_backup,
 };
 use mzd_boot_layout::mzb1::{
     MZB1_MAGIC, MZB1_OFFSET_A, MZB1_OFFSET_B, MZB1_SIZE, Mzb1ControlBlock, Mzb1NextAction,
@@ -36,26 +34,9 @@ use mzd_boot_layout::{FactoryMbrLayout, ShrinkPolicy};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-fn verify_os_swap_crash_recovery_matrix(
-    p4_dir: &Path,
-    os_v1_cpio: &RootfsSource,
-    os_v2_cpio: &RootfsSource,
-    ts_v2: &TwoStagePayloadSpec,
-) {
+fn verify_os_swap_crash_recovery_matrix(p4_dir: &Path, bundle_v1: &Path, bundle_v2: &Path) {
     // (a) Stage v1 into `os` and corrupt `os.next` -> CleanedStaleTemp
-    seed_staged_os(
-        p4_dir,
-        OS_DIR_REL_PATH,
-        &OsInstallSpec {
-            os_id: Some("greenlight".to_string()),
-            os_name: "Greenlight".to_string(),
-            os_version: Some("1.0.0".to_string()),
-            rootfs_source: os_v1_cpio.clone(),
-            cmdline: None,
-        },
-        ts_v2,
-        Some("2.0.0"),
-    );
+    seed_staged_os_from_mzd(p4_dir, OS_DIR_REL_PATH, bundle_v1, Some("2.0.0"));
     fs::create_dir_all(p4_dir.join(OS_NEXT_DIR_REL_PATH)).unwrap();
     fs::write(p4_dir.join(OS_NEXT_DIR_REL_PATH).join("partial"), b"cut").unwrap();
     assert_eq!(
@@ -72,19 +53,7 @@ fn verify_os_swap_crash_recovery_matrix(
     );
 
     // (b) Power cut between `rename(os -> os.prev)` and `rename(os.next -> os)` -> CompletedForwardSwap
-    seed_staged_os(
-        p4_dir,
-        OS_NEXT_DIR_REL_PATH,
-        &OsInstallSpec {
-            os_id: Some("greenlight".to_string()),
-            os_name: "Greenlight".to_string(),
-            os_version: Some("2.0.0".to_string()),
-            rootfs_source: os_v2_cpio.clone(),
-            cmdline: None,
-        },
-        ts_v2,
-        Some("2.0.0"),
-    );
+    seed_staged_os_from_mzd(p4_dir, OS_NEXT_DIR_REL_PATH, bundle_v2, Some("2.0.0"));
     fs::rename(
         p4_dir.join(OS_DIR_REL_PATH),
         p4_dir.join(OS_PREV_DIR_REL_PATH),
@@ -155,9 +124,9 @@ fn make_update_opts_for_v1_test(
     p3_dir: &Path,
     ffx00: &Path,
     boot1: &Path,
-    os_v2_cpio: &RootfsSource,
-    ts_v2: &TwoStagePayloadSpec,
+    bundle_path: PathBuf,
     stock_sha: Digest,
+    allow_p3_overlay_refresh: bool,
 ) -> SingleSlotUpdateOptions {
     SingleSlotUpdateOptions {
         p4_dir: p4_dir.to_path_buf(),
@@ -169,23 +138,76 @@ fn make_update_opts_for_v1_test(
             human_signoff_and_backup: true,
             confirmed_device_size: None,
         },
-        os_spec: OsInstallSpec {
-            os_id: Some("greenlight".to_string()),
-            os_name: "Greenlight".to_string(),
-            os_version: Some("2.0.0".to_string()),
-            rootfs_source: os_v2_cpio.clone(),
-            cmdline: None,
-        },
-        slot_kernel_path: ts_v2.slot_kernel_path.clone(),
-        slot_dtb_path: ts_v2.slot_dtb_path.clone(),
-        slot_initramfs_path: ts_v2.slot_initramfs_path.clone(),
-        slot_cmdline: ts_v2.slot_cmdline.clone(),
-        stage1_bin_path: None,
-        expected_stage1_sha256: None,
-        stage2_overlay_path: None,
-        expected_stage2_overlay_sha256: None,
+        bundle_path,
         expected_stock_sha256: Some(stock_sha),
-        allow_p3_overlay_refresh: false,
+        allow_p3_overlay_refresh,
+    }
+}
+
+struct V1UpgradeFixtures {
+    bundle_v1: PathBuf,
+    bundle_v2_full: PathBuf,
+    bundle_os_only: PathBuf,
+    bundle_abi1: PathBuf,
+}
+
+fn build_v1_upgrade_fixtures(root: &Path) -> V1UpgradeFixtures {
+    let (s1_v2, ov_v2) = make_synthetic_boot_pair("v2", 0, 0x77);
+    let ei_v2 = make_synthetic_early_init_zst("v2");
+    let os_v1_cpio = build_newc_archive(&[CpioEntry {
+        name: "bin/ver",
+        mode: CPIO_MODE_REG_EXEC,
+        data: b"v1\n",
+    }])
+    .unwrap();
+    let os_v2_cpio = build_newc_archive(&[CpioEntry {
+        name: "bin/ver",
+        mode: CPIO_MODE_REG_EXEC,
+        data: b"v2\n",
+    }])
+    .unwrap();
+    let old_s1 = build_synthetic_mzd1_image(1, 0, 0, 1, &vec![0x12u8; 76 * 1024]);
+    V1UpgradeFixtures {
+        bundle_v1: build_test_mzd_bundle(
+            &root.join("v1.mzd"),
+            &TestMzdBundleSpec::two_stage(
+                "greenlight",
+                "Greenlight",
+                "1.0.0",
+                os_v1_cpio,
+                s1_v2.clone(),
+                ov_v2.clone(),
+                ei_v2.clone(),
+            ),
+        ),
+        bundle_v2_full: build_test_mzd_bundle(
+            &root.join("v2-full.mzd"),
+            &TestMzdBundleSpec::two_stage(
+                "greenlight",
+                "Greenlight",
+                "2.0.0",
+                os_v2_cpio.clone(),
+                s1_v2,
+                ov_v2.clone(),
+                ei_v2.clone(),
+            ),
+        ),
+        bundle_os_only: build_test_mzd_bundle(
+            &root.join("v2-os-only.mzd"),
+            &TestMzdBundleSpec::os_only("greenlight", "Greenlight", "2.0.0", os_v2_cpio.clone()),
+        ),
+        bundle_abi1: build_test_mzd_bundle(
+            &root.join("v2-abi1.mzd"),
+            &TestMzdBundleSpec::two_stage(
+                "greenlight",
+                "Greenlight",
+                "2.0.0",
+                os_v2_cpio,
+                old_s1,
+                ov_v2,
+                ei_v2,
+            ),
+        ),
     }
 }
 
@@ -202,27 +224,10 @@ fn single_slot_atomic_update_crash_recovery_and_v1_to_v2_upgrade() {
     let ffx00 = root.join("ffx00.img");
     let (factory_s0, stock_sha) = make_synthetic_ffx00(&ffx00);
     write_atomic_regular_backup(&p3_dir.join(FACTORY_SECTOR0_REL_PATH), &factory_s0).unwrap();
-    let ts_v2 = make_synthetic_two_stage_payload(&root, "v2", 0, 0x77, stock_sha);
-
-    let (os_v1_cpio, _) = make_test_rootfs_cpio(
-        &root.join("os_v1.cpio"),
-        &[CpioEntry {
-            name: "bin/ver",
-            mode: CPIO_MODE_REG_EXEC,
-            data: b"v1\n",
-        }],
-    );
-    let (os_v2_cpio, _) = make_test_rootfs_cpio(
-        &root.join("os_v2.cpio"),
-        &[CpioEntry {
-            name: "bin/ver",
-            mode: CPIO_MODE_REG_EXEC,
-            data: b"v2\n",
-        }],
-    );
+    let fx = build_v1_upgrade_fixtures(&root);
 
     // 1. Crash recovery matrix on p4:/mzd-boot/{os,os.next,os.prev}
-    verify_os_swap_crash_recovery_matrix(&p4_dir, &os_v1_cpio, &os_v2_cpio, &ts_v2);
+    verify_os_swap_crash_recovery_matrix(&p4_dir, &fx.bundle_v1, &fx.bundle_v2_full);
 
     // 2. Seamless in-place MZB1 v1 -> MZB1 v2 upgrade from legacy A/B car!
     let _ = fs::remove_dir_all(&p4_dir);
@@ -233,45 +238,46 @@ fn single_slot_atomic_update_crash_recovery_and_v1_to_v2_upgrade() {
     let boot1 = root.join("boot1-v1.img");
     seed_legacy_v1_boot1(&boot1);
 
-    let base_opts = make_update_opts_for_v1_test(
+    // (a) Upgrading v1 WITHOUT boot/loader.bin MUST fail closed leaving slots/ untouched!
+    let missing_s1 = execute_single_slot_update(&make_update_opts_for_v1_test(
         &p4_dir,
         &p3_dir,
         &ffx00,
         &boot1,
-        &os_v2_cpio,
-        &ts_v2,
+        fx.bundle_os_only,
         stock_sha,
-    );
-
-    // (a) Upgrading v1 WITHOUT stage1_bin_path MUST fail closed leaving slots/ untouched!
-    let missing_s1 = execute_single_slot_update(&base_opts)
-        .expect_err("v1 upgrade without v2 Stage 1 must fail closed");
+        false,
+    ))
+    .expect_err("v1 upgrade without v2 Bootloader must fail closed");
     assert!(matches!(missing_s1, OptionA2Error::SafetyInterlock(_)));
     assert!(p4_dir.join("mzd-boot/slots").is_dir());
     assert!(p4_dir.join("mzd-boot/boot-state.toml").is_file());
 
     // (b) Upgrading v1 with an OLD abi_ver=1 Stage 1 MUST fail closed leaving slots/ untouched!
-    let old_s1 = build_synthetic_mzd1_image(1, 0, 0, 1, &vec![0x12u8; 76 * 1024]);
-    let old_s1_path = root.join("mzd-stage1-abi1.bin");
-    fs::write(&old_s1_path, &old_s1).unwrap();
-    let bad_abi = execute_single_slot_update(&SingleSlotUpdateOptions {
-        stage1_bin_path: Some(old_s1_path),
-        ..base_opts.clone()
-    })
-    .expect_err("abi_ver=1 Stage 1 must fail closed for MZB1 v2");
+    let bad_abi = execute_single_slot_update(&make_update_opts_for_v1_test(
+        &p4_dir,
+        &p3_dir,
+        &ffx00,
+        &boot1,
+        fx.bundle_abi1,
+        stock_sha,
+        true,
+    ))
+    .expect_err("abi_ver=1 Bootloader must fail closed for MZB1 v2");
     assert!(bad_abi.to_string().contains("ABI v1"));
     assert!(p4_dir.join("mzd-boot/slots").is_dir());
 
     // (c) Upgrading v1 with valid abi_ver=2 Stage 1 commits os/, MZD1 v2, MZB1 v2 (seq >= 10),
     //     and cleans retired slots/ + boot-state.toml strictly post-commit!
-    let upg = execute_single_slot_update(&SingleSlotUpdateOptions {
-        stage1_bin_path: Some(ts_v2.stage1_bin_path),
-        expected_stage1_sha256: ts_v2.expected_stage1_sha256,
-        stage2_overlay_path: Some(ts_v2.stage2_overlay_path),
-        expected_stage2_overlay_sha256: ts_v2.expected_stage2_overlay_sha256,
-        allow_p3_overlay_refresh: true,
-        ..base_opts
-    })
+    let upg = execute_single_slot_update(&make_update_opts_for_v1_test(
+        &p4_dir,
+        &p3_dir,
+        &ffx00,
+        &boot1,
+        fx.bundle_v2_full,
+        stock_sha,
+        true,
+    ))
     .expect("v1 -> v2 seamless in-place upgrade must succeed");
     assert!(upg.upgraded_from_v1);
     assert!(upg.cleaned_legacy_slots);
@@ -298,47 +304,47 @@ fn single_slot_atomic_update_crash_recovery_and_v1_to_v2_upgrade() {
     let _ = fs::remove_dir_all(&root);
 }
 
-fn build_symlink_swap_cpio(cpio_path: &Path) -> (RootfsSource, Digest) {
-    make_test_rootfs_cpio(
-        cpio_path,
-        &[
-            CpioEntry {
-                name: "bin",
-                mode: CPIO_MODE_DIR,
-                data: b"",
-            },
-            CpioEntry {
-                name: "lib",
-                mode: CPIO_MODE_DIR,
-                data: b"",
-            },
-            CpioEntry {
-                name: "lib/arm-linux-gnueabihf",
-                mode: CPIO_MODE_DIR,
-                data: b"",
-            },
-            CpioEntry {
-                name: "init",
-                mode: CPIO_MODE_REG_EXEC,
-                data: b"#!/bin/sh\nexec /bin/busybox sh\n",
-            },
-            CpioEntry {
-                name: "bin/busybox",
-                mode: CPIO_MODE_REG_EXEC,
-                data: b"ELF-BB",
-            },
-            CpioEntry {
-                name: "bin/sh",
-                mode: 0o120_777,
-                data: b"busybox",
-            },
-            CpioEntry {
-                name: "lib/ld-linux-armhf.so.3",
-                mode: 0o120_777,
-                data: b"/lib/arm-linux-gnueabihf/ld-linux-armhf.so.3",
-            },
-        ],
-    )
+fn build_symlink_swap_cpio_bytes() -> (Vec<u8>, Digest) {
+    let raw = build_newc_archive(&[
+        CpioEntry {
+            name: "bin",
+            mode: CPIO_MODE_DIR,
+            data: b"",
+        },
+        CpioEntry {
+            name: "lib",
+            mode: CPIO_MODE_DIR,
+            data: b"",
+        },
+        CpioEntry {
+            name: "lib/arm-linux-gnueabihf",
+            mode: CPIO_MODE_DIR,
+            data: b"",
+        },
+        CpioEntry {
+            name: "init",
+            mode: CPIO_MODE_REG_EXEC,
+            data: b"#!/bin/sh\nexec /bin/busybox sh\n",
+        },
+        CpioEntry {
+            name: "bin/busybox",
+            mode: CPIO_MODE_REG_EXEC,
+            data: b"ELF-BB",
+        },
+        CpioEntry {
+            name: "bin/sh",
+            mode: 0o120_777,
+            data: b"busybox",
+        },
+        CpioEntry {
+            name: "lib/ld-linux-armhf.so.3",
+            mode: 0o120_777,
+            data: b"/lib/arm-linux-gnueabihf/ld-linux-armhf.so.3",
+        },
+    ])
+    .unwrap();
+    let sha = Sha256::hash_bytes(&raw);
+    (raw, sha)
 }
 
 #[test]
@@ -352,32 +358,33 @@ fn path_a_unified_cpio_rootfs_swap_preserves_symlinks_and_verifies_sha256() {
     fs::create_dir_all(&p3_dir).unwrap();
     fs::create_dir_all(&p4_dir).unwrap();
 
-    let cpio_path = base.join("guest-initramfs.cpio");
-    let (cpio_src, cpio_sha) = build_symlink_swap_cpio(&cpio_path);
+    let (cpio_bytes, cpio_sha) = build_symlink_swap_cpio_bytes();
 
     let ffx00 = base.join("ffx00.img");
-    let (_s0, stock_sha) = make_synthetic_ffx00(&ffx00);
+    let (_s0, _stock_sha) = make_synthetic_ffx00(&ffx00);
     let boot1 = base.join("boot1.img");
     fs::write(&boot1, vec![0u8; 512 * 1024]).unwrap();
     write_mzb1_atomic_to_boot1(&boot1, &Mzb1ControlBlock::default(), true).unwrap();
-    let ts = make_synthetic_two_stage_payload(&base, "cpio-swap", 0, 0x22, stock_sha);
 
-    let (init_meta, init_tree_sha) = seed_staged_os(
-        &p4_dir,
-        OS_DIR_REL_PATH,
-        &OsInstallSpec {
-            os_id: Some("initial-os".to_string()),
-            os_name: "InitialOS".to_string(),
-            os_version: Some("0.1.0".to_string()),
-            rootfs_source: cpio_src,
-            cmdline: None,
-        },
-        &ts,
-        Some("2.0.0"),
+    let init_bundle = build_test_mzd_bundle(
+        &base.join("initial.mzd"),
+        &TestMzdBundleSpec::os_only("initial-os", "InitialOS", "0.1.0", cpio_bytes.clone()),
     );
+    let (init_meta, init_tree_sha) =
+        seed_staged_os_from_mzd(&p4_dir, OS_DIR_REL_PATH, &init_bundle, Some("2.0.0"));
     assert_eq!(init_meta.name, "InitialOS");
 
-    let make_cpio_opts = |sha: Digest| SingleSlotUpdateOptions {
+    let mut bad_spec =
+        TestMzdBundleSpec::os_only("fat32-os", "Fat32OS", "1.0.0", cpio_bytes.clone());
+    bad_spec.initramfs_manifest_sha_override = Some(Digest([0x55; 32]));
+    let bad_bundle = build_test_mzd_bundle(&base.join("fat32-bad.mzd"), &bad_spec);
+
+    let good_bundle = build_test_mzd_bundle(
+        &base.join("fat32-good.mzd"),
+        &TestMzdBundleSpec::os_only("fat32-os", "Fat32OS", "1.0.0", cpio_bytes),
+    );
+
+    let make_cpio_opts = |bundle_path: PathBuf| SingleSlotUpdateOptions {
         p4_dir: p4_dir.clone(),
         p3_dir: p3_dir.clone(),
         ffx00_path: ffx00.clone(),
@@ -386,31 +393,14 @@ fn path_a_unified_cpio_rootfs_swap_preserves_symlinks_and_verifies_sha256() {
             allow_regular_file: true,
             ..WriteSafetyAuth::default()
         },
-        os_spec: OsInstallSpec {
-            os_id: Some("fat32-os".to_string()),
-            os_name: "Fat32OS".to_string(),
-            os_version: Some("1.0.0".to_string()),
-            rootfs_source: RootfsSource::InitramfsCpioZst {
-                path: cpio_path.clone(),
-                expected_sha256: Some(sha),
-            },
-            cmdline: None,
-        },
-        slot_kernel_path: ts.slot_kernel_path.clone(),
-        slot_dtb_path: ts.slot_dtb_path.clone(),
-        slot_initramfs_path: ts.slot_initramfs_path.clone(),
-        slot_cmdline: ts.slot_cmdline.clone(),
-        stage1_bin_path: None,
-        expected_stage1_sha256: None,
-        stage2_overlay_path: None,
-        expected_stage2_overlay_sha256: None,
+        bundle_path,
         expected_stock_sha256: None,
         allow_p3_overlay_refresh: false,
     };
 
-    // 1. Tampered expected_sha256 MUST fail closed without replacing live p4:/mzd-boot/os/!
+    // 1. Tampered manifest SHA-256 MUST fail closed without replacing live p4:/mzd-boot/os/!
     assert!(matches!(
-        execute_single_slot_update(&make_cpio_opts(Digest([0x55; 32]))),
+        execute_single_slot_update(&make_cpio_opts(bad_bundle)),
         Err(OptionA2Error::IntegrityMismatch(_))
     ));
     assert_eq!(
@@ -418,8 +408,8 @@ fn path_a_unified_cpio_rootfs_swap_preserves_symlinks_and_verifies_sha256() {
         "InitialOS"
     );
 
-    // 2. Matching expected_sha256 succeeds and preserves POSIX permissions & symlinks!
-    let swap = execute_single_slot_update(&make_cpio_opts(cpio_sha))
+    // 2. Matching SHA-256 succeeds and preserves POSIX permissions & symlinks!
+    let swap = execute_single_slot_update(&make_cpio_opts(good_bundle))
         .expect("single-slot update from unified CPIO initramfs");
     assert_eq!(swap.rootfs_sha256, init_tree_sha.to_string());
     let meta_after = load_os_meta(&p4_dir.join(OS_META_REL_PATH)).unwrap();
@@ -498,63 +488,60 @@ fn assert_two_stage_post_install_layout(
     assert_eq!(s1_live.sha256, s1_v1_sha);
 }
 
+struct BootBlobs<'a> {
+    loader: &'a [u8],
+    recovery: &'a [u8],
+    early_init: &'a [u8],
+}
+
 fn verify_two_stage_swaps_and_bootloader_upgrade(
     root: &Path,
     ops: &MockPathAOps,
     p4_dir: &Path,
-    ts_v1: &TwoStagePayloadSpec,
+    boot_v1: BootBlobs<'_>,
     factory_s0: &[u8; 512],
     stock_sha: Digest,
 ) {
-    let (os_v2_cpio, _) = make_test_rootfs_cpio(
-        &root.join("os_v2_rootfs.cpio"),
-        &[
-            CpioEntry {
-                name: "init",
-                mode: CPIO_MODE_REG_EXEC,
-                data: b"#!/bin/sh\n",
-            },
-            CpioEntry {
-                name: "bin/os-daemon",
-                mode: CPIO_MODE_REG_EXEC,
-                data: b"daemon-v2",
-            },
-        ],
+    let os_v2_cpio = build_newc_archive(&[
+        CpioEntry {
+            name: "init",
+            mode: CPIO_MODE_REG_EXEC,
+            data: b"#!/bin/sh\n",
+        },
+        CpioEntry {
+            name: "bin/os-daemon",
+            mode: CPIO_MODE_REG_EXEC,
+            data: b"daemon-v2",
+        },
+    ])
+    .unwrap();
+
+    let bundle_same_s1 = build_test_mzd_bundle(
+        &root.join("swap-1.1.0.mzd"),
+        &TestMzdBundleSpec {
+            cmdline: Some("console=ttymxc1,115200"),
+            ..TestMzdBundleSpec::two_stage(
+                "greenlight",
+                "Greenlight",
+                "1.1.0",
+                os_v2_cpio.clone(),
+                boot_v1.loader.to_vec(),
+                boot_v1.recovery.to_vec(),
+                boot_v1.early_init.to_vec(),
+            )
+        },
     );
 
-    let base_swap = |ver: &str| SingleSlotUpdateOptions {
+    // Identical Stage 1 -> 0 NAND writes
+    let swap1 = execute_single_slot_update(&SingleSlotUpdateOptions {
         p4_dir: p4_dir.to_path_buf(),
         p3_dir: ops.p3_dir.clone(),
         ffx00_path: ops.ffx00.clone(),
         boot1_path: ops.boot1.clone(),
         auth: ops.write_auth(),
-        os_spec: OsInstallSpec {
-            os_id: Some("greenlight".to_string()),
-            os_name: "Greenlight".to_string(),
-            os_version: Some(ver.to_string()),
-            rootfs_source: os_v2_cpio.clone(),
-            cmdline: Some("console=ttymxc1,115200".to_string()),
-        },
-        slot_kernel_path: ts_v1.slot_kernel_path.clone(),
-        slot_dtb_path: ts_v1.slot_dtb_path.clone(),
-        slot_initramfs_path: ts_v1.slot_initramfs_path.clone(),
-        slot_cmdline: Some("console=ttymxc1,115200".to_string()),
-        stage1_bin_path: None,
-        expected_stage1_sha256: None,
-        stage2_overlay_path: None,
-        expected_stage2_overlay_sha256: None,
+        bundle_path: bundle_same_s1,
         expected_stock_sha256: Some(stock_sha),
-        allow_p3_overlay_refresh: false,
-    };
-
-    // Identical Stage 1 -> 0 NAND writes
-    let swap1 = execute_single_slot_update(&SingleSlotUpdateOptions {
-        stage1_bin_path: Some(ts_v1.stage1_bin_path.clone()),
-        expected_stage1_sha256: ts_v1.expected_stage1_sha256,
-        stage2_overlay_path: Some(ts_v1.stage2_overlay_path.clone()),
-        expected_stage2_overlay_sha256: ts_v1.expected_stage2_overlay_sha256,
         allow_p3_overlay_refresh: true,
-        ..base_swap("1.1.0")
     })
     .expect("single-slot update with identical Stage 1");
     assert!(swap1.mzd_boot_flash.as_ref().unwrap().skipped_identical);
@@ -563,43 +550,61 @@ fn verify_two_stage_swaps_and_bootloader_upgrade(
     assert!(mzb_swap.block.trial_pending);
     assert_eq!(mzb_swap.block.boot_attempts, 0);
 
-    // Unpaired `stage2_overlay_path` with `stage1_bin_path = None` fails loudly
+    // Unpaired `boot/recovery.cpio.gz` without `boot/loader.bin` fails loudly at manifest parse!
+    let mut unpaired_spec =
+        TestMzdBundleSpec::os_only("greenlight", "Greenlight", "1.1.1", os_v2_cpio.clone());
+    unpaired_spec.recovery = Some(("boot/recovery.cpio.gz", boot_v1.recovery.to_vec()));
+    let unpaired_bundle = build_test_mzd_bundle(&root.join("unpaired.mzd"), &unpaired_spec);
     let unpaired_err = execute_single_slot_update(&SingleSlotUpdateOptions {
-        stage2_overlay_path: Some(ts_v1.stage2_overlay_path.clone()),
-        expected_stage2_overlay_sha256: ts_v1.expected_stage2_overlay_sha256,
+        p4_dir: p4_dir.to_path_buf(),
+        p3_dir: ops.p3_dir.clone(),
+        ffx00_path: ops.ffx00.clone(),
+        boot1_path: ops.boot1.clone(),
+        auth: ops.write_auth(),
+        bundle_path: unpaired_bundle,
+        expected_stock_sha256: Some(stock_sha),
         allow_p3_overlay_refresh: true,
-        ..base_swap("1.1.1")
     })
-    .expect_err("unpaired stage2_overlay_path must fail loudly");
+    .expect_err("unpaired boot/recovery.cpio.gz must fail loudly");
     assert!(
-        unpaired_err.to_string().contains("stage1_bin_path"),
+        unpaired_err.to_string().contains("stage1_bin")
+            || unpaired_err.to_string().contains("stage2_overlay"),
         "{unpaired_err}"
     );
 
-    let swap_after = execute_single_slot_update(&base_swap("1.1.2"))
-        .expect("single-slot update without Stage 1 refresh");
+    let bundle_os_only = build_test_mzd_bundle(
+        &root.join("swap-1.1.2.mzd"),
+        &TestMzdBundleSpec::os_only("greenlight", "Greenlight", "1.1.2", os_v2_cpio),
+    );
+    let swap_after = execute_single_slot_update(&SingleSlotUpdateOptions {
+        p4_dir: p4_dir.to_path_buf(),
+        p3_dir: ops.p3_dir.clone(),
+        ffx00_path: ops.ffx00.clone(),
+        boot1_path: ops.boot1.clone(),
+        auth: ops.write_auth(),
+        bundle_path: bundle_os_only,
+        expected_stock_sha256: Some(stock_sha),
+        allow_p3_overlay_refresh: false,
+    })
+    .expect("single-slot update without Bootloader refresh");
     assert_eq!(swap_after.os_meta.version.as_deref(), Some("1.1.2"));
 
-    // Stage 1 Bootloader Update v2.0.0 -> v2.2.0 + refreshed raw CPIO Stage 2 overlay!
+    // Stage 1 Bootloader Update v2.0.0 -> v2.2.0 + refreshed raw CPIO Boot Menu / Recovery!
     let s1_v2 = build_synthetic_mzd1_image(2, 2, 0, 2, &vec![0xccu8; 78 * 1024]);
-    let s1_v2_path = root.join("mzd-stage1-v2.bin");
-    fs::write(&s1_v2_path, &s1_v2).unwrap();
     let s1_v2_sha = Sha256::hash_bytes(&s1_v2);
     let ov_v2 = b"070701synthetic-stage2-overlay-v2-raw-cpio".to_vec();
-    let ov_v2_path = root.join("stage2-overlay-v2.cpio");
-    fs::write(&ov_v2_path, &ov_v2).unwrap();
     let ov_v2_sha = Sha256::hash_bytes(&ov_v2);
 
     let upd = update_stage1_bootloader(&Stage1UpdateOptions {
         ffx00_target: &ops.ffx00,
         factory_sector0: factory_s0,
-        stage1_bin_path: &s1_v2_path,
+        stage1_bytes: &s1_v2,
         expected_stage1_sha256: Some(s1_v2_sha),
         expected_stock_sha256: Some(stock_sha),
         boot1_path: Some(&ops.boot1),
         p3_rw_overlay: Some(Stage2OverlayRefresh {
             p3_rw_dir: &ops.p3_dir,
-            overlay_path: &ov_v2_path,
+            overlay_bytes: &ov_v2,
             expected_sha256: Some(ov_v2_sha),
         }),
         auth: ops.write_auth(),
@@ -648,24 +653,36 @@ fn two_stage_four_partition_install_ab_swap_bootloader_update_resume_and_0byte_u
     fs::create_dir_all(&p4_dir).unwrap();
     fs::create_dir_all(&scratch_dir).unwrap();
 
-    let mut ts_v1 = make_synthetic_two_stage_payload(&root, "ts-v1", 0, 0xaa, stock_sha);
-    ts_v1.slot_cmdline = Some("console=ttymxc1,115200 mzd_boot.live_usb=1 quiet".to_string());
-    let s1_v1_sha = ts_v1.expected_stage1_sha256.unwrap();
-
-    let (os_v1_cpio, _) = make_test_rootfs_cpio(
-        &root.join("os_v1_rootfs.cpio"),
-        &[
-            CpioEntry {
-                name: "init",
-                mode: CPIO_MODE_REG_EXEC,
-                data: b"#!/bin/sh\n",
-            },
-            CpioEntry {
-                name: "bin/os-daemon",
-                mode: CPIO_MODE_REG_EXEC,
-                data: b"daemon-v1",
-            },
-        ],
+    let (s1_v1, ov_v1) = make_synthetic_boot_pair("ts-v1", 0, 0xaa);
+    let ei_v1 = make_synthetic_early_init_zst("ts-v1");
+    let s1_v1_sha = Sha256::hash_bytes(&s1_v1);
+    let os_v1_cpio = build_newc_archive(&[
+        CpioEntry {
+            name: "init",
+            mode: CPIO_MODE_REG_EXEC,
+            data: b"#!/bin/sh\n",
+        },
+        CpioEntry {
+            name: "bin/os-daemon",
+            mode: CPIO_MODE_REG_EXEC,
+            data: b"daemon-v1",
+        },
+    ])
+    .unwrap();
+    let install_bundle = build_test_mzd_bundle(
+        &root.join("ts-v1.mzd"),
+        &TestMzdBundleSpec {
+            cmdline: Some("console=ttymxc1,115200 mzd_boot.live_usb=1 quiet"),
+            ..TestMzdBundleSpec::two_stage(
+                "greenlight",
+                "Greenlight",
+                "1.0.0",
+                os_v1_cpio,
+                s1_v1.clone(),
+                ov_v1.clone(),
+                ei_v1.clone(),
+            )
+        },
     );
 
     let mut ops = MockPathAOps {
@@ -692,14 +709,8 @@ fn two_stage_four_partition_install_ab_swap_bootloader_update_resume_and_0byte_u
         scratch_kind: ScratchMediaKind::UsbDrive,
         min_scratch_free_bytes: 1024 * 1024,
         policy: ShrinkPolicy::default(),
-        os_spec: OsInstallSpec {
-            os_id: Some("greenlight".to_string()),
-            os_name: "Greenlight".to_string(),
-            os_version: Some("1.0.0".to_string()),
-            rootfs_source: os_v1_cpio,
-            cmdline: Some("console=ttymxc1,115200 mzd_boot.live_usb=1".to_string()),
-        },
-        two_stage: ts_v1.clone(),
+        bundle_path: install_bundle,
+        expected_stock_sha256: Some(stock_sha),
         stop_after_stage_for_test: Some(RecoveryStage::InstallP3Populated),
     };
     let cut = execute_path_a_install_or_resume(&mut ops, &inst_opts)
@@ -720,7 +731,11 @@ fn two_stage_four_partition_install_ab_swap_bootloader_update_resume_and_0byte_u
         &root,
         &ops,
         &p4_dir,
-        &ts_v1,
+        BootBlobs {
+            loader: &s1_v1,
+            recovery: &ov_v1,
+            early_init: &ei_v1,
+        },
         &factory_s0,
         stock_sha,
     );
@@ -774,24 +789,22 @@ fn slot_initramfs_lz4_legacy_classification_and_stale_cleanup() {
 
     let root = std::env::temp_dir().join(format!("mzd-a2-lz4-slot-ir-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
-    let os_dir = root.join("os");
-    let boot_dir = os_dir.join("boot");
+    let p4_dir = root.join("p4");
+    let boot_dir = p4_dir.join("mzd-boot/os/boot");
     fs::create_dir_all(&boot_dir).unwrap();
     fs::write(boot_dir.join("initramfs.cpio.zst"), zstd).unwrap();
 
-    let zimg_path = root.join("zImage");
-    make_synthetic_zimage_dtb(&zimg_path, 0x11);
-    let dtb_path = root.join("board.dtb");
-    let mut dtb = vec![0u8; 64];
-    dtb[0..4].copy_from_slice(&FDT_MAGIC_BE);
-    dtb[4..8].copy_from_slice(&64u32.to_be_bytes());
-    fs::write(&dtb_path, &dtb).unwrap();
+    let initramfs = build_newc_archive(&[CpioEntry {
+        name: "bin/init",
+        mode: CPIO_MODE_REG_EXEC,
+        data: b"#!/bin/sh\n",
+    }])
+    .unwrap();
+    let mut spec = TestMzdBundleSpec::os_only("greenlight", "Greenlight", "2.0.0", initramfs);
+    spec.early_init = Some(("boot/early-init.cpio.lz4", lz4_legacy.to_vec()));
+    let lz4_bundle = build_test_mzd_bundle(&root.join("lz4-early.mzd"), &spec);
 
-    let ir_path = root.join("slot-initramfs.cpio.lz4");
-    fs::write(&ir_path, lz4_legacy).unwrap();
-
-    stage_os_boot_files(&os_dir, &zimg_path, &dtb_path, Some(&ir_path), None)
-        .expect("stage_os_boot_files must accept LZ4-legacy initramfs");
+    seed_staged_os_from_mzd(&p4_dir, OS_DIR_REL_PATH, &lz4_bundle, None);
     assert!(!boot_dir.join("initramfs.cpio.zst").exists());
     assert_eq!(
         fs::read(boot_dir.join("initramfs.cpio.lz4")).unwrap(),
@@ -817,35 +830,24 @@ fn single_slot_update_with_progress_emits_smooth_monotonic_zero_to_hundred() {
     fs::create_dir_all(&p3_dir).unwrap();
     let app_blob = vec![0x42u8; 160 * 1024];
     let data_blob = vec![0x7au8; 160 * 1024];
-    let (cpio_src, _) = make_test_rootfs_cpio(
-        &root.join("guest-initramfs.cpio"),
-        &[
-            CpioEntry {
-                name: "bin/app",
-                mode: CPIO_MODE_REG_EXEC,
-                data: &app_blob,
-            },
-            CpioEntry {
-                name: "lib/data.bin",
-                mode: CPIO_MODE_REG_EXEC,
-                data: &data_blob,
-            },
-        ],
-    );
+    let cpio_bytes = build_newc_archive(&[
+        CpioEntry {
+            name: "bin/app",
+            mode: CPIO_MODE_REG_EXEC,
+            data: &app_blob,
+        },
+        CpioEntry {
+            name: "lib/data.bin",
+            mode: CPIO_MODE_REG_EXEC,
+            data: &data_blob,
+        },
+    ])
+    .unwrap();
 
-    let zimg_path = root.join("zImage");
-    let zimg_len = 1536 * 1024usize;
-    let mut zimg = vec![0x5Au8; zimg_len];
-    zimg[0x24..0x28].copy_from_slice(&ARM_ZIMAGE_MAGIC_LE);
-    zimg[0x28..0x2c].copy_from_slice(&0u32.to_le_bytes());
-    zimg[0x2c..0x30].copy_from_slice(&(zimg_len as u32).to_le_bytes());
-    fs::write(&zimg_path, &zimg).unwrap();
-
-    let dtb_path = root.join("board.dtb");
-    let mut dtb = vec![0u8; 64];
-    dtb[0..4].copy_from_slice(&FDT_MAGIC_BE);
-    dtb[4..8].copy_from_slice(&64u32.to_be_bytes());
-    fs::write(&dtb_path, &dtb).unwrap();
+    let mut prog_spec = TestMzdBundleSpec::os_only("greenlight", "Greenlight", "2.2.0", cpio_bytes);
+    prog_spec.kernel = make_synthetic_zimage_bytes(1536 * 1024, 0x5A);
+    prog_spec.cmdline = None;
+    let prog_bundle = build_test_mzd_bundle(&root.join("progress.mzd"), &prog_spec);
 
     let boot1_path = root.join("boot1.img");
     fs::write(&boot1_path, vec![0x00u8; 1024 * 1024]).unwrap();
@@ -865,21 +867,7 @@ fn single_slot_update_with_progress_emits_smooth_monotonic_zero_to_hundred() {
                 allow_regular_file: true,
                 ..WriteSafetyAuth::default()
             },
-            os_spec: OsInstallSpec {
-                os_id: Some("greenlight".to_string()),
-                os_name: "Greenlight".to_string(),
-                os_version: Some("2.2.0".to_string()),
-                rootfs_source: cpio_src,
-                cmdline: None,
-            },
-            slot_kernel_path: zimg_path,
-            slot_dtb_path: dtb_path,
-            slot_initramfs_path: None,
-            slot_cmdline: None,
-            stage1_bin_path: None,
-            expected_stage1_sha256: None,
-            stage2_overlay_path: None,
-            expected_stage2_overlay_sha256: None,
+            bundle_path: prog_bundle,
             expected_stock_sha256: None,
             allow_p3_overlay_refresh: false,
         },

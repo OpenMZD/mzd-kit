@@ -88,8 +88,7 @@ pub(super) fn render_progress_screen(
     let st = steps[step_idx.min(steps.len() - 1)];
     if matches!(kind, ProgressKind::FirstTimeInstall) && multi_minute && !st.done {
         if let Some(tip) = state
-            .usb
-            .as_ref()
+            .usb()
             .and_then(|u| u.install_tips.first())
             .map(String::as_str)
         {

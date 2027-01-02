@@ -16,8 +16,10 @@ use super::{
     BODY_Y, COL_AMBER, COL_BG, COL_BORDER, COL_DIM_BAR, COL_DIM_BOX, COL_DIM_BOX_BORDER, COL_FG,
     COL_MODAL_BORDER, COL_MUTED, FOOTER_Y, PAD_X, ROW_TEXT_PAD, ROW_W, SCREEN_W,
 };
-use crate::font_inter::{INTER_BOLD_22, INTER_BOLD_24};
-use crate::state::{DefaultOsChoice, ErrorScreenKind, MainMenuItem, MenuState, Screen};
+use crate::font_inter::{INTER_BOLD_22, INTER_BOLD_24, INTER_BOLD_28, INTER_REG_22};
+use crate::state::{
+    DefaultOsChoice, ErrorScreenKind, MainMenuItem, MenuState, Screen, UsbPickerIntent,
+};
 
 /// Render the current [`MenuState`] into an 800×480 `XRGB8888` [`Canvas`].
 pub fn render_menu(state: &MenuState, c: &mut Canvas) {
@@ -32,6 +34,7 @@ pub fn render_menu(state: &MenuState, c: &mut Canvas) {
             paused,
         } => render_recovery(c, state, *focus, *countdown_s, *paused),
         Screen::MainWithUsb { focus } => render_main_menu(c, state, *focus, true, fav_footer),
+        Screen::UsbPicker { focus, intent, .. } => render_usb_picker(c, state, *focus, *intent),
         Screen::ConfirmUninstall { focus, .. } => {
             draw_header(c, &state.version);
             draw_footer(c, true, false);
@@ -153,23 +156,69 @@ fn render_main_menu(
         y += h;
     }
 
-    if show_usb && state.usb.is_some() {
-        let (usb_base, usb_ver) = state.usb_name_and_version();
-        let sec_h = 22;
-        y += 5;
-        c.fill_rect(PAD_X, y, ROW_W, 1, COL_BORDER);
-        y += 6;
-        c.draw_text_vcenter(
-            &INTER_BOLD_22,
-            PAD_X + ROW_TEXT_PAD,
-            y,
-            sec_h,
-            COL_MUTED,
-            "USB",
-        );
-        y += sec_h + 3;
+    if show_usb && state.usb().is_some() {
+        render_main_menu_usb_section(c, state, focused_item, y, h);
+    }
 
-        let try_label = format!("Try {usb_base}");
+    draw_status_notice_if_any(c, state.status_notice.as_deref());
+}
+
+fn render_main_menu_usb_section(
+    c: &mut Canvas,
+    state: &MenuState,
+    focused_item: Option<MainMenuItem>,
+    mut y: i32,
+    h: i32,
+) {
+    let multi = state.has_multiple_usb_bundles();
+    let (usb_base, usb_ver) = state.usb_name_and_version();
+    let sec_h = 22;
+    y += 5;
+    c.fill_rect(PAD_X, y, ROW_W, 1, COL_BORDER);
+    y += 6;
+    c.draw_text_vcenter(
+        &INTER_BOLD_22,
+        PAD_X + ROW_TEXT_PAD,
+        y,
+        sec_h,
+        COL_MUTED,
+        if multi { "OS Bundles" } else { "OS Bundle" },
+    );
+    y += sec_h + 3;
+
+    let try_label = if multi {
+        "Try Once from USB".to_string()
+    } else {
+        format!("Try {usb_base} Once")
+    };
+    draw_row(
+        c,
+        RowSpec {
+            x: PAD_X,
+            y,
+            w: ROW_W,
+            density: RowDensity::Dense,
+            kind: RowKind::Normal,
+            focused: focused_item == Some(MainMenuItem::TryUsb),
+            starred: false,
+            label: &try_label,
+            version: if multi { None } else { usb_ver },
+        },
+    );
+    y += h;
+
+    if state.install_allowed() {
+        y += 3;
+        let action_label = if multi {
+            "Install OS Bundle".to_string()
+        } else {
+            let action_verb = if state.is_same_os_upgrade() {
+                "Upgrade"
+            } else {
+                "Install"
+            };
+            format!("{action_verb} {usb_base}")
+        };
         draw_row(
             c,
             RowSpec {
@@ -178,40 +227,92 @@ fn render_main_menu(
                 w: ROW_W,
                 density: RowDensity::Dense,
                 kind: RowKind::Normal,
-                focused: focused_item == Some(MainMenuItem::TryUsb),
+                focused: focused_item == Some(MainMenuItem::InstallUsb),
                 starred: false,
-                label: &try_label,
-                version: usb_ver,
+                label: &action_label,
+                version: if multi { None } else { usb_ver },
             },
         );
-        y += h;
-
-        if state.install_allowed() {
-            y += 3;
-            let action_verb = if state.is_same_os_upgrade() {
-                "Upgrade"
-            } else {
-                "Install"
-            };
-            let action_label = format!("{action_verb} {usb_base}");
-            draw_row(
-                c,
-                RowSpec {
-                    x: PAD_X,
-                    y,
-                    w: ROW_W,
-                    density: RowDensity::Dense,
-                    kind: RowKind::Normal,
-                    focused: focused_item == Some(MainMenuItem::InstallUsb),
-                    starred: false,
-                    label: &action_label,
-                    version: usb_ver,
-                },
-            );
-        }
     }
+}
 
-    draw_status_notice_if_any(c, state.status_notice.as_deref());
+fn render_usb_picker(c: &mut Canvas, state: &MenuState, focus: usize, intent: UsbPickerIntent) {
+    draw_header(c, &state.version);
+    draw_footer(c, true, false);
+
+    let title = match intent {
+        UsbPickerIntent::Try => "Try Once  \u{00b7}  Choose OS Bundle",
+        UsbPickerIntent::Install => "Install  \u{00b7}  Choose OS Bundle",
+    };
+    let mut y = BODY_Y + 18;
+    let title_h = 34;
+    let total = state.usb_bundles.len();
+    let safe_focus = focus.min(total.saturating_sub(1));
+
+    let counter_text = if total > 5 {
+        Some(format!("{} / {total}", safe_focus + 1))
+    } else {
+        None
+    };
+    let counter_w = counter_text
+        .as_deref()
+        .map(|s| Canvas::measure_text(&INTER_REG_22, s) + 16)
+        .unwrap_or(0);
+    let title_fit = Canvas::fit_text(
+        &INTER_BOLD_28,
+        title,
+        (ROW_W - 2 * ROW_TEXT_PAD - counter_w).max(160),
+    );
+    c.draw_text_vcenter(
+        &INTER_BOLD_28,
+        PAD_X + ROW_TEXT_PAD,
+        y,
+        title_h,
+        COL_FG,
+        &title_fit,
+    );
+    if let Some(ref cnt) = counter_text {
+        let cw = Canvas::measure_text(&INTER_REG_22, cnt);
+        c.draw_text_vcenter(
+            &INTER_REG_22,
+            PAD_X + ROW_W - ROW_TEXT_PAD - cw,
+            y,
+            title_h,
+            COL_MUTED,
+            cnt,
+        );
+    }
+    y += title_h + 14;
+
+    const MAX_VISIBLE: usize = 5;
+    let start = if total <= MAX_VISIBLE {
+        0
+    } else {
+        safe_focus
+            .saturating_sub(MAX_VISIBLE - 1)
+            .min(total - MAX_VISIBLE)
+    };
+    let end = (start + MAX_VISIBLE).min(total);
+    let h = RowDensity::Dense.height();
+
+    for (idx, bundle) in state.usb_bundles.iter().enumerate().take(end).skip(start) {
+        let (base, ver) = bundle.name_and_version();
+        draw_row(
+            c,
+            RowSpec {
+                x: PAD_X,
+                y,
+                w: ROW_W,
+                density: RowDensity::Dense,
+                kind: RowKind::Normal,
+                focused: idx == safe_focus,
+                starred: false,
+                label: base,
+                version: ver,
+            },
+        );
+        y += h + 4;
+    }
 }
 
 fn render_recovery(c: &mut Canvas, state: &MenuState, focus: usize, countdown_s: u8, paused: bool) {
@@ -376,7 +477,7 @@ fn render_parked_popup(c: &mut Canvas, state: &MenuState, focus: usize) {
             kind: RowKind::Normal,
             focused: focus == 1,
             starred: false,
-            label: "Try",
+            label: "Try Once",
             version: None,
         },
     );

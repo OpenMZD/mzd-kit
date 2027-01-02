@@ -37,10 +37,10 @@ pub(crate) fn print_usage() {
            mzd-boot preflight [--mtd0 <PATH>] [--mtd2 <PATH>] [--mtd3 <PATH>] [--mbr <PATH>] [--total-sectors <N>] [--json]\n\
            mzd-boot plan [--region na|4a|eu | --used-mib <MiB>] [--p1-mib <MiB>] [--min-p3-mib <MiB>] [--json]\n\
            mzd-boot verify-revert [--region na|4a|eu | --used-mib <MiB>] [--p1-mib <MiB>] [--json]\n\
-           mzd-boot verify-bundle --boot-dir <DIR> [--json]\n\
+           mzd-boot verify-bundle --bundle <FILE.mzd> [--json]\n\
            mzd-boot mzb1 <read|settle|set-next-action|set-default> [--boot1 <PATH>] [--allow-regular-file]\n\
                          [--action none|boot-menu|boot-stock|boot-custom-once|install-complete] [--default custom|stock] [--dry-run] [--json]\n\
-           mzd-boot menu --dump-png <PATH> --screen <main|recovery|usb|confirm-uninstall|confirm-install|popup|first-install|installing|upgrading|uninstalling|complete-install|complete-update|complete-restore|error-install|error-update|error-restore|error-recovery|error-battery>\n\
+           mzd-boot menu --dump-png <PATH> --screen <main|recovery|usb|usb-picker|confirm-uninstall|confirm-install|popup|first-install|installing|upgrading|uninstalling|complete-install|complete-update|complete-restore|error-install|error-update|error-restore|error-recovery|error-battery>\n\
                          [--os-meta <PATH>] [--installed-id <ID>] [--installed-name <NAME>] [--installed-version <VER>]\n\
                          [--installed-rootfs-sha256 <HEX>] [--installed-boot-sha256 <HEX>] [--first-install]\n\
                          [--usb-id <ID>] [--usb-name <NAME>] [--usb-version <VER>] [--usb-rootfs-sha256 <HEX>]\n\
@@ -48,10 +48,10 @@ pub(crate) fn print_usage() {
                          [--scratch-ready <none|usb|sd>] [--scratch-issue <exfat-sd|ntfs-sd|unformatted-sd|low-space-sd|ro-sd>]\n\
                          [--status-notice <TEXT>] [--error-code <CODE>] [--error-detail <TEXT>]\n\
                          [--focus <N>] [--step <N>] [--pct <N>] [--eta-secs <N>] [--countdown <S>] [--paused] [--media-removed]\n\
-           mzd-boot usb-prompt --stdin-keys --no-hw-io --bundle-dir <DIR> [--os-name <NAME>] [--os-version <VER>]\n\
+           mzd-boot usb-prompt --stdin-keys --no-hw-io --bundle <FILE.mzd> [--os-name <NAME>] [--os-version <VER>]\n\
                                [--installed-name <NAME>] [--installed-version <VER>] [--stock-toob <PATH>] [--drm-device <PATH>]\n\
                                [--allow-install | --no-install] [--headless] [--dump-png <PATH>]\n\
-           mzd-boot live-usb-boot (--usb-dir <DIR> | --scan-dev) [--poll-ms <MS>] [--cmdline-file <PATH>]\n\
+           mzd-boot live-usb-boot (--bundle <FILE.mzd> | --usb-dir <DIR> | --scan-dev) [--poll-ms <MS>] [--cmdline-file <PATH>]\n\
                                   [--stock-toob <PATH>] [--reverse-gpio <PATH>] [--reverse-active-low|--reverse-active-high]\n\
                                   [--escape-flag <PATH>] [--no-evdev] [--dry-run] [--load-only] [--json]\n\
            mzd-boot reboot-stock [--stock-toob <PATH>] [--dry-run] [--load-only] [--json]\n\

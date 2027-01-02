@@ -16,8 +16,8 @@ use mzd_boot_menu::render::{render_menu, Canvas, SCREEN_H, SCREEN_W};
 use mzd_boot_menu::state::{
     sanitize_os_label, sanitize_os_version, CompleteKind, DefaultOsChoice, ErrorScreenKind,
     MenuState, ProgressKind, ReturnScreen, ScratchIssue, ScratchMedia, Screen, UsbBundleInfo,
-    DEFAULT_COMPLETE_AUTO_RESTART_S, DEFAULT_INSTALLED_NAME, DEFAULT_RECOVERY_COUNTDOWN_S,
-    DEFAULT_USB_NAME,
+    UsbPickerIntent, DEFAULT_COMPLETE_AUTO_RESTART_S, DEFAULT_INSTALLED_NAME,
+    DEFAULT_RECOVERY_COUNTDOWN_S, DEFAULT_USB_NAME,
 };
 use std::path::{Path, PathBuf};
 
@@ -385,56 +385,98 @@ fn resolve_error_dump_screen(parsed: &MenuDumpArgs) -> Option<Screen> {
     })
 }
 
+fn sample_picker_bundles(primary: UsbBundleInfo) -> Vec<UsbBundleInfo> {
+    let second = UsbBundleInfo {
+        bundle_path: PathBuf::from("/mnt/usb/openlinux-1.2.0.mzd"),
+        id: Some("openlinux".to_string()),
+        name: "OpenLinux".to_string(),
+        version: Some("1.2.0".to_string()),
+        kernel_sha256: "11".repeat(32),
+        dtb_sha256: "33".repeat(32),
+        initramfs_sha256: Some("44".repeat(32)),
+        two_stage: None,
+        cmdline: None,
+        bundled_mzd_boot_sha256: None,
+        bundled_mzd_boot_version: None,
+        install_tips: Vec::new(),
+        rootfs_install_error: None,
+    };
+    let third = UsbBundleInfo {
+        bundle_path: PathBuf::from("/mnt/usb/diagos-0.9.0.mzd"),
+        id: Some("diagos".to_string()),
+        name: "DiagOS".to_string(),
+        version: Some("0.9.0".to_string()),
+        kernel_sha256: "55".repeat(32),
+        dtb_sha256: "66".repeat(32),
+        initramfs_sha256: Some("77".repeat(32)),
+        two_stage: None,
+        cmdline: None,
+        bundled_mzd_boot_sha256: None,
+        bundled_mzd_boot_version: None,
+        install_tips: Vec::new(),
+        rootfs_install_error: None,
+    };
+    vec![primary, second, third]
+}
+
 fn resolve_dump_screen(
     parsed: &MenuDumpArgs,
     dummy_usb: UsbBundleInfo,
-) -> Result<(Screen, Option<UsbBundleInfo>), String> {
+) -> Result<(Screen, Vec<UsbBundleInfo>), String> {
     if let Some(err_screen) = resolve_error_dump_screen(parsed) {
-        return Ok((err_screen, None));
+        return Ok((err_screen, Vec::new()));
     }
     let f = parsed.focus;
     let mr = parsed.display.media_removed;
     let res = match parsed.screen.as_str() {
-        "main" => (Screen::Main { focus: f }, None),
+        "main" => (Screen::Main { focus: f }, Vec::new()),
         "recovery" => (
             Screen::Recovery {
                 focus: f,
                 countdown_s: parsed.countdown_s,
                 paused: parsed.display.paused,
             },
-            None,
+            Vec::new(),
         ),
-        "usb" => (Screen::MainWithUsb { focus: f }, Some(dummy_usb)),
+        "usb" => (Screen::MainWithUsb { focus: f }, vec![dummy_usb]),
+        "usb-picker" => (
+            Screen::UsbPicker {
+                focus: f,
+                intent: UsbPickerIntent::Install,
+                return_to: ReturnScreen::MainWithUsb,
+            },
+            sample_picker_bundles(dummy_usb),
+        ),
         "confirm-uninstall" => (
             Screen::ConfirmUninstall {
                 focus: f,
                 return_to: ReturnScreen::Main,
             },
-            None,
+            Vec::new(),
         ),
         "confirm-install" => (
             Screen::ConfirmInstall {
                 focus: f,
                 return_to: ReturnScreen::MainWithUsb,
             },
-            Some(dummy_usb),
+            vec![dummy_usb],
         ),
-        "popup" => (Screen::ParkedPopup { focus: f }, Some(dummy_usb)),
+        "popup" => (Screen::ParkedPopup { focus: f }, vec![dummy_usb]),
         "first-install" => (
             progress_dump_screen(ProgressKind::FirstTimeInstall, parsed),
-            Some(dummy_usb),
+            vec![dummy_usb],
         ),
         "installing" => (
             progress_dump_screen(ProgressKind::Installing, parsed),
-            Some(dummy_usb),
+            vec![dummy_usb],
         ),
         "upgrading" => (
             progress_dump_screen(ProgressKind::Upgrading, parsed),
-            Some(dummy_usb),
+            vec![dummy_usb],
         ),
         "uninstalling" => (
             progress_dump_screen(ProgressKind::Uninstalling, parsed),
-            None,
+            Vec::new(),
         ),
         "complete-install" => (
             Screen::ActionComplete {
@@ -442,7 +484,7 @@ fn resolve_dump_screen(
                 media_removed: mr,
                 auto_restart_s: Some(DEFAULT_COMPLETE_AUTO_RESTART_S),
             },
-            None,
+            Vec::new(),
         ),
         "complete-update" => (
             Screen::ActionComplete {
@@ -450,7 +492,7 @@ fn resolve_dump_screen(
                 media_removed: mr,
                 auto_restart_s: Some(DEFAULT_COMPLETE_AUTO_RESTART_S),
             },
-            None,
+            Vec::new(),
         ),
         "complete-restore" => (
             Screen::ActionComplete {
@@ -458,11 +500,11 @@ fn resolve_dump_screen(
                 media_removed: mr,
                 auto_restart_s: None,
             },
-            None,
+            Vec::new(),
         ),
         other => {
             return Err(format!(
-                "unknown --screen '{other}' (expected main, recovery, usb, confirm-uninstall, confirm-install, popup, first-install, installing, upgrading, uninstalling, complete-install, complete-update, complete-restore, error-install, error-update, error-restore, error-recovery, or error-battery)"
+                "unknown --screen '{other}' (expected main, recovery, usb, usb-picker, confirm-uninstall, confirm-install, popup, first-install, installing, upgrading, uninstalling, complete-install, complete-update, complete-restore, error-install, error-update, error-restore, error-recovery, or error-battery)"
             ));
         }
     };
@@ -504,32 +546,29 @@ fn render_dump_png(parsed: &MenuDumpArgs, png_path: &Path) -> Result<CmdResult, 
     let usb_name = sanitize_os_label(parsed.usb_name.as_deref(), DEFAULT_USB_NAME);
     let usb_ver = sanitize_os_version(parsed.usb_version.as_deref());
     let dummy_usb = UsbBundleInfo {
-        bundle_dir: PathBuf::from("/mnt/usb"),
+        bundle_path: PathBuf::from("/mnt/usb/myos.mzd"),
         id: parsed.usb_id.clone(),
         name: usb_name,
         version: usb_ver,
-        kernel_path: PathBuf::from("/mnt/usb/boot/zImage"),
         kernel_sha256: "00".repeat(32),
-        dtb_path: PathBuf::from("/mnt/usb/boot/imx6q-mazda-cmu.dtb"),
         dtb_sha256: "22".repeat(32),
-        initramfs_path: None,
-        initramfs_sha256: None,
+        initramfs_sha256: parsed.usb_rootfs_sha256.clone(),
         two_stage: None,
-        rootfs_tar_sha256: parsed.usb_rootfs_sha256.clone(),
         cmdline: None,
         bundled_mzd_boot_sha256: parsed.usb_boot_sha256.clone(),
         bundled_mzd_boot_version: sanitize_os_version(parsed.usb_boot_version.as_deref()),
         install_tips: Vec::new(),
         rootfs_install_error: None,
     };
-    let (screen, usb) = resolve_dump_screen(parsed, dummy_usb)?;
+    let (screen, usb_bundles) = resolve_dump_screen(parsed, dummy_usb)?;
     let mut state = MenuState::new_main(
         version_badge(),
         Some(&installed_name),
-        usb,
+        None,
         parsed.allow_install,
         parsed.allow_uninstall,
     );
+    state.set_usb_bundles(usb_bundles);
     state.installed_id = installed_id;
     state.installed_version = installed_version;
     state.installed_rootfs_sha256 = installed_rootfs_sha256;

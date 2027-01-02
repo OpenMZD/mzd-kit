@@ -3,15 +3,13 @@
 
 use crate::common::{
     TempDir, synthetic_glk2_jump_module_bytes, synthetic_initramfs_bytes, synthetic_zimage_bytes,
-    synthetic_zimage_with_end_header,
+    synthetic_zimage_with_end_header, write_stored_zip,
 };
-use mzd_carrier::manifest::{KexecMode, SafetyPolicy};
-use mzd_carrier::pack::{PackOptions, pack_boot_dir};
 use mzd_carrier::platform::{MockPlatform, PlatformError, PlatformEvent};
 use mzd_carrier::sha256::Sha256;
 use mzd_carrier::verify::FDT_MAGIC;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 /// Build a synthetic Stock 3.0.35 TOOB image (sector 0 + zImage + cmdline + initrd).
@@ -744,78 +742,72 @@ fn assert_stage2_boot_stock_cli_contract(bin: &str, src: &Path, kexec_src: &Path
 
 #[test]
 fn stage2_carrier_cli_contract_accepted_by_real_mzd_carrier_binary() {
-    use option_a2_ffx00::stage2_menu::{
-        build_stage2_boot_installed_args, build_stage2_try_usb_args,
-    };
+    use option_a2_ffx00::stage2_menu::build_stage2_try_usb_args;
 
     let bin = env!("CARGO_BIN_EXE_mzd-carrier");
     let src = TempDir::new("stage2-cli-src");
     let out = TempDir::new("stage2-cli-out");
 
-    // 1. Pack a valid GLK2 staged OS bundle (both Try <OS> and Boot <OS> paths)
+    // 1. Pack a valid `.mzd` OS bundle for the Stage 2 `Try <OS> Once` path.
     let kexec_src = src.path().join("oc_kexec_jump.ko");
-    let kernel_src = src.path().join("zImage-7.3.7");
-    let dtb_src = src.path().join("imx6q-mazda-cmu.dtb");
-    let initramfs_src = src.path().join("initramfs.cpio.gz");
     let mut new_ko = synthetic_glk2_jump_module_bytes(b"STAGE2_CLI");
     new_ko.extend_from_slice(b"\0glkx_stock_pid1=1\0");
     fs::write(&kexec_src, &new_ko).unwrap();
-    fs::write(&kernel_src, synthetic_zimage_with_end_header(8192, b"")).unwrap();
+    let kernel_bytes = synthetic_zimage_with_end_header(8192, b"");
     let mut dtb_bytes = FDT_MAGIC.to_vec();
     dtb_bytes.extend_from_slice(&[0x5au8; 512]);
-    fs::write(&dtb_src, &dtb_bytes).unwrap();
-    fs::write(&initramfs_src, synthetic_initramfs_bytes(b"INIT")).unwrap();
+    let initramfs_bytes = synthetic_initramfs_bytes(b"INIT");
+    let k_sha = Sha256::hash_bytes(&kernel_bytes);
+    let d_sha = Sha256::hash_bytes(&dtb_bytes);
+    let i_sha = Sha256::hash_bytes(&initramfs_bytes);
+    let ko_sha = Sha256::hash_bytes(&new_ko);
+    let manifest = format!(
+        "schema = 2\nname = \"Stage2 TestOS\"\nboard = \"mazda-gen1-imx6q\"\n\
+         [files]\n\"os/zImage\" = \"{k_sha}\"\n\"os/board.dtb\" = \"{d_sha}\"\n\
+         \"os/initramfs.cpio.gz\" = \"{i_sha}\"\n\"boot/kexec.ko\" = \"{ko_sha}\"\n"
+    );
+    let mzd_path = out.path().join("stage2-testos.mzd");
+    write_stored_zip(
+        &mzd_path,
+        &[
+            (
+                "README.txt",
+                mzd_boot_kexec::kexec::BUNDLE_README_TEXT.as_bytes(),
+            ),
+            ("manifest.toml", manifest.as_bytes()),
+            ("os/zImage", &kernel_bytes),
+            ("os/board.dtb", &dtb_bytes),
+            ("os/initramfs.cpio.gz", &initramfs_bytes),
+            ("boot/kexec.ko", &new_ko),
+        ],
+    );
 
-    pack_boot_dir(&PackOptions {
-        out_dir: out.path().to_path_buf(),
-        name: "Stage2 TestOS".to_string(),
-        board: "mazda-gen1-imx6q".to_string(),
-        cmdline: None,
-        kexec_mode: Some(KexecMode::Staged),
-        safety: SafetyPolicy::default(),
-        kexec_module_src: kexec_src.clone(),
-        kernel_src,
-        dtb_src,
-        initramfs_src: PathBuf::new(),
-        boot_subdir: "boot".to_string(),
-        in_place: false,
-    })
-    .expect("pack stage2 CLI bundle");
-
-    let _ = fs::remove_file(out.path().join("cmu-boot.state"));
     let rev_gpio = src.path().join("rev-gpio");
     fs::write(&rev_gpio, "1\n").unwrap(); // active-low disengaged
 
-    // 2-3. Verify build_stage2_try_usb_args() & build_stage2_boot_installed_args()
-    for (label, mut args) in [
-        ("try_usb", build_stage2_try_usb_args(out.path(), None)),
-        (
-            "boot_installed",
-            build_stage2_boot_installed_args(out.path(), None),
-        ),
-    ] {
-        assert_eq!(args[0], "boot");
-        args[0] = "dry-run".to_string();
-        args.push("--reverse-gpio".to_string());
-        args.push(rev_gpio.to_str().unwrap().to_string());
-        let res = Command::new(bin)
-            .args(&args)
-            .output()
-            .unwrap_or_else(|e| panic!("run mzd-carrier {label}: {e}"));
-        assert!(
-            res.status.success(),
-            "{label} args={args:?} stderr={}",
-            String::from_utf8_lossy(&res.stderr)
-        );
-        assert!(
-            String::from_utf8_lossy(&res.stdout).contains("DRY_RUN: WOULD_CHAINLOAD"),
-            "{}",
-            String::from_utf8_lossy(&res.stdout)
-        );
-        assert!(!out.path().join("cmu-boot.state").exists());
-    }
+    // 2. Verify build_stage2_try_usb_args() executes cleanly via `mzd-carrier dry-run --bundle`!
+    let mut args = build_stage2_try_usb_args(&mzd_path, None);
+    assert_eq!(args[0], "boot");
+    args[0] = "dry-run".to_string();
+    args.push("--reverse-gpio".to_string());
+    args.push(rev_gpio.to_str().unwrap().to_string());
+    let res = Command::new(bin)
+        .args(&args)
+        .output()
+        .unwrap_or_else(|e| panic!("run mzd-carrier try_usb: {e}"));
+    assert!(
+        res.status.success(),
+        "try_usb args={args:?} stderr={}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&res.stdout).contains("DRY_RUN: WOULD_CHAINLOAD"),
+        "{}",
+        String::from_utf8_lossy(&res.stdout)
+    );
+    assert!(!out.path().join("cmu-boot.state").exists());
 
-    // 4. Verify build_stage2_boot_stock_args() (BOTH --cmdline-file AND sanitized --cmdline)
+    // 3. Verify build_stage2_boot_stock_args() (BOTH --cmdline-file AND sanitized --cmdline)
     assert_stage2_boot_stock_cli_contract(bin, src.path(), &kexec_src);
 }
 

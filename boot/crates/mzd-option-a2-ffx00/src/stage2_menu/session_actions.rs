@@ -27,12 +27,9 @@ fn dir_has_install_resume_journal(dir: &Path) -> bool {
         && load_recovery_journal(&jpath).is_ok_and(|j| j.operation == RecoveryOperation::Install)
 }
 
-fn usb_bundle_has_install_resume_journal(bundle_dir: &Path) -> bool {
-    if dir_has_install_resume_journal(bundle_dir) {
-        return true;
-    }
-    let mount_root = bundle_ro_mount_root(bundle_dir);
-    mount_root != bundle_dir && dir_has_install_resume_journal(&mount_root)
+fn usb_bundle_has_install_resume_journal(bundle_path: &Path) -> bool {
+    let mount_root = bundle_ro_mount_root(bundle_path);
+    dir_has_install_resume_journal(&mount_root)
 }
 
 pub(super) fn enter_stage2_error<S: BootControlStore, H: Stage2HardwareOps>(
@@ -139,7 +136,8 @@ fn handle_install_usb_with_action<S: BootControlStore, H: Stage2HardwareOps>(
         Some(ReexecResumeAction::Install) => true,
         Some(ReexecResumeAction::Update) => false,
         None => {
-            state.is_first_time_install || usb_bundle_has_install_resume_journal(&bundle.bundle_dir)
+            state.is_first_time_install
+                || usb_bundle_has_install_resume_journal(&bundle.bundle_path)
         }
     };
     let is_same_os_upgrade = !is_first_time && state.is_same_os_upgrade();
@@ -259,10 +257,10 @@ pub(super) fn handle_apply_staged_update<S: BootControlStore, H: Stage2HardwareO
             return;
         }
     };
-    state.usb = Some(bundle.clone());
+    state.set_usb_bundles(vec![bundle.clone()]);
     let is_same_os_upgrade = !state.is_first_time_install && state.is_same_os_upgrade();
 
-    // Event-driven self-reexec from staged-update/stage2-overlay.cpio.gz (< 100 ms, zero USB!).
+    // Event-driven self-reexec from staged-update.mzd boot/recovery.cpio.* (< 100 ms, zero USB!).
     let reexec_req = SelfReexecRequest {
         source: ReexecResumeSource::Staged,
         bundle: &bundle,
@@ -348,7 +346,7 @@ pub(super) fn handle_reexec_resume<S: BootControlStore, H: Stage2HardwareOps>(
         }
         ReexecResumeSource::Usb => match hw.prepare_resumed_usb_bundle(plan) {
             Ok((bundle, usb_dev)) => {
-                state.usb = Some(bundle.clone());
+                state.set_usb_bundles(vec![bundle.clone()]);
                 let synthetic = Stage2MenuRunResult {
                     action: MenuAction::InstallUsb(Box::new(bundle.clone())),
                     usb_dev: Some(usb_dev),

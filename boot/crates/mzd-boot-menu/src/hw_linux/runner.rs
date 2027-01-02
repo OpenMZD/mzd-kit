@@ -33,7 +33,7 @@ fn apply_usb_scan_event(
 ) -> MenuInput {
     match ev {
         UsbScanEvent::Inserted {
-            info,
+            bundles,
             recovered_stock_toob: staged,
         } => {
             if recovered_stock_toob.is_none() {
@@ -42,7 +42,7 @@ fn apply_usb_scan_event(
                     state.set_allow_install_at(true, now);
                 }
             }
-            MenuInput::UsbInserted(info)
+            MenuInput::UsbInserted(bundles)
         }
         UsbScanEvent::Removed => MenuInput::UsbRemoved,
     }
@@ -205,10 +205,10 @@ impl StandaloneMenuSession {
             };
             let usb_ev = scanner.poll_with_keepalive(fallback_dst, || vip.pump_discard());
             if let Some(ev) = usb_ev {
-                if let MenuInput::UsbInserted(info) =
+                if let MenuInput::UsbInserted(bundles) =
                     apply_usb_scan_event(ev, recovered_stock_toob, state, now)
                 {
-                    state.usb = Some(*info);
+                    state.set_usb_bundles(bundles);
                     break;
                 }
             }
@@ -301,8 +301,11 @@ impl StandaloneMenuSession {
             self.force_media_poll = false;
             // Skip redundant `/sys/bus/usb/devices` walks on steady `ConfirmInstall` once the
             // verified USB bundle is already mounted (eliminates 4 Hz synchronous sysfs scans).
-            let skip_usb_auth = matches!(state.screen, crate::state::Screen::ConfirmInstall { .. })
-                && state.usb.is_some();
+            let skip_usb_auth = matches!(
+                state.screen,
+                crate::state::Screen::ConfirmInstall { .. }
+                    | crate::state::Screen::UsbPicker { .. }
+            ) && state.usb().is_some();
             if cfg.display_backend == MenuDisplayBackend::Fb0 && !skip_usb_auth {
                 authorize_usb_devices_best_effort();
             }

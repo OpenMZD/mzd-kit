@@ -2,8 +2,8 @@
 //! End-to-end Path A lifecycle, power-cut resume, sync-barrier ordering, and upfront guard tests.
 
 use super::{
-    MockOpEvent, MockPathAOps, make_synthetic_factory_mbr, make_synthetic_ffx00,
-    make_synthetic_two_stage_payload,
+    MockOpEvent, MockPathAOps, TestMzdBundleSpec, build_test_mzd_bundle, make_synthetic_boot_pair,
+    make_synthetic_early_init_zst, make_synthetic_factory_mbr, make_synthetic_ffx00,
 };
 use crate::path_a::*;
 use crate::scratch::ScratchMediaKind;
@@ -293,10 +293,8 @@ fn assert_factory_zero_diff(
 fn verify_lifecycle_swaps_and_stage1_upgrade(
     ops: &MockPathAOps,
     p4_dir: &Path,
-    os_a_cpio: &RootfsSource,
-    os_b_cpio: &RootfsSource,
-    ts_v1: &TwoStagePayloadSpec,
-    ts_v2: &TwoStagePayloadSpec,
+    bundle_swap1: &Path,
+    bundle_swap2: &Path,
     stock_sha: Digest,
 ) {
     let p1_fmts_before_swap = ops.p1_format_calls;
@@ -315,21 +313,7 @@ fn verify_lifecycle_swaps_and_stage1_upgrade(
         ffx00_path: ops.ffx00.clone(),
         boot1_path: ops.boot1.clone(),
         auth: ops.write_auth(),
-        os_spec: OsInstallSpec {
-            os_id: Some("myos".to_string()),
-            os_name: "MyOS".to_string(),
-            os_version: Some("1.0".to_string()),
-            rootfs_source: os_b_cpio.clone(),
-            cmdline: None,
-        },
-        slot_kernel_path: ts_v1.slot_kernel_path.clone(),
-        slot_dtb_path: ts_v1.slot_dtb_path.clone(),
-        slot_initramfs_path: ts_v1.slot_initramfs_path.clone(),
-        slot_cmdline: ts_v1.slot_cmdline.clone(),
-        stage1_bin_path: Some(ts_v1.stage1_bin_path.clone()),
-        expected_stage1_sha256: ts_v1.expected_stage1_sha256,
-        stage2_overlay_path: Some(ts_v1.stage2_overlay_path.clone()),
-        expected_stage2_overlay_sha256: ts_v1.expected_stage2_overlay_sha256,
+        bundle_path: bundle_swap1.to_path_buf(),
         expected_stock_sha256: Some(stock_sha),
         allow_p3_overlay_refresh: true,
     })
@@ -352,21 +336,7 @@ fn verify_lifecycle_swaps_and_stage1_upgrade(
         ffx00_path: ops.ffx00.clone(),
         boot1_path: ops.boot1.clone(),
         auth: ops.write_auth(),
-        os_spec: OsInstallSpec {
-            os_id: Some("greenlight".to_string()),
-            os_name: "Greenlight".to_string(),
-            os_version: Some("0.5.0".to_string()),
-            rootfs_source: os_a_cpio.clone(),
-            cmdline: None,
-        },
-        slot_kernel_path: ts_v2.slot_kernel_path.clone(),
-        slot_dtb_path: ts_v2.slot_dtb_path.clone(),
-        slot_initramfs_path: ts_v2.slot_initramfs_path.clone(),
-        slot_cmdline: ts_v2.slot_cmdline.clone(),
-        stage1_bin_path: Some(ts_v2.stage1_bin_path.clone()),
-        expected_stage1_sha256: ts_v2.expected_stage1_sha256,
-        stage2_overlay_path: Some(ts_v2.stage2_overlay_path.clone()),
-        expected_stage2_overlay_sha256: ts_v2.expected_stage2_overlay_sha256,
+        bundle_path: bundle_swap2.to_path_buf(),
         expected_stock_sha256: Some(stock_sha),
         allow_p3_overlay_refresh: true,
     })
@@ -379,24 +349,59 @@ fn verify_lifecycle_swaps_and_stage1_upgrade(
     );
 }
 
-fn make_lifecycle_cpio_sources(root: &Path) -> (RootfsSource, RootfsSource) {
-    let (os_a_cpio, _) = super::make_test_rootfs_cpio(
-        &root.join("os_a.cpio"),
-        &[crate::cpio::CpioEntry {
-            name: "bin/init",
-            mode: crate::cpio::CPIO_MODE_REG_EXEC,
-            data: b"#!/bin/sh\necho Greenlight 0.4.0\n",
-        }],
+fn make_lifecycle_cpio_bytes() -> (Vec<u8>, Vec<u8>) {
+    let os_a = crate::cpio::build_newc_archive(&[crate::cpio::CpioEntry {
+        name: "bin/init",
+        mode: crate::cpio::CPIO_MODE_REG_EXEC,
+        data: b"#!/bin/sh\necho Greenlight 0.4.0\n",
+    }])
+    .unwrap();
+    let os_b = crate::cpio::build_newc_archive(&[crate::cpio::CpioEntry {
+        name: "bin/init",
+        mode: crate::cpio::CPIO_MODE_REG_EXEC,
+        data: b"#!/bin/sh\necho MyOS 1.0\n",
+    }])
+    .unwrap();
+    (os_a, os_b)
+}
+
+fn build_lifecycle_mzd_triplet(
+    root: &Path,
+) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+    let (os_a_cpio, os_b_cpio) = make_lifecycle_cpio_bytes();
+    let (s1_v1, ov_v1) = make_synthetic_boot_pair("e2e-v1", 0, 0x11);
+    let (s1_v2, ov_v2) = make_synthetic_boot_pair("e2e-v2", 1, 0x55);
+    let ei_v1 = make_synthetic_early_init_zst("e2e-v1");
+    let ei_v2 = make_synthetic_early_init_zst("e2e-v2");
+    let b_inst = build_test_mzd_bundle(
+        &root.join("greenlight-0.4.0.mzd"),
+        &TestMzdBundleSpec::two_stage(
+            "greenlight",
+            "Greenlight",
+            "0.4.0",
+            os_a_cpio.clone(),
+            s1_v1.clone(),
+            ov_v1.clone(),
+            ei_v1.clone(),
+        ),
     );
-    let (os_b_cpio, _) = super::make_test_rootfs_cpio(
-        &root.join("os_b.cpio"),
-        &[crate::cpio::CpioEntry {
-            name: "bin/init",
-            mode: crate::cpio::CPIO_MODE_REG_EXEC,
-            data: b"#!/bin/sh\necho MyOS 1.0\n",
-        }],
+    let b_s1 = build_test_mzd_bundle(
+        &root.join("myos-1.0.mzd"),
+        &TestMzdBundleSpec::two_stage("myos", "MyOS", "1.0", os_b_cpio, s1_v1, ov_v1, ei_v1),
     );
-    (os_a_cpio, os_b_cpio)
+    let b_s2 = build_test_mzd_bundle(
+        &root.join("greenlight-0.5.0.mzd"),
+        &TestMzdBundleSpec::two_stage(
+            "greenlight",
+            "Greenlight",
+            "0.5.0",
+            os_a_cpio,
+            s1_v2,
+            ov_v2,
+            ei_v2,
+        ),
+    );
+    (b_inst, b_s1, b_s2)
 }
 
 #[test]
@@ -428,10 +433,7 @@ fn full_path_a_lifecycle_shrink_ab_swap_three_step_overwrite_power_cut_resume_an
     fs::create_dir_all(&p4_dir).unwrap();
     fs::create_dir_all(&scratch_dir).unwrap();
 
-    let (os_a_cpio, os_b_cpio) = make_lifecycle_cpio_sources(&root);
-
-    let ts_v1 = make_synthetic_two_stage_payload(&root, "e2e-v1", 0, 0x11, stock_sha);
-    let ts_v2 = make_synthetic_two_stage_payload(&root, "e2e-v2", 1, 0x55, stock_sha);
+    let (bundle_install, bundle_swap1, bundle_swap2) = build_lifecycle_mzd_triplet(&root);
 
     let mut ops = MockPathAOps {
         disk: factory_layout.disk,
@@ -457,14 +459,8 @@ fn full_path_a_lifecycle_shrink_ab_swap_three_step_overwrite_power_cut_resume_an
         scratch_kind: ScratchMediaKind::UsbDrive,
         min_scratch_free_bytes: 1024 * 1024,
         policy: ShrinkPolicy::default(),
-        os_spec: OsInstallSpec {
-            os_id: Some("greenlight".to_string()),
-            os_name: "Greenlight".to_string(),
-            os_version: Some("0.4.0".to_string()),
-            rootfs_source: os_a_cpio.clone(),
-            cmdline: None,
-        },
-        two_stage: ts_v1.clone(),
+        bundle_path: bundle_install,
+        expected_stock_sha256: Some(stock_sha),
         stop_after_stage_for_test: Some(RecoveryStage::InstallMbrPatched),
     };
     let cut_rep = execute_path_a_install_or_resume(&mut ops, &install_opts).unwrap();
@@ -496,7 +492,11 @@ fn full_path_a_lifecycle_shrink_ab_swap_three_step_overwrite_power_cut_resume_an
 
     // 2. Thrash-free single-slot update & 3-step Stage 1 upgrade
     verify_lifecycle_swaps_and_stage1_upgrade(
-        &ops, &p4_dir, &os_a_cpio, &os_b_cpio, &ts_v1, &ts_v2, stock_sha,
+        &ops,
+        &p4_dir,
+        &bundle_swap1,
+        &bundle_swap2,
+        stock_sha,
     );
 
     // 3. Option 2A uninstall with simulated power cut right after Sector 0 restored, then resume!
@@ -555,29 +555,34 @@ fn resume_from_install_backup_p1_verified_with_already_patched_mbr_and_fail_clos
     fs::create_dir_all(&p4_dir).unwrap();
     fs::create_dir_all(&scratch_dir).unwrap();
 
-    let (os_cpio, _) = super::make_test_rootfs_cpio(
-        &root.join("os_sync.cpio"),
-        &[crate::cpio::CpioEntry {
-            name: "bin/init",
-            mode: crate::cpio::CPIO_MODE_REG_EXEC,
-            data: b"#!/bin/sh\necho OS\n",
-        }],
+    let os_cpio = crate::cpio::build_newc_archive(&[crate::cpio::CpioEntry {
+        name: "bin/init",
+        mode: crate::cpio::CPIO_MODE_REG_EXEC,
+        data: b"#!/bin/sh\necho OS\n",
+    }])
+    .unwrap();
+    let (s1_sync, ov_sync) = make_synthetic_boot_pair("sync", 0, 0x33);
+    let ei_sync = make_synthetic_early_init_zst("sync");
+    let sync_bundle = build_test_mzd_bundle(
+        &root.join("sync.mzd"),
+        &TestMzdBundleSpec::two_stage(
+            "greenlight",
+            "Greenlight",
+            "0.5.0",
+            os_cpio,
+            s1_sync,
+            ov_sync,
+            ei_sync,
+        ),
     );
-    let ts_sync = make_synthetic_two_stage_payload(&root, "sync", 0, 0x33, stock_sha);
 
     let mut install_opts = PathAInstallOptions {
         scratch_dir: scratch_dir.clone(),
         scratch_kind: ScratchMediaKind::UsbDrive,
         min_scratch_free_bytes: 1024 * 1024,
         policy: ShrinkPolicy::default(),
-        os_spec: OsInstallSpec {
-            os_id: Some("greenlight".to_string()),
-            os_name: "Greenlight".to_string(),
-            os_version: Some("0.5.0".to_string()),
-            rootfs_source: os_cpio,
-            cmdline: None,
-        },
-        two_stage: ts_sync,
+        bundle_path: sync_bundle,
+        expected_stock_sha256: Some(stock_sha),
         stop_after_stage_for_test: None,
     };
 
@@ -776,14 +781,25 @@ fn upfront_preflight_refuses_dirty_boot1_and_bad_p1_with_zero_orphan_journal() {
     dirty_boot1[0..4].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
     fs::write(&boot1, &dirty_boot1).unwrap();
 
-    let ts_upfront = make_synthetic_two_stage_payload(&root, "upfront", 0, 0x42, stock_sha);
-    let (os_cpio, _) = super::make_test_rootfs_cpio(
-        &root.join("os_upfront.cpio"),
-        &[crate::cpio::CpioEntry {
-            name: "init",
-            mode: crate::cpio::CPIO_MODE_REG_EXEC,
-            data: b"#!/bin/sh\n",
-        }],
+    let (s1_up, ov_up) = make_synthetic_boot_pair("upfront", 0, 0x42);
+    let ei_up = make_synthetic_early_init_zst("upfront");
+    let os_cpio = crate::cpio::build_newc_archive(&[crate::cpio::CpioEntry {
+        name: "init",
+        mode: crate::cpio::CPIO_MODE_REG_EXEC,
+        data: b"#!/bin/sh\n",
+    }])
+    .unwrap();
+    let upfront_bundle = build_test_mzd_bundle(
+        &root.join("upfront.mzd"),
+        &TestMzdBundleSpec::two_stage(
+            "greenlight",
+            "Greenlight",
+            "1.0.0",
+            os_cpio,
+            s1_up,
+            ov_up,
+            ei_up,
+        ),
     );
 
     let mut ops = MockPathAOps {
@@ -809,14 +825,8 @@ fn upfront_preflight_refuses_dirty_boot1_and_bad_p1_with_zero_orphan_journal() {
         scratch_kind: ScratchMediaKind::UsbDrive,
         min_scratch_free_bytes: 1024 * 1024,
         policy: ShrinkPolicy::default(),
-        os_spec: OsInstallSpec {
-            os_id: Some("greenlight".to_string()),
-            os_name: "Greenlight".to_string(),
-            os_version: Some("1.0.0".to_string()),
-            rootfs_source: os_cpio,
-            cmdline: None,
-        },
-        two_stage: ts_upfront,
+        bundle_path: upfront_bundle,
+        expected_stock_sha256: Some(stock_sha),
         stop_after_stage_for_test: None,
     };
 
@@ -869,7 +879,8 @@ fn upfront_preflight_refuses_corrupt_or_tampered_rootfs_source_with_zero_writes(
     let boot1 = root.join("mmcblk0boot1.img");
     fs::write(&boot1, vec![0u8; 1024 * 1024]).unwrap();
 
-    let ts = make_synthetic_two_stage_payload(&root, "rootfs-guard", 0, 0x43, stock_sha);
+    let (s1_rg, ov_rg) = make_synthetic_boot_pair("rootfs-guard", 0, 0x43);
+    let ei_rg = make_synthetic_early_init_zst("rootfs-guard");
     let mut ops = MockPathAOps {
         disk: factory_layout.disk,
         scratch_dir: scratch_dir.clone(),
@@ -888,33 +899,30 @@ fn upfront_preflight_refuses_corrupt_or_tampered_rootfs_source_with_zero_writes(
         fail_sync_on_stage: None,
     };
 
-    let make_opts = |rootfs_source: RootfsSource| PathAInstallOptions {
+    let make_opts = |bundle_path: std::path::PathBuf| PathAInstallOptions {
         scratch_dir: scratch_dir.clone(),
         scratch_kind: ScratchMediaKind::UsbDrive,
         min_scratch_free_bytes: 1024 * 1024,
         policy: ShrinkPolicy::default(),
-        os_spec: OsInstallSpec {
-            os_id: Some("greenlight".to_string()),
-            os_name: "Greenlight".to_string(),
-            os_version: Some("2.0.0".to_string()),
-            rootfs_source,
-            cmdline: None,
-        },
-        two_stage: ts.clone(),
+        bundle_path,
+        expected_stock_sha256: Some(stock_sha),
         stop_after_stage_for_test: None,
     };
 
-    // 1. Corrupt/gzip InitramfsCpioZst fails BEFORE creating MZD_RECOVERY/journal.toml or mutating eMMC!
-    let bad_gz = root.join("live-only.cpio.gz");
-    fs::write(&bad_gz, b"\x1f\x8b\x08\x00NOT_ZSTD_CPIO").unwrap();
-    let err_gz = execute_path_a_install_or_resume(
-        &mut ops,
-        &make_opts(RootfsSource::InitramfsCpioZst {
-            path: bad_gz,
-            expected_sha256: None,
-        }),
-    )
-    .expect_err("gzip InitramfsCpioZst must fail in upfront preflight");
+    // 1. Corrupt/gzip os/initramfs.cpio.gz fails BEFORE creating MZD_RECOVERY/journal.toml or mutating eMMC!
+    let mut gz_spec = TestMzdBundleSpec::two_stage(
+        "greenlight",
+        "Greenlight",
+        "2.0.0",
+        b"\x1f\x8b\x08\x00NOT_ZSTD_CPIO".to_vec(),
+        s1_rg.clone(),
+        ov_rg.clone(),
+        ei_rg.clone(),
+    );
+    gz_spec.initramfs_name = "os/initramfs.cpio.gz";
+    let bad_gz_bundle = build_test_mzd_bundle(&root.join("live-only.mzd"), &gz_spec);
+    let err_gz = execute_path_a_install_or_resume(&mut ops, &make_opts(bad_gz_bundle))
+        .expect_err("gzip initramfs must fail in upfront preflight");
     assert!(matches!(
         err_gz,
         OptionA2Error::InvalidInput(_) | OptionA2Error::IntegrityMismatch(_)
@@ -925,22 +933,25 @@ fn upfront_preflight_refuses_corrupt_or_tampered_rootfs_source_with_zero_writes(
     assert_eq!(read_prefix_512(&ffx00).unwrap(), factory_s0);
 
     // 2. Valid unified CPIO with tampered SHA-256 fails BEFORE creating MZD_RECOVERY/journal.toml!
-    let valid_cpio = root.join("valid.cpio");
     let raw_cpio = crate::cpio::build_newc_archive(&[crate::cpio::CpioEntry {
         name: "bin/init",
         mode: crate::cpio::CPIO_MODE_REG_EXEC,
         data: b"#!/bin/sh\n",
     }])
     .unwrap();
-    fs::write(&valid_cpio, &raw_cpio).unwrap();
-    let err_sha = execute_path_a_install_or_resume(
-        &mut ops,
-        &make_opts(RootfsSource::InitramfsCpioZst {
-            path: valid_cpio,
-            expected_sha256: Some(Digest([0xAA; 32])),
-        }),
-    )
-    .expect_err("tampered InitramfsCpioZst SHA-256 must fail in upfront preflight");
+    let mut bad_sha_spec = TestMzdBundleSpec::two_stage(
+        "greenlight",
+        "Greenlight",
+        "2.0.0",
+        raw_cpio,
+        s1_rg,
+        ov_rg,
+        ei_rg,
+    );
+    bad_sha_spec.initramfs_manifest_sha_override = Some(Digest([0xAA; 32]));
+    let bad_sha_bundle = build_test_mzd_bundle(&root.join("bad-sha.mzd"), &bad_sha_spec);
+    let err_sha = execute_path_a_install_or_resume(&mut ops, &make_opts(bad_sha_bundle))
+        .expect_err("tampered initramfs SHA-256 must fail in upfront preflight");
     assert!(matches!(err_sha, OptionA2Error::IntegrityMismatch(_)));
     assert!(!scratch_dir.join(RECOVERY_DIR_NAME).exists());
     assert_eq!(ops.p1_format_calls, 0);

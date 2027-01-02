@@ -1,21 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! `mzd-carrier` — Generic Zero-Brick OS-Agnostic SD-Card Chainloader for Mazda Connect Gen-1 CMUs.
-//!
-//! Implements the full `docs/boot-spec.md` v1 specification:
-//! - Strict `cmu-boot.toml` schema v1 parser & path-traversal validator (`manifest`)
-//! - Streaming FIPS 180-4 SHA-256 verifier with symlink/containment checks (`sha256`, `verify`)
-//! - Crash-safe anti-bootloop attempt counter (`state`) + healthy `settle` API
-//! - Testable hardware/OS safety interlock boundary (`platform`) for Reverse GPIO (FMVSS 111),
-//!   `hold-back` escape hatch, storage quiesce (`sync()` + `MS_REMOUNT | MS_RDONLY`), and
-//!   `SYS_init_module(oc_kexec.ko)` compatible with stock Mazda Linux 3.0.35 ARMv7
-//! - Chainload orchestrator (`engine`) and FAT32 `CMUBOOT` SD-card packer (`pack`)
+//! `mzd-carrier` — Zero-Brick `.mzd` OS Bundle Chainloader for Mazda Connect Gen-1 CMUs.
 
 pub mod bt_mgmt;
 pub mod engine;
 pub mod flash_helper;
 pub mod kexec_stock;
 pub mod manifest;
-pub mod pack;
 pub mod platform;
 pub use mzd_boot_kexec::sha256;
 pub mod stager;
@@ -61,10 +51,6 @@ pub use manifest::{
     BootManifest, DEFAULT_MANIFEST_FILENAME, EscapeHatch, KexecMode, MANIFEST_SCHEMA_V1,
     ManifestError, PayloadKind, SafeRelPath, SafetyPolicy, Sha256Manifest,
 };
-pub use pack::{
-    DiscoveredArtifacts, DiscoveredArtifactsOptional, PackError, PackOptions, PackResult,
-    discover_artifacts, discover_artifacts_optional, pack_boot_dir, resolve_kexec_mode,
-};
 pub use platform::{
     ChainloadPlatform, KexecRequest, MockPlatform, PlatformConfig, PlatformError, PlatformEvent,
     ReversePolarity, read_vault_handoff_mem, write_vault_handoff_mem,
@@ -103,7 +89,7 @@ pub use vault::{
 pub use verify::{
     MAX_DTB_BYTES, MAX_INITRAMFS_BYTES, MAX_KERNEL_BYTES, MAX_KEXEC_MODULE_BYTES,
     StagedBootBuffers, VerificationReport, VerifiedBootPayloads, VerifiedPayload, VerifyError,
-    max_bytes_for_manifest_payload, max_bytes_for_payload, open_contained_file,
-    resolve_contained_file, verify_all_streaming, verify_and_load_boot_payloads,
+    max_bytes_for_manifest_payload, max_bytes_for_payload, verify_and_load_mzd_boot_payloads,
+    verify_mzd_streaming,
 };
 pub use vip_keepalive::{VipHeartbeatGuard, VipHeartbeatStats};

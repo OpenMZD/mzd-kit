@@ -14,18 +14,14 @@ use std::path::PathBuf;
 
 fn sample_render_usb(id: &str, name: &str, version: Option<&str>) -> UsbBundleInfo {
     UsbBundleInfo {
-        bundle_dir: PathBuf::from("/mnt/usb"),
+        bundle_path: PathBuf::from(format!("/mnt/usb/{id}.mzd")),
         id: Some(id.to_string()),
         name: name.to_string(),
         version: version.map(ToString::to_string),
-        kernel_path: PathBuf::from("/mnt/usb/boot/zImage"),
         kernel_sha256: "00".repeat(32),
-        dtb_path: PathBuf::from("/mnt/usb/boot/imx6q-mazda-cmu.dtb"),
         dtb_sha256: "22".repeat(32),
-        initramfs_path: None,
         initramfs_sha256: None,
         two_stage: None,
-        rootfs_tar_sha256: None,
         cmdline: None,
         bundled_mzd_boot_sha256: None,
         bundled_mzd_boot_version: None,
@@ -227,11 +223,11 @@ fn unified_confirm_install_variants_and_inline_versions_render_distinctly() {
     usb_same.bundled_mzd_boot_sha256 = Some(sha_b);
     usb_same.bundled_mzd_boot_version = Some("0.5.0".to_string());
     let mut st_diff = st_same.clone();
-    st_diff.usb = Some(usb_same.clone());
+    st_diff.set_usb_bundles(vec![usb_same.clone()]);
 
     let mut st_first = st_same.clone();
     st_first.is_first_time_install = true;
-    st_first.usb = Some(usb_same);
+    st_first.set_usb_bundles(vec![usb_same]);
 
     let mut c_same = Canvas::new();
     let mut c_diff = Canvas::new();
@@ -364,7 +360,7 @@ fn polish_confirm_install_exit_cancel_and_restore_factory_subtitles() {
     usb_unnamed.name = "<unnamed>".to_string();
     usb_unnamed.version = None;
     let mut st_f_unnamed = st_f_ver.clone();
-    st_f_unnamed.usb = Some(usb_unnamed);
+    st_f_unnamed.set_usb_bundles(vec![usb_unnamed]);
     let mut c_f_ver = Canvas::new();
     let mut c_f_unnamed = Canvas::new();
     render_menu(&st_f_ver, &mut c_f_ver);
@@ -728,7 +724,7 @@ fn make_upgrade_test_usb(
     mb_sha: &str,
 ) -> UsbBundleInfo {
     let mut u = sample_render_usb(id, name, Some(ver));
-    u.rootfs_tar_sha256 = Some(rf_sha.to_string());
+    u.initramfs_sha256 = Some(rf_sha.to_string());
     u.bundled_mzd_boot_sha256 = Some(mb_sha.to_string());
     u.bundled_mzd_boot_version = Some("2.0.0".to_string());
     u
@@ -814,8 +810,8 @@ fn upgrade_vs_install_confirm_and_popup_render_distinct_sha_and_wording() {
     st_dev_nosha.installed_rootfs_sha256 = None;
 
     let mut st_dev_mb = st_dev.clone();
-    st_dev_mb.usb.as_mut().unwrap().bundled_mzd_boot_sha256 = Some(mb_b);
-    st_dev_mb.usb.as_mut().unwrap().bundled_mzd_boot_version = Some("2.1.0".to_string());
+    st_dev_mb.usb_bundles[0].bundled_mzd_boot_sha256 = Some(mb_b);
+    st_dev_mb.usb_bundles[0].bundled_mzd_boot_version = Some("2.1.0".to_string());
 
     let render = |st: &MenuState| {
         let mut c = Canvas::new();
@@ -836,7 +832,7 @@ fn upgrade_vs_install_confirm_and_popup_render_distinct_sha_and_wording() {
     let mut st_usb_upg = st_rel.clone();
     st_usb_upg.screen = Screen::MainWithUsb { focus: 4 };
     let mut st_usb_inst = st_rel;
-    st_usb_inst.usb.as_mut().unwrap().id = Some("otheros".to_string());
+    st_usb_inst.usb_bundles[0].id = Some("otheros".to_string());
     st_usb_inst.screen = Screen::MainWithUsb { focus: 4 };
     assert_ne!(render(&st_usb_upg), render(&st_usb_inst));
 
@@ -852,9 +848,9 @@ fn progress_and_standalone_upgrade_sha_transitions_render_distinctly() {
     let sha_old = format!("fe329cde{}", "0".repeat(56));
     let sha_new = format!("aab38211{}", "1".repeat(56));
     let mut usb_rel = sample_render_usb("greenlight", "Greenlight", Some("2.1.0"));
-    usb_rel.rootfs_tar_sha256 = Some(sha_new.clone());
+    usb_rel.initramfs_sha256 = Some(sha_new.clone());
     let mut usb_dev = sample_render_usb("greenlight", "Greenlight", Some("2.0.0"));
-    usb_dev.rootfs_tar_sha256 = Some(sha_new);
+    usb_dev.initramfs_sha256 = Some(sha_new);
 
     let mut st_prog_rel =
         MenuState::new_main("v2.0.0", Some("Greenlight"), Some(usb_rel), true, true);
@@ -966,7 +962,7 @@ fn main_and_main_with_usb_keep_core_rows_pixel_anchored_without_status_overlap()
             st_main.screen = Screen::Main { focus };
 
             let mut st_usb = st_main.clone();
-            st_usb.usb = Some(usb.clone());
+            st_usb.set_usb_bundles(vec![usb.clone()]);
             st_usb.screen = Screen::MainWithUsb { focus };
 
             let mut c_main = Canvas::new();
@@ -1072,6 +1068,52 @@ fn error_screen_renders_code_and_wrapped_clipped_detail_without_footer_overlap()
         assert!(
             row.iter().all(|&p| p == COL_BG),
             "error button bled into footer border gap at y={y}"
+        );
+    }
+}
+
+#[test]
+fn usb_picker_renders_distinct_intents_and_scroll_window_cleanly() {
+    use crate::state::UsbPickerIntent;
+
+    let bundles: Vec<UsbBundleInfo> = (1..=7)
+        .map(|i| sample_render_usb(&format!("os{i}"), &format!("BundleOS {i}"), Some("1.0")))
+        .collect();
+    let mut st =
+        MenuState::new_main_with_bundles("v0.6.0", Some("Greenlight"), bundles, true, true);
+
+    st.screen = Screen::UsbPicker {
+        focus: 0,
+        intent: UsbPickerIntent::Try,
+        return_to: ReturnScreen::MainWithUsb,
+    };
+    let mut c_try_0 = Canvas::new();
+    render_menu(&st, &mut c_try_0);
+
+    st.screen = Screen::UsbPicker {
+        focus: 6,
+        intent: UsbPickerIntent::Try,
+        return_to: ReturnScreen::MainWithUsb,
+    };
+    let mut c_try_6 = Canvas::new();
+    render_menu(&st, &mut c_try_6);
+
+    st.screen = Screen::UsbPicker {
+        focus: 0,
+        intent: UsbPickerIntent::Install,
+        return_to: ReturnScreen::MainWithUsb,
+    };
+    let mut c_inst_0 = Canvas::new();
+    render_menu(&st, &mut c_inst_0);
+
+    assert_ne!(c_try_0.pixels, c_try_6.pixels);
+    assert_ne!(c_try_0.pixels, c_inst_0.pixels);
+    // Ensure scrolled list never bleeds into the footer border row.
+    for y in (FOOTER_Y as usize - 4)..(FOOTER_Y as usize) {
+        let row = &c_try_6.pixels[y * SCREEN_W..(y + 1) * SCREEN_W];
+        assert!(
+            row.iter().all(|&p| p == COL_BG),
+            "picker bled into footer at y={y}"
         );
     }
 }

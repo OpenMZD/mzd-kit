@@ -75,21 +75,31 @@ fn minimal_dtb(bootargs: &str) -> Vec<u8> {
     out
 }
 
-fn write_sample_usb(dir: &Path) {
-    fs::create_dir_all(dir.join("boot")).unwrap();
+fn write_sample_mzd(out: &Path, tamper_kernel: bool) {
     let z = fake_zimage(4096);
     let d = minimal_dtb("console=ttymxc1,115200");
     let k_sha = Sha256::hash_bytes(&z);
     let d_sha = Sha256::hash_bytes(&d);
-    fs::write(dir.join("boot/zImage"), &z).unwrap();
-    fs::write(dir.join("boot/cmu.dtb"), &d).unwrap();
     let manifest = format!(
-        "schema = 1\nname = \"Test Live OS\"\nboard = \"mazda-gen1-imx6q\"\n\
-         kernel = \"boot/zImage\"\ndtb = \"boot/cmu.dtb\"\n\
-         [sha256]\nkernel = \"{k_sha}\"\ndtb = \"{d_sha}\"\n\
+        "schema = 2\nname = \"Test Live OS\"\nboard = \"mazda-gen1-imx6q\"\n\
+         [files]\n\"os/zImage\" = \"{k_sha}\"\n\"os/board.dtb\" = \"{d_sha}\"\n\
          [safety]\ndefer_on_reverse = true\nescape_hatch = \"hold-back\"\n"
     );
-    fs::write(dir.join("cmu-boot.toml"), manifest).unwrap();
+    let stored_z = if tamper_kernel { fake_zimage(4097) } else { z };
+    write_test_zip(
+        out,
+        &[
+            ("README.txt", BUNDLE_README_TEXT.as_bytes(), 0o100_644),
+            ("manifest.toml", manifest.as_bytes(), 0o100_644),
+            ("os/zImage", &stored_z, 0o100_644),
+            ("os/board.dtb", &d, 0o100_644),
+        ],
+    );
+}
+
+fn write_sample_usb(dir: &Path) {
+    fs::create_dir_all(dir).unwrap();
+    write_sample_mzd(&dir.join("test-live-os.mzd"), false);
 }
 
 #[test]
@@ -216,18 +226,35 @@ fn loop_guard_reverse_defer_tamper_and_boot_stock_priority() {
 
     // 3. Clear Reverse + tamper kernel -> fail closed!
     fs::write(&rev_val, "1\n").unwrap(); // active_low=1 + value=1 => Park
-    fs::write(dir.join("boot/zImage"), fake_zimage(4097)).unwrap();
+    write_sample_mzd(&dir.join("test-live-os.mzd"), true);
     assert!(matches!(
         run_live_usb_override(&opts, &mut transport),
         Err(KexecError::IntegrityMismatch(_))
     ));
     assert!(transport.calls.is_empty());
 
-    // 4. boot-stock marker overrides even a tampered cmu-boot.toml!
+    // 4. boot-stock marker overrides even a tampered .mzd bundle!
     fs::write(dir.join("boot-stock"), b"").unwrap();
     assert!(matches!(
         run_live_usb_override(&opts, &mut transport).unwrap(),
         LiveUsbOutcome::EscapeWithoutStock { .. }
+    ));
+
+    // 5. Direct --bundle <FILE.mzd> mode boots cleanly without scanning usb_dir.
+    let direct_mzd = dir.join("direct.mzd");
+    write_sample_mzd(&direct_mzd, false);
+    let direct_opts = LiveUsbOptions {
+        bundle: Some(direct_mzd),
+        cmdline_path: cmdline,
+        stock_toob_path: dir.join("no-stock.bin"),
+        reverse_gpio_path: Some(rev_val),
+        probe_evdev: false,
+        dry_run: true,
+        ..LiveUsbOptions::default()
+    };
+    assert!(matches!(
+        run_live_usb_override(&direct_opts, &mut transport).unwrap(),
+        LiveUsbOutcome::LiveUsbReady { .. }
     ));
 
     // 5. Rejects segment overlap with lvds_fb0 carveout.
@@ -305,7 +332,7 @@ fn multi_usb_boot_stock_preempts_live_usb_and_integrity_error() {
     ));
 
     // Even when sda1 fails SHA-256 verification, sdb1 boot-stock rescue stick still wins!
-    fs::write(usb_a.join("boot/zImage"), fake_zimage(4097)).unwrap();
+    write_sample_mzd(&usb_a.join("test-live-os.mzd"), true);
     let pass2 = vec![
         ("/dev/sda1".to_string(), inspect_and_verify_usb_dir(&usb_a)),
         ("/dev/sdb1".to_string(), inspect_and_verify_usb_dir(&usb_b)),
@@ -321,49 +348,64 @@ fn multi_usb_boot_stock_preempts_live_usb_and_integrity_error() {
 }
 
 #[test]
-fn verify_os_bundle_computes_mzd_boot_sha256_and_reads_optional_version() {
+fn verify_mzd_bundle_computes_mzd_boot_sha256_and_reads_semver_and_cancel() {
     let dir = temp_dir("verify-mb-sha");
-    write_sample_usb(&dir);
+    let mzd0 = dir.join("base.mzd");
+    write_sample_mzd(&mzd0, false);
 
-    // Sample USB has no stage1_bin -> mzd_boot_payload_sha256 is None.
-    let rep0 = verify_os_bundle(&dir).expect("verify sample without stage1_bin");
+    // Sample .mzd has no boot/loader.bin -> mzd_boot_payload_sha256 is None.
+    let rep0 = verify_mzd_bundle(&mzd0).expect("verify sample without boot/loader.bin");
     assert!(rep0.mzd_boot_payload_sha256.is_none());
     assert!(rep0.mzd_boot_version.is_none());
 
-    // Add valid MZD1 stage1_bin + stage2_overlay -> exact Stage 1 SHA-256 + MZD1 semver!
+    // Cancellable variant matches standard verify and aborts immediately when cancel=true.
+    let never_cancel = AtomicBool::new(false);
+    let rep_can = verify_mzd_bundle_cancellable(&mzd0, &never_cancel).expect("uncancelled verify");
+    assert_eq!(rep0, rep_can);
+    let cancelled = AtomicBool::new(true);
+    assert_eq!(
+        verify_mzd_bundle_cancellable(&mzd0, &cancelled).unwrap_err(),
+        KexecError::Cancelled
+    );
+
+    // Add valid MZD1 boot/loader.bin + boot/recovery.cpio.gz -> exact loader SHA-256 + MZD1 semver!
+    let zimage = fake_zimage(4096);
+    let dtb = minimal_dtb("console=ttymxc1,115200");
     let stage1_payload = vec![0xA5u8; 4096];
-    let stage1_bin = mzd_boot_layout::mzd1::build_synthetic_mzd1_image(1, 2, 3, 1, &stage1_payload);
+    let stage1_bin = mzd_boot_layout::mzd1::build_synthetic_mzd1_image(1, 2, 3, 2, &stage1_payload);
     let mut stage2_ov = vec![0x1f, 0x8b, 0x08, 0x00];
     stage2_ov.extend_from_slice(b"synthetic-stage2-overlay-gz");
-    fs::write(dir.join("boot/mzd-stage1.bin"), &stage1_bin).unwrap();
-    fs::write(dir.join("boot/stage2-overlay.cpio.gz"), &stage2_ov).unwrap();
+    let k_sha = Sha256::hash_bytes(&zimage);
+    let d_sha = Sha256::hash_bytes(&dtb);
     let s1_sha = Sha256::hash_bytes(&stage1_bin);
     let s2_sha = Sha256::hash_bytes(&stage2_ov);
 
     let updated = format!(
-        "schema = 1\n\
+        "schema = 2\n\
          name = \"MyOS\"\n\
          version = \"1.0\"\n\
          mzd_boot_version = \"0.5.0\"\n\
-         board = \"mazda-gen1-cmu\"\n\
-         kernel = \"{}\"\n\
-         dtb = \"{}\"\n\
-         stage1_bin = \"boot/mzd-stage1.bin\"\n\
-         stage2_overlay = \"boot/stage2-overlay.cpio.gz\"\n\
+         board = \"mazda-gen1-imx6q\"\n\
          \n\
-         [sha256]\n\
-         kernel = \"{}\"\n\
-         dtb = \"{}\"\n\
-         stage1_bin = \"{s1_sha}\"\n\
-         stage2_overlay = \"{s2_sha}\"\n",
-        rep0.kernel_path.display(),
-        rep0.dtb_path.display(),
-        rep0.kernel_sha256,
-        rep0.dtb_sha256,
+         [files]\n\
+         \"os/zImage\" = \"{k_sha}\"\n\
+         \"os/board.dtb\" = \"{d_sha}\"\n\
+         \"boot/loader.bin\" = \"{s1_sha}\"\n\
+         \"boot/recovery.cpio.gz\" = \"{s2_sha}\"\n"
     );
-    fs::write(dir.join("cmu-boot.toml"), &updated).unwrap();
+    let mzd1 = dir.join("with-boot.mzd");
+    write_test_zip(
+        &mzd1,
+        &[
+            ("manifest.toml", updated.as_bytes(), 0o100_644),
+            ("os/zImage", &zimage, 0o100_644),
+            ("os/board.dtb", &dtb, 0o100_644),
+            ("boot/loader.bin", &stage1_bin, 0o100_644),
+            ("boot/recovery.cpio.gz", &stage2_ov, 0o100_644),
+        ],
+    );
 
-    let rep1 = verify_os_bundle(&dir).expect("verify sample with two-stage artifacts");
+    let rep1 = verify_mzd_bundle(&mzd1).expect("verify sample with boot/loader.bin");
     assert_eq!(
         rep1.mzd_boot_payload_sha256.as_deref(),
         Some(s1_sha.to_hex().as_str())
@@ -371,36 +413,88 @@ fn verify_os_bundle_computes_mzd_boot_sha256_and_reads_optional_version() {
     // MZD1 semver takes precedence over manifest mzd_boot_version.
     assert_eq!(rep1.mzd_boot_version.as_deref(), Some("1.2.3"));
 
-    // Sidecar fallback `mzd-boot-version` file works when stage1_bin & TOML omit version (and rejects symlinks).
-    let no_stage1 = format!(
-        "schema = 1\n\
-         name = \"MyOS\"\n\
-         version = \"1.0\"\n\
-         board = \"mazda-gen1-cmu\"\n\
-         kernel = \"{}\"\n\
-         dtb = \"{}\"\n\
-         \n\
-         [sha256]\n\
-         kernel = \"{}\"\n\
-         dtb = \"{}\"\n",
-        rep0.kernel_path.display(),
-        rep0.dtb_path.display(),
-        rep0.kernel_sha256,
-        rep0.dtb_sha256,
-    );
-    fs::write(dir.join("cmu-boot.toml"), &no_stage1).unwrap();
-    fs::write(dir.join("mzd-boot-version"), "0.6.0\n").unwrap();
-    let rep2 = verify_os_bundle(&dir).expect("verify with sidecar mzd-boot-version");
-    assert!(rep2.mzd_boot_payload_sha256.is_none());
-    assert_eq!(rep2.mzd_boot_version.as_deref(), Some("0.6.0"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn discover_mzd_bundles_skips_dotfiles_symlinks_dirs_sorts_and_caps() {
+    let dir = temp_dir("discover-mzd");
+    // macOS AppleDouble & hidden dotfiles must be skipped.
+    fs::write(dir.join("._greenlight.mzd"), b"appledouble").unwrap();
+    fs::write(dir.join(".hidden.mzd"), b"hidden").unwrap();
+    // Non-.mzd files and .mzd directories must be skipped.
+    fs::write(dir.join("README.txt"), b"hi").unwrap();
+    fs::create_dir(dir.join("dir-named.mzd")).unwrap();
+    // Real regular .mzd files (mixed case, unsorted creation order).
+    for i in (0..20).rev() {
+        let ext = if i % 2 == 0 { "mzd" } else { "MZD" };
+        fs::write(dir.join(format!("os-{i:02}.{ext}")), b"placeholder").unwrap();
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(dir.join("os-00.mzd"), dir.join("00-symlink.mzd")).unwrap();
+
+    let found = discover_mzd_bundles_in_dir(&dir).expect("discover_mzd_bundles_in_dir");
+    assert_eq!(found.len(), MAX_DISCOVERED_MZD_BUNDLES);
+    let names: Vec<&str> = found
+        .iter()
+        .map(|p| p.file_name().unwrap().to_str().unwrap())
+        .collect();
+    assert_eq!(names[0], "os-00.mzd");
+    assert_eq!(names[1], "os-01.MZD");
+    assert_eq!(names[15], "os-15.MZD");
+    assert!(!names.iter().any(|n| n.starts_with('.')));
+    assert!(!names.contains(&"00-symlink.mzd"));
+    assert!(!names.contains(&"dir-named.mzd"));
 
     #[cfg(unix)]
     {
-        fs::remove_file(dir.join("mzd-boot-version")).unwrap();
-        std::os::unix::fs::symlink("/etc/hosts", dir.join("mzd-boot-version")).unwrap();
-        let rep3 = verify_os_bundle(&dir).expect("symlink sidecar ignored safely");
-        assert!(rep3.mzd_boot_version.is_none());
+        let link_dir = dir.join("symdir");
+        std::os::unix::fs::symlink(&dir, &link_dir).unwrap();
+        assert!(discover_mzd_bundles_in_dir(&link_dir).is_err());
     }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn with_entry_reader_streams_and_enforces_size_caps() {
+    let dir = temp_dir("with-entry-reader");
+    let mzd = dir.join("stream.mzd");
+    write_sample_mzd(&mzd, false);
+
+    let mut reader = MzdBundleReader::open(&mzd).unwrap();
+    let (streamed, declared) = reader
+        .with_entry_reader("os/zImage", 8192, |r, sz| -> Result<_, KexecError> {
+            assert_eq!(
+                r.read(&mut []).map_err(|e| KexecError::Io(e.to_string()))?,
+                0
+            );
+            let mut prefix = [0u8; 64];
+            r.read_exact(&mut prefix)
+                .map_err(|e| KexecError::Io(e.to_string()))?;
+            // Zero-length read mid-stream must honor std::io::Read and not trigger UnexpectedEof.
+            assert_eq!(
+                r.read(&mut []).map_err(|e| KexecError::Io(e.to_string()))?,
+                0
+            );
+            let mut out = prefix.to_vec();
+            r.read_to_end(&mut out)
+                .map_err(|e| KexecError::Io(e.to_string()))?;
+            Ok((out, sz))
+        })
+        .expect("streaming entry read");
+    assert_eq!(declared, 4096);
+    assert_eq!(streamed.len(), 4096);
+
+    // Declared size > max_bytes fails closed before invoking closure.
+    let too_small: Result<(), KexecError> =
+        reader.with_entry_reader("os/zImage", 1024, |_, _| Ok(()));
+    assert!(too_small.unwrap_err().to_string().contains("exceeds cap"));
+
+    // Missing entry fails closed.
+    let missing: Result<(), KexecError> =
+        reader.with_entry_reader("os/nope.bin", 1024, |_, _| Ok(()));
+    assert!(missing.is_err());
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -421,25 +515,6 @@ fn initramfs_magic_accepts_lz4_legacy_only_when_modern_allowed() {
     assert!(has_valid_initramfs_magic(&gzip, false));
     // Linux CONFIG_RD_LZ4 requires legacy framing (`lz4 -l`), never standard frame magic
     assert!(!has_valid_initramfs_magic(&lz4_standard_frame, true));
-}
-
-#[test]
-fn verify_os_bundle_cancellable_honors_cancel_flag_and_matches_standard_verify() {
-    let dir = temp_dir("verify-cancel");
-    let _ = fs::remove_dir_all(&dir);
-    write_sample_usb(&dir);
-
-    let never_cancel = AtomicBool::new(false);
-    let rep_std = verify_os_bundle(&dir).expect("standard verify");
-    let rep_can = verify_os_bundle_cancellable(&dir, &never_cancel).expect("uncancelled verify");
-    assert_eq!(rep_std, rep_can);
-
-    let cancelled = AtomicBool::new(true);
-    let err = verify_os_bundle_cancellable(&dir, &cancelled)
-        .expect_err("cancelled verify must abort immediately");
-    assert_eq!(err, KexecError::Cancelled);
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 fn write_test_zip(out: &Path, entries: &[(&str, &[u8], u32)]) {

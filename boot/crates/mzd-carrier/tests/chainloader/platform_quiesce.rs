@@ -2,11 +2,11 @@
 //! `platform_quiesce` integration tests for `mzd-carrier`.
 
 use crate::common::{Fixture, TempDir};
-use mzd_carrier::manifest::{BootManifest, SafetyPolicy};
+use mzd_carrier::manifest::SafetyPolicy;
 use mzd_carrier::platform::{
     MountState, PlatformError, ReversePolarity, parse_gpio_value, parse_proc_mounts_state,
 };
-use mzd_carrier::verify::verify_all_streaming;
+use mzd_carrier::verify::verify_mzd_streaming;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -779,23 +779,21 @@ fn stock_linux_3_0_35_128kib_stack_safety_for_verify_and_vault() {
     use mzd_carrier::{MAX_VAULT_HANDOFF_BYTES, read_vault_handoff_mem, write_vault_handoff_mem};
 
     // Stock Mazda Linux 3.0.35 defaults to `ulimit -s 128` (128 KiB RLIMIT_STACK).
-    // Verify streaming payload hashing (`verify_all_streaming`) and 8 KiB vault handoff I/O
-    // (`write_vault_handoff_mem` / `read_vault_handoff_mem`) stay safely within a 128 KiB stack.
+    // Verify streaming `.mzd` payload hashing (`verify_mzd_streaming`) and 8 KiB vault handoff
+    // I/O (`write_vault_handoff_mem` / `read_vault_handoff_mem`) stay within a 128 KiB stack.
     let fix = Fixture::create("stock-128kib-stack", SafetyPolicy::default());
-    let manifest_raw = fs::read_to_string(&fix.manifest_path).unwrap();
-    let manifest = BootManifest::parse(&manifest_raw).unwrap();
-    let boot_dir = fix.boot_dir().to_path_buf();
+    let bundle_path = fix.bundle_path.clone();
     let vault_backing = fix.boot_dir().join("vault-backing.bin");
     fs::write(&vault_backing, vec![0u8; MAX_VAULT_HANDOFF_BYTES]).unwrap();
 
-    let boot_dir_t = boot_dir.clone();
+    let bundle_t = bundle_path.clone();
     let vault_t = vault_backing.clone();
     let handle = std::thread::Builder::new()
         .name("gl-boot-128k-stack".to_string())
         .stack_size(128 * 1024)
         .spawn(move || {
-            let verified = verify_all_streaming(&boot_dir_t, &manifest)
-                .expect("verify_all_streaming under 128 KiB stack");
+            let (_, verified) =
+                verify_mzd_streaming(&bundle_t).expect("verify_mzd_streaming under 128 KiB stack");
             assert!(verified.total_bytes > 0);
 
             let blob = vec![0xA5u8; 512];
@@ -818,13 +816,7 @@ fn stock_linux_3_0_35_128kib_stack_safety_for_verify_and_vault() {
             .arg("ulimit -s 128 && exec \"$@\"")
             .arg("--")
             .arg(bin)
-            .args([
-                "verify",
-                "--boot-dir",
-                boot_dir.to_str().unwrap(),
-                "--manifest",
-                fix.manifest_path.to_str().unwrap(),
-            ])
+            .args(["verify", "--bundle", bundle_path.to_str().unwrap()])
             .output()
             .expect("run mzd-carrier verify under ulimit -s 128");
         assert!(

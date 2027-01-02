@@ -6,10 +6,11 @@
 use crate::bundle_kexec::run_verify_bundle;
 use crate::{run, EXIT_DEFERRED_ON_REVERSE};
 use mzd_boot_kexec::fdt::FDT_MAGIC;
+use mzd_boot_kexec::kexec::BUNDLE_README_TEXT;
 use mzd_boot_kexec::sha256::Sha256;
 use mzd_boot_kexec::toob::{TOOB_MAGIC, TOOB_SECTOR_SIZE};
 use mzd_boot_kexec::zimage::ARM_ZIMAGE_MAGIC_LE;
-use mzd_boot_layout::mzb1::{Mzb1ControlBlock, Mzb1NextAction};
+use mzd_boot_layout::mzb1::{crc32_ieee, Mzb1ControlBlock, Mzb1NextAction};
 use mzd_boot_layout::mzb1_io::write_mzb1_atomic_to_boot1;
 use mzd_boot_layout::os_meta::{save_os_meta_atomic, DefaultOs, OsMeta};
 use std::env;
@@ -80,6 +81,62 @@ fn minimal_dtb() -> Vec<u8> {
     out
 }
 
+fn write_stored_zip(out: &Path, entries: &[(&str, &[u8])]) {
+    let mut zip = Vec::new();
+    let mut cd = Vec::new();
+    for (name, data) in entries {
+        let off = zip.len() as u32;
+        let crc = crc32_ieee(data);
+        let nb = name.as_bytes();
+        let len = data.len() as u32;
+        zip.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        zip.extend_from_slice(&20u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&crc.to_le_bytes());
+        zip.extend_from_slice(&len.to_le_bytes());
+        zip.extend_from_slice(&len.to_le_bytes());
+        zip.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(nb);
+        zip.extend_from_slice(data);
+
+        cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        cd.extend_from_slice(&((3u16 << 8) | 20).to_le_bytes());
+        cd.extend_from_slice(&20u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&crc.to_le_bytes());
+        cd.extend_from_slice(&len.to_le_bytes());
+        cd.extend_from_slice(&len.to_le_bytes());
+        cd.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&((0o100_644u32) << 16).to_le_bytes());
+        cd.extend_from_slice(&off.to_le_bytes());
+        cd.extend_from_slice(nb);
+    }
+    let cd_off = zip.len() as u32;
+    let cd_len = cd.len() as u32;
+    let n = entries.len() as u16;
+    zip.extend_from_slice(&cd);
+    zip.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    zip.extend_from_slice(&0u16.to_le_bytes());
+    zip.extend_from_slice(&0u16.to_le_bytes());
+    zip.extend_from_slice(&n.to_le_bytes());
+    zip.extend_from_slice(&n.to_le_bytes());
+    zip.extend_from_slice(&cd_len.to_le_bytes());
+    zip.extend_from_slice(&cd_off.to_le_bytes());
+    zip.extend_from_slice(&0u16.to_le_bytes());
+    fs::write(out, &zip).unwrap();
+}
+
 #[test]
 fn cli_plan_succeeds_for_na_4a_eu_and_json() {
     for region in ["na", "4a", "eu"] {
@@ -107,28 +164,31 @@ fn cli_verify_revert_succeeds_and_overflow_fails_closed() {
 #[test]
 fn cli_live_usb_dry_run_and_reverse_exit_13() {
     let dir = mktemp("liveusb");
-    fs::create_dir_all(dir.join("boot")).unwrap();
     let z = minimal_zimage(0x42);
     let d = minimal_dtb();
     let k_sha = Sha256::hash_bytes(&z);
     let d_sha = Sha256::hash_bytes(&d);
-    fs::write(dir.join("boot/zImage"), &z).unwrap();
-    fs::write(dir.join("boot/cmu.dtb"), &d).unwrap();
-    fs::write(
-        dir.join("cmu-boot.toml"),
-        format!(
-            "schema = 1\nname = \"Greenlight Dev\"\nboard = \"mazda-gen1-imx6q\"\n\
-             kernel = \"boot/zImage\"\ndtb = \"boot/cmu.dtb\"\n\
-             [sha256]\nkernel = \"{k_sha}\"\ndtb = \"{d_sha}\"\n\
-             [safety]\ndefer_on_reverse = true\nescape_hatch = \"hold-back\"\n"
-        ),
-    )
-    .unwrap();
+    let manifest = format!(
+        "schema = 2\nname = \"Greenlight Dev\"\nboard = \"mazda-gen1-imx6q\"\n\
+         [files]\n\"os/zImage\" = \"{k_sha}\"\n\"os/board.dtb\" = \"{d_sha}\"\n\
+         [safety]\ndefer_on_reverse = true\nescape_hatch = \"hold-back\"\n"
+    );
+    let bundle = dir.join("greenlight-dev.mzd");
+    write_stored_zip(
+        &bundle,
+        &[
+            ("README.txt", BUNDLE_README_TEXT.as_bytes()),
+            ("manifest.toml", manifest.as_bytes()),
+            ("os/zImage", &z),
+            ("os/board.dtb", &d),
+        ],
+    );
     let cmdline = dir.join("cmdline");
     fs::write(&cmdline, "console=ttymxc1,115200\n").unwrap();
     let rev = dir.join("rev");
     fs::write(&rev, "0\n").unwrap();
 
+    // 1. Directory discovery (`--usb-dir`) finds `greenlight-dev.mzd`.
     let res = run(&s(&[
         "mzd-boot",
         "live-usb-boot",
@@ -147,13 +207,31 @@ fn cli_live_usb_dry_run_and_reverse_exit_13() {
     assert_eq!(res.code, ExitCode::SUCCESS);
     assert!(res.output.contains("LIVE_USB_DRY_RUN_OK"));
 
-    // Reverse = 1 (active-HIGH) => exit code 13!
+    // 2. Direct `--bundle <FILE.mzd>` also succeeds.
+    let res_direct = run(&s(&[
+        "mzd-boot",
+        "live-usb-boot",
+        "--bundle",
+        bundle.to_str().unwrap(),
+        "--cmdline-file",
+        cmdline.to_str().unwrap(),
+        "--reverse-gpio",
+        rev.to_str().unwrap(),
+        "--reverse-active-high",
+        "--no-evdev",
+        "--dry-run",
+    ]))
+    .expect("direct --bundle dry-run ok");
+    assert_eq!(res_direct.code, ExitCode::SUCCESS);
+    assert!(res_direct.output.contains("LIVE_USB_DRY_RUN_OK"));
+
+    // 3. Reverse = 1 (active-HIGH) => exit code 13!
     fs::write(&rev, "1\n").unwrap();
     let rev_res = run(&s(&[
         "mzd-boot",
         "live-usb-boot",
-        "--usb-dir",
-        dir.to_str().unwrap(),
+        "--bundle",
+        bundle.to_str().unwrap(),
         "--cmdline-file",
         cmdline.to_str().unwrap(),
         "--reverse-gpio",
@@ -220,112 +298,163 @@ fn cli_reboot_stock_dry_run_and_preflight_fail_closed() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+fn write_mzd_zip_with_manifest(out: &Path, manifest: &str, payloads: &[(&str, &[u8])]) {
+    let mut entries: Vec<(&str, &[u8])> = Vec::with_capacity(payloads.len() + 2);
+    entries.push(("README.txt", BUNDLE_README_TEXT.as_bytes()));
+    entries.push(("manifest.toml", manifest.as_bytes()));
+    entries.extend_from_slice(payloads);
+    write_stored_zip(out, &entries);
+}
+
 #[test]
 fn cli_verify_bundle_valid_optional_initramfs_and_kexec_module() {
     let dir = mktemp("verify-bundle-ok");
-    fs::create_dir_all(dir.join("boot")).unwrap();
-
     let z = minimal_zimage(0x5A);
     let d = minimal_dtb();
     let initrd = b"070701minimal-custom-os-initramfsTRAILER!!!\0";
     let k_sha = Sha256::hash_bytes(&z);
     let d_sha = Sha256::hash_bytes(&d);
     let i_sha = Sha256::hash_bytes(initrd);
-    fs::write(dir.join("boot/zImage"), &z).unwrap();
-    fs::write(dir.join("boot/cmu.dtb"), &d).unwrap();
-    fs::write(dir.join("boot/initramfs.cpio"), initrd).unwrap();
 
-    // 1. OS-agnostic bundle WITH initramfs passes human + JSON
-    fs::write(
-        dir.join("cmu-boot.toml"),
-        format!(
-            "schema = 1\nname = \"Custom Minimal Linux\"\nboard = \"mazda-gen1-imx6q\"\n\
-             kernel = \"boot/zImage\"\ndtb = \"boot/cmu.dtb\"\ninitramfs = \"boot/initramfs.cpio\"\n\
-             [sha256]\nkernel = \"{k_sha}\"\ndtb = \"{d_sha}\"\ninitramfs = \"{i_sha}\"\n\
-             [safety]\nmax_unsettled_boots = 2\ndefer_on_reverse = true\nescape_hatch = \"hold-back\"\n"
-        ),
-    )
-    .unwrap();
-    let dir_s = dir.to_str().unwrap();
+    // 1. OS-agnostic `.mzd` bundle WITH installable newc initramfs passes human + JSON
+    let b1 = dir.join("custom.mzd");
+    let m1 = format!(
+        "schema = 2\nname = \"Custom Minimal Linux\"\nboard = \"mazda-gen1-imx6q\"\n\
+         [files]\n\"os/zImage\" = \"{k_sha}\"\n\"os/board.dtb\" = \"{d_sha}\"\n\
+         \"os/initramfs.cpio\" = \"{i_sha}\"\n\
+         [safety]\nmax_unsettled_boots = 2\ndefer_on_reverse = true\nescape_hatch = \"hold-back\"\n"
+    );
+    write_mzd_zip_with_manifest(
+        &b1,
+        &m1,
+        &[
+            ("os/zImage", &z),
+            ("os/board.dtb", &d),
+            ("os/initramfs.cpio", initrd),
+        ],
+    );
+    let b1_s = b1.to_str().unwrap();
 
-    let res = run(&s(&["mzd-boot", "verify-bundle", "--boot-dir", dir_s])).expect("human ok");
+    let res = run(&s(&["mzd-boot", "verify-bundle", "--bundle", b1_s])).expect("human ok");
     assert!(res.output.contains("BUNDLE_VERIFY_OK"));
     assert!(res.output.contains("Custom Minimal Linux"));
-    assert!(res.output.contains("boot/initramfs.cpio"));
+    assert!(res.output.contains("os/initramfs.cpio"));
 
     let jres = run(&s(&[
         "mzd-boot",
         "verify-bundle",
-        "--boot-dir",
-        dir_s,
+        "--bundle",
+        b1_s,
         "--json",
     ]))
     .expect("json ok");
     assert!(jres.output.contains("\"status\": \"BUNDLE_VERIFY_OK\""));
+    assert!(jres.output.contains("\"schema\": 2"));
     assert!(jres.output.contains(&format!("\"sha256\": \"{i_sha}\"")));
+    assert!(jres.output.contains("\"initramfs_install_error\": null"));
 
-    // 2. Kernel-only bundle (omitted initramfs) passes cleanly
-    fs::write(
-        dir.join("cmu-boot.toml"),
-        format!(
-            "schema = 1\nname = \"Kernel-Only OS\"\nboard = \"mazda-gen1-imx6q\"\n\
-             kernel = \"boot/zImage\"\ndtb = \"boot/cmu.dtb\"\n\
-             [sha256]\nkernel = \"{k_sha}\"\ndtb = \"{d_sha}\"\n"
-        ),
-    )
-    .unwrap();
+    // 2. Live-only gzip initramfs passes verify-bundle and surfaces non-null initramfs_install_error!
+    let gz_ir = b"\x1f\x8b\x08\x00live-only-gzip-initramfs";
+    let gz_sha = Sha256::hash_bytes(gz_ir);
+    let b_gz = dir.join("live-only.mzd");
+    let m_gz = format!(
+        "schema = 2\nname = \"LiveOnly\"\nboard = \"mazda-gen1-imx6q\"\n\
+         [files]\n\"os/zImage\" = \"{k_sha}\"\n\"os/board.dtb\" = \"{d_sha}\"\n\
+         \"os/initramfs.cpio.gz\" = \"{gz_sha}\"\n"
+    );
+    write_mzd_zip_with_manifest(
+        &b_gz,
+        &m_gz,
+        &[
+            ("os/zImage", &z),
+            ("os/board.dtb", &d),
+            ("os/initramfs.cpio.gz", gz_ir),
+        ],
+    );
+    let gz_json = run(&s(&[
+        "mzd-boot",
+        "verify-bundle",
+        "--bundle",
+        b_gz.to_str().unwrap(),
+        "--json",
+    ]))
+    .expect("live-only gzip verify-bundle ok");
+    assert!(!gz_json.output.contains("\"initramfs_install_error\": null"));
+    assert!(gz_json.output.contains("\"initramfs_install_error\": \""));
+
+    // 3. Kernel-only bundle (omitted initramfs) passes cleanly
+    let b2 = dir.join("kernel-only.mzd");
+    let m2 = format!(
+        "schema = 2\nname = \"Kernel-Only OS\"\nboard = \"mazda-gen1-imx6q\"\n\
+         [files]\n\"os/zImage\" = \"{k_sha}\"\n\"os/board.dtb\" = \"{d_sha}\"\n"
+    );
+    write_mzd_zip_with_manifest(&b2, &m2, &[("os/zImage", &z), ("os/board.dtb", &d)]);
     let k_only = run(&s(&[
         "mzd-boot",
         "verify-bundle",
-        "--boot-dir",
-        dir_s,
+        "--bundle",
+        b2.to_str().unwrap(),
         "--json",
     ]))
     .expect("kernel-only ok");
     assert!(k_only.output.contains("\"initramfs\": null"));
 
-    // 3. Optional kexec_module verified when present and rejected on tamper/unpaired
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_verify_bundle_kexec_module_verified_and_tamper_rejected() {
+    let dir = mktemp("verify-bundle-kexec");
+    let z = minimal_zimage(0x5A);
+    let d = minimal_dtb();
+    let k_sha = Sha256::hash_bytes(&z);
+    let d_sha = Sha256::hash_bytes(&d);
+
     let kmod = b"\x7fELFmock-kexec-module";
     let km_sha = Sha256::hash_bytes(kmod);
-    fs::write(dir.join("boot/oc_kexec_jump.ko"), kmod).unwrap();
-    fs::write(
-        dir.join("cmu-boot.toml"),
-        format!(
-            "schema = 1\nname = \"Carrier Bundle\"\nboard = \"mazda-gen1-imx6q\"\n\
-             kexec_module = \"boot/oc_kexec_jump.ko\"\nkernel = \"boot/zImage\"\ndtb = \"boot/cmu.dtb\"\n\
-             [sha256]\nkexec_module = \"{km_sha}\"\nkernel = \"{k_sha}\"\ndtb = \"{d_sha}\"\n"
-        ),
-    )
-    .unwrap();
+    let b3 = dir.join("carrier.mzd");
+    let m3 = format!(
+        "schema = 2\nname = \"Carrier Bundle\"\nboard = \"mazda-gen1-imx6q\"\n\
+         [files]\n\"boot/kexec.ko\" = \"{km_sha}\"\n\"os/zImage\" = \"{k_sha}\"\n\"os/board.dtb\" = \"{d_sha}\"\n"
+    );
+    write_mzd_zip_with_manifest(
+        &b3,
+        &m3,
+        &[
+            ("boot/kexec.ko", kmod),
+            ("os/zImage", &z),
+            ("os/board.dtb", &d),
+        ],
+    );
     let km_ok = run(&s(&[
         "mzd-boot",
         "verify-bundle",
-        "--boot-dir",
-        dir_s,
+        "--bundle",
+        b3.to_str().unwrap(),
         "--json",
     ]))
     .expect("kexec_module ok");
     assert!(km_ok.output.contains(&format!("\"sha256\": \"{km_sha}\"")));
 
-    fs::write(dir.join("boot/oc_kexec_jump.ko"), b"\x7fELFtampered").unwrap();
-    let km_err = run(&s(&["mzd-boot", "verify-bundle", "--boot-dir", dir_s]))
-        .err()
-        .expect("tampered kexec_module must fail");
+    let b3_bad = dir.join("carrier-tampered.mzd");
+    write_mzd_zip_with_manifest(
+        &b3_bad,
+        &m3,
+        &[
+            ("boot/kexec.ko", b"\x7fELFtampered"),
+            ("os/zImage", &z),
+            ("os/board.dtb", &d),
+        ],
+    );
+    let km_err = run(&s(&[
+        "mzd-boot",
+        "verify-bundle",
+        "--bundle",
+        b3_bad.to_str().unwrap(),
+    ]))
+    .err()
+    .expect("tampered kexec_module must fail");
     assert!(km_err.contains("kexec_module SHA-256 mismatch"));
-
-    fs::write(
-        dir.join("cmu-boot.toml"),
-        format!(
-            "schema = 1\nname = \"Unpaired Module\"\nboard = \"mazda-gen1-imx6q\"\n\
-             kexec_module = \"boot/oc_kexec_jump.ko\"\nkernel = \"boot/zImage\"\ndtb = \"boot/cmu.dtb\"\n\
-             [sha256]\nkernel = \"{k_sha}\"\ndtb = \"{d_sha}\"\n"
-        ),
-    )
-    .unwrap();
-    let km_unpaired = run(&s(&["mzd-boot", "verify-bundle", "--boot-dir", dir_s]))
-        .err()
-        .expect("unpaired kexec_module must fail");
-    assert!(km_unpaired.contains("kexec_module"));
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -333,71 +462,97 @@ fn cli_verify_bundle_valid_optional_initramfs_and_kexec_module() {
 #[test]
 fn cli_verify_bundle_fail_closed_on_tamper_bad_magic_and_symlink() {
     let dir = mktemp("verify-bundle-err");
-    fs::create_dir_all(dir.join("boot")).unwrap();
     let z = minimal_zimage(0x5A);
     let d = minimal_dtb();
     let k_sha = Sha256::hash_bytes(&z);
     let d_sha = Sha256::hash_bytes(&d);
-    fs::write(dir.join("boot/cmu.dtb"), &d).unwrap();
-    let dir_s = dir.to_str().unwrap();
 
     // 1. Tampered kernel fails closed on SHA-256 mismatch
-    fs::write(
-        dir.join("cmu-boot.toml"),
-        format!(
-            "schema = 1\nname = \"Kernel-Only OS\"\nboard = \"mazda-gen1-imx6q\"\n\
-             kernel = \"boot/zImage\"\ndtb = \"boot/cmu.dtb\"\n\
-             [sha256]\nkernel = \"{k_sha}\"\ndtb = \"{d_sha}\"\n"
-        ),
-    )
-    .unwrap();
+    let m_ok = format!(
+        "schema = 2\nname = \"Kernel-Only OS\"\nboard = \"mazda-gen1-imx6q\"\n\
+         [files]\n\"os/zImage\" = \"{k_sha}\"\n\"os/board.dtb\" = \"{d_sha}\"\n"
+    );
     let mut bad_z = z.clone();
     bad_z[128] ^= 0xFF;
-    fs::write(dir.join("boot/zImage"), &bad_z).unwrap();
-    let err = run(&s(&["mzd-boot", "verify-bundle", "--boot-dir", dir_s]))
-        .err()
-        .expect("tampered kernel must fail");
+    let b_tamper = dir.join("tampered.mzd");
+    write_stored_zip(
+        &b_tamper,
+        &[
+            ("README.txt", BUNDLE_README_TEXT.as_bytes()),
+            ("manifest.toml", m_ok.as_bytes()),
+            ("os/zImage", &bad_z),
+            ("os/board.dtb", &d),
+        ],
+    );
+    let err = run(&s(&[
+        "mzd-boot",
+        "verify-bundle",
+        "--bundle",
+        b_tamper.to_str().unwrap(),
+    ]))
+    .err()
+    .expect("tampered kernel must fail");
     assert!(err.contains("SHA-256 mismatch"));
 
     // 2. Bad ARM zImage magic (even with matching SHA-256!) fails closed
     let mut bad_magic = vec![0x00u8; 4096];
     bad_magic[0] = 0xAA;
     let bad_m_sha = Sha256::hash_bytes(&bad_magic);
-    fs::write(dir.join("boot/zImage"), &bad_magic).unwrap();
-    fs::write(
-        dir.join("cmu-boot.toml"),
-        format!(
-            "schema = 1\nname = \"Bad Magic\"\nboard = \"mazda-gen1-imx6q\"\n\
-             kernel = \"boot/zImage\"\ndtb = \"boot/cmu.dtb\"\n\
-             [sha256]\nkernel = \"{bad_m_sha}\"\ndtb = \"{d_sha}\"\n"
-        ),
-    )
-    .unwrap();
-    let err_magic = run(&s(&["mzd-boot", "verify-bundle", "--boot-dir", dir_s]))
-        .err()
-        .expect("bad zImage magic must fail");
+    let m_bad = format!(
+        "schema = 2\nname = \"Bad Magic\"\nboard = \"mazda-gen1-imx6q\"\n\
+         [files]\n\"os/zImage\" = \"{bad_m_sha}\"\n\"os/board.dtb\" = \"{d_sha}\"\n"
+    );
+    let b_magic = dir.join("bad-magic.mzd");
+    write_stored_zip(
+        &b_magic,
+        &[
+            ("README.txt", BUNDLE_README_TEXT.as_bytes()),
+            ("manifest.toml", m_bad.as_bytes()),
+            ("os/zImage", &bad_magic),
+            ("os/board.dtb", &d),
+        ],
+    );
+    let err_magic = run(&s(&[
+        "mzd-boot",
+        "verify-bundle",
+        "--bundle",
+        b_magic.to_str().unwrap(),
+    ]))
+    .err()
+    .expect("bad zImage magic must fail");
     assert!(err_magic.contains("zImage"));
 
-    // 3. Symlinked payload rejected fail-closed
+    // 3. Symlinked `.mzd` file rejected fail-closed
     #[cfg(unix)]
     {
         use std::os::unix::fs::symlink;
-        fs::write(dir.join("real-zImage"), &z).unwrap();
-        fs::remove_file(dir.join("boot/zImage")).unwrap();
-        symlink(dir.join("real-zImage"), dir.join("boot/zImage")).unwrap();
-        fs::write(
-            dir.join("cmu-boot.toml"),
-            format!(
-                "schema = 1\nname = \"Symlink Test\"\nboard = \"mazda-gen1-imx6q\"\n\
-                 kernel = \"boot/zImage\"\ndtb = \"boot/cmu.dtb\"\n\
-                 [sha256]\nkernel = \"{k_sha}\"\ndtb = \"{d_sha}\"\n"
-            ),
-        )
-        .unwrap();
-        let err_sym = run(&s(&["mzd-boot", "verify-bundle", "--boot-dir", dir_s]))
-            .err()
-            .expect("symlinked kernel must fail");
-        assert!(err_sym.contains("symlink"));
+        let real = dir.join("real.mzd");
+        write_stored_zip(
+            &real,
+            &[
+                ("README.txt", BUNDLE_README_TEXT.as_bytes()),
+                ("manifest.toml", m_ok.as_bytes()),
+                ("os/zImage", &z),
+                ("os/board.dtb", &d),
+            ],
+        );
+        let sym = dir.join("link.mzd");
+        symlink(&real, &sym).unwrap();
+        let err_sym = run(&s(&[
+            "mzd-boot",
+            "verify-bundle",
+            "--bundle",
+            sym.to_str().unwrap(),
+        ]))
+        .err()
+        .expect("symlinked .mzd must fail");
+        assert!(
+            err_sym.contains("symlink")
+                || err_sym.contains("symbolic links")
+                || err_sym.contains("ELOOP")
+                || err_sym.contains("loop"),
+            "unexpected symlink error: {err_sym}"
+        );
     }
 
     let _ = fs::remove_dir_all(&dir);
@@ -406,29 +561,31 @@ fn cli_verify_bundle_fail_closed_on_tamper_bad_magic_and_symlink() {
 #[test]
 fn cli_menu_dump_png_all_screens_and_usb_prompt_contract() {
     let dir = mktemp("menu-cli");
-    fs::create_dir_all(dir.join("boot")).unwrap();
     let z = minimal_zimage(0x00);
     let dtb = minimal_dtb();
     let k_sha = Sha256::hash_bytes(&z);
     let d_sha = Sha256::hash_bytes(&dtb);
-    fs::write(dir.join("boot/zImage"), &z).unwrap();
-    fs::write(dir.join("boot/cmu.dtb"), &dtb).unwrap();
-    fs::write(
-        dir.join("cmu-boot.toml"),
-        format!(
-            "schema = 1\nboard = \"mazda-gen1-imx6q\"\n\
-             kernel = \"boot/zImage\"\ndtb = \"boot/cmu.dtb\"\n\
-             [sha256]\nkernel = \"{k_sha}\"\ndtb = \"{d_sha}\"\n"
-        ),
-    )
-    .unwrap();
 
-    let dir_s = dir.to_str().unwrap();
+    let b_unnamed = dir.join("unnamed.mzd");
+    let m_unnamed = format!(
+        "schema = 2\nboard = \"mazda-gen1-imx6q\"\n\
+         [files]\n\"os/zImage\" = \"{k_sha}\"\n\"os/board.dtb\" = \"{d_sha}\"\n"
+    );
+    write_stored_zip(
+        &b_unnamed,
+        &[
+            ("README.txt", BUNDLE_README_TEXT.as_bytes()),
+            ("manifest.toml", m_unnamed.as_bytes()),
+            ("os/zImage", &z),
+            ("os/board.dtb", &dtb),
+        ],
+    );
+
     let vb = run(&s(&[
         "mzd-boot",
         "verify-bundle",
-        "--boot-dir",
-        dir_s,
+        "--bundle",
+        b_unnamed.to_str().unwrap(),
         "--json",
     ]))
     .expect("verify-bundle with omitted name");
@@ -436,20 +593,26 @@ fn cli_menu_dump_png_all_screens_and_usb_prompt_contract() {
     assert!(vb.output.contains("\"version\": null"));
     assert!(vb.output.contains("\"display_name\": \"<unnamed>\""));
 
-    fs::write(
-        dir.join("cmu-boot.toml"),
-        format!(
-            "schema = 1\nname = \"Greenlight\"\nversion = \"0.5.0\"\nboard = \"mazda-gen1-imx6q\"\n\
-             kernel = \"boot/zImage\"\ndtb = \"boot/cmu.dtb\"\n\
-             [sha256]\nkernel = \"{k_sha}\"\ndtb = \"{d_sha}\"\n"
-        ),
-    )
-    .unwrap();
+    let b_named = dir.join("greenlight-0.5.0.mzd");
+    let m_named = format!(
+        "schema = 2\nname = \"Greenlight\"\nversion = \"0.5.0\"\nboard = \"mazda-gen1-imx6q\"\n\
+         [files]\n\"os/zImage\" = \"{k_sha}\"\n\"os/board.dtb\" = \"{d_sha}\"\n"
+    );
+    write_stored_zip(
+        &b_named,
+        &[
+            ("README.txt", BUNDLE_README_TEXT.as_bytes()),
+            ("manifest.toml", m_named.as_bytes()),
+            ("os/zImage", &z),
+            ("os/board.dtb", &dtb),
+        ],
+    );
+    let b_named_s = b_named.to_str().unwrap();
     let vb2 = run(&s(&[
         "mzd-boot",
         "verify-bundle",
-        "--boot-dir",
-        dir_s,
+        "--bundle",
+        b_named_s,
         "--json",
     ]))
     .expect("verify-bundle with name + version");
@@ -463,6 +626,7 @@ fn cli_menu_dump_png_all_screens_and_usb_prompt_contract() {
         "main",
         "recovery",
         "usb",
+        "usb-picker",
         "confirm-uninstall",
         "confirm-install",
         "popup",
@@ -495,8 +659,8 @@ fn cli_menu_dump_png_all_screens_and_usb_prompt_contract() {
     let pop_res = run(&s(&[
         "mzd-boot",
         "usb-prompt",
-        "--bundle-dir",
-        dir_s,
+        "--bundle",
+        b_named_s,
         "--dump-png",
         pop_png.to_str().unwrap(),
         "--installed-name",
@@ -507,7 +671,7 @@ fn cli_menu_dump_png_all_screens_and_usb_prompt_contract() {
     assert_eq!(pop_res.code, ExitCode::SUCCESS);
     assert!(fs::read(&pop_png).unwrap().len() > 1000);
 
-    assert!(run(&s(&["mzd-boot", "usb-prompt", "--bundle-dir", dir_s])).is_err());
+    assert!(run(&s(&["mzd-boot", "usb-prompt", "--bundle", b_named_s])).is_err());
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -610,55 +774,68 @@ fn cli_os_meta_dump_png_and_retired_subcommands_fail_closed() {
 }
 
 #[test]
-fn cli_verify_bundle_rejects_retired_mzd_boot_initramfs() {
-    let dir = mktemp("retired-mb-ir");
-    fs::create_dir_all(dir.join("boot")).unwrap();
-
+fn cli_verify_bundle_rejects_unsupported_file_slot_and_emits_id_json() {
+    let dir = mktemp("unsupported-slot");
     let z = minimal_zimage(0x5a);
     let dtb = minimal_dtb();
-    let guest_ir = b"guest-live-usb-try-initramfs";
+    let guest_ir = b"\x28\xb5\x2f\xfdguest-live-usb-try-initramfs";
     let mb_ir = b"retired-mzd-boot-initramfs";
-    fs::write(dir.join("boot/zImage"), &z).unwrap();
-    fs::write(dir.join("boot/cmu.dtb"), &dtb).unwrap();
-    fs::write(dir.join("boot/guest-initramfs.cpio.zst"), guest_ir).unwrap();
-    fs::write(dir.join("boot/mzd-boot-initramfs.cpio.zst"), mb_ir).unwrap();
-
     let k_sha = Sha256::hash_bytes(&z).to_hex();
     let d_sha = Sha256::hash_bytes(&dtb).to_hex();
     let g_sha = Sha256::hash_bytes(guest_ir).to_hex();
     let mb_sha = Sha256::hash_bytes(mb_ir).to_hex();
-    let dir_s = dir.to_string_lossy().into_owned();
 
-    fs::write(
-        dir.join("cmu-boot.toml"),
-        format!(
-            "schema = 1\nname = \"Greenlight\"\nversion = \"0.5.0\"\nboard = \"mazda-gen1-imx6q\"\nkernel = \"boot/zImage\"\ndtb = \"boot/cmu.dtb\"\ninitramfs = \"boot/guest-initramfs.cpio.zst\"\nmzd_boot_initramfs = \"boot/mzd-boot-initramfs.cpio.zst\"\n\n[sha256]\nkernel = \"{k_sha}\"\ndtb = \"{d_sha}\"\ninitramfs = \"{g_sha}\"\nmzd_boot_initramfs = \"{mb_sha}\"\n"
-        ),
-    )
-    .unwrap();
+    let b_retired = dir.join("retired.mzd");
+    let m_retired = format!(
+        "schema = 2\nname = \"Greenlight\"\nversion = \"0.5.0\"\nboard = \"mazda-gen1-imx6q\"\n\
+         [files]\n\"os/zImage\" = \"{k_sha}\"\n\"os/board.dtb\" = \"{d_sha}\"\n\
+         \"os/initramfs.cpio.zst\" = \"{g_sha}\"\n\"boot/mzd-boot-initramfs.cpio.zst\" = \"{mb_sha}\"\n"
+    );
+    write_stored_zip(
+        &b_retired,
+        &[
+            ("README.txt", BUNDLE_README_TEXT.as_bytes()),
+            ("manifest.toml", m_retired.as_bytes()),
+            ("os/zImage", &z),
+            ("os/board.dtb", &dtb),
+            ("os/initramfs.cpio.zst", guest_ir),
+            ("boot/mzd-boot-initramfs.cpio.zst", mb_ir),
+        ],
+    );
     let retired_err = run_verify_bundle(&[
-        "--boot-dir".to_string(),
-        dir_s.clone(),
+        "--bundle".to_string(),
+        b_retired.to_string_lossy().into_owned(),
         "--json".to_string(),
     ])
     .err()
-    .expect("retired mzd_boot_initramfs must fail closed");
-    assert!(retired_err.contains("mzd_boot_initramfs"));
+    .expect("unsupported payload path must fail closed");
+    assert!(retired_err.contains("mzd-boot-initramfs") || retired_err.contains("unsupported"));
 
-    let rf_sha = "5".repeat(64);
-    fs::write(
-        dir.join("cmu-boot.toml"),
-        format!(
-            "schema = 1\nid = \"greenlight\"\nname = \"Greenlight\"\nversion = \"0.5.0\"\nboard = \"mazda-gen1-imx6q\"\nkernel = \"boot/zImage\"\ndtb = \"boot/cmu.dtb\"\ninitramfs = \"boot/guest-initramfs.cpio.zst\"\n\n[sha256]\nkernel = \"{k_sha}\"\ndtb = \"{d_sha}\"\ninitramfs = \"{g_sha}\"\nrootfs_tar = \"{rf_sha}\"\n"
-        ),
-    )
-    .unwrap();
-    let verify_id = run_verify_bundle(&["--boot-dir".to_string(), dir_s, "--json".to_string()])
-        .expect("verify-bundle --json with id + rootfs_tar_sha256");
+    let b_ok = dir.join("greenlight.mzd");
+    let m_ok = format!(
+        "schema = 2\nid = \"greenlight\"\nname = \"Greenlight\"\nversion = \"0.5.0\"\nboard = \"mazda-gen1-imx6q\"\n\
+         [files]\n\"os/zImage\" = \"{k_sha}\"\n\"os/board.dtb\" = \"{d_sha}\"\n\"os/initramfs.cpio.zst\" = \"{g_sha}\"\n"
+    );
+    write_stored_zip(
+        &b_ok,
+        &[
+            ("README.txt", BUNDLE_README_TEXT.as_bytes()),
+            ("manifest.toml", m_ok.as_bytes()),
+            ("os/zImage", &z),
+            ("os/board.dtb", &dtb),
+            ("os/initramfs.cpio.zst", guest_ir),
+        ],
+    );
+    let verify_id = run_verify_bundle(&[
+        "--bundle".to_string(),
+        b_ok.to_string_lossy().into_owned(),
+        "--json".to_string(),
+    ])
+    .expect("verify-bundle --json with id");
     assert!(verify_id.output.contains("\"id\": \"greenlight\""));
     assert!(verify_id
         .output
-        .contains(&format!("\"rootfs_tar_sha256\": \"{rf_sha}\"")));
+        .contains("\"initramfs_install_error\": null"));
     assert!(!verify_id.output.contains("\"mzd_boot_initramfs\""));
 
     let _ = fs::remove_dir_all(&dir);

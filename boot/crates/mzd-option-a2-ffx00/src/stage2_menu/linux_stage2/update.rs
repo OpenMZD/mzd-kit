@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Live Linux Stock `3.0.35` single-slot atomic OS update (`p4:/mzd-boot/os/` + optional Stage 1
-//! / Stage 2 overlay refresh).
+//! Live Linux Stock `3.0.35` single-slot atomic OS update (`p4:/mzd-boot/os/` + optional
+//! Bootloader / Boot Menu & Recovery refresh) directly from an `.mzd` OS bundle.
 
 use super::{LinuxStage2Hardware, LinuxStage2Paths};
 use crate::fb_progress::{Fb0ProgressPresenter, FbProgressKind, FbProgressSpec};
 use crate::path_a::{
-    OsInstallSpec, PathAProgressPhase, ProgressEmitKind, ProgressEmitThrottle,
-    SingleSlotUpdateOptions, execute_single_slot_update_with_progress,
-    p3_stage2_overlay_matches_sha256,
+    PathAProgressPhase, ProgressEmitKind, ProgressEmitThrottle, SingleSlotUpdateOptions,
+    execute_single_slot_update_with_progress, p3_stage2_overlay_matches_sha256,
 };
 use crate::pid1_helper::linux_sys::{
     MS_NOATIME, MS_RDONLY, MS_REMOUNT, VipKeepaliveGuard, is_mountpoint_active, mount_fs,
@@ -15,16 +14,15 @@ use crate::pid1_helper::linux_sys::{
 };
 use crate::sha256::Digest;
 use crate::stage2_menu::error_report::{
-    ERR_UPD_MZB1, ERR_UPD_P3RW, ERR_UPD_ROOTFS, ERR_UPD_VERIFY, ERR_UPD_VIP,
-    classify_update_error_code,
+    ERR_UPD_MZB1, ERR_UPD_P3RW, ERR_UPD_VERIFY, ERR_UPD_VIP, classify_update_error_code,
 };
 use crate::stage2_menu::{
     BootControlStore, OsUpdateSource, STAGED_UPDATE_REL_PATH, Stage2ActionOutcome,
-    resolve_bundle_rootfs_source, resolve_os_update_progress, update_phase_label,
+    resolve_os_update_progress, update_phase_label,
 };
 use mzd_boot_menu::state::UsbBundleInfo;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 struct UpdateProgressEmitter {
@@ -95,44 +93,6 @@ impl UpdateProgressEmitter {
     }
 }
 
-struct UpdateTwoStagePayloads {
-    stage1_bin_path: Option<PathBuf>,
-    stage1_sha256: Option<Digest>,
-    stage2_overlay_path: Option<PathBuf>,
-    stage2_overlay_sha256: Option<Digest>,
-    slot_initramfs_path: Option<PathBuf>,
-}
-
-fn parse_update_two_stage_payloads(
-    bundle: &UsbBundleInfo,
-) -> Result<UpdateTwoStagePayloads, String> {
-    match bundle.two_stage {
-        Some(ref ts) => {
-            let s1_d = Digest::from_hex(&ts.stage1_bin_sha256)
-                .map_err(|e| format!("invalid stage1_bin SHA-256: {e}"))?;
-            let ov_d = Digest::from_hex(&ts.stage2_overlay_sha256)
-                .map_err(|e| format!("invalid stage2_overlay SHA-256: {e}"))?;
-            Ok(UpdateTwoStagePayloads {
-                stage1_bin_path: Some(ts.stage1_bin_path.clone()),
-                stage1_sha256: Some(s1_d),
-                stage2_overlay_path: Some(ts.stage2_overlay_path.clone()),
-                stage2_overlay_sha256: Some(ov_d),
-                slot_initramfs_path: ts
-                    .slot_initramfs_path
-                    .clone()
-                    .or_else(|| bundle.initramfs_path.clone()),
-            })
-        }
-        None => Ok(UpdateTwoStagePayloads {
-            stage1_bin_path: None,
-            stage1_sha256: None,
-            stage2_overlay_path: None,
-            stage2_overlay_sha256: None,
-            slot_initramfs_path: bundle.initramfs_path.clone(),
-        }),
-    }
-}
-
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum P3RwCleanup {
     None,
@@ -140,8 +100,8 @@ enum P3RwCleanup {
     Umount,
 }
 
-/// Remount/mount `p3` RW ONLY when a new `stage2-overlay` actually differs from on-disk `p3`;
-/// FAIL LOUDLY if `p3` cannot be made writable before flashing Stage 1 or `MZB1`!
+/// Remount/mount `p3` RW ONLY when the bundle's `boot/recovery.cpio.*` actually differs from
+/// on-disk `p3`; FAIL LOUDLY if `p3` cannot be made writable before flashing Bootloader or `MZB1`!
 fn prepare_p3_rw_if_needed(
     paths: &LinuxStage2Paths,
     p3_str: &str,
@@ -161,7 +121,7 @@ fn prepare_p3_rw_if_needed(
             Duration::from_millis(20),
         ) {
             return Err(
-                "failed to materialize /dev/mmcblk0p3 for stage2-overlay refresh".to_string(),
+                "failed to materialize /dev/mmcblk0p3 for Boot Menu / Recovery refresh".to_string(),
             );
         }
     }
@@ -171,7 +131,7 @@ fn prepare_p3_rw_if_needed(
         MS_NOATIME
     };
     mount_fs("/dev/mmcblk0p3", p3_str, "ext4", flags, "").map_err(|e| {
-        format!("failed to mount /dev/mmcblk0p3 RW for stage2-overlay refresh: {e}")
+        format!("failed to mount /dev/mmcblk0p3 RW for Boot Menu / Recovery refresh: {e}")
     })?;
     Ok(if was_mounted {
         P3RwCleanup::RemountRo
@@ -202,44 +162,7 @@ fn cleanup_p3_rw(cleanup: P3RwCleanup, p3_str: &str) {
     }
 }
 
-fn build_single_slot_update_options(
-    paths: &LinuxStage2Paths,
-    bundle: &UsbBundleInfo,
-    rootfs_source: crate::path_a::RootfsSource,
-    boot1_path: PathBuf,
-    payloads: UpdateTwoStagePayloads,
-    allow_p3_overlay_refresh: bool,
-) -> SingleSlotUpdateOptions {
-    SingleSlotUpdateOptions {
-        p4_dir: paths.data_dir.clone(),
-        p3_dir: paths.p3_dir.clone(),
-        ffx00_path: paths.ffx00_path.clone(),
-        boot1_path,
-        auth: paths.auth,
-        os_spec: OsInstallSpec {
-            os_id: bundle.id.clone(),
-            os_name: bundle.name.clone(),
-            os_version: bundle.version.clone(),
-            rootfs_source,
-            cmdline: bundle.cmdline.clone(),
-        },
-        slot_kernel_path: bundle.kernel_path.clone(),
-        slot_dtb_path: bundle.dtb_path.clone(),
-        slot_initramfs_path: payloads.slot_initramfs_path,
-        slot_cmdline: bundle.cmdline.clone(),
-        stage1_bin_path: payloads.stage1_bin_path,
-        expected_stage1_sha256: payloads.stage1_sha256,
-        stage2_overlay_path: payloads.stage2_overlay_path,
-        expected_stage2_overlay_sha256: payloads.stage2_overlay_sha256,
-        expected_stock_sha256: paths.expected_stock_sha256,
-        allow_p3_overlay_refresh,
-    }
-}
-
 fn remount_data_partition_ro_best_effort(data_dir: &Path) {
-    // Entering `ActionComplete`: remount OS data partition (`/dev/mmcblk0p4`) strictly
-    // RO so ext4 clears `needs_recovery` (`EXT4_VALID_FS=1`) immediately before
-    // post-Update reboot/power-off!
     let data_str = data_dir.to_string_lossy().to_string();
     let data_dev = "/dev/mmcblk0p4";
     if is_mountpoint_active(&data_str)
@@ -255,27 +178,24 @@ fn remount_data_partition_ro_best_effort(data_dir: &Path) {
     }
 }
 
-fn cleanup_staged_update_dir_best_effort(data_dir: &Path) {
-    let staged_dir = data_dir.join(STAGED_UPDATE_REL_PATH);
-    match fs::symlink_metadata(&staged_dir) {
-        Ok(m) if m.file_type().is_symlink() => {
-            let _ = fs::remove_file(&staged_dir);
-        }
-        Ok(m) if m.file_type().is_dir() => {
-            if let Err(e) = fs::remove_dir_all(&staged_dir) {
+fn cleanup_staged_update_file_best_effort(data_dir: &Path) {
+    let staged_file = data_dir.join(STAGED_UPDATE_REL_PATH);
+    match fs::symlink_metadata(&staged_file) {
+        Ok(m) if m.file_type().is_file() || m.file_type().is_symlink() => {
+            if let Err(e) = fs::remove_file(&staged_file) {
                 eprintln!(
-                    "STAGE2_STAGED_UPDATE_CLEAN_WARN: remove {}: {e}",
-                    staged_dir.display()
+                    "STAGE2_STAGED_UPDATE_CLEAN_WARN: unlink {}: {e}",
+                    staged_file.display()
                 );
             } else {
                 mzd_boot_menu::diag_log::log_stdout(&format!(
                     "STAGE2_STAGED_UPDATE_CLEANED: {}",
-                    staged_dir.display()
+                    staged_file.display()
                 ));
             }
         }
         Ok(_) => {
-            let _ = fs::remove_file(&staged_dir);
+            let _ = fs::remove_dir_all(&staged_file);
         }
         Err(_) => {}
     }
@@ -298,9 +218,6 @@ fn start_update_progress_emitter(
         os_label,
         progress_transition,
     );
-    // Paint 0% immediately so OS Update glides smoothly from 0% -> 100% (never jumping
-    // straight from 35% to 100%!). Wake LVDS if entering directly from headless boot
-    // (such as next-action = apply-staged-update).
     emitter.emit(PathAProgressPhase::Preparing, 0);
     if !hw.lvds_awake {
         if emitter.fb_prog.is_active() {
@@ -339,16 +256,6 @@ pub(super) fn execute_os_update(
     source: OsUpdateSource,
     store: &mut dyn BootControlStore,
 ) -> Stage2ActionOutcome {
-    let rootfs_source = match resolve_bundle_rootfs_source(&bundle.bundle_dir, bundle) {
-        Ok(s) => s,
-        Err(e) => {
-            return Stage2ActionOutcome::Failed {
-                code: ERR_UPD_ROOTFS,
-                err: e,
-                recovery_in_progress: false,
-            };
-        }
-    };
     let vip_guard = match hw.start_vip_for_action() {
         Ok(g) => g,
         Err(e) => {
@@ -368,7 +275,7 @@ pub(super) fn execute_os_update(
             emitter,
             vip_guard,
             ERR_UPD_MZB1,
-            "Single-slot OS update requires valid MZB1 v2 (or upgradeable v1) state on /dev/mmcblk0boot1",
+            "OS update requires valid bootloader state on /dev/mmcblk0boot1",
         );
     }
     let Some(boot1_path) = hw.paths.boot1_path.clone() else {
@@ -377,31 +284,44 @@ pub(super) fn execute_os_update(
             emitter,
             vip_guard,
             ERR_UPD_MZB1,
-            "Single-slot OS update requires /dev/mmcblk0boot1",
+            "OS update requires /dev/mmcblk0boot1",
         );
     };
-    let payloads = match parse_update_two_stage_payloads(bundle) {
-        Ok(p) => p,
-        Err(e) => return fail_update_early(hw, emitter, vip_guard, ERR_UPD_VERIFY, e),
+    let ov_sha = match bundle
+        .two_stage
+        .as_ref()
+        .map(|ts| Digest::from_hex(&ts.stage2_overlay_sha256))
+        .transpose()
+    {
+        Ok(d) => d,
+        Err(e) => {
+            return fail_update_early(
+                hw,
+                emitter,
+                vip_guard,
+                ERR_UPD_VERIFY,
+                format!("invalid Boot Menu / Recovery SHA-256: {e}"),
+            );
+        }
     };
 
     let p3_str = hw.paths.p3_dir.to_string_lossy().to_string();
-    let p3_cleanup =
-        match prepare_p3_rw_if_needed(&hw.paths, &p3_str, payloads.stage2_overlay_sha256) {
-            Ok(c) => c,
-            Err(e) => return fail_update_early(hw, emitter, vip_guard, ERR_UPD_P3RW, e),
-        };
+    let p3_cleanup = match prepare_p3_rw_if_needed(&hw.paths, &p3_str, ov_sha) {
+        Ok(c) => c,
+        Err(e) => return fail_update_early(hw, emitter, vip_guard, ERR_UPD_P3RW, e),
+    };
 
-    let update_opts = build_single_slot_update_options(
-        &hw.paths,
-        bundle,
-        rootfs_source,
+    let update_opts = SingleSlotUpdateOptions {
+        p4_dir: hw.paths.data_dir.clone(),
+        p3_dir: hw.paths.p3_dir.clone(),
+        ffx00_path: hw.paths.ffx00_path.clone(),
         boot1_path,
-        payloads,
-        p3_cleanup != P3RwCleanup::None,
-    );
+        auth: hw.paths.auth,
+        bundle_path: bundle.bundle_path.clone(),
+        expected_stock_sha256: hw.paths.expected_stock_sha256,
+        allow_p3_overlay_refresh: p3_cleanup != P3RwCleanup::None,
+    };
     let res = execute_single_slot_update_with_progress(&update_opts, |phase, pct| {
-        // Hold 100% Done until post-update staged cleanup + p3/p4 RO remount completes below!
         let capped_pct = if matches!(phase, PathAProgressPhase::Done) {
             98
         } else {
@@ -417,8 +337,8 @@ pub(super) fn execute_os_update(
 
     cleanup_p3_rw(p3_cleanup, &p3_str);
     if res.is_ok() && source == OsUpdateSource::Staged {
-        // Delete p4:/mzd-boot/staged-update/ strictly AFTER MZB1 v2 commits and BEFORE p4 RO remount!
-        cleanup_staged_update_dir_best_effort(&hw.paths.data_dir);
+        // Unlink p4:/mzd-boot/staged-update.mzd strictly AFTER MZB1 v2 commits and BEFORE p4 RO remount!
+        cleanup_staged_update_file_best_effort(&hw.paths.data_dir);
     }
     sync_all_filesystems();
     if res.is_ok() {

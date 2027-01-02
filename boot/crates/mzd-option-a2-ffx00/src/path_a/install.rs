@@ -2,11 +2,11 @@
 //! First-time Two-Stage 4-partition Path A install and power-cut journal resume engine.
 
 use super::payloads::{
-    UpfrontInstallPreflight, ensure_persist_dirs, run_upfront_install_preflight,
-    sync_os_partition_durable,
+    MAX_RECOVERY_OVERLAY_BYTES, UpfrontInstallPreflight, ensure_persist_dirs, open_mzd_bundle,
+    read_verified_mzd_entry, run_upfront_install_preflight, sync_os_partition_durable,
 };
 use super::staging::{
-    OsStageRequest, StageProgressRange, stage_os_into_dir_with_progress,
+    StageProgressRange, stage_os_from_mzd_with_progress,
     stage_two_stage_p3_factory_files_with_progress,
 };
 use super::{
@@ -21,7 +21,7 @@ use crate::tar_stream::{
     verify_tar_file_sha256,
 };
 use crate::{
-    DEFAULT_STAGE1_CMDLINE, OptionA2Error, Stage1InstallOptions, install_stage1_toob,
+    DEFAULT_STAGE1_CMDLINE, OptionA2Error, Stage1InstallOptions, install_stage1_toob_bytes,
     write_atomic_regular_backup,
 };
 use mzd_boot_layout::mzb1::{
@@ -29,6 +29,7 @@ use mzd_boot_layout::mzb1::{
     Mzb1ControlBlock, Mzb1NextAction,
 };
 use mzd_boot_layout::mzb1_io::write_mzb1_atomic_to_boot1;
+use mzd_boot_layout::mzd1::MZD1_MAX_BYTES;
 use mzd_boot_layout::os_meta::{DefaultOs, OS_DIR_REL_PATH, load_os_meta};
 use mzd_boot_layout::parse_factory_mbr_sector;
 use mzd_boot_layout::recovery::{
@@ -251,7 +252,6 @@ fn step_populate_p3_and_p4<O: PathAOps>(
         "ffx00-sector0.bin",
     )?;
 
-    let ts = &opts.two_stage;
     let factory_mbr = parse_factory_mbr_sector(&raw_mbr, ops.disk_geometry())
         .map_err(|e| OptionA2Error::SafetyInterlock(e.to_string()))?;
     let plan = plan_two_stage_install(&factory_mbr, journal.p1_total_bytes.max(4096), &opts.policy)
@@ -263,21 +263,40 @@ fn step_populate_p3_and_p4<O: PathAOps>(
     let p4 = ops
         .p4_dir()
         .ok_or_else(|| {
-            OptionA2Error::InvalidInput("two-stage install missing ops.p4_dir()".to_string())
+            OptionA2Error::InvalidInput("4-partition install missing ops.p4_dir()".to_string())
         })?
         .to_path_buf();
 
-    // Populate 16 MiB kernel-RO Stage 2 + factory partition (`p3`) with incremental
-    // double-buffered writeback so `stock-zimage` (~3.2 MiB) + `stage2-overlay` glide
-    // smoothly from 84% -> 86%.
+    let mut reader = open_mzd_bundle(&opts.bundle_path)?;
+    let manifest = reader.manifest().clone();
+    let (Some(s1_rel), Some(s1_sha), Some(ov_rel), Some(ov_sha)) = (
+        manifest.stage1_bin.as_ref(),
+        manifest.sha256.stage1_bin,
+        manifest.stage2_overlay.as_ref(),
+        manifest.sha256.stage2_overlay,
+    ) else {
+        return Err(OptionA2Error::InvalidInput(
+            "OS bundle missing required Bootloader or Boot Menu / Recovery image".to_string(),
+        ));
+    };
+
+    // Populate 16 MiB kernel-RO Boot Menu / Recovery + factory partition (`p3`) directly from
+    // the `.mzd` bundle (zero temporary files).
+    let ov_bytes = read_verified_mzd_entry(
+        &mut reader,
+        ov_rel.as_str(),
+        ov_sha,
+        MAX_RECOVERY_OVERLAY_BYTES,
+        "Boot Menu / Recovery image",
+    )?;
     let ffx00_path = ops.ffx00_path().to_path_buf();
     stage_two_stage_p3_factory_files_with_progress(
         &p3,
         &raw_mbr,
         &raw_s0,
         &ffx00_path,
-        &ts.stage2_overlay_path,
-        ts.expected_stage2_overlay_sha256,
+        &ov_bytes,
+        Some(ov_sha),
         |done, total| {
             let pct = lerp_pct(84, 86, done, total);
             let rem = (u64::from(96u8.saturating_sub(pct)) * 2).max(6);
@@ -286,33 +305,29 @@ fn step_populate_p3_and_p4<O: PathAOps>(
         },
     )?;
 
-    // Populate ~1.97 GiB OS sandbox partition (`p4:/mzd-boot/os/{boot,rootfs,meta.toml}`)
+    // Populate ~1.97 GiB OS partition (`p4:/mzd-boot/os/{boot,rootfs,meta.toml}`) directly from
+    // the open `.mzd` archive.
     ensure_persist_dirs(&p4)?;
-    let stage1_bytes = fs::read(&ts.stage1_bin_path).map_err(|e| {
-        OptionA2Error::Io(format!(
-            "read stage1_bin {}: {e}",
-            ts.stage1_bin_path.display()
-        ))
-    })?;
+    let stage1_bytes = read_verified_mzd_entry(
+        &mut reader,
+        s1_rel.as_str(),
+        s1_sha,
+        MZD1_MAX_BYTES as u64,
+        "bootloader loader.bin",
+    )?;
     let stage1_hdr = mzd_boot_layout::mzd1::parse_and_verify_mzd1(&stage1_bytes)
-        .map_err(|e| OptionA2Error::IntegrityMismatch(format!("stage1_bin MZD1 verify: {e}")))?;
+        .map_err(|e| OptionA2Error::IntegrityMismatch(format!("bootloader MZD1 verify: {e}")))?;
     let stage1_ver = stage1_hdr.semver_string();
     let mut emit_stage = |phase: PathAProgressPhase, pct: u8| {
         let rem = (u64::from(96u8.saturating_sub(pct)) * 2).max(6);
         let eta = overall_eta.on_milestone_remaining_secs(rem);
         ops.on_progress(phase, pct, Some(&eta), true);
     };
-    let _ = stage_os_into_dir_with_progress(
-        &OsStageRequest {
-            p4_dir: &p4,
-            os_rel: OS_DIR_REL_PATH,
-            spec: &opts.os_spec,
-            kernel_path: &ts.slot_kernel_path,
-            dtb_path: &ts.slot_dtb_path,
-            initramfs_path: ts.slot_initramfs_path.as_deref(),
-            cmdline: ts.slot_cmdline.as_deref(),
-            mzd_boot_version: Some(&stage1_ver),
-        },
+    let _ = stage_os_from_mzd_with_progress(
+        &mut reader,
+        &p4,
+        OS_DIR_REL_PATH,
+        Some(&stage1_ver),
         StageProgressRange {
             extract_start: 86,
             extract_end: 91,
@@ -322,6 +337,7 @@ fn step_populate_p3_and_p4<O: PathAOps>(
         },
         &mut emit_stage,
     )?;
+    drop(reader);
     sync_os_partition_durable(&p4.join("mzd-boot"));
 
     journal.stage = RecoveryStage::InstallP3Populated;
@@ -348,7 +364,6 @@ fn step_flash_stage1_bootloader<O: PathAOps>(
         "ffx00-sector0.bin",
     )?;
 
-    let ts = &opts.two_stage;
     ops.mount_existing_p4_rw()?;
     let raw_mbr = read_verified_512_backup(
         &paths.mbr_bak_path,
@@ -360,25 +375,37 @@ fn step_flash_stage1_bootloader<O: PathAOps>(
     let plan = plan_two_stage_install(&factory_mbr, journal.p1_total_bytes.max(4096), &opts.policy)
         .map_err(|e| OptionA2Error::SafetyInterlock(e.to_string()))?;
     let boot1 = ops.boot1_path().ok_or_else(|| {
-        OptionA2Error::SafetyInterlock(
-            "two-stage install requires /dev/mmcblk0boot1 for MZB1 v2".to_string(),
-        )
+        OptionA2Error::SafetyInterlock("install requires /dev/mmcblk0boot1 for MZB1 v2".to_string())
     })?;
     let p4 = ops
         .p4_dir()
-        .ok_or_else(|| {
-            OptionA2Error::InvalidInput("two-stage install missing ops.p4_dir()".to_string())
-        })?
+        .ok_or_else(|| OptionA2Error::InvalidInput("install missing ops.p4_dir()".to_string()))?
         .to_path_buf();
-    // Verify p4:/mzd-boot/os/meta.toml is intact before flashing Stage 1!
+    // Verify p4:/mzd-boot/os/meta.toml is intact before flashing Bootloader!
     let _ = load_os_meta(&p4.join(mzd_boot_layout::os_meta::OS_META_REL_PATH))
         .map_err(|e| OptionA2Error::InvalidInput(e.to_string()))?;
 
-    // Commit MZB1 v2 to boot1 sectors 1 & 5 STRICTLY BEFORE flipping /dev/ffx00 Sector 0
-    // so Stage 1 has exact verified p3/p4 LBAs on the very first cold boot.
-    // Mark `trial_pending = true` so the very first boot after install receives full
-    // 3-strike trial protection before `settle-boot` transitions to zero-write
-    // steady-state boots (`trial_pending = false, boot_attempts = 0`).
+    let (stage1_bytes, s1_sha) = {
+        let mut reader = open_mzd_bundle(&opts.bundle_path)?;
+        let manifest = reader.manifest().clone();
+        let (Some(s1_rel), Some(s1_sha)) =
+            (manifest.stage1_bin.as_ref(), manifest.sha256.stage1_bin)
+        else {
+            return Err(OptionA2Error::InvalidInput(
+                "OS bundle missing required Bootloader image (boot/loader.bin)".to_string(),
+            ));
+        };
+        let bytes = read_verified_mzd_entry(
+            &mut reader,
+            s1_rel.as_str(),
+            s1_sha,
+            MZD1_MAX_BYTES as u64,
+            "bootloader loader.bin",
+        )?;
+        (bytes, s1_sha)
+    };
+
+    // Commit MZB1 v2 to boot1 sectors 1 & 5 STRICTLY BEFORE flipping /dev/ffx00 Sector 0.
     let init_mzb1 = Mzb1ControlBlock {
         seq: 1,
         trial_pending: true,
@@ -398,15 +425,15 @@ fn step_flash_stage1_bootloader<O: PathAOps>(
     write_mzb1_atomic_to_boot1(boot1, &init_mzb1, ops.write_auth().allow_regular_file)
         .map_err(OptionA2Error::Io)?;
 
-    // Flash ~80 KiB MZD1 v2 Stage 1 SPL into /dev/ffx00 (2-entry TOOB + MZF1 anchor)!
-    let s1_rep = install_stage1_toob(
+    // Flash ~80 KiB MZD1 v2 Bootloader into /dev/ffx00 (2-entry TOOB + MZF1 anchor)!
+    let s1_rep = install_stage1_toob_bytes(
         ops.ffx00_path(),
-        &ts.stage1_bin_path,
+        &stage1_bytes,
         &raw_s0,
         &Stage1InstallOptions {
             cmdline: DEFAULT_STAGE1_CMDLINE.to_string(),
-            expected_stock_sha256: ts.expected_stock_sha256,
-            expected_stage1_sha256: ts.expected_stage1_sha256,
+            expected_stock_sha256: opts.expected_stock_sha256,
+            expected_stage1_sha256: Some(s1_sha),
             boot1_path: Some(boot1.to_path_buf()),
             require_clean_canvas: false,
             allow_upgrade_from_option_a2: true,
@@ -474,8 +501,9 @@ pub fn execute_path_a_install_or_resume<O: PathAOps>(
             opts.min_scratch_free_bytes,
         )?;
         ops.on_progress(PathAProgressPhase::Preparing, 0, None, true);
-        upfront_preflight = Some(run_upfront_install_preflight(ops, opts)?);
-        let j = RecoveryJournal::new(RecoveryOperation::Install, &opts.os_spec.os_name);
+        let pre = run_upfront_install_preflight(ops, opts)?;
+        let j = RecoveryJournal::new(RecoveryOperation::Install, &pre.os_name);
+        upfront_preflight = Some(pre);
         save_journal_durable(ops, &paths.journal_path, &j)?;
         (j, None)
     };

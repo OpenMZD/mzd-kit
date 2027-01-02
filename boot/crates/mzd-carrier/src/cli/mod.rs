@@ -4,7 +4,6 @@
 pub(crate) mod boot;
 pub(crate) mod kexec_stock;
 mod kexec_stock_args;
-pub(crate) mod pack;
 pub(crate) mod vault_bt;
 
 pub(crate) fn next_val(args: &[String], idx: &mut usize, flag: &str) -> Result<String, String> {

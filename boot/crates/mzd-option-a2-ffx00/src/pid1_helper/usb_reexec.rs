@@ -1,36 +1,37 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Fail-closed USB Stage 2 PID-1 self-upgrade (`execve`) validation and RAM staging.
+//! Fail-closed `.mzd` Boot Menu / Recovery PID-1 self-upgrade (`execve`) validation and RAM staging.
 
 use crate::OptionA2Error;
 use crate::sha256::Digest;
+use mzd_boot_menu::mzd_boot_kexec::kexec::MzdBundleReader;
 use std::fs::OpenOptions;
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
-/// CLI sentinel flag passed when Stage 2 PID 1 `execve`s into a verified USB `mzd-boot`.
+/// CLI sentinel flag passed when Recovery PID 1 `execve`s into a verified `.mzd` `mzd-boot`.
 pub const USB_REEXEC_FLAG: &str = "--usb-reexec";
 /// RAM sentinel created strictly before PID-1 `execve` to guarantee at most one re-exec per boot.
 pub const USB_REEXEC_SENTINEL_PATH: &str = "/run/mzd-boot-reexeced";
-/// RAM staging path (`0700`) for the verified USB `mzd-boot` ELF extracted from `stage2-overlay`.
+/// RAM staging path (`0700`) for the verified `mzd-boot` ELF extracted from `boot/recovery.cpio.*`.
 pub const USB_REEXEC_STAGED_BIN_PATH: &str = "/tmp/mzd-boot-usb-exec";
-/// Hard maximum executable size accepted for USB Stage 2 PID-1 self-upgrade (`8 MiB`).
+/// Hard maximum executable size accepted for PID-1 self-upgrade (`8 MiB`).
 pub const USB_REEXEC_MAX_BIN_BYTES: usize = 8 * 1024 * 1024;
 /// Hard maximum uncompressed CPIO size accepted when extracting `/mzd-boot` (`16 MiB`).
 pub const USB_REEXEC_MAX_OVERLAY_UNCOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
-/// Hard maximum compressed `stage2-overlay.cpio[.gz]` size (`12 MiB`, matching `mzd-boot-kexec`).
+/// Hard maximum compressed `boot/recovery.cpio.*` size (`12 MiB`, matching `mzd-boot-kexec`).
 const USB_REEXEC_MAX_OVERLAY_COMPRESSED_BYTES: u64 = 12 * 1024 * 1024;
 
-/// Return `true` iff this PID-1 boot has already executed a verified USB self-upgrade (either
+/// Return `true` iff this PID-1 boot has already executed a verified self-upgrade (either
 /// `--usb-reexec` is present in `args` or the RAM sentinel file exists). Fails closed on any
 /// sentinel inode type (even a symlink/dir) so a re-exec loop is impossible.
 pub fn is_usb_reexec_active(args: &[String], sentinel_path: &Path) -> bool {
     args.iter().any(|a| a == USB_REEXEC_FLAG) || std::fs::symlink_metadata(sentinel_path).is_ok()
 }
 
-/// Build the `argv` vector passed to `execve` for a verified USB Stage 2 PID-1 self-upgrade:
-/// guarantees `argv[0]` triggers [`super::should_auto_run_pid1`] (`"/mzd-boot"` or preserved
-/// `mzd-boot`/`gl-flash-helper`) and includes [`USB_REEXEC_FLAG`] exactly once.
+/// Build the `argv` vector passed to `execve` for a verified PID-1 self-upgrade: guarantees
+/// `argv[0]` triggers [`super::should_auto_run_pid1`] and includes [`USB_REEXEC_FLAG`] once.
 pub fn build_usb_reexec_argv(orig_args: &[String]) -> Vec<String> {
     let argv0 = orig_args
         .first()
@@ -59,25 +60,25 @@ pub fn build_usb_reexec_argv(orig_args: &[String]) -> Vec<String> {
 pub fn validate_stage2_arm32_static_elf(bytes: &[u8]) -> Result<(), OptionA2Error> {
     if bytes.len() < 52 || bytes.len() > USB_REEXEC_MAX_BIN_BYTES {
         return Err(OptionA2Error::InvalidInput(format!(
-            "USB mzd-boot ELF size {} out of bounds (52..={USB_REEXEC_MAX_BIN_BYTES})",
+            "mzd-boot ELF size {} out of bounds (52..={USB_REEXEC_MAX_BIN_BYTES})",
             bytes.len()
         )));
     }
     if &bytes[0..4] != b"\x7fELF" || bytes[4] != 1 || bytes[5] != 1 || bytes[6] != 1 {
         return Err(OptionA2Error::InvalidInput(
-            "USB mzd-boot missing ELF32 little-endian v1 header".to_string(),
+            "mzd-boot missing ELF32 little-endian v1 header".to_string(),
         ));
     }
     let e_type = u16::from_le_bytes([bytes[16], bytes[17]]);
     if e_type != 2 && e_type != 3 {
         return Err(OptionA2Error::InvalidInput(format!(
-            "USB mzd-boot unexpected ELF e_type {e_type} (expected ET_EXEC=2 or ET_DYN=3)"
+            "mzd-boot unexpected ELF e_type {e_type} (expected ET_EXEC=2 or ET_DYN=3)"
         )));
     }
     let e_machine = u16::from_le_bytes([bytes[18], bytes[19]]);
     if e_machine != 40 {
         return Err(OptionA2Error::InvalidInput(format!(
-            "USB mzd-boot unexpected ELF e_machine {e_machine} (expected EM_ARM=40)"
+            "mzd-boot unexpected ELF e_machine {e_machine} (expected EM_ARM=40)"
         )));
     }
     let e_phoff = u32::from_le_bytes([bytes[28], bytes[29], bytes[30], bytes[31]]) as usize;
@@ -85,18 +86,18 @@ pub fn validate_stage2_arm32_static_elf(bytes: &[u8]) -> Result<(), OptionA2Erro
     let e_phnum = u16::from_le_bytes([bytes[44], bytes[45]]) as usize;
     if e_phoff == 0 || e_phentsize < 32 || e_phnum == 0 || e_phnum > 64 {
         return Err(OptionA2Error::InvalidInput(format!(
-            "USB mzd-boot invalid ELF program header table (phoff={e_phoff}, phentsize={e_phentsize}, phnum={e_phnum})"
+            "mzd-boot invalid ELF program header table (phoff={e_phoff}, phentsize={e_phentsize}, phnum={e_phnum})"
         )));
     }
     let ph_table_end = e_phnum
         .checked_mul(e_phentsize)
         .and_then(|sz| e_phoff.checked_add(sz))
         .ok_or_else(|| {
-            OptionA2Error::InvalidInput("USB mzd-boot ELF program header overflow".to_string())
+            OptionA2Error::InvalidInput("mzd-boot ELF program header overflow".to_string())
         })?;
     if ph_table_end > bytes.len() {
         return Err(OptionA2Error::InvalidInput(
-            "USB mzd-boot ELF program header table truncated".to_string(),
+            "mzd-boot ELF program header table truncated".to_string(),
         ));
     }
     const PT_LOAD: u32 = 1;
@@ -108,7 +109,7 @@ pub fn validate_stage2_arm32_static_elf(bytes: &[u8]) -> Result<(), OptionA2Erro
             u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
         if p_type == PT_INTERP {
             return Err(OptionA2Error::InvalidInput(format!(
-                "refusing USB mzd-boot ELF with PT_INTERP program header (phdr[{idx}]); static ARMv7 musl required for PID 1"
+                "refusing mzd-boot ELF with PT_INTERP program header (phdr[{idx}]); static ARMv7 musl required for PID 1"
             )));
         }
         if p_type == PT_LOAD {
@@ -125,11 +126,11 @@ pub fn validate_stage2_arm32_static_elf(bytes: &[u8]) -> Result<(), OptionA2Erro
                 bytes[off + 19],
             ]) as usize;
             let seg_end = p_offset.checked_add(p_filesz).ok_or_else(|| {
-                OptionA2Error::InvalidInput("USB mzd-boot ELF PT_LOAD overflow".to_string())
+                OptionA2Error::InvalidInput("mzd-boot ELF PT_LOAD overflow".to_string())
             })?;
             if seg_end > bytes.len() {
                 return Err(OptionA2Error::InvalidInput(
-                    "USB mzd-boot ELF PT_LOAD segment extends past EOF".to_string(),
+                    "mzd-boot ELF PT_LOAD segment extends past EOF".to_string(),
                 ));
             }
             if p_filesz > 0 {
@@ -139,87 +140,20 @@ pub fn validate_stage2_arm32_static_elf(bytes: &[u8]) -> Result<(), OptionA2Erro
     }
     if !has_load {
         return Err(OptionA2Error::InvalidInput(
-            "USB mzd-boot ELF contains no non-empty PT_LOAD segment".to_string(),
+            "mzd-boot ELF contains no non-empty PT_LOAD segment".to_string(),
         ));
     }
     Ok(())
 }
 
-/// Cross-check an artifact's verified SHA-256 against `SHA256SUMS` (if present in `bundle_dir`
-/// or its parent when `bundle_dir` is `.../boot`), refusing symlinks or digest mismatches.
-fn cross_check_sha256sums_entry(
-    bundle_dir: &Path,
-    rel_path: &Path,
-    expected_hex: &str,
-) -> Result<(), OptionA2Error> {
-    let rel_str = rel_path.to_string_lossy();
-    let rel_norm = rel_str.trim_start_matches("./");
-    let mut candidates = vec![(bundle_dir.join("SHA256SUMS"), vec![rel_norm.to_string()])];
-    if bundle_dir.file_name().and_then(|n| n.to_str()) == Some("boot")
-        && let Some(parent) = bundle_dir.parent()
-    {
-        candidates.push((
-            parent.join("SHA256SUMS"),
-            vec![format!("boot/{rel_norm}"), rel_norm.to_string()],
-        ));
-    }
-
-    for (sums_path, wanted_names) in candidates {
-        let meta = match std::fs::symlink_metadata(&sums_path) {
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => {
-                return Err(OptionA2Error::Io(format!(
-                    "lstat {}: {e}",
-                    sums_path.display()
-                )));
-            }
-        };
-        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-            return Err(OptionA2Error::InvalidInput(format!(
-                "refusing non-regular or symlink {}",
-                sums_path.display()
-            )));
-        }
-        let raw = crate::read_bounded_regular(&sums_path, 64 * 1024)?;
-        let txt = std::str::from_utf8(&raw).map_err(|_| {
-            OptionA2Error::InvalidInput(format!("{} is not valid UTF-8", sums_path.display()))
-        })?;
-        for line in txt.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            let mut parts = trimmed.splitn(2, char::is_whitespace);
-            let (Some(hex), Some(rest)) = (parts.next(), parts.next()) else {
-                continue;
-            };
-            let name = rest.trim().trim_start_matches('*').trim_start_matches("./");
-            if wanted_names.iter().any(|w| w == name) {
-                let parsed = Digest::from_hex(hex).map_err(|e| {
-                    OptionA2Error::InvalidInput(format!(
-                        "invalid SHA256SUMS digest for `{name}`: {e}"
-                    ))
-                })?;
-                if parsed.to_string() != expected_hex.to_ascii_lowercase() {
-                    return Err(OptionA2Error::IntegrityMismatch(format!(
-                        "SHA256SUMS mismatch for `{name}`: manifest={expected_hex}, SHA256SUMS={parsed}"
-                    )));
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Decision returned by [`stage_verified_usb_mzd_boot_for_reexec`].
+/// Decision returned by [`stage_verified_mzd_overlay_for_reexec`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UsbReexecDecision {
     /// `--usb-reexec` flag or RAM sentinel is already active (guaranteed zero re-exec loop).
     AlreadyReexeced,
-    /// Verified bundle does not include a `stage2_overlay` payload.
+    /// Verified `.mzd` bundle does not include a `boot/recovery.cpio.*` image.
     NotApplicable { reason: String },
-    /// Verified USB `/mzd-boot` is bit-exact identical to the currently running binary.
+    /// Verified bundled `/mzd-boot` is bit-exact identical to the currently running binary.
     UpToDate { sha256: Digest },
     /// Verified, newer/different static ARM32 `/mzd-boot` staged at `staged_path` (`0700`) and
     /// SHA-256 readback verified; ready for in-place PID-1 `execve`.
@@ -336,22 +270,22 @@ fn write_staged_usb_exec_atomic(
     if actual_sha != expected_sha {
         let _ = std::fs::remove_file(staged_bin_path);
         return Err(OptionA2Error::IntegrityMismatch(format!(
-            "staged USB mzd-boot readback SHA-256 mismatch (expected {expected_sha}, got {actual_sha})"
+            "staged mzd-boot readback SHA-256 mismatch (expected {expected_sha}, got {actual_sha})"
         )));
     }
     Ok(())
 }
 
-/// Verify an already-manifest-verified `stage2-overlay.cpio[.gz]` payload against `SHA256SUMS`,
-/// re-hash it against TOCTOU, extract `/mzd-boot`, validate static ARM32 ELF32 (`PT_INTERP == None`),
-/// compare against `self_exe_path`, and atomically stage (`0700` + readback SHA-256) when different.
-///
-/// Used by event-driven Stage 2 self-reexec so an already-verified USB or staged bundle does NOT
-/// re-hash the entire 30-64 MiB `guest-initramfs.cpio.zst` a second time back-to-back.
-pub fn stage_verified_overlay_mzd_boot_for_reexec(
-    bundle_dir: &Path,
-    overlay_path: &Path,
-    expected_overlay_sha256: &str,
+/// Fail-closed PID-1 self-upgrade staging directly from a single-file `.mzd` OS bundle:
+/// 1. Loop-guard check (`--usb-reexec` or sentinel file -> [`UsbReexecDecision::AlreadyReexeced`]).
+/// 2. Opens `bundle_path` via [`MzdBundleReader`] (`O_NOFOLLOW`, full ZIP CD + `manifest.toml` audit).
+/// 3. Verifies `boot/recovery.cpio.*` SHA-256 against both `manifest.toml` and optional prior
+///    `expected_overlay_sha256` (closing TOCTOU swaps without re-hashing the 30–64 MiB rootfs!).
+/// 4. Extracts `/mzd-boot`, validates static ARM32 ELF32 (`PT_INTERP == None`), compares against
+///    `self_exe_path`, and atomically stages (`0700` + readback SHA-256) when different.
+pub fn stage_verified_mzd_overlay_for_reexec(
+    bundle_path: &Path,
+    expected_overlay_sha256: Option<&str>,
     self_exe_path: &Path,
     staged_bin_path: &Path,
     sentinel_path: &Path,
@@ -361,27 +295,42 @@ pub fn stage_verified_overlay_mzd_boot_for_reexec(
         return Ok(UsbReexecDecision::AlreadyReexeced);
     }
 
-    let ov_rel = overlay_path.strip_prefix(bundle_dir).map_err(|_| {
-        OptionA2Error::ForbiddenTarget(format!(
-            "stage2_overlay {} escapes bundle_dir {}",
-            overlay_path.display(),
-            bundle_dir.display()
-        ))
-    })?;
-    if ov_rel.to_str().is_none() {
-        return Err(OptionA2Error::InvalidInput(format!(
-            "non-UTF-8 stage2_overlay path {}",
-            ov_rel.display()
+    let mut reader = MzdBundleReader::open(bundle_path)
+        .map_err(|e| OptionA2Error::IntegrityMismatch(format!("open .mzd bundle failed: {e}")))?;
+    let manifest = reader.manifest().clone();
+    let (Some(ov_rel), Some(manifest_ov_sha)) = (
+        manifest.stage2_overlay.as_ref(),
+        manifest.sha256.stage2_overlay,
+    ) else {
+        return Ok(UsbReexecDecision::NotApplicable {
+            reason: "OS bundle omits boot/recovery.cpio.*".to_string(),
+        });
+    };
+
+    if let Some(exp_hex) = expected_overlay_sha256
+        && manifest_ov_sha.to_string() != exp_hex.to_ascii_lowercase()
+    {
+        return Err(OptionA2Error::IntegrityMismatch(format!(
+            "Boot Menu / Recovery TOCTOU manifest SHA-256 mismatch (expected {exp_hex}, got {manifest_ov_sha})"
         )));
     }
-    cross_check_sha256sums_entry(bundle_dir, ov_rel, expected_overlay_sha256)?;
 
-    let ov_bytes =
-        crate::read_bounded_regular(overlay_path, USB_REEXEC_MAX_OVERLAY_COMPRESSED_BYTES)?;
-    let ov_actual_sha = crate::sha256::Sha256::hash_bytes(&ov_bytes).to_string();
-    if ov_actual_sha != expected_overlay_sha256.to_ascii_lowercase() {
+    let never_cancel = AtomicBool::new(false);
+    let ov_bytes = reader
+        .read_entry_bounded(
+            ov_rel.as_str(),
+            USB_REEXEC_MAX_OVERLAY_COMPRESSED_BYTES,
+            &never_cancel,
+        )
+        .map_err(|e| {
+            OptionA2Error::IntegrityMismatch(format!("read `{}` from .mzd failed: {e}", ov_rel))
+        })?;
+    drop(reader);
+
+    let ov_actual_sha = crate::sha256::Sha256::hash_bytes(&ov_bytes);
+    if ov_actual_sha != manifest_ov_sha {
         return Err(OptionA2Error::IntegrityMismatch(format!(
-            "stage2_overlay TOCTOU SHA-256 mismatch (expected {expected_overlay_sha256}, got {ov_actual_sha})"
+            "Boot Menu / Recovery SHA-256 mismatch (expected {manifest_ov_sha}, got {ov_actual_sha})"
         )));
     }
 
@@ -407,44 +356,4 @@ pub fn stage_verified_overlay_mzd_boot_for_reexec(
         new_sha256,
         size_bytes: new_bin.len(),
     })
-}
-
-/// Full fail-closed USB Stage 2 self-upgrade verification and staging pipeline:
-/// 1. Loop-guard check (`--usb-reexec` or sentinel file -> [`UsbReexecDecision::AlreadyReexeced`]).
-/// 2. Full `verify_os_bundle(bundle_dir)` (`cmu-boot.toml` + `SHA256SUMS` cross-check + all
-///    hashes) before reading `stage2-overlay.cpio[.gz]`.
-/// 3. Delegates to [`stage_verified_overlay_mzd_boot_for_reexec`] for TOCTOU re-hash, `/mzd-boot`
-///    extraction, static ARM32 ELF32 validation, and `0700` readback-verified staging.
-pub fn stage_verified_usb_mzd_boot_for_reexec(
-    bundle_dir: &Path,
-    self_exe_path: &Path,
-    staged_bin_path: &Path,
-    sentinel_path: &Path,
-    argv: &[String],
-) -> Result<UsbReexecDecision, OptionA2Error> {
-    if is_usb_reexec_active(argv, sentinel_path) {
-        return Ok(UsbReexecDecision::AlreadyReexeced);
-    }
-
-    let rep = mzd_boot_menu::mzd_boot_kexec::kexec::verify_os_bundle(bundle_dir)
-        .map_err(|e| OptionA2Error::IntegrityMismatch(format!("verify_os_bundle failed: {e}")))?;
-    let (Some(ov_rel), Some(ov_expected_sha)) = (
-        rep.stage2_overlay_path.as_deref(),
-        rep.stage2_overlay_sha256.as_deref(),
-    ) else {
-        return Ok(UsbReexecDecision::NotApplicable {
-            reason: "bundle omits stage2_overlay".to_string(),
-        });
-    };
-
-    let ov_path = bundle_dir.join(ov_rel);
-    stage_verified_overlay_mzd_boot_for_reexec(
-        bundle_dir,
-        &ov_path,
-        ov_expected_sha,
-        self_exe_path,
-        staged_bin_path,
-        sentinel_path,
-        argv,
-    )
 }

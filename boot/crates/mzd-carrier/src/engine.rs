@@ -1,35 +1,34 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Zero-brick chainload orchestrator (`dry_run` and `execute_boot`).
+//! Zero-brick `.mzd` OS bundle chainload orchestrator (`dry_run` and `execute_boot`).
 //!
-//! Enforces the strict contract from `docs/boot-spec.md`:
-//! 1. Parse and strictly validate `cmu-boot.toml` (schema v1).
+//! Enforces the full zero-brick safety contract:
+//! 1. Open `.mzd` archive (`O_NOFOLLOW`) and parse embedded `manifest.toml` schema v2 (`< 1 ms`).
 //! 2. Check FMVSS 111 Reverse GPIO interlock (`defer_on_reverse`) and early-boot
 //!    escape hatch (`hold-back`) BEFORE burning an attempt or hashing payloads.
-//! 3. Check persisted anti-bootloop attempt budget (fail closed if exhausted or corrupt).
-//! 4. Verify SHA-256 of all 4 payloads (`kexec_module` zero-TOCTOU in-memory,
-//!    `kernel`/`dtb`/`initramfs` streaming 64 KiB).
-//! 5. Atomically decrement & `fsync` (file + parent dir) `cmu-boot.state` BEFORE quiesce/kexec.
-//! 6. Quiesce storage (`sync()` + `MS_REMOUNT | MS_RDONLY` on `/tmp/mnt/data_persist`).
-//! 7. Execute `SYS_init_module(oc_kexec.ko)`.
-//!
-//! Any failure at any stage falls through cleanly to stock Mazda Connect with a
-//! structured diagnostic and deterministic exit code.
+//! 3. Check persisted anti-bootloop attempt budget unless `--no-bootloop-track` is set.
+//! 4. Verify SHA-256 of all declared `.mzd` payloads from the exact same open FD (zero reopen
+//!    TOCTOU), then close the archive before storage quiesce.
+//! 5. Re-check Reverse + Escape Hatch, then atomically decrement & `fsync` `cmu-boot.state`.
+//! 6. Quiesce storage (`sync()` + `MS_REMOUNT | MS_RDONLY` on `/tmp/mnt/data_persist`) and
+//!    stage `GLK2` payload in DDR3.
+//! 7. Final Reverse interlock check, then `SYS_init_module(oc_kexec_jump.ko)`.
 
-use crate::manifest::{BootManifest, EscapeHatch, ManifestError, PayloadKind};
+use crate::manifest::{BootManifest, EscapeHatch, PayloadKind};
 use crate::platform::{ChainloadPlatform, KexecRequest};
 use crate::stager::{
     StagedSummary, module_supports_glk2_cached, module_supports_glk2_dtb_r2,
     module_supports_ibc_emu, prepare_cached_stage_payload_with_initramfs,
 };
 use crate::state::{self, BootState, BootStatus, STATE_SCHEMA_V1, StateError};
-use crate::verify::{self, VerificationReport, VerifyError};
+use crate::verify::{self, VerificationReport, VerifiedBootPayloads, VerifyError};
+use mzd_boot_kexec::kexec::{KexecError, MzdBundleReader};
 use std::fmt;
 use std::path::Path;
 
 /// Structured reason why the chainloader chose to fall through to stock Mazda Connect.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FallthroughReason {
-    Manifest(ManifestError),
+    BundleOpen(KexecError),
     Integrity(VerifyError),
     AttemptsExhausted { max_attempts: u32, boot_count: u64 },
     CorruptState(String),
@@ -45,10 +44,10 @@ pub enum FallthroughReason {
 }
 
 impl FallthroughReason {
-    /// Deterministic process exit code for carrier hook integration (`/usr/bin/autostart`).
+    /// Deterministic process exit code for carrier hook integration.
     pub fn exit_code(&self) -> i32 {
         match self {
-            Self::Manifest(_) => 10,
+            Self::BundleOpen(_) => 10,
             Self::Integrity(_) => 11,
             Self::AttemptsExhausted { .. } | Self::CorruptState(_) => 12,
             Self::ReverseEngaged | Self::ReverseProbeFailed(_) => 13,
@@ -64,7 +63,7 @@ impl FallthroughReason {
 
     pub fn code_label(&self) -> &'static str {
         match self {
-            Self::Manifest(_) => "MANIFEST_INVALID",
+            Self::BundleOpen(_) => "MANIFEST_INVALID",
             Self::Integrity(_) => "INTEGRITY_FAILED",
             Self::AttemptsExhausted { .. } => "ATTEMPTS_EXHAUSTED",
             Self::CorruptState(_) => "STATE_CORRUPT",
@@ -84,7 +83,7 @@ impl FallthroughReason {
 impl fmt::Display for FallthroughReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Manifest(e) => write!(f, "manifest validation failed: {e}"),
+            Self::BundleOpen(e) => write!(f, "OS bundle open/manifest validation failed: {e}"),
             Self::Integrity(e) => write!(f, "payload integrity check failed: {e}"),
             Self::AttemptsExhausted {
                 max_attempts,
@@ -121,7 +120,7 @@ impl fmt::Display for FallthroughReason {
     }
 }
 
-/// Result of `dry-run` (zero side effects on disk or hardware).
+/// Result of `dry_run` (zero side effects on disk or hardware).
 #[derive(Debug)]
 pub enum DryRunOutcome {
     WouldChainload {
@@ -151,22 +150,55 @@ pub enum BootOutcome {
     FallthroughToStock { reason: FallthroughReason },
 }
 
-/// Evaluate the full chainload policy without mutating `cmu-boot.state`, remounting
-/// storage, or invoking `SYS_init_module`.
-pub fn dry_run(
+pub(crate) fn mzd_parent_dir(mzd_path: &Path) -> &Path {
+    mzd_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn plan_dry_run_state(
     boot_dir: &Path,
-    manifest_path: &Path,
-    platform: &mut dyn ChainloadPlatform,
-) -> DryRunOutcome {
-    let manifest = match BootManifest::from_file(manifest_path) {
-        Ok(m) => m,
+    manifest: &BootManifest,
+    platform: &dyn ChainloadPlatform,
+) -> Result<(Option<BootState>, BootState, bool), FallthroughReason> {
+    if platform.skip_bootloop_tracking() {
+        return Ok((
+            None,
+            BootState {
+                schema: STATE_SCHEMA_V1,
+                status: BootStatus::Settled,
+                remaining_attempts: manifest.safety.max_unsettled_boots,
+                max_attempts: manifest.safety.max_unsettled_boots,
+                boot_count: 0,
+                manifest_sha256: Some(manifest.fingerprint()),
+                skip_next_boot: false,
+            },
+            false,
+        ));
+    }
+    let existing_state = state::load_state(boot_dir).map_err(map_state_error)?;
+    if existing_state.as_ref().is_some_and(|st| st.skip_next_boot) {
+        return Err(FallthroughReason::SkipOnceRequested);
+    }
+    let plan =
+        state::plan_next_attempt(existing_state.as_ref(), manifest).map_err(map_state_error)?;
+    Ok((existing_state, plan.next_state, plan.reset_for_new_manifest))
+}
+
+/// Evaluate the full chainload policy directly against a single-file `.mzd` OS bundle
+/// with zero writes to disk or hardware.
+pub fn dry_run(mzd_path: &Path, platform: &mut dyn ChainloadPlatform) -> DryRunOutcome {
+    let mut reader = match MzdBundleReader::open(mzd_path) {
+        Ok(r) => r,
         Err(e) => {
             return DryRunOutcome::WouldFallthrough {
-                reason: FallthroughReason::Manifest(e),
+                reason: FallthroughReason::BundleOpen(e),
                 manifest: None,
             };
         }
     };
+    let manifest = reader.manifest().clone();
 
     if let Some(reason) = check_safety_interlocks(&manifest, platform) {
         return DryRunOutcome::WouldFallthrough {
@@ -175,52 +207,19 @@ pub fn dry_run(
         };
     }
 
+    let boot_dir = mzd_parent_dir(mzd_path);
     let (existing_state, planned_state, reset_for_new_manifest) =
-        if platform.skip_bootloop_tracking() {
-            (
-                None,
-                BootState {
-                    schema: STATE_SCHEMA_V1,
-                    status: BootStatus::Settled,
-                    remaining_attempts: manifest.safety.max_unsettled_boots,
-                    max_attempts: manifest.safety.max_unsettled_boots,
-                    boot_count: 0,
-                    manifest_sha256: Some(manifest.fingerprint()),
-                    skip_next_boot: false,
-                },
-                false,
-            )
-        } else {
-            let existing_state = match state::load_state(boot_dir) {
-                Ok(st) => st,
-                Err(e) => {
-                    return DryRunOutcome::WouldFallthrough {
-                        reason: map_state_error(e),
-                        manifest: Some(Box::new(manifest)),
-                    };
-                }
-            };
-
-            if existing_state.as_ref().is_some_and(|st| st.skip_next_boot) {
+        match plan_dry_run_state(boot_dir, &manifest, platform) {
+            Ok(v) => v,
+            Err(reason) => {
                 return DryRunOutcome::WouldFallthrough {
-                    reason: FallthroughReason::SkipOnceRequested,
+                    reason,
                     manifest: Some(Box::new(manifest)),
                 };
             }
-
-            let plan = match state::plan_next_attempt(existing_state.as_ref(), &manifest) {
-                Ok(p) => p,
-                Err(e) => {
-                    return DryRunOutcome::WouldFallthrough {
-                        reason: map_state_error(e),
-                        manifest: Some(Box::new(manifest)),
-                    };
-                }
-            };
-            (existing_state, plan.next_state, plan.reset_for_new_manifest)
         };
 
-    let report = match verify::verify_all_streaming(boot_dir, &manifest) {
+    let report = match verify::verify_mzd_streaming_from_reader(mzd_path, &mut reader) {
         Ok(r) => r,
         Err(e) => {
             return DryRunOutcome::WouldFallthrough {
@@ -239,39 +238,40 @@ pub fn dry_run(
     }
 }
 
-/// Execute the complete zero-brick chainload contract.
+/// Execute the complete zero-brick chainload contract directly from a single-file `.mzd` OS bundle.
 pub fn execute_boot(
-    boot_dir: &Path,
-    manifest_path: &Path,
+    mzd_path: &Path,
     module_params: &str,
     platform: &mut dyn ChainloadPlatform,
 ) -> BootOutcome {
-    // 1. Parse & strictly validate manifest.
-    let manifest = match BootManifest::from_file(manifest_path) {
-        Ok(m) => m,
+    // 1. Open `.mzd` ZIP and parse embedded `manifest.toml` (< 1 ms, no payload reads yet).
+    let mut reader = match MzdBundleReader::open(mzd_path) {
+        Ok(r) => r,
         Err(e) => {
             return BootOutcome::FallthroughToStock {
-                reason: FallthroughReason::Manifest(e),
+                reason: FallthroughReason::BundleOpen(e),
             };
         }
     };
+    let manifest = reader.manifest().clone();
 
     // 2. Check Reverse GPIO (FMVSS 111) & Escape Hatch BEFORE burning an attempt or hashing.
     if let Some(reason) = check_safety_interlocks(&manifest, platform) {
         return BootOutcome::FallthroughToStock { reason };
     }
 
-    // 3. Check persisted anti-bootloop attempt budget & one-shot `skip_next_boot` flag (#29),
-    //    unless explicitly disabled for interactive user launches (`--no-bootloop-track`).
+    // 3. Check persisted anti-bootloop attempt budget unless `--no-bootloop-track` is set.
+    let boot_dir = mzd_parent_dir(mzd_path);
     let skip_bootloop = platform.skip_bootloop_tracking();
     let next_state = match plan_boot_attempt(boot_dir, &manifest, skip_bootloop) {
         Ok(st) => st,
         Err(reason) => return BootOutcome::FallthroughToStock { reason },
     };
 
-    // 4. Verify SHA-256 of all active payloads in a single RAM pass (`kexec_module`, `kernel`,
-    //    `dtb`, and optional external `initramfs` for separate-initrd fastboot bundles).
-    let loaded = match verify::verify_and_load_boot_payloads(boot_dir, &manifest) {
+    // 4. Verify & load payloads from the exact same open `.mzd` descriptor (zero reopen TOCTOU),
+    //    then drop `reader` immediately so no open FD pins the USB mount during quiesce.
+    let loaded = match verify::verify_and_load_mzd_boot_payloads_from_reader(mzd_path, &mut reader)
+    {
         Ok(v) => v,
         Err(e) => {
             return BootOutcome::FallthroughToStock {
@@ -279,6 +279,28 @@ pub fn execute_boot(
             };
         }
     };
+    drop(reader);
+
+    finish_boot_handoff(
+        boot_dir,
+        manifest,
+        loaded,
+        next_state,
+        skip_bootloop,
+        module_params,
+        platform,
+    )
+}
+
+fn finish_boot_handoff(
+    boot_dir: &Path,
+    manifest: BootManifest,
+    loaded: VerifiedBootPayloads,
+    next_state: BootState,
+    skip_bootloop: bool,
+    module_params: &str,
+    platform: &mut dyn ChainloadPlatform,
+) -> BootOutcome {
     let report = loaded.report;
     let module_bytes = loaded.module_bytes;
     let staged_buffers = loaded.staged_buffers;
@@ -525,7 +547,7 @@ fn payload_path(report: &VerificationReport, kind: PayloadKind) -> &Path {
         .payloads
         .iter()
         .find(|p| p.kind == kind)
-        .expect("VerificationReport always includes all 4 payloads")
+        .expect("VerificationReport always includes active boot payloads")
         .resolved_path
         .as_path()
 }

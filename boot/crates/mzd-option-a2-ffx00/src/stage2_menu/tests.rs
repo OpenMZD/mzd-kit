@@ -66,18 +66,14 @@ fn sample_installed_snapshot(name: &str, ver: &str, attempts: u8) -> Stage2BootS
 
 fn sample_usb_bundle(name: &str, ver: &str) -> UsbBundleInfo {
     UsbBundleInfo {
-        bundle_dir: PathBuf::from("/run/mzd-boot/usb"),
+        bundle_path: PathBuf::from("/run/mzd-boot/usb/greenlight.mzd"),
         id: Some("greenlight".to_string()),
         name: name.to_string(),
         version: Some(ver.to_string()),
-        kernel_path: PathBuf::from("/run/mzd-boot/usb/zImage"),
         kernel_sha256: "b".repeat(64),
-        dtb_path: PathBuf::from("/run/mzd-boot/usb/imx6q-mazda-cmu.dtb"),
         dtb_sha256: "c".repeat(64),
-        initramfs_path: Some(PathBuf::from("/run/mzd-boot/usb/initramfs.cpio")),
-        initramfs_sha256: Some("d".repeat(64)),
+        initramfs_sha256: Some("e".repeat(64)),
         two_stage: None,
-        rootfs_tar_sha256: Some("e".repeat(64)),
         cmdline: Some("console=ttymxc1,115200".to_string()),
         bundled_mzd_boot_sha256: None,
         bundled_mzd_boot_version: None,
@@ -398,7 +394,7 @@ fn stage2_confirm_install_runs_first_time_install_to_complete_and_restart() {
     //         -> select Install -> ConfirmInstall -> Rotate to Install -> OK!
     hw.push_inputs(
         vec![
-            MenuInput::UsbInserted(Box::new(bundle)),
+            MenuInput::UsbInserted(vec![bundle]),
             MenuInput::RotateCw, // focus=1 (BootStock)
             MenuInput::RotateCw, // focus=2 (Try Greenlight 2.0.0)
             MenuInput::RotateCw, // focus=3 (Install Greenlight 2.0.0)
@@ -445,7 +441,7 @@ fn stage2_main_menu_favorites_star_toggle_ab_update_try_and_restore_factory() {
             MenuInput::RotateCw, // focus=1 (Boot Mazda Connect)
             MenuInput::Favorite, // toggles ★ default -> Stock!
             // UsbInserted keeps cursor pinned on Boot Mazda Connect (focus=1 -> focus=1)!
-            MenuInput::UsbInserted(Box::new(update_usb)),
+            MenuInput::UsbInserted(vec![update_usb]),
             MenuInput::RotateCw, // focus=2 (Restore Factory)
             MenuInput::RotateCw, // focus=3 (Try Greenlight 2.1.0)
             MenuInput::RotateCw, // focus=4 (Upgrade Greenlight 2.1.0)
@@ -478,7 +474,7 @@ fn stage2_main_menu_favorites_star_toggle_ab_update_try_and_restore_factory() {
     let mut hw_try = ScriptedStage2Hw::new();
     hw_try.push_inputs(
         vec![
-            MenuInput::UsbInserted(Box::new(sample_usb_bundle("DemoOS", "0.9.0"))),
+            MenuInput::UsbInserted(vec![sample_usb_bundle("DemoOS", "0.9.0")]),
             MenuInput::RotateCw, // focus=1 (BootStock)
             MenuInput::RotateCw, // focus=2 (RestoreFactory)
             MenuInput::RotateCw, // focus=3 (Try DemoOS 0.9.0)
@@ -601,17 +597,13 @@ fn stage2_mzb1_empty_store_and_carrier_arg_contracts() {
     assert_eq!(select_stage2_os_data_dev(true), Some("/dev/mmcblk0p4"));
     assert_eq!(select_stage2_os_data_dev(false), None);
 
-    let try_args = build_stage2_try_usb_args(Path::new("/run/mzd-boot/usb"), None);
+    let try_args = build_stage2_try_usb_args(Path::new("/run/mzd-boot/usb/greenlight.mzd"), None);
     assert_eq!(try_args[0], "boot");
+    assert!(try_args.contains(&"--bundle".to_string()));
+    assert!(try_args.contains(&"/run/mzd-boot/usb/greenlight.mzd".to_string()));
     assert!(try_args.contains(&"mzd_boot.live_usb=1".to_string()));
     assert!(try_args.contains(&"--no-bootloop-track".to_string()));
     assert!(!try_args.contains(&"--kexec-module".to_string()));
-
-    let boot_args =
-        build_stage2_boot_installed_args(Path::new("/tmp/mzd-data/mzd-boot/os/boot"), None);
-    assert_eq!(boot_args[0], "boot");
-    assert!(boot_args.contains(&"--no-bootloop-track".to_string()));
-    assert!(!boot_args.contains(&"--kexec-module".to_string()));
 
     let stock_file_args = build_stage2_boot_stock_args(
         Path::new("/tmp/p3/mzd-boot/factory/stock-zimage"),
@@ -707,7 +699,7 @@ fn stage2_action_env_and_stock_launched_confirm_install_cancel() {
         .steps
         .push_back(Box::new(move |state, _store| {
             // Simulate bounded USB settle before first paint on ConfirmInstall
-            state.usb = Some(usb_bundle_for_cancel.clone());
+            state.set_usb_bundles(vec![usb_bundle_for_cancel.clone()]);
             state.apply_initial_screen(InitialScreen::ConfirmInstall);
             assert_eq!(
                 state.screen,
@@ -925,7 +917,7 @@ fn stage2_low_battery_guard_refuses_below_11v_and_allows_at_or_above_11v() {
     let bundle = sample_usb_bundle("Greenlight", "2.0.0");
     hw.push_inputs_with_battery(
         vec![
-            MenuInput::UsbInserted(Box::new(bundle)),
+            MenuInput::UsbInserted(vec![bundle]),
             MenuInput::RotateCw, // focus=1 (BootStock)
             MenuInput::RotateCw, // focus=2 (Try)
             MenuInput::RotateCw, // focus=3 (Install)
@@ -1173,7 +1165,7 @@ fn stage2_menu_populates_installed_id_sha_and_resolves_upgrade_progress() {
     // 2. resolve_os_update_progress covers all 4 cases
     let mut usb_dev = sample_usb_bundle("Greenlight", "2.0.0");
     usb_dev.id = Some("greenlight".to_string());
-    usb_dev.rootfs_tar_sha256 = Some(sha_new.clone());
+    usb_dev.initramfs_sha256 = Some(sha_new.clone());
 
     // No installed meta (legacy v1) -> Installing, no transition
     assert_eq!(
@@ -1198,7 +1190,7 @@ fn stage2_menu_populates_installed_id_sha_and_resolves_upgrade_progress() {
     // Different OS swap (Greenlight -> OtherOS) -> Installing, no SHA transition
     let mut usb_other = sample_usb_bundle("OtherOS", "1.0.0");
     usb_other.id = Some("otheros".to_string());
-    usb_other.rootfs_tar_sha256 = Some(sha_new);
+    usb_other.initramfs_sha256 = Some(sha_new);
     assert_eq!(
         resolve_os_update_progress(Some(&installed), &usb_other),
         (FbProgressKind::Installing, None)
@@ -1228,7 +1220,7 @@ fn stage2_os_swap_uses_install_complete_not_update_complete() {
     other_usb.id = Some("otheros".to_string());
     hw.push_inputs(
         vec![
-            MenuInput::UsbInserted(Box::new(other_usb)),
+            MenuInput::UsbInserted(vec![other_usb]),
             MenuInput::RotateCw, // focus=1 (BootStock)
             MenuInput::RotateCw, // focus=2 (RestoreFactory)
             MenuInput::RotateCw, // focus=3 (Try OtherOS 1.0.0)
@@ -1253,99 +1245,6 @@ fn stage2_os_swap_uses_install_complete_not_update_complete() {
             auto_restart_s: Some(DEFAULT_COMPLETE_AUTO_RESTART_S),
         })
     ));
-}
-
-#[test]
-fn resolve_bundle_rootfs_source_unified_initramfs_rebase_and_symlink_rejection() {
-    let tmp = TempDir::new("resolve-rootfs-unified");
-    let ro_root = tmp.path().join("ro-usb/boot");
-    let rw_root = tmp.path().join("rw-scratch/boot");
-    fs::create_dir_all(&ro_root).unwrap();
-    fs::create_dir_all(&rw_root).unwrap();
-
-    let ir_name = "guest-initramfs-hw11-fastboot.cpio.zst";
-    let rw_ir = rw_root.join(ir_name);
-    fs::write(&rw_ir, b"\x28\xb5\x2f\xfdFAKE_ZST").unwrap();
-
-    let ir_sha = "1".repeat(64);
-    let mut bundle = sample_usb_bundle("Greenlight", "2.0.0");
-    bundle.bundle_dir = ro_root.clone();
-    bundle.initramfs_path = Some(ro_root.join(ir_name));
-    bundle.initramfs_sha256 = Some(ir_sha.clone());
-    bundle.rootfs_tar_sha256 = None;
-
-    // 1. Unified InitramfsCpioZst re-bases `bundle.initramfs_path` onto `rw_root` cleanly!
-    match resolve_bundle_rootfs_source(&rw_root, &bundle)
-        .expect("unified initramfs with single-stick rebase")
-    {
-        crate::path_a::RootfsSource::InitramfsCpioZst {
-            path,
-            expected_sha256,
-        } => {
-            assert_eq!(path, rw_ir);
-            assert_eq!(expected_sha256.map(|d| d.to_string()), Some(ir_sha));
-        }
-    }
-
-    // 2. Legacy rootfs.tar or rootfs/ without valid initramfs is retired (must not silently fall back).
-    fs::write(rw_root.join("rootfs.tar"), b"legacy-tar").unwrap();
-    fs::create_dir_all(rw_root.join("rootfs")).unwrap();
-    bundle.initramfs_path = None;
-    assert!(
-        resolve_bundle_rootfs_source(&rw_root, &bundle).is_err(),
-        "retired rootfs.tar / rootfs/ without initramfs must fail closed"
-    );
-
-    // 3. Symlinked unified initramfs MUST be rejected fail-closed.
-    bundle.initramfs_path = Some(ro_root.join(ir_name));
-    fs::remove_file(&rw_ir).unwrap();
-    let real_target = tmp.path().join("outside.cpio.zst");
-    fs::write(&real_target, b"\x28\xb5\x2f\xfdOUTSIDE").unwrap();
-    std::os::unix::fs::symlink(&real_target, &rw_ir).unwrap();
-    assert!(
-        resolve_bundle_rootfs_source(&rw_root, &bundle).is_err(),
-        "symlinked unified initramfs must fail closed"
-    );
-}
-
-#[test]
-fn resolve_bundle_rootfs_source_rejects_live_only_gzip_and_lz4_initramfs() {
-    let tmp = TempDir::new("resolve-rootfs-live-only");
-    let root = tmp.path().join("usb");
-    fs::create_dir_all(&root).unwrap();
-
-    for (name, bytes) in [
-        (
-            "guest-initramfs.cpio.gz",
-            b"\x1f\x8b\x08\x00FAKE_GZ" as &[u8],
-        ),
-        ("guest-initramfs.cpio.lz4", b"\x02\x21\x4c\x18FAKE_LZ4"),
-    ] {
-        let ir = root.join(name);
-        fs::write(&ir, bytes).unwrap();
-        let mut bundle = sample_usb_bundle("LiveOnly", "1.0.0");
-        bundle.bundle_dir = root.clone();
-        bundle.initramfs_path = Some(ir);
-        bundle.rootfs_tar_sha256 = None;
-        let err = resolve_bundle_rootfs_source(&root, &bundle)
-            .expect_err("non-extractable live-only initramfs must fail closed");
-        assert!(
-            err.contains("requires zstd (.cpio.zst) or newc CPIO"),
-            "unexpected error for {name}: {err}"
-        );
-    }
-
-    let newc_ir = root.join("guest-initramfs.cpio");
-    fs::write(&newc_ir, b"07070100000000").unwrap();
-    let mut bundle_newc = sample_usb_bundle("UnifiedNewc", "1.0.0");
-    bundle_newc.bundle_dir = root.clone();
-    bundle_newc.initramfs_path = Some(newc_ir.clone());
-    bundle_newc.rootfs_tar_sha256 = None;
-    match resolve_bundle_rootfs_source(&root, &bundle_newc)
-        .expect("SVR4 newc initramfs must be accepted")
-    {
-        crate::path_a::RootfsSource::InitramfsCpioZst { path, .. } => assert_eq!(path, newc_ir),
-    }
 }
 
 #[test]
@@ -1490,13 +1389,11 @@ fn stage2_boot_subdir_install_resume_journal_and_reexec_install_action_route_to_
         RecoveryStage, save_recovery_journal_atomic,
     };
 
-    // 1. Standard mzd-pack layout: `<usb_root>/boot/cmu-boot.toml` + `<usb_root>/MZD_RECOVERY/journal.toml`
+    // 1. Standard .mzd layout: `<usb_root>/greenlight.mzd` + `<usb_root>/MZD_RECOVERY/journal.toml`
     //    resuming after InstallP3Populated (where p4 os/meta.toml exists so is_first_time_install == false!).
-    let tmp = TempDir::new("stage2-boot-subdir-resume");
+    let tmp = TempDir::new("stage2-mzd-resume");
     let usb_root = tmp.path().join("usb");
-    let boot_dir = usb_root.join("boot");
     let rec_dir = usb_root.join(RECOVERY_DIR_NAME);
-    fs::create_dir_all(&boot_dir).unwrap();
     fs::create_dir_all(&rec_dir).unwrap();
     let mut journal = RecoveryJournal::new(RecoveryOperation::Install, "Greenlight");
     journal.stage = RecoveryStage::InstallP3Populated;
@@ -1509,7 +1406,7 @@ fn stage2_boot_subdir_install_resume_journal_and_reexec_install_action_route_to_
     let mut store =
         InMemoryBootControlStore::with_state(sample_installed_snapshot("Greenlight", "2.0.0", 0));
     let mut bundle = sample_usb_bundle("Greenlight", "2.0.0");
-    bundle.bundle_dir = boot_dir.clone();
+    bundle.bundle_path = usb_root.join("greenlight.mzd");
 
     let mut hw = ScriptedStage2Hw::new();
     hw.steps.push_back(Box::new({
@@ -1517,7 +1414,7 @@ fn stage2_boot_subdir_install_resume_journal_and_reexec_install_action_route_to_
         move |state, _store| {
             // Confirm `state.is_first_time_install` is false (p4 already has os/meta.toml!).
             assert!(!state.is_first_time_install);
-            state.usb = Some(bundle.clone());
+            state.set_usb_bundles(vec![bundle.clone()]);
             Stage2MenuRunResult {
                 action: MenuAction::InstallUsb(Box::new(bundle.clone())),
                 usb_dev: Some(PathBuf::from("/dev/sda1")),
@@ -1545,7 +1442,7 @@ fn stage2_boot_subdir_install_resume_journal_and_reexec_install_action_route_to_
     hw_res.pending_resume = Some(ReexecResumePlan {
         source: ReexecResumeSource::Usb,
         dev: Some("/dev/sda1".to_string()),
-        bundle_rel: "boot".to_string(),
+        bundle_rel: "greenlight.mzd".to_string(),
         action: ReexecResumeAction::Install,
         scratch_dev: Some("/dev/sda1".to_string()),
         lvds_awake: false,
@@ -1574,7 +1471,7 @@ fn stage2_boot_subdir_install_resume_journal_and_reexec_install_action_route_to_
     });
     hw_fat.steps.push_back(Box::new(|state, _| {
         let b = sample_usb_bundle("Greenlight", "2.1.0");
-        state.usb = Some(b.clone());
+        state.set_usb_bundles(vec![b.clone()]);
         Stage2MenuRunResult {
             action: MenuAction::InstallUsb(Box::new(b)),
             usb_dev: Some(PathBuf::from("/dev/sda1")),

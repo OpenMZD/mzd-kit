@@ -577,7 +577,7 @@ fn cpio_zst_rejects_bombs_oversized_window_bad_checksum_traversal_and_unsafe_dev
     }
 }
 
-fn write_synthetic_kernel_and_dtb(dir: &std::path::Path) -> (PathBuf, PathBuf) {
+fn make_synthetic_kernel_and_dtb_bytes() -> (Vec<u8>, Vec<u8>) {
     let mut zimage = vec![0x5Au8; 4096];
     let zlen = zimage.len() as u32;
     zimage[0x24..0x28].copy_from_slice(&0x016F_2818u32.to_le_bytes());
@@ -586,22 +586,18 @@ fn write_synthetic_kernel_and_dtb(dir: &std::path::Path) -> (PathBuf, PathBuf) {
     let mut dtb = vec![0u8; 64];
     dtb[0..4].copy_from_slice(&0xD00D_FEEDu32.to_be_bytes());
     dtb[4..8].copy_from_slice(&64u32.to_be_bytes());
-    let zimage_path = dir.join("zImage");
-    let dtb_path = dir.join("board.dtb");
-    fs::write(&zimage_path, &zimage).unwrap();
-    fs::write(&dtb_path, &dtb).unwrap();
-    (zimage_path, dtb_path)
+    (zimage, dtb)
 }
 
 #[test]
 fn stage_os_into_dir_with_initramfs_cpio_zst_records_initramfs_sha_and_preserves_hardlinks() {
     use crate::WriteSafetyAuth;
-    use crate::path_a::{
-        OsInstallSpec, RootfsSource, SingleSlotUpdateOptions, execute_single_slot_update,
-    };
+    use crate::path_a::tests::write_stored_test_zip;
+    use crate::path_a::{SingleSlotUpdateOptions, execute_single_slot_update};
     use mzd_boot_layout::mzb1::Mzb1ControlBlock;
     use mzd_boot_layout::mzb1_io::write_mzb1_atomic_to_boot1;
     use mzd_boot_layout::os_meta::{OS_META_REL_PATH, load_os_meta};
+    use mzd_boot_menu::mzd_boot_kexec::kexec::BUNDLE_README_TEXT;
 
     let tmp = TempDir::new("stage-initramfs-rootfs");
     let p4 = tmp.path().join("p4");
@@ -623,7 +619,7 @@ fn stage_os_into_dir_with_initramfs_cpio_zst_records_initramfs_sha_and_preserves
         ..Mzb1ControlBlock::default()
     };
     write_mzb1_atomic_to_boot1(&boot1, &init_blk, true).unwrap();
-    let (zimage_path, dtb_path) = write_synthetic_kernel_and_dtb(tmp.path());
+    let (zimage, dtb) = make_synthetic_kernel_and_dtb_bytes();
 
     let mut base_cpio = Vec::new();
     push_newc(&mut base_cpio, 1, CPIO_MODE_DIR, 2, "usr/lib/dri", &[]);
@@ -652,9 +648,24 @@ fn stage_os_into_dir_with_initramfs_cpio_zst_records_initramfs_sha_and_preserves
     .unwrap();
     let mut unified = build_raw_zstd_frame(&base_cpio, None);
     unified.extend_from_slice(&build_raw_zstd_frame(&ov_cpio, None));
-    let ir_path = tmp.path().join("guest-initramfs-hw11-fastboot.cpio.zst");
-    fs::write(&ir_path, &unified).unwrap();
+    let k_sha = Sha256::hash_bytes(&zimage);
+    let d_sha = Sha256::hash_bytes(&dtb);
     let ir_sha = Sha256::hash_bytes(&unified);
+    let manifest = format!(
+        "schema = 2\nid = \"greenlight\"\nname = \"Greenlight\"\nversion = \"2.0.0-rc8\"\nboard = \"mazda-gen1-imx6q\"\ncmdline = \"console=ttymxc1,115200\"\n\
+         [files]\n\"os/zImage\" = \"{k_sha}\"\n\"os/board.dtb\" = \"{d_sha}\"\n\"os/initramfs.cpio.zst\" = \"{ir_sha}\"\n"
+    );
+    let bundle_path = tmp.path().join("greenlight-2.0.0-rc8.mzd");
+    write_stored_test_zip(
+        &bundle_path,
+        &[
+            ("README.txt", BUNDLE_README_TEXT.as_bytes()),
+            ("manifest.toml", manifest.as_bytes()),
+            ("os/zImage", &zimage),
+            ("os/board.dtb", &dtb),
+            ("os/initramfs.cpio.zst", &unified),
+        ],
+    );
 
     let update_opts = SingleSlotUpdateOptions {
         p4_dir: p4.clone(),
@@ -665,24 +676,7 @@ fn stage_os_into_dir_with_initramfs_cpio_zst_records_initramfs_sha_and_preserves
             allow_regular_file: true,
             ..WriteSafetyAuth::default()
         },
-        os_spec: OsInstallSpec {
-            os_id: Some("greenlight".to_string()),
-            os_name: "Greenlight".to_string(),
-            os_version: Some("2.0.0-rc8".to_string()),
-            rootfs_source: RootfsSource::InitramfsCpioZst {
-                path: ir_path,
-                expected_sha256: Some(ir_sha),
-            },
-            cmdline: Some("console=ttymxc1,115200".to_string()),
-        },
-        slot_kernel_path: zimage_path,
-        slot_dtb_path: dtb_path,
-        slot_initramfs_path: None,
-        slot_cmdline: Some("console=ttymxc1,115200".to_string()),
-        stage1_bin_path: None,
-        expected_stage1_sha256: None,
-        stage2_overlay_path: None,
-        expected_stage2_overlay_sha256: None,
+        bundle_path,
         expected_stock_sha256: None,
         allow_p3_overlay_refresh: false,
     };

@@ -3,8 +3,8 @@
 //!
 //! Written strictly to tmpfs immediately before an in-place Stage 2 `execve` (after the user
 //! confirms a verified USB Install/Upgrade or when `next-action = apply-staged-update` finds a
-//! newer `/mzd-boot` inside `staged-update/stage2-overlay.cpio.gz`). Unlinked immediately upon
-//! consumption by the re-execed PID 1 so a crash or power cut can never boot-loop.
+//! newer `/mzd-boot` inside `boot/recovery.cpio.*` of `staged-update.mzd`). Unlinked immediately
+//! upon consumption by the re-execed PID 1 so a crash or power cut can never boot-loop.
 
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
@@ -86,7 +86,13 @@ fn validate_bundle_rel(raw: &str) -> Result<String, String> {
     if raw.is_empty() {
         return Ok(String::new());
     }
-    if raw.len() > 256 || !raw.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+    if raw.len() > 256
+        || raw.starts_with(' ')
+        || raw.ends_with(' ')
+        || raw.contains('"')
+        || raw.contains('\\')
+        || !raw.bytes().all(|b| (0x20..=0x7e).contains(&b))
+    {
         return Err(format!("invalid bundle_rel `{raw}`"));
     }
     let mut parts = Vec::new();
@@ -361,7 +367,7 @@ mod tests {
         let usb_plan = ReexecResumePlan {
             source: ReexecResumeSource::Usb,
             dev: Some("/dev/sda1".to_string()),
-            bundle_rel: "boot".to_string(),
+            bundle_rel: "My Car OS 2.0.mzd".to_string(),
             action: ReexecResumeAction::Update,
             scratch_dev: Some("/dev/sdb1".to_string()),
             lvds_awake: true,
@@ -376,7 +382,7 @@ mod tests {
         let staged_plan = ReexecResumePlan {
             source: ReexecResumeSource::Staged,
             dev: None,
-            bundle_rel: "mzd-boot/staged-update".to_string(),
+            bundle_rel: "mzd-boot/staged-update.mzd".to_string(),
             action: ReexecResumeAction::Update,
             scratch_dev: None,
             lvds_awake: false,
@@ -384,7 +390,11 @@ mod tests {
         save_reexec_resume_atomic(&p, &staged_plan).unwrap();
         assert_eq!(consume_reexec_resume(&p).unwrap(), Some(staged_plan));
 
-        // Reject traversal, invalid device, and symlinks.
+        // Reject traversal, invalid device, leading/trailing spaces, quotes, and symlinks.
+        assert!(validate_bundle_rel(" leading.mzd").is_err());
+        assert!(validate_bundle_rel("trailing.mzd ").is_err());
+        assert!(validate_bundle_rel("bad\"quote.mzd").is_err());
+        assert!(validate_bundle_rel("bad\\slash.mzd").is_err());
         assert!(
             parse_reexec_resume(
                 "source = \"usb\"\ndev = \"/dev/mmcblk0p4\"\naction = \"update\"\n"

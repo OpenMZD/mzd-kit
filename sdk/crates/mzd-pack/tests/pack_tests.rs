@@ -1590,7 +1590,6 @@ impl TwoStageFixture {
 
 #[test]
 fn two_stage_pack_verifies_mzd1_stage2_overlay_and_zstd_lz4_slot_initramfs() {
-    use mzd_boot_kexec::kexec::verify_os_bundle;
     use std::path::Path;
 
     let fx = TwoStageFixture::new("two-stage-pack");
@@ -1627,12 +1626,6 @@ fn two_stage_pack_verifies_mzd1_stage2_overlay_and_zstd_lz4_slot_initramfs() {
     assert_eq!(verified.mzd_boot_version.as_deref(), Some("0.4.0"));
     assert_eq!(verified.rootfs_tar_sha256, rep.rootfs_tar_sha256);
 
-    let kexec_rep = verify_os_bundle(&out_ok).expect("mzd-boot-kexec verify_os_bundle");
-    assert_eq!(kexec_rep.stage1_version.as_deref(), Some("0.4.0"));
-    assert!(kexec_rep.stage1_bin_sha256.is_some());
-    assert!(kexec_rep.stage2_overlay_sha256.is_some());
-    assert!(kexec_rep.slot_initramfs_sha256.is_some());
-
     let sums = fs::read_to_string(out_ok.join("SHA256SUMS")).unwrap();
     assert!(sums.contains("  mzd-stage1.bin\n"), "{sums}");
     assert!(sums.contains("  stage2-overlay.cpio.gz\n"), "{sums}");
@@ -1655,9 +1648,6 @@ fn two_stage_pack_verifies_mzd1_stage2_overlay_and_zstd_lz4_slot_initramfs() {
         lz4_verified.slot_initramfs.as_deref(),
         Some(Path::new("slot-initramfs.cpio.lz4"))
     );
-    let lz4_kexec =
-        verify_os_bundle(&lz4_out).expect("mzd-boot-kexec verify_os_bundle on lz4 slot_initramfs");
-    assert!(lz4_kexec.slot_initramfs_sha256.is_some());
     let lz4_sums = fs::read_to_string(lz4_out.join("SHA256SUMS")).unwrap();
     assert!(
         lz4_sums.contains("  slot-initramfs.cpio.lz4\n"),
@@ -2150,10 +2140,6 @@ fn two_stage_unified_newc_packs_and_verifies_without_rootfs_tar() {
     let ver_unified =
         verify_live_usb_dir(&out_unified).expect("unified Two-Stage verify must succeed");
     assert!(ver_unified.rootfs_tar_sha256.is_none());
-    let kexec_rep = mzd_boot_kexec::kexec::verify_os_bundle(&out_unified)
-        .expect("v0.4.5-compatible verify_os_bundle must pass without rootfs.tar");
-    assert!(kexec_rep.rootfs_tar_sha256.is_none());
-    assert!(kexec_rep.initramfs_sha256.is_some());
 
     // Removing the unified initramfs from SHA256SUMS MUST fail closed in default verify.
     let sums_orig = fs::read_to_string(out_unified.join("SHA256SUMS")).unwrap();
@@ -2477,8 +2463,8 @@ fn two_stage_cli_live_only_opt_out_round_trip() {
 }
 
 #[test]
-fn unified_rootfs_tar_less_bundle_passes_v045_usb_reexec_upgrade_contract() {
-    use option_a2_ffx00::pid1_helper::{UsbReexecDecision, stage_verified_usb_mzd_boot_for_reexec};
+fn unified_rootfs_tar_less_bundle_passes_mzd_reexec_upgrade_contract() {
+    use option_a2_ffx00::pid1_helper::{UsbReexecDecision, stage_verified_mzd_overlay_for_reexec};
 
     let tmp = TempDir::new("usb-reexec-unified");
     let (guest_dir, guest_toml, s1_path, _, _, _, _) = setup_two_stage_fixture(tmp.path());
@@ -2532,7 +2518,7 @@ fn unified_rootfs_tar_less_bundle_passes_v045_usb_reexec_upgrade_contract() {
     let lock = tmp.path().join("reexec.lock");
     write_lock_for_bundle(&base_tar, "0.4.5", "fastboot-emmc-boot1", &lock).unwrap();
 
-    let out_usb = tmp.path().join("usb-unified");
+    let out_mzd = tmp.path().join("greenlight-unified.mzd");
     pack_guest(&PackOptions {
         guest_dir,
         guest_manifest_path: guest_toml,
@@ -2540,8 +2526,8 @@ fn unified_rootfs_tar_less_bundle_passes_v045_usb_reexec_upgrade_contract() {
         binary_override: None,
         base_bundle_override: Some(base_tar),
         layer_overrides: BTreeMap::new(),
-        out_dir: out_usb.clone(),
-        format: OutputFormat::LiveUsb,
+        out_dir: out_mzd.clone(),
+        format: OutputFormat::Mzd,
         rootfs_dir: None,
         rootfs_tar: None,
         stage1_bin: Some(s1_path),
@@ -2551,22 +2537,23 @@ fn unified_rootfs_tar_less_bundle_passes_v045_usb_reexec_upgrade_contract() {
         allow_bench_cmdline: false,
         allow_live_only_no_rootfs: false,
     })
-    .expect("pack unified rootfs.tar-less Two-Stage bundle");
+    .expect("pack unified .mzd bundle");
 
-    assert!(!out_usb.join("rootfs.tar").exists());
+    assert!(out_mzd.is_file());
     let self_exe = tmp.path().join("old-mzd-boot");
     let staged = tmp.path().join("staged-mzd-boot");
     let sentinel = tmp.path().join("reexec-sentinel");
     fs::write(&self_exe, &old_mzd_boot).unwrap();
 
-    let decision = stage_verified_usb_mzd_boot_for_reexec(
-        &out_usb,
+    let decision = stage_verified_mzd_overlay_for_reexec(
+        &out_mzd,
+        None,
         &self_exe,
         &staged,
         &sentinel,
         &["/mzd-boot".to_string()],
     )
-    .expect("v0.4.5 usb_reexec must accept rootfs.tar-less unified Two-Stage bundle");
+    .expect("usb_reexec must accept unified .mzd bundle");
     match decision {
         UsbReexecDecision::ReadyToExec {
             staged_path,

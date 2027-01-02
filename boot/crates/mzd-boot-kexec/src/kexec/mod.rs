@@ -24,9 +24,8 @@ mod tests;
 mod usb_scan;
 
 pub use bundle::{
-    check_initramfs_file_installable, ensure_internal_fastboot_cmdline,
-    validate_install_initramfs_magic, verify_os_bundle, verify_os_bundle_cancellable,
-    RetainedBundlePayloads, VerifiedBundleReport,
+    ensure_internal_fastboot_cmdline, validate_install_initramfs_magic, RetainedBundlePayloads,
+    VerifiedBundleReport,
 };
 #[cfg(not(target_os = "linux"))]
 pub use linux_ffi::HostStubKexecTransport;
@@ -41,8 +40,8 @@ pub use live_usb::{
     probe_reverse_engaged, run_live_usb_override, unescape_proc_mounts_field, usb_parent_disk_name,
 };
 pub use mzd_bundle::{
-    is_mzd_bundle_path, read_mzd_bundle_manifest, verify_mzd_bundle, verify_mzd_bundle_cancellable,
-    MzdBundleReader, BUNDLE_README_TEXT,
+    discover_mzd_bundles_in_dir, is_mzd_bundle_path, read_mzd_bundle_manifest, verify_mzd_bundle,
+    verify_mzd_bundle_cancellable, MzdBundleReader, BUNDLE_README_TEXT, MAX_DISCOVERED_MZD_BUNDLES,
 };
 pub use planner::{
     align_up_page, plan_linux_kexec, plan_stock_kexec, plan_stock_kexec_from_toob_file,
@@ -188,6 +187,8 @@ pub struct KexecPlan {
 /// Options controlling [`run_live_usb_override`].
 #[derive(Debug, Clone)]
 pub struct LiveUsbOptions {
+    /// Explicit single `.mzd` OS bundle file (takes precedence over `usb_dir` and `scan_dev`).
+    pub bundle: Option<PathBuf>,
     /// Explicit mounted USB directory (skips block-device scanning when set).
     pub usb_dir: Option<PathBuf>,
     /// Scan removable `/dev/sd[a-z][0-9]*` block devices when `usb_dir` is `None`.
@@ -215,6 +216,7 @@ pub struct LiveUsbOptions {
 impl Default for LiveUsbOptions {
     fn default() -> Self {
         Self {
+            bundle: None,
             usb_dir: None,
             scan_dev: false,
             poll_ms: 0,

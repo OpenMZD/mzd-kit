@@ -32,6 +32,6 @@ pub use machine::MenuState;
 pub use types::{
     CompleteKind, DefaultOsChoice, ErrorScreenKind, InitialScreen, InstallPolicy, MainMenuItem,
     MenuAction, MenuInput, ProgressKind, ProgressStep, ReturnScreen, ScratchIssue, ScratchMedia,
-    Screen, TwoStageBundleInfo, UsbBundleInfo, FIRST_INSTALL_STEPS, INSTALL_STEPS, UNINSTALL_STEPS,
-    UPGRADE_STEPS, USB_MUTATION_PRESS_INHIBIT,
+    Screen, TwoStageBundleInfo, UsbBundleInfo, UsbPickerIntent, FIRST_INSTALL_STEPS, INSTALL_STEPS,
+    UNINSTALL_STEPS, UPGRADE_STEPS, USB_MUTATION_PRESS_INHIBIT,
 };

@@ -5,7 +5,9 @@
 #![forbid(unsafe_code)]
 
 use super::machine::MenuState;
-use super::types::{MenuAction, ReturnScreen, ScratchMedia, Screen, UsbBundleInfo};
+use super::types::{
+    MenuAction, ReturnScreen, ScratchMedia, Screen, UsbBundleInfo, UsbPickerIntent,
+};
 use std::time::Instant;
 
 impl MenuState {
@@ -30,11 +32,24 @@ impl MenuState {
         MenuAction::None
     }
 
-    pub(super) fn handle_usb_inserted(&mut self, info: UsbBundleInfo, now: Instant) -> MenuAction {
-        let usb_changed = self.usb.as_ref() != Some(&info);
+    pub(super) fn handle_usb_inserted(
+        &mut self,
+        bundles: Vec<UsbBundleInfo>,
+        now: Instant,
+    ) -> MenuAction {
+        if bundles.is_empty() {
+            return self.handle_usb_removed(now);
+        }
+        let usb_changed = self.usb_bundles != bundles;
+        let prev_selected_path = self.usb().map(|u| u.bundle_path.clone());
         let prev_item = self.focused_main_item();
         let prev_items = self.main_menu_items();
-        self.usb = Some(info);
+        self.usb_bundles = bundles;
+        self.selected_usb = prev_selected_path
+            .as_deref()
+            .and_then(|p| self.usb_bundles.iter().position(|b| b.bundle_path == p))
+            .unwrap_or(0);
+
         // Intentionally only transition from `Main` -> `MainWithUsb`; `Recovery` keeps
         // its 12s auto-rescue countdown active so a forgotten USB stick cannot disarm
         // automatic crash-loop fallback to Mazda Connect.
@@ -49,6 +64,31 @@ impl MenuState {
                     .unwrap_or(0);
                 self.screen = Screen::MainWithUsb { focus: restored };
                 if usb_changed || self.main_menu_items() != prev_items {
+                    self.arm_usb_press_inhibit(now);
+                }
+            }
+            Screen::UsbPicker {
+                focus,
+                intent,
+                return_to,
+            } => {
+                let (focus, intent, return_to) = (*focus, *intent, *return_to);
+                if self.usb_bundles.len() == 1 {
+                    if intent == UsbPickerIntent::Install && self.install_allowed() {
+                        self.screen = Screen::ConfirmInstall {
+                            focus: 0,
+                            return_to,
+                        };
+                    } else {
+                        self.screen = Screen::MainWithUsb { focus: 0 };
+                    }
+                    self.arm_usb_press_inhibit(now);
+                } else if usb_changed || focus >= self.usb_bundles.len() {
+                    self.screen = Screen::UsbPicker {
+                        focus: 0,
+                        intent,
+                        return_to,
+                    };
                     self.arm_usb_press_inhibit(now);
                 }
             }
@@ -81,10 +121,11 @@ impl MenuState {
     }
 
     pub(super) fn handle_usb_removed(&mut self, now: Instant) -> MenuAction {
-        let had_usb = self.usb.is_some();
+        let had_usb = !self.usb_bundles.is_empty();
         let prev_item = self.focused_main_item();
         let prev_items = self.main_menu_items();
-        self.usb = None;
+        self.usb_bundles.clear();
+        self.selected_usb = 0;
         match &self.screen {
             Screen::MainWithUsb { .. } => {
                 self.screen = Screen::Main { focus: 0 };
@@ -99,7 +140,7 @@ impl MenuState {
                 }
                 MenuAction::None
             }
-            Screen::ConfirmInstall { return_to, .. } => {
+            Screen::UsbPicker { return_to, .. } | Screen::ConfirmInstall { return_to, .. } => {
                 if *return_to == ReturnScreen::ParkedPopup {
                     MenuAction::Preempted
                 } else {

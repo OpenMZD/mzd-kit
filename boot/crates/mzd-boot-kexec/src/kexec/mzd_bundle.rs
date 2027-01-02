@@ -3,26 +3,29 @@
 
 #![forbid(unsafe_code)]
 
-use super::bundle::{
-    verify_bundle_from_source, BundleSource, RetainedBundlePayloads, VerifiedBundleReport,
-};
+use super::bundle::{verify_bundle_from_mzd, RetainedBundlePayloads, VerifiedBundleReport};
 use super::KexecError;
 use crate::manifest::{
-    parse_bundle_manifest, validate_safe_rel_path, BootManifest, LiveUsbManifest,
-    BUNDLE_MANIFEST_FILENAME, BUNDLE_README_FILENAME, MAX_MANIFEST_BYTES,
+    parse_bundle_manifest, validate_safe_rel_path, BootManifest, BUNDLE_MANIFEST_FILENAME,
+    BUNDLE_README_FILENAME, MAX_MANIFEST_BYTES,
 };
 use crate::sha256::Sha256;
 use crate::toob::{open_regular_file_ro, read_chunk_retry_eintr, StreamedArtifactHash};
 use std::collections::BTreeMap;
-use std::fs::File;
-use std::path::Path;
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use zip::read::ZipFile;
 use zip::{CompressionMethod, ZipArchive};
 
 /// Canonical 3-line human-facing README included in every `.mzd` OS bundle archive.
 pub const BUNDLE_README_TEXT: &str = "This is an OpenMZD OS bundle (.mzd).\n\
 Do not unzip it!\n\
 Copy this .mzd file straight onto a FAT32 USB drive or upload it in the Companion app.\n";
+
+/// Maximum number of top-level `*.mzd` files returned by [`discover_mzd_bundles_in_dir`].
+pub const MAX_DISCOVERED_MZD_BUNDLES: usize = 16;
 
 const MAX_MZD_ZIP_ENTRIES: usize = 64;
 const MAX_MZD_BUNDLE_BYTES: u64 = 256 * 1024 * 1024;
@@ -34,6 +37,47 @@ pub fn is_mzd_bundle_path(path: &Path) -> bool {
         .and_then(|s| s.to_str())
         .map(|ext| ext.eq_ignore_ascii_case("mzd"))
         .unwrap_or(false)
+}
+
+/// Discover non-symlink regular `*.mzd` bundle files directly inside `dir` (non-recursive).
+///
+/// Skips dot-files (`.*`, including macOS Finder AppleDouble `._*.mzd` resource forks),
+/// symlinks, and non-regular entries (such as directories named `foo.mzd/`), returning up to
+/// [`MAX_DISCOVERED_MZD_BUNDLES`] paths sorted deterministically by filename.
+pub fn discover_mzd_bundles_in_dir(dir: &Path) -> Result<Vec<PathBuf>, KexecError> {
+    let dir_meta = fs::symlink_metadata(dir)
+        .map_err(|e| KexecError::Io(format!("lstat {}: {e}", dir.display())))?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+        return Err(KexecError::InvalidInput(format!(
+            "{} must be a real directory (symlinks rejected)",
+            dir.display()
+        )));
+    }
+    let rd = fs::read_dir(dir)
+        .map_err(|e| KexecError::Io(format!("read_dir {}: {e}", dir.display())))?;
+    let mut found = Vec::new();
+    for entry_res in rd {
+        let entry = entry_res
+            .map_err(|e| KexecError::Io(format!("read_dir entry in {}: {e}", dir.display())))?;
+        let fname = entry.file_name();
+        let Some(name_str) = fname.to_str() else {
+            continue;
+        };
+        if name_str.starts_with('.') || !is_mzd_bundle_path(Path::new(name_str)) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            continue;
+        }
+        found.push(path);
+    }
+    found.sort();
+    found.truncate(MAX_DISCOVERED_MZD_BUNDLES);
+    Ok(found)
 }
 
 fn audit_zip_entries(
@@ -101,25 +145,19 @@ fn audit_zip_entries(
     Ok(files)
 }
 
-fn read_zip_chunks<F>(
-    archive: &mut ZipArchive<File>,
-    idx: usize,
+fn validate_zip_entry_bounds(
+    entry: &ZipFile<'_, File>,
     label: &str,
     max_bytes: u64,
-    cancel: &AtomicBool,
-    mut on_chunk: F,
-) -> Result<u64, KexecError>
-where
-    F: FnMut(&[u8]),
-{
-    if cancel.load(Ordering::Relaxed) {
-        return Err(KexecError::Cancelled);
-    }
-    let mut entry = archive
-        .by_index(idx)
-        .map_err(|e| KexecError::Io(format!("open ZIP entry `{label}`: {e}")))?;
+    require_non_empty: bool,
+) -> Result<u64, KexecError> {
     let expected_size = entry.size();
     let compressed_size = entry.compressed_size();
+    if require_non_empty && expected_size == 0 {
+        return Err(KexecError::InvalidInput(format!(
+            "ZIP entry `{label}` is empty (0 bytes)"
+        )));
+    }
     if expected_size > max_bytes {
         return Err(KexecError::InvalidInput(format!(
             "ZIP entry `{label}` declared size {expected_size} exceeds cap {max_bytes} bytes"
@@ -149,6 +187,66 @@ where
             )));
         }
     }
+    Ok(expected_size)
+}
+
+struct BoundedZipEntryReader<'a> {
+    inner: io::Take<ZipFile<'a, File>>,
+    label: String,
+    expected_size: u64,
+    read_bytes: u64,
+}
+
+impl Read for BoundedZipEntryReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let n = self.inner.read(buf)?;
+        if n == 0 {
+            if self.read_bytes != self.expected_size {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!(
+                        "ZIP entry `{}` actual length {} != declared size {}",
+                        self.label, self.read_bytes, self.expected_size
+                    ),
+                ));
+            }
+            return Ok(0);
+        }
+        self.read_bytes = self.read_bytes.saturating_add(n as u64);
+        if self.read_bytes > self.expected_size {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "ZIP entry `{}` actual length {} exceeds declared size {}",
+                    self.label, self.read_bytes, self.expected_size
+                ),
+            ));
+        }
+        Ok(n)
+    }
+}
+
+fn read_zip_chunks<F>(
+    archive: &mut ZipArchive<File>,
+    idx: usize,
+    label: &str,
+    max_bytes: u64,
+    cancel: &AtomicBool,
+    mut on_chunk: F,
+) -> Result<u64, KexecError>
+where
+    F: FnMut(&[u8]),
+{
+    if cancel.load(Ordering::Relaxed) {
+        return Err(KexecError::Cancelled);
+    }
+    let mut entry = archive
+        .by_index(idx)
+        .map_err(|e| KexecError::Io(format!("open ZIP entry `{label}`: {e}")))?;
+    let expected_size = validate_zip_entry_bounds(&entry, label, max_bytes, false)?;
     let mut chunk = vec![0u8; 64 * 1024];
     let mut total = 0u64;
     loop {
@@ -294,6 +392,31 @@ impl MzdBundleReader {
         })
     }
 
+    /// Open a declared entry as a bounded streaming [`Read`] without buffering its entire payload
+    /// in RAM (e.g. streaming `os/initramfs.cpio.zst` straight into the CPIO extractor).
+    ///
+    /// Enforces declared size `1..=max_bytes`, Stored/Deflated compressed-size bounds, and a
+    /// `.take(expected_size + 1)` + exact-length read guard against forged ZIP headers/bombs.
+    pub fn with_entry_reader<T, E, F>(&mut self, rel: &str, max_bytes: u64, f: F) -> Result<T, E>
+    where
+        E: From<KexecError>,
+        F: FnOnce(&mut dyn Read, u64) -> Result<T, E>,
+    {
+        let idx = self.lookup_index(rel)?;
+        let entry = self
+            .archive
+            .by_index(idx)
+            .map_err(|e| KexecError::Io(format!("open ZIP entry `{rel}`: {e}")))?;
+        let expected_size = validate_zip_entry_bounds(&entry, rel, max_bytes, true)?;
+        let mut bounded = BoundedZipEntryReader {
+            inner: entry.take(expected_size.saturating_add(1)),
+            label: rel.to_string(),
+            expected_size,
+            read_bytes: 0,
+        };
+        f(&mut bounded, expected_size)
+    }
+
     pub fn read_entry_bounded(
         &mut self,
         rel: &str,
@@ -353,15 +476,7 @@ impl MzdBundleReader {
         retain_initramfs: bool,
         cancel: &AtomicBool,
     ) -> Result<(VerifiedBundleReport, RetainedBundlePayloads), KexecError> {
-        let manifest = LiveUsbManifest::from(self.manifest.clone());
-        verify_bundle_from_source(
-            &mut BundleSource::Mzd(self),
-            manifest,
-            None,
-            retain_strict_extras,
-            retain_initramfs,
-            cancel,
-        )
+        verify_bundle_from_mzd(self, retain_strict_extras, retain_initramfs, cancel)
     }
 }
 

@@ -44,7 +44,8 @@ pub struct MenuState {
     pub status_notice: Option<String>,
     pub install_policy: InstallPolicy,
     pub allow_uninstall: bool,
-    pub usb: Option<UsbBundleInfo>,
+    pub usb_bundles: Vec<UsbBundleInfo>,
+    pub selected_usb: usize,
     pub screen: Screen,
     /// Monotonic deadline until which `MenuInput::OkPress` is ignored after a dynamic USB menu
     /// mutation (`UsbInserted` / `UsbRemoved` changing visible rows or active USB target).
@@ -59,7 +60,23 @@ impl MenuState {
         allow_install: bool,
         allow_uninstall: bool,
     ) -> Self {
-        let screen = if usb.is_some() {
+        Self::new_main_with_bundles(
+            version,
+            installed_name,
+            usb.into_iter().collect(),
+            allow_install,
+            allow_uninstall,
+        )
+    }
+
+    pub fn new_main_with_bundles(
+        version: impl Into<String>,
+        installed_name: Option<&str>,
+        usb_bundles: Vec<UsbBundleInfo>,
+        allow_install: bool,
+        allow_uninstall: bool,
+    ) -> Self {
+        let screen = if !usb_bundles.is_empty() {
             Screen::MainWithUsb { focus: 0 }
         } else {
             Screen::Main { focus: 0 }
@@ -80,7 +97,8 @@ impl MenuState {
             status_notice: None,
             install_policy: InstallPolicy::from_allowed(allow_install),
             allow_uninstall,
-            usb,
+            usb_bundles,
+            selected_usb: 0,
             screen,
             usb_press_inhibit_until: None,
         }
@@ -109,7 +127,8 @@ impl MenuState {
             status_notice: None,
             install_policy: InstallPolicy::from_allowed(allow_install),
             allow_uninstall,
-            usb: None,
+            usb_bundles: Vec::new(),
+            selected_usb: 0,
             screen: Screen::Recovery {
                 focus: 0,
                 countdown_s: countdown_s.max(1),
@@ -141,7 +160,8 @@ impl MenuState {
             status_notice: None,
             install_policy: InstallPolicy::from_allowed(allow_install),
             allow_uninstall: false,
-            usb: Some(usb),
+            usb_bundles: vec![usb],
+            selected_usb: 0,
             screen: Screen::ParkedPopup { focus: 0 },
             usb_press_inhibit_until: None,
         }
@@ -173,7 +193,8 @@ impl MenuState {
             status_notice: None,
             install_policy: InstallPolicy::TryOnly,
             allow_uninstall: false,
-            usb: None,
+            usb_bundles: Vec::new(),
+            selected_usb: 0,
             screen: Screen::ActionComplete {
                 kind,
                 media_removed,
@@ -204,13 +225,32 @@ impl MenuState {
             status_notice: None,
             install_policy: InstallPolicy::TryOnly,
             allow_uninstall: false,
-            usb: None,
+            usb_bundles: Vec::new(),
+            selected_usb: 0,
             screen: Screen::Error {
                 kind,
                 can_return_to_menu,
             },
             usb_press_inhibit_until: None,
         }
+    }
+
+    /// Active/selected USB `.mzd` OS bundle (always `Some` whenever `usb_bundles` is non-empty).
+    pub fn usb(&self) -> Option<&UsbBundleInfo> {
+        self.usb_bundles
+            .get(self.selected_usb)
+            .or_else(|| self.usb_bundles.first())
+    }
+
+    /// True iff 2 or more verified `.mzd` OS bundles are present on the inserted USB drive.
+    pub fn has_multiple_usb_bundles(&self) -> bool {
+        self.usb_bundles.len() > 1
+    }
+
+    /// Replace the active USB `.mzd` bundle list, clamping selection to index `0`.
+    pub fn set_usb_bundles(&mut self, bundles: Vec<UsbBundleInfo>) {
+        self.usb_bundles = bundles;
+        self.selected_usb = 0;
     }
 
     /// True iff USB installation is enabled alongside Live-USB Try mode.
@@ -279,7 +319,7 @@ impl MenuState {
         if self.allow_uninstall {
             items.push(MainMenuItem::RestoreFactory);
         }
-        if matches!(self.screen, Screen::MainWithUsb { .. }) && self.usb.is_some() {
+        if matches!(self.screen, Screen::MainWithUsb { .. }) && !self.usb_bundles.is_empty() {
             items.push(MainMenuItem::TryUsb);
             if self.install_allowed() {
                 items.push(MainMenuItem::InstallUsb);
@@ -363,7 +403,7 @@ impl MenuState {
 
     /// Return `(base_name, optional_version)` for the active USB OS bundle.
     pub fn usb_name_and_version(&self) -> (&str, Option<&str>) {
-        match self.usb.as_ref() {
+        match self.usb() {
             Some(u) => u.name_and_version(),
             None => (DEFAULT_USB_NAME, None),
         }
@@ -375,7 +415,7 @@ impl MenuState {
         if self.is_first_time_install {
             return false;
         }
-        let Some(usb) = self.usb.as_ref() else {
+        let Some(usb) = self.usb() else {
             return false;
         };
         let (inst_base, _) = self.installed_name_and_version();
@@ -390,12 +430,12 @@ impl MenuState {
 
     /// Return `Some((old8, new8))` (lowercase 8-char SHA-256 prefixes) when upgrading the same OS
     /// between two builds that share the same version string (or both omit version) and carry
-    /// distinct `rootfs_tar_sha256` hashes (e.g. non-release builds `fe329cde -> aab38211`).
+    /// distinct rootfs hashes (e.g. non-release builds `fe329cde -> aab38211`).
     pub fn upgrade_sha_transition(&self) -> Option<(String, String)> {
         if !self.is_same_os_upgrade() {
             return None;
         }
-        let usb = self.usb.as_ref()?;
+        let usb = self.usb()?;
         let (_, inst_ver) = self.installed_name_and_version();
         let (_, usb_ver) = usb.name_and_version();
         compute_upgrade_sha_transition(
@@ -406,14 +446,14 @@ impl MenuState {
         )
     }
 
-    /// True iff the plugged USB bundle includes a standalone `mzd-boot` payload whose SHA-256
-    /// differs from the currently installed `mzd-boot` (displays the quiet informational
+    /// True iff the plugged USB bundle includes a bootloader (`boot/loader.bin`) whose SHA-256
+    /// differs from the currently installed bootloader (displays the quiet informational
     /// `mzd-boot <cur> → <new>` line on `ConfirmInstall`).
     pub fn has_different_bundled_mzd_boot(&self) -> bool {
         if self.is_first_time_install {
             return false;
         }
-        let Some(usb) = self.usb.as_ref() else {
+        let Some(usb) = self.usb() else {
             return false;
         };
         let Some(bundled) = usb
@@ -448,8 +488,7 @@ impl MenuState {
             cur_norm.to_string()
         };
         let usb_ver = self
-            .usb
-            .as_ref()
+            .usb()
             .and_then(|u| u.bundled_mzd_boot_version.as_deref())
             .and_then(|v| sanitize_os_version(Some(v)));
         let next = match usb_ver {
@@ -469,14 +508,13 @@ impl MenuState {
     }
 
     /// True iff the `Uninstall` confirmation action is unlocked (either legacy Zero-USB mode or
-    /// Path A Option 2A with a verified `>= 3 GiB` writable USB/SD scratch drive ready).
+    /// Option 2A with a verified `>= 3 GiB` writable USB/SD scratch drive ready).
     pub fn uninstall_ready(&self) -> bool {
         !self.require_scratch_for_uninstall || self.scratch_media.is_some()
     }
 
     pub fn usb_name(&self) -> &str {
-        self.usb
-            .as_ref()
+        self.usb()
             .map(|u| u.name.as_str())
             .filter(|s| !s.is_empty())
             .unwrap_or(DEFAULT_USB_NAME)
@@ -496,6 +534,7 @@ impl MenuState {
     pub fn row_count(&self) -> usize {
         match &self.screen {
             Screen::Main { .. } | Screen::MainWithUsb { .. } => self.main_menu_items().len(),
+            Screen::UsbPicker { .. } => self.usb_bundles.len(),
             Screen::Recovery { .. } => {
                 if self.allow_uninstall {
                     3

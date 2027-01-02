@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Power-cut-safe single-slot OS update (`p4:/mzd-boot/os.next -> os`), Stage 1 bootloader / `p3`
-//! Stage 2 overlay refresh, and seamless in-place `MZB1 v1 -> v2` upgrades.
+//! Power-cut-safe single-slot OS update (`p4:/mzd-boot/os.next -> os`) directly from a single-file
+//! `.mzd` OS bundle, plus Bootloader / `p3` Boot Menu / Recovery refresh and `MZB1 v1 -> v2` upgrades.
 
 use super::payloads::{
-    classify_stage2_overlay_filename, ensure_persist_dirs, p3_stage2_overlay_matches_sha256,
+    MAX_RECOVERY_OVERLAY_BYTES, classify_stage2_overlay_filename, ensure_persist_dirs,
+    open_mzd_bundle, p3_stage2_overlay_matches_sha256, read_verified_mzd_entry,
     recover_interrupted_os_swap, remove_dir_or_file_nofollow, sync_os_partition_durable,
 };
-use super::staging::{OsStageRequest, StageProgressRange, stage_os_into_dir_with_progress};
+use super::staging::{StageProgressRange, stage_os_from_mzd_with_progress};
 use super::{
     MzdBootFlashReport, PathAProgressPhase, SingleSlotUpdateOptions, SingleSlotUpdateReport,
     Stage1UpdateReport, read_prefix_512,
@@ -14,7 +15,7 @@ use super::{
 use crate::sha256::{Digest, Sha256};
 use crate::{
     DEFAULT_STAGE1_CMDLINE, OptionA2Error, SECTOR_SIZE, Stage1InstallOptions, WriteSafetyAuth,
-    inspect_installed_stage1_mzd1, install_stage1_toob, validate_factory_sector0,
+    inspect_installed_stage1_mzd1, install_stage1_toob_bytes, validate_factory_sector0,
     write_atomic_regular_backup,
 };
 use mzd_boot_layout::mzb1::{MZB1_STAGE1_ABI_V2, Mzb1ControlBlock, Mzb1NextAction};
@@ -22,10 +23,12 @@ use mzd_boot_layout::mzb1_io::{
     read_legacy_v1_mzb1_from_boot1, read_mzb1_from_boot1, update_mzb1_atomic_on_boot1,
     write_mzb1_atomic_to_boot1,
 };
+use mzd_boot_layout::mzd1::MZD1_MAX_BYTES;
 use mzd_boot_layout::os_meta::{
     DefaultOs, FACTORY_SECTOR0_REL_PATH, OS_DIR_REL_PATH, OS_NEXT_DIR_REL_PATH,
     OS_PREV_DIR_REL_PATH,
 };
+use mzd_boot_menu::mzd_boot_kexec::kexec::MzdBundleReader;
 use std::fs;
 use std::path::Path;
 
@@ -34,7 +37,7 @@ use std::path::Path;
 #[derive(Debug, Clone, Copy)]
 pub struct Stage2OverlayRefresh<'a> {
     pub p3_rw_dir: &'a Path,
-    pub overlay_path: &'a Path,
+    pub overlay_bytes: &'a [u8],
     pub expected_sha256: Option<Digest>,
 }
 
@@ -43,7 +46,7 @@ pub struct Stage2OverlayRefresh<'a> {
 pub struct Stage1UpdateOptions<'a> {
     pub ffx00_target: &'a Path,
     pub factory_sector0: &'a [u8; SECTOR_SIZE],
-    pub stage1_bin_path: &'a Path,
+    pub stage1_bytes: &'a [u8],
     pub expected_stage1_sha256: Option<Digest>,
     pub expected_stock_sha256: Option<Digest>,
     pub boot1_path: Option<&'a Path>,
@@ -54,19 +57,14 @@ pub struct Stage1UpdateOptions<'a> {
 fn refresh_p3_stage2_overlay_if_changed(
     refresh: Stage2OverlayRefresh<'_>,
 ) -> Result<bool, OptionA2Error> {
-    let ov_bytes = fs::read(refresh.overlay_path).map_err(|e| {
-        OptionA2Error::Io(format!(
-            "read stage2_overlay {}: {e}",
-            refresh.overlay_path.display()
-        ))
-    })?;
-    let target_name = classify_stage2_overlay_filename(&ov_bytes)?;
-    let actual_ov_sha = Sha256::hash_bytes(&ov_bytes);
+    let ov_bytes = refresh.overlay_bytes;
+    let target_name = classify_stage2_overlay_filename(ov_bytes)?;
+    let actual_ov_sha = Sha256::hash_bytes(ov_bytes);
     if let Some(exp) = refresh.expected_sha256
         && actual_ov_sha != exp
     {
         return Err(OptionA2Error::IntegrityMismatch(format!(
-            "stage2_overlay SHA-256 mismatch (expected {exp}, got {actual_ov_sha})"
+            "Boot Menu / Recovery SHA-256 mismatch (expected {exp}, got {actual_ov_sha})"
         )));
     }
     if p3_stage2_overlay_matches_sha256(refresh.p3_rw_dir, actual_ov_sha) {
@@ -81,40 +79,34 @@ fn refresh_p3_stage2_overlay_if_changed(
         "stage2-overlay.cpio.gz"
     };
     let _ = fs::remove_file(factory_dir.join(sibling));
-    write_atomic_regular_backup(&factory_dir.join(target_name), &ov_bytes)?;
+    write_atomic_regular_backup(&factory_dir.join(target_name), ov_bytes)?;
     // Flush p3 ext4 journal + block cache durably BEFORE touching `/dev/ffx00` NAND!
     sync_os_partition_durable(&factory_dir);
     Ok(true)
 }
 
-/// Update Stage 1 `mzd-stage1.bin` in `/dev/ffx00` (~2 s via Stage-0 Stock-first 2-entry TOOB),
-/// performing **zero NAND writes** when the live installed Stage 1 SHA-256 already matches!
-/// Optionally refreshes `p3:/mzd-boot/factory/stage2-overlay.cpio[.gz]` when `p3_rw_overlay` is
-/// provided and its SHA-256 changed.
+/// Update Bootloader (`boot/loader.bin`) in `/dev/ffx00` (~2 s via Stage-0 Stock-first 2-entry
+/// TOOB), performing **zero NAND writes** when the live installed Bootloader SHA-256 already
+/// matches! Optionally refreshes `p3:/mzd-boot/factory/stage2-overlay.cpio[.gz]` when
+/// `p3_rw_overlay` is provided and its SHA-256 changed.
 pub fn update_stage1_bootloader(
     opts: &Stage1UpdateOptions<'_>,
 ) -> Result<Stage1UpdateReport, OptionA2Error> {
     validate_factory_sector0(opts.factory_sector0)?;
-    let s1_bytes = fs::read(opts.stage1_bin_path).map_err(|e| {
-        OptionA2Error::Io(format!(
-            "read stage1_bin {}: {e}",
-            opts.stage1_bin_path.display()
-        ))
-    })?;
-    let s1_hdr = mzd_boot_layout::mzd1::parse_and_verify_mzd1(&s1_bytes)
+    let s1_hdr = mzd_boot_layout::mzd1::parse_and_verify_mzd1(opts.stage1_bytes)
         .map_err(|e| OptionA2Error::IntegrityMismatch(format!("MZD1 verify failed: {e}")))?;
     if u32::from(s1_hdr.abi_ver) < MZB1_STAGE1_ABI_V2 {
         return Err(OptionA2Error::InvalidInput(format!(
-            "stage1_bin ABI v{} is too old for MZB1 v2 single-slot (requires abi_ver >= {MZB1_STAGE1_ABI_V2})",
+            "bootloader ABI v{} is too old for MZB1 v2 (requires abi_ver >= {MZB1_STAGE1_ABI_V2})",
             s1_hdr.abi_ver
         )));
     }
-    let target_sha = Sha256::hash_bytes(&s1_bytes);
+    let target_sha = Sha256::hash_bytes(opts.stage1_bytes);
     if let Some(exp) = opts.expected_stage1_sha256
         && target_sha != exp
     {
         return Err(OptionA2Error::IntegrityMismatch(format!(
-            "stage1_bin SHA-256 mismatch (expected {exp}, got {target_sha})"
+            "bootloader SHA-256 mismatch (expected {exp}, got {target_sha})"
         )));
     }
 
@@ -135,9 +127,9 @@ pub fn update_stage1_bootloader(
         });
     }
 
-    let rep = install_stage1_toob(
+    let rep = install_stage1_toob_bytes(
         opts.ffx00_target,
-        opts.stage1_bin_path,
+        opts.stage1_bytes,
         opts.factory_sector0,
         &Stage1InstallOptions {
             cmdline: DEFAULT_STAGE1_CMDLINE.to_string(),
@@ -161,6 +153,7 @@ pub fn update_stage1_bootloader(
 
 fn resolve_mzb1_update_mode(
     opts: &SingleSlotUpdateOptions,
+    has_bundled_loader: bool,
 ) -> Result<(bool, Option<Mzb1ControlBlock>), OptionA2Error> {
     let existing_v2 = read_mzb1_from_boot1(&opts.boot1_path, opts.auth.allow_regular_file)
         .map_err(OptionA2Error::Io)?;
@@ -171,49 +164,90 @@ fn resolve_mzb1_update_mode(
         read_legacy_v1_mzb1_from_boot1(&opts.boot1_path, opts.auth.allow_regular_file)
             .map_err(OptionA2Error::Io)?
     {
-        if opts.stage1_bin_path.is_none() {
+        if !has_bundled_loader {
             return Err(OptionA2Error::SafetyInterlock(
-                "upgrading legacy MZB1 v1 car to single-slot MZB1 v2 requires a v2 stage1_bin_path"
+                "upgrading legacy MZB1 v1 install to MZB1 v2 requires an OS bundle with boot/loader.bin"
                     .to_string(),
             ));
         }
         return Ok((true, Some(v1_blk)));
     }
     Err(OptionA2Error::SafetyInterlock(format!(
-        "single-slot OS update requires a valid MZB1 v2 (or legacy v1) control block on {}",
+        "OS update requires a valid MZB1 v2 (or legacy v1) control block on {}",
         opts.boot1_path.display()
     )))
 }
 
-fn validate_optional_stage1_for_update(
+struct VerifiedUpdateBootPayloads {
+    mzd_boot_version: Option<String>,
+    stage1_bytes: Option<(Vec<u8>, Digest)>,
+    overlay_bytes: Option<(Vec<u8>, Digest)>,
+}
+
+fn validate_optional_boot_payloads_from_mzd(
+    reader: &mut MzdBundleReader,
     opts: &SingleSlotUpdateOptions,
-) -> Result<Option<String>, OptionA2Error> {
-    if let Some(ref s1_path) = opts.stage1_bin_path {
-        let s1_bytes = fs::read(s1_path).map_err(|e| {
-            OptionA2Error::Io(format!("read stage1_bin {}: {e}", s1_path.display()))
-        })?;
-        let s1_hdr = mzd_boot_layout::mzd1::parse_and_verify_mzd1(&s1_bytes)
+) -> Result<VerifiedUpdateBootPayloads, OptionA2Error> {
+    let manifest = reader.manifest().clone();
+    if opts.allow_p3_overlay_refresh
+        && manifest.stage2_overlay.is_some()
+        && manifest.stage1_bin.is_none()
+    {
+        return Err(OptionA2Error::InvalidInput(
+            "Boot Menu / Recovery image requires paired Bootloader (boot/loader.bin)".to_string(),
+        ));
+    }
+
+    let mut stage1_bytes = None;
+    let mut overlay_bytes = None;
+    let mzd_boot_version = if let (Some(s1_rel), Some(s1_sha)) =
+        (manifest.stage1_bin.as_ref(), manifest.sha256.stage1_bin)
+    {
+        let bytes = read_verified_mzd_entry(
+            reader,
+            s1_rel.as_str(),
+            s1_sha,
+            MZD1_MAX_BYTES as u64,
+            "bootloader loader.bin",
+        )?;
+        let hdr = mzd_boot_layout::mzd1::parse_and_verify_mzd1(&bytes)
             .map_err(|e| OptionA2Error::IntegrityMismatch(format!("MZD1 verify failed: {e}")))?;
-        if u32::from(s1_hdr.abi_ver) < MZB1_STAGE1_ABI_V2 {
+        if u32::from(hdr.abi_ver) < MZB1_STAGE1_ABI_V2 {
             return Err(OptionA2Error::InvalidInput(format!(
-                "stage1_bin ABI v{} is too old for MZB1 v2 single-slot (requires abi_ver >= {MZB1_STAGE1_ABI_V2})",
-                s1_hdr.abi_ver
+                "bootloader ABI v{} is too old for MZB1 v2 (requires abi_ver >= {MZB1_STAGE1_ABI_V2})",
+                hdr.abi_ver
             )));
         }
-        if let Some(exp) = opts.expected_stage1_sha256 {
-            let actual = Sha256::hash_bytes(&s1_bytes);
-            if actual != exp {
-                return Err(OptionA2Error::IntegrityMismatch(format!(
-                    "stage1_bin SHA-256 mismatch (expected {exp}, got {actual})"
-                )));
-            }
+        let ver = hdr.semver_string();
+        stage1_bytes = Some((bytes, s1_sha));
+        if opts.allow_p3_overlay_refresh
+            && let (Some(ov_rel), Some(ov_sha)) = (
+                manifest.stage2_overlay.as_ref(),
+                manifest.sha256.stage2_overlay,
+            )
+        {
+            let ov = read_verified_mzd_entry(
+                reader,
+                ov_rel.as_str(),
+                ov_sha,
+                MAX_RECOVERY_OVERLAY_BYTES,
+                "Boot Menu / Recovery image",
+            )?;
+            let _ = classify_stage2_overlay_filename(&ov)?;
+            overlay_bytes = Some((ov, ov_sha));
         }
-        return Ok(Some(s1_hdr.semver_string()));
-    }
-    if let Ok(Some(live_s1)) = inspect_installed_stage1_mzd1(&opts.ffx00_path) {
-        return Ok(Some(live_s1.header.semver_string()));
-    }
-    Ok(None)
+        Some(ver)
+    } else if let Ok(Some(live_s1)) = inspect_installed_stage1_mzd1(&opts.ffx00_path) {
+        Some(live_s1.header.semver_string())
+    } else {
+        None
+    };
+
+    Ok(VerifiedUpdateBootPayloads {
+        mzd_boot_version,
+        stage1_bytes,
+        overlay_bytes,
+    })
 }
 
 fn atomic_rotate_os_dirs(
@@ -277,30 +311,15 @@ fn commit_mzb1_v2_after_update(
     Ok(())
 }
 
-/// Power-cut-safe single-slot OS update on `mmcblk0p4:/mzd-boot/os/` (also supports seamless
-/// in-place `MZB1 v1 -> MZB1 v2` upgrades from legacy A/B cars!):
-/// 1. Validates `MZB1 v2` (or valid legacy `MZB1 v1` paired with a `v2` Stage 1 binary) upfront.
-/// 2. Reconciles any interrupted prior swap (`recover_interrupted_os_swap`).
-/// 3. Stages complete new OS into `p4:/mzd-boot/os.next/{boot,rootfs,meta.toml}` + readback verify + sync.
-/// 4. Atomically rotates `os -> os.prev` (if present) and `os.next -> os` + dir `fsync` + sync.
-/// 5. Optionally refreshes `p3:/mzd-boot/factory/stage2-overlay.*` and flashes `MZD1 v2` Stage 1
-///    (`0` NAND writes when installed Stage 1 SHA-256 already matches!).
-/// 6. Atomically commits `MZB1 v2` (`trial_pending = true`, `boot_attempts = 0`,
-///    `default_os = Custom`, `next_action = InstallComplete`, `min_stage1_abi = 2`).
-/// 7. Strictly AFTER `os/` + `MZD1 v2` + `MZB1 v2` are committed: removes `os.prev/` and any
-///    retired legacy `p4:/mzd-boot/slots/` + `p4:/mzd-boot/boot-state.toml`.
+/// Power-cut-safe single-slot OS update on `mmcblk0p4:/mzd-boot/os/` directly from a single-file
+/// `.mzd` OS bundle (with zero temp files and seamless `MZB1 v1 -> v2` upgrades).
 pub fn execute_single_slot_update(
     opts: &SingleSlotUpdateOptions,
 ) -> Result<SingleSlotUpdateReport, OptionA2Error> {
     execute_single_slot_update_with_progress(opts, |_, _| {})
 }
 
-/// Progress-reporting variant of [`execute_single_slot_update`]: emits strictly monotonic
-/// `(PathAProgressPhase, pct)` snapshots weighted to real-car `MMC04G` wall-clock durations from
-/// `0%` (`Preparing`) through incremental writeback `rootfs.tar` extraction (`2%..72%`), readback
-/// tree verification (`72%..80%`), incremental boot-file staging (`80%..91%`), durable flush &
-/// atomic swap (`91%..94%`), optional Stage 1 update (`94%..97%`), `MZB1 v2` finalize (`97%`),
-/// and `100%` (`Done`).
+/// Progress-reporting variant of [`execute_single_slot_update`].
 pub fn execute_single_slot_update_with_progress<F>(
     opts: &SingleSlotUpdateOptions,
     mut on_progress: F,
@@ -309,36 +328,21 @@ where
     F: FnMut(PathAProgressPhase, u8),
 {
     on_progress(PathAProgressPhase::Preparing, 0);
-    if opts.allow_p3_overlay_refresh
-        && opts.stage2_overlay_path.is_some()
-        && opts.stage1_bin_path.is_none()
-    {
-        return Err(OptionA2Error::InvalidInput(
-            "stage2_overlay_path requires paired stage1_bin_path during single-slot OS update"
-                .to_string(),
-        ));
-    }
-
     on_progress(PathAProgressPhase::Verifying, 1);
-    let (upgraded_from_v1, v1_template) = resolve_mzb1_update_mode(opts)?;
-    // Validate optional Stage 1 image (including ABI >= 2) UPFRONT BEFORE mutating p4!
-    let staged_mzd_boot_ver = validate_optional_stage1_for_update(opts)?;
+    let mut reader = open_mzd_bundle(&opts.bundle_path)?;
+    let has_bundled_loader = reader.manifest().stage1_bin.is_some();
+    let (upgraded_from_v1, v1_template) = resolve_mzb1_update_mode(opts, has_bundled_loader)?;
+    let boot_payloads = validate_optional_boot_payloads_from_mzd(&mut reader, opts)?;
 
     on_progress(PathAProgressPhase::Preparing, 2);
     ensure_persist_dirs(&opts.p4_dir)?;
     let _ = recover_interrupted_os_swap(&opts.p4_dir)?;
 
-    let (os_meta, rootfs_tree_sha) = stage_os_into_dir_with_progress(
-        &OsStageRequest {
-            p4_dir: &opts.p4_dir,
-            os_rel: OS_NEXT_DIR_REL_PATH,
-            spec: &opts.os_spec,
-            kernel_path: &opts.slot_kernel_path,
-            dtb_path: &opts.slot_dtb_path,
-            initramfs_path: opts.slot_initramfs_path.as_deref(),
-            cmdline: opts.slot_cmdline.as_deref(),
-            mzd_boot_version: staged_mzd_boot_ver.as_deref(),
-        },
+    let (os_meta, rootfs_tree_sha) = stage_os_from_mzd_with_progress(
+        &mut reader,
+        &opts.p4_dir,
+        OS_NEXT_DIR_REL_PATH,
+        boot_payloads.mzd_boot_version.as_deref(),
         StageProgressRange {
             extract_start: 2,
             extract_end: 72,
@@ -348,15 +352,14 @@ where
         },
         &mut on_progress,
     )?;
+    // Drop the `.mzd` file handle immediately before durable sync / unlink / RO remount!
+    drop(reader);
 
     let mzd_boot_dir = opts.p4_dir.join("mzd-boot");
     let os_dir = opts.p4_dir.join(OS_DIR_REL_PATH);
     let os_next = opts.p4_dir.join(OS_NEXT_DIR_REL_PATH);
     let os_prev = opts.p4_dir.join(OS_PREV_DIR_REL_PATH);
 
-    // Flush staged `os.next/` metadata durably BEFORE touching the live `os/` directory!
-    // Because `rootfs.tar` extraction + boot files already drained data pages incrementally via
-    // `sync_file_range`, this barrier only commits residual ext4 metadata (~0.5 s vs 14.35 s).
     on_progress(PathAProgressPhase::InstallingOs, 91);
     sync_os_partition_durable(&mzd_boot_dir);
 
@@ -364,25 +367,22 @@ where
     atomic_rotate_os_dirs(&mzd_boot_dir, &os_dir, &os_next, &os_prev)?;
 
     let mut mzd_boot_flash = None;
-    if let Some(ref s1_path) = opts.stage1_bin_path {
+    if let Some((ref s1_bytes, s1_sha)) = boot_payloads.stage1_bytes {
         on_progress(PathAProgressPhase::UpdatingBootloader, 94);
         let factory_s0 = read_prefix_512(&opts.p3_dir.join(FACTORY_SECTOR0_REL_PATH))?;
-        let p3_rw_overlay = if opts.allow_p3_overlay_refresh {
-            opts.stage2_overlay_path
-                .as_deref()
-                .map(|overlay_path| Stage2OverlayRefresh {
-                    p3_rw_dir: opts.p3_dir.as_path(),
-                    overlay_path,
-                    expected_sha256: opts.expected_stage2_overlay_sha256,
-                })
-        } else {
-            None
-        };
+        let p3_rw_overlay = boot_payloads
+            .overlay_bytes
+            .as_ref()
+            .map(|(ov_bytes, ov_sha)| Stage2OverlayRefresh {
+                p3_rw_dir: opts.p3_dir.as_path(),
+                overlay_bytes: ov_bytes.as_slice(),
+                expected_sha256: Some(*ov_sha),
+            });
         let upd = update_stage1_bootloader(&Stage1UpdateOptions {
             ffx00_target: &opts.ffx00_path,
             factory_sector0: &factory_s0,
-            stage1_bin_path: s1_path,
-            expected_stage1_sha256: opts.expected_stage1_sha256,
+            stage1_bytes: s1_bytes.as_slice(),
+            expected_stage1_sha256: Some(s1_sha),
             expected_stock_sha256: opts.expected_stock_sha256,
             boot1_path: Some(&opts.boot1_path),
             p3_rw_overlay,
@@ -398,7 +398,7 @@ where
     on_progress(PathAProgressPhase::Finalizing, 97);
     commit_mzb1_v2_after_update(opts, v1_template)?;
 
-    // Strictly AFTER `os/` + `MZD1 v2` + `MZB1 v2` are durably committed: remove `os.prev/` and
+    // Strictly AFTER `os/` + Bootloader + `MZB1 v2` are durably committed: remove `os.prev/` and
     // reclaim retired legacy A/B `slots/` + `boot-state.toml` if present!
     let _ = remove_dir_or_file_nofollow(&os_prev)?;
     let mut cleaned_legacy_slots = false;

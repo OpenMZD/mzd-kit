@@ -44,8 +44,49 @@ pub struct CpioZstExtractReport {
 }
 
 /// Extract a unified OS initramfs (multi-frame RFC 8878 Zstandard and/or raw SVR4 `newc`/`crc`
-/// CPIO) directly into `dst_dir` with single-pass SHA-256 verification, hardlink 1-inode
-/// preservation, strict path/device validation, and optional incremental eMMC writeback pacing.
+/// CPIO) from any streaming [`Read`] source (e.g. a bounded `.mzd` ZIP entry) directly into
+/// `dst_dir` with single-pass SHA-256 verification, hardlink 1-inode preservation, strict
+/// path/device validation, and optional incremental eMMC writeback pacing.
+pub fn extract_cpio_zst_reader_to_dir_with_writeback<R, F>(
+    reader: R,
+    label: &str,
+    total_bytes: u64,
+    dst_dir: &Path,
+    expected_sha256: Option<Digest>,
+    writeback: TarWritebackMode,
+    on_progress: F,
+) -> Result<CpioZstExtractReport, OptionA2Error>
+where
+    R: Read,
+    F: FnMut(u64, u64),
+{
+    if total_bytes == 0 || total_bytes > MAX_CPIO_ZST_COMPRESSED_BYTES {
+        return Err(OptionA2Error::InvalidInput(format!(
+            "initramfs archive {label} size {total_bytes} outside 1..={MAX_CPIO_ZST_COMPRESSED_BYTES}"
+        )));
+    }
+    fs::create_dir_all(dst_dir)
+        .map_err(|e| OptionA2Error::Io(format!("create_dir_all {}: {e}", dst_dir.display())))?;
+    let mut pacer = match writeback {
+        TarWritebackMode::Disabled => None,
+        TarWritebackMode::Incremental => Some(WritebackPacer::new(OsWritebackBackend, total_bytes)),
+    };
+    let mut sink = CpioSink::Disk(DiskExtractor::new(dst_dir, total_bytes, &mut pacer));
+    run_cpio_zst_reader(
+        reader,
+        label,
+        total_bytes,
+        expected_sha256,
+        MAX_CPIO_ZST_UNCOMPRESSED_BYTES,
+        MAX_ZSTD_WINDOW_BYTES,
+        &mut sink,
+        on_progress,
+    )
+}
+
+/// Extract a unified OS initramfs file directly into `dst_dir` with single-pass SHA-256
+/// verification, hardlink 1-inode preservation, strict path/device validation, and optional
+/// incremental eMMC writeback pacing.
 pub fn extract_cpio_zst_to_dir_with_writeback<F>(
     archive_path: &Path,
     dst_dir: &Path,
@@ -57,20 +98,15 @@ where
     F: FnMut(u64, u64),
 {
     let total_bytes = validate_archive_regular_file(archive_path)?;
-    fs::create_dir_all(dst_dir)
-        .map_err(|e| OptionA2Error::Io(format!("create_dir_all {}: {e}", dst_dir.display())))?;
-    let mut pacer = match writeback {
-        TarWritebackMode::Disabled => None,
-        TarWritebackMode::Incremental => Some(WritebackPacer::new(OsWritebackBackend, total_bytes)),
-    };
-    let mut sink = CpioSink::Disk(DiskExtractor::new(dst_dir, total_bytes, &mut pacer));
-    run_cpio_zst_stream(
-        archive_path,
+    let file = File::open(archive_path)
+        .map_err(|e| OptionA2Error::Io(format!("open {}: {e}", archive_path.display())))?;
+    extract_cpio_zst_reader_to_dir_with_writeback(
+        file,
+        &archive_path.display().to_string(),
         total_bytes,
+        dst_dir,
         expected_sha256,
-        MAX_CPIO_ZST_UNCOMPRESSED_BYTES,
-        MAX_ZSTD_WINDOW_BYTES,
-        &mut sink,
+        writeback,
         on_progress,
     )
 }
@@ -107,12 +143,19 @@ pub fn verify_cpio_zst_bytes(
     verify_cpio_zst_reader(bytes, total_bytes, "initramfs", expected_sha256)
 }
 
-fn verify_cpio_zst_reader<R: Read>(
+/// Stream-verify a unified OS initramfs from any [`Read`] source without buffering in RAM or
+/// writing to disk, enforcing `<= MAX_CPIO_ZST_COMPRESSED_BYTES` and full Zstd/CPIO checks.
+pub fn verify_cpio_zst_reader<R: Read>(
     reader: R,
     total_bytes: u64,
     label: &str,
     expected_sha256: Option<Digest>,
 ) -> Result<CpioZstExtractReport, OptionA2Error> {
+    if total_bytes == 0 || total_bytes > MAX_CPIO_ZST_COMPRESSED_BYTES {
+        return Err(OptionA2Error::InvalidInput(format!(
+            "initramfs archive {label} size {total_bytes} outside 1..={MAX_CPIO_ZST_COMPRESSED_BYTES}"
+        )));
+    }
     let mut sink = CpioSink::<OsWritebackBackend>::VerifyOnly(VerifySink::default());
     let rep = run_cpio_zst_reader(
         reader,
@@ -149,8 +192,11 @@ where
         .map_err(|e| OptionA2Error::Io(format!("create_dir_all {}: {e}", dst_dir.display())))?;
     let mut pacer: Option<WritebackPacer<OsWritebackBackend>> = None;
     let mut sink = CpioSink::Disk(DiskExtractor::new(dst_dir, total_bytes, &mut pacer));
-    run_cpio_zst_stream(
-        archive_path,
+    let file = File::open(archive_path)
+        .map_err(|e| OptionA2Error::Io(format!("open {}: {e}", archive_path.display())))?;
+    run_cpio_zst_reader(
+        file,
+        &archive_path.display().to_string(),
         total_bytes,
         expected_sha256,
         max_uncompressed,
@@ -334,33 +380,6 @@ fn decode_zstd_frame<R: Read, B: WritebackBackend, F: FnMut(u64, u64)>(
     Ok(())
 }
 
-fn run_cpio_zst_stream<B, F>(
-    archive_path: &Path,
-    total_archive_bytes: u64,
-    expected_sha256: Option<Digest>,
-    max_uncompressed: u64,
-    max_window: u64,
-    sink: &mut CpioSink<'_, B>,
-    on_progress: F,
-) -> Result<CpioZstExtractReport, OptionA2Error>
-where
-    B: WritebackBackend,
-    F: FnMut(u64, u64),
-{
-    let file = File::open(archive_path)
-        .map_err(|e| OptionA2Error::Io(format!("open {}: {e}", archive_path.display())))?;
-    run_cpio_zst_reader(
-        file,
-        &archive_path.display().to_string(),
-        total_archive_bytes,
-        expected_sha256,
-        max_uncompressed,
-        max_window,
-        sink,
-        on_progress,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 fn run_cpio_zst_reader<R, B, F>(
     reader: R,
@@ -430,6 +449,11 @@ where
 
     let (extracted_files, extracted_bytes, hardlinks_linked) = sink.finish(&mut progress);
     let (archive_sha256, archive_bytes) = source.finalize()?;
+    if archive_bytes > MAX_CPIO_ZST_COMPRESSED_BYTES {
+        return Err(OptionA2Error::InvalidInput(format!(
+            "initramfs archive {label} compressed size {archive_bytes} exceeds cap {MAX_CPIO_ZST_COMPRESSED_BYTES}"
+        )));
+    }
     if let Some(exp) = expected_sha256.filter(|exp| archive_sha256 != *exp) {
         return Err(OptionA2Error::IntegrityMismatch(format!(
             "initramfs archive {label} SHA-256 mismatch during extract (expected {exp}, got {archive_sha256})"

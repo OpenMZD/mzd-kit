@@ -4,7 +4,9 @@
 use super::*;
 use crate::OptionA2Error;
 use crate::cpio::{CPIO_MODE_REG_EXEC, CpioEntry, build_newc_archive};
+use crate::path_a::tests::write_stored_test_zip;
 use crate::sha256::Sha256;
+use mzd_boot_menu::mzd_boot_kexec::kexec::BUNDLE_README_TEXT;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 
@@ -74,58 +76,66 @@ fn maybe_gzip_overlay(cpio_bytes: Vec<u8>) -> (Vec<u8>, &'static str) {
         }
         let out = child.wait_with_output().unwrap();
         assert!(out.status.success());
-        (out.stdout, "stage2-overlay.cpio.gz")
+        (out.stdout, "boot/recovery.cpio.gz")
     } else {
-        (cpio_bytes, "stage2-overlay.cpio")
+        (cpio_bytes, "boot/recovery.cpio")
     }
 }
 
-fn write_verified_bundle_fixture(dir: &Path, overlay_bytes: &[u8], stage2_name: &str) {
-    fs::create_dir_all(dir).unwrap();
-
+fn write_mzd_reexec_fixture(
+    out: &Path,
+    overlay_bytes: &[u8],
+    recovery_entry: &str,
+    tamper_manifest_sha: bool,
+) -> String {
     let mut zimg = vec![0u8; 256];
     zimg[0x24..0x28].copy_from_slice(&crate::ARM_ZIMAGE_MAGIC_LE);
     zimg[0x28..0x2c].copy_from_slice(&0u32.to_le_bytes());
     zimg[0x2c..0x30].copy_from_slice(&256u32.to_le_bytes());
-    fs::write(dir.join("zImage"), &zimg).unwrap();
     let k_sha = Sha256::hash_bytes(&zimg);
 
-    // Minimal valid FDT v17 header with empty structure block.
     let mut dtb = vec![0u8; 64];
     dtb[0..4].copy_from_slice(&crate::FDT_MAGIC_BE);
-    dtb[4..8].copy_from_slice(&64u32.to_be_bytes()); // totalsize
-    dtb[8..12].copy_from_slice(&40u32.to_be_bytes()); // off_dt_struct
-    dtb[12..16].copy_from_slice(&60u32.to_be_bytes()); // off_dt_strings
-    dtb[16..20].copy_from_slice(&40u32.to_be_bytes()); // off_mem_rsvmap
-    dtb[20..24].copy_from_slice(&17u32.to_be_bytes()); // version
-    dtb[24..28].copy_from_slice(&16u32.to_be_bytes()); // last_comp_version
-    dtb[32..36].copy_from_slice(&0u32.to_be_bytes()); // size_dt_strings
-    dtb[36..40].copy_from_slice(&20u32.to_be_bytes()); // size_dt_struct
-    // FDT_BEGIN_NODE(""), FDT_END_NODE, FDT_END
+    dtb[4..8].copy_from_slice(&64u32.to_be_bytes());
+    dtb[8..12].copy_from_slice(&40u32.to_be_bytes());
+    dtb[12..16].copy_from_slice(&60u32.to_be_bytes());
+    dtb[16..20].copy_from_slice(&40u32.to_be_bytes());
+    dtb[20..24].copy_from_slice(&17u32.to_be_bytes());
+    dtb[24..28].copy_from_slice(&16u32.to_be_bytes());
+    dtb[32..36].copy_from_slice(&0u32.to_be_bytes());
+    dtb[36..40].copy_from_slice(&20u32.to_be_bytes());
     dtb[40..44].copy_from_slice(&1u32.to_be_bytes());
     dtb[44..48].copy_from_slice(&0u32.to_be_bytes());
     dtb[48..52].copy_from_slice(&2u32.to_be_bytes());
     dtb[52..56].copy_from_slice(&9u32.to_be_bytes());
-    fs::write(dir.join("board.dtb"), &dtb).unwrap();
     let d_sha = Sha256::hash_bytes(&dtb);
 
-    // Minimal valid MZD1 v2 stage1_bin.
     let payload = vec![0x11u8; 256];
     let s1 = mzd_boot_layout::mzd1::build_synthetic_mzd1_image(2, 0, 0, 2, &payload);
-    fs::write(dir.join("mzd-stage1.bin"), &s1).unwrap();
     let s1_sha = Sha256::hash_bytes(&s1);
 
-    fs::write(dir.join(stage2_name), overlay_bytes).unwrap();
-    let ov_sha = Sha256::hash_bytes(overlay_bytes);
+    let ov_sha = if tamper_manifest_sha {
+        "ff".repeat(32)
+    } else {
+        Sha256::hash_bytes(overlay_bytes).to_hex()
+    };
 
     let manifest = format!(
-        "schema = 1\nid = \"greenlight\"\nname = \"Greenlight\"\nversion = \"2.0.0\"\nboard = \"mazda-gen1-imx6q\"\nkernel = \"zImage\"\ndtb = \"board.dtb\"\nstage1_bin = \"mzd-stage1.bin\"\nstage2_overlay = \"{stage2_name}\"\n\n[sha256]\nkernel = \"{k_sha}\"\ndtb = \"{d_sha}\"\nstage1_bin = \"{s1_sha}\"\nstage2_overlay = \"{ov_sha}\"\n"
+        "schema = 2\nid = \"greenlight\"\nname = \"Greenlight\"\nversion = \"2.0.0\"\nboard = \"mazda-gen1-imx6q\"\n\
+         [files]\n\"os/zImage\" = \"{k_sha}\"\n\"os/board.dtb\" = \"{d_sha}\"\n\"boot/loader.bin\" = \"{s1_sha}\"\n\"{recovery_entry}\" = \"{ov_sha}\"\n"
     );
-    fs::write(dir.join("cmu-boot.toml"), manifest).unwrap();
-    let sums = format!(
-        "{k_sha}  zImage\n{d_sha}  board.dtb\n{s1_sha}  mzd-stage1.bin\n{ov_sha}  {stage2_name}\n"
+    write_stored_test_zip(
+        out,
+        &[
+            ("README.txt", BUNDLE_README_TEXT.as_bytes()),
+            ("manifest.toml", manifest.as_bytes()),
+            ("os/zImage", &zimg),
+            ("os/board.dtb", &dtb),
+            ("boot/loader.bin", &s1),
+            (recovery_entry, overlay_bytes),
+        ],
     );
-    fs::write(dir.join("SHA256SUMS"), sums).unwrap();
+    ov_sha
 }
 
 #[test]
@@ -188,17 +198,24 @@ fn usb_reexec_staging_handles_identical_and_newer_gzipped_upgrade() {
         data: &old_elf,
     }])
     .unwrap();
-    let b_same = base.join("bundle-same");
-    write_verified_bundle_fixture(&b_same, &same_cpio, "stage2-overlay.cpio");
+    let b_same = base.join("bundle-same.mzd");
+    let same_ov_sha = write_mzd_reexec_fixture(&b_same, &same_cpio, "boot/recovery.cpio", false);
     fs::write(&staged, b"stale").unwrap();
     assert_eq!(
-        stage_verified_usb_mzd_boot_for_reexec(&b_same, &self_exe, &staged, &sentinel, &argv)
-            .expect("identical SHA must succeed as UpToDate"),
+        stage_verified_mzd_overlay_for_reexec(
+            &b_same,
+            Some(&same_ov_sha),
+            &self_exe,
+            &staged,
+            &sentinel,
+            &argv,
+        )
+        .expect("identical SHA must succeed as UpToDate"),
         UsbReexecDecision::UpToDate { sha256: old_sha }
     );
     assert!(!staged.exists(), "stale staged file must be removed");
 
-    // 2. Different SHA-256 inside gzipped `stage2-overlay.cpio.gz` -> ReadyToExec with exact SHA,
+    // 2. Different SHA-256 inside gzipped `boot/recovery.cpio.gz` -> ReadyToExec with exact SHA,
     //    0700 perms, and readback bytes!
     let new_cpio = build_newc_archive(&[CpioEntry {
         name: "mzd-boot",
@@ -207,10 +224,17 @@ fn usb_reexec_staging_handles_identical_and_newer_gzipped_upgrade() {
     }])
     .unwrap();
     let (ov_bytes, ov_name) = maybe_gzip_overlay(new_cpio);
-    let b_new = base.join("bundle-new");
-    write_verified_bundle_fixture(&b_new, &ov_bytes, ov_name);
-    let dec = stage_verified_usb_mzd_boot_for_reexec(&b_new, &self_exe, &staged, &sentinel, &argv)
-        .expect("newer verified USB mzd-boot must stage cleanly");
+    let b_new = base.join("bundle-new.mzd");
+    let new_ov_sha = write_mzd_reexec_fixture(&b_new, &ov_bytes, ov_name, false);
+    let dec = stage_verified_mzd_overlay_for_reexec(
+        &b_new,
+        Some(&new_ov_sha),
+        &self_exe,
+        &staged,
+        &sentinel,
+        &argv,
+    )
+    .expect("newer verified .mzd mzd-boot must stage cleanly");
     assert_eq!(
         dec,
         UsbReexecDecision::ReadyToExec {
@@ -229,14 +253,28 @@ fn usb_reexec_staging_handles_identical_and_newer_gzipped_upgrade() {
     // 3. Loop prevention: `--usb-reexec` argv OR sentinel file short-circuits immediately.
     let argv_reexec = build_usb_reexec_argv(&argv);
     assert_eq!(
-        stage_verified_usb_mzd_boot_for_reexec(&b_new, &self_exe, &staged, &sentinel, &argv_reexec)
-            .unwrap(),
+        stage_verified_mzd_overlay_for_reexec(
+            &b_new,
+            Some(&new_ov_sha),
+            &self_exe,
+            &staged,
+            &sentinel,
+            &argv_reexec,
+        )
+        .unwrap(),
         UsbReexecDecision::AlreadyReexeced
     );
     fs::write(&sentinel, b"1\n").unwrap();
     assert_eq!(
-        stage_verified_usb_mzd_boot_for_reexec(&b_new, &self_exe, &staged, &sentinel, &argv)
-            .unwrap(),
+        stage_verified_mzd_overlay_for_reexec(
+            &b_new,
+            Some(&new_ov_sha),
+            &self_exe,
+            &staged,
+            &sentinel,
+            &argv,
+        )
+        .unwrap(),
         UsbReexecDecision::AlreadyReexeced
     );
 
@@ -261,11 +299,13 @@ fn usb_reexec_staging_fails_closed_on_corrupt_elf_wrong_arch_and_bad_sums() {
         data: b"#!/bin/sh\necho not an elf\n",
     }])
     .unwrap();
-    let b_corrupt = base.join("bundle-corrupt-elf");
-    write_verified_bundle_fixture(&b_corrupt, &bad_cpio, "stage2-overlay.cpio");
+    let b_corrupt = base.join("bundle-corrupt-elf.mzd");
+    write_mzd_reexec_fixture(&b_corrupt, &bad_cpio, "boot/recovery.cpio", false);
     assert!(
-        stage_verified_usb_mzd_boot_for_reexec(&b_corrupt, &self_exe, &staged, &sentinel, &argv)
-            .is_err()
+        stage_verified_mzd_overlay_for_reexec(
+            &b_corrupt, None, &self_exe, &staged, &sentinel, &argv
+        )
+        .is_err()
     );
 
     // 2. Dynamically-linked ARM32 ELF (has PT_INTERP) MUST fail closed for Stock 3.0.35 PID 1!
@@ -277,7 +317,7 @@ fn usb_reexec_staging_fails_closed_on_corrupt_elf_wrong_arch_and_bad_sums() {
     x86_elf[18..20].copy_from_slice(&62u16.to_le_bytes());
     assert!(validate_stage2_arm32_static_elf(&x86_elf).is_err());
 
-    // 4. Tampered SHA256SUMS entry MUST fail closed!
+    // 4. Tampered manifest.toml [files] SHA-256 MUST fail closed!
     let new_cpio = build_newc_archive(&[CpioEntry {
         name: "mzd-boot",
         mode: CPIO_MODE_REG_EXEC,
@@ -285,59 +325,42 @@ fn usb_reexec_staging_fails_closed_on_corrupt_elf_wrong_arch_and_bad_sums() {
     }])
     .unwrap();
     let (ov_bytes, ov_name) = maybe_gzip_overlay(new_cpio);
-    let b_bad_sums = base.join("bundle-bad-sums");
-    write_verified_bundle_fixture(&b_bad_sums, &ov_bytes, ov_name);
-    fs::write(
-        b_bad_sums.join("SHA256SUMS"),
-        format!("{}  {ov_name}\n", "ff".repeat(32)),
-    )
-    .unwrap();
+    let b_bad_sha = base.join("bundle-bad-sha.mzd");
+    write_mzd_reexec_fixture(&b_bad_sha, &ov_bytes, ov_name, true);
     assert!(matches!(
-        stage_verified_usb_mzd_boot_for_reexec(&b_bad_sums, &self_exe, &staged, &sentinel, &argv),
+        stage_verified_mzd_overlay_for_reexec(
+            &b_bad_sha, None, &self_exe, &staged, &sentinel, &argv
+        ),
         Err(OptionA2Error::IntegrityMismatch(_))
     ));
 
-    // 5. Direct overlay-only reexec helper (`stage_verified_overlay_mzd_boot_for_reexec`) stages
-    //    without re-reading kernel/dtb/initramfs (avoiding double 30-64 MiB bundle hash) while
-    //    still enforcing SHA256SUMS cross-check, TOCTOU hash, and bundle_dir containment!
-    let b_direct = base.join("bundle-direct-overlay");
-    fs::create_dir_all(&b_direct).unwrap();
-    let direct_ov = b_direct.join(ov_name);
-    fs::write(&direct_ov, &ov_bytes).unwrap();
-    let direct_ov_sha = crate::sha256::Sha256::hash_bytes(&ov_bytes).to_hex();
-    fs::write(
-        b_direct.join("SHA256SUMS"),
-        format!("{direct_ov_sha}  {ov_name}\n"),
-    )
-    .unwrap();
-    // Notice: no cmu-boot.toml/zImage/initramfs in b_direct proves zero redundant full-bundle hash!
+    // 5. TOCTOU expected_overlay_sha256 mismatch and symlinked .mzd MUST fail closed!
+    let b_ok = base.join("bundle-ok.mzd");
+    write_mzd_reexec_fixture(&b_ok, &ov_bytes, ov_name, false);
     assert!(matches!(
-        stage_verified_overlay_mzd_boot_for_reexec(
-            &b_direct,
-            &direct_ov,
-            &direct_ov_sha,
+        stage_verified_mzd_overlay_for_reexec(
+            &b_ok,
+            Some(&"aa".repeat(32)),
             &self_exe,
             &staged,
             &sentinel,
             &argv,
         ),
-        Ok(UsbReexecDecision::ReadyToExec { .. })
+        Err(OptionA2Error::IntegrityMismatch(_))
     ));
-    // Escaping overlay path outside bundle_dir MUST fail closed!
-    let outside_ov = base.join("outside-overlay.cpio.gz");
-    fs::write(&outside_ov, &ov_bytes).unwrap();
-    assert!(matches!(
-        stage_verified_overlay_mzd_boot_for_reexec(
-            &b_direct,
-            &outside_ov,
-            &direct_ov_sha,
+    let sym_bundle = base.join("symlink-bundle.mzd");
+    std::os::unix::fs::symlink(&b_ok, &sym_bundle).unwrap();
+    assert!(
+        stage_verified_mzd_overlay_for_reexec(
+            &sym_bundle,
+            None,
             &self_exe,
             &staged,
             &sentinel,
             &argv,
-        ),
-        Err(OptionA2Error::ForbiddenTarget(_))
-    ));
+        )
+        .is_err()
+    );
 
     let _ = fs::remove_dir_all(&base);
 }
