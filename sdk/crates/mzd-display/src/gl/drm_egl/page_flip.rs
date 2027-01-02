@@ -1,19 +1,23 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Non-blocking DRM/KMS VSync page-flip, GBM BO framebuffer caching, and atomic overlay exit.
+//! Non-blocking DRM/KMS VSync page-flip (pure UAPI ioctl + `drm_event_vblank` read),
+//! GBM BO framebuffer caching, and atomic overlay exit.
 
+use super::super::egl_common::EGL_FALSE;
 use super::atomic::AtomicCommitBuilder;
 use super::ffi::{
-    drm_fb_destroy_callback, page_flip_handler, DrmEventContext, DrmFbData, GbmBo, PageFlipState,
-    DRM_EVENT_CONTEXT_VERSION, DRM_MODE_ATOMIC_NONBLOCK, DRM_MODE_PAGE_FLIP_EVENT, EGL_FALSE,
-    GBM_FORMAT_XRGB8888,
+    drm_fb_destroy_callback, DrmFbData, GbmBo, DRM_MODE_ATOMIC_NONBLOCK, GBM_FORMAT_XRGB8888,
 };
 use super::DrmEglDisplay;
 use crate::drm_common::{compute_swap_telemetry, FlipSubmission, SwapTelemetry};
 use crate::error::DisplayError;
+use crate::linux_drm_uapi::{
+    drm_mode_addfb2, drm_mode_page_flip, drm_mode_setcrtc, DrmEventHeader, DrmEventVblank,
+    DRM_EVENT_FLIP_COMPLETE, DRM_MODE_PAGE_FLIP_EVENT,
+};
 use core::ffi::{c_int, c_void};
 use std::io;
+use std::mem::size_of;
 use std::os::unix::io::AsRawFd;
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 impl DrmEglDisplay {
@@ -31,37 +35,22 @@ impl DrmEglDisplay {
             let handle = (self.libs.gbm.bo_get_handle)(bo).u32_;
             let fd = self.drm_file.as_raw_fd();
 
-            let handles = [handle, 0, 0, 0];
-            let pitches = [stride, 0, 0, 0];
-            let offsets = [0u32; 4];
-            let mut fb_id: u32 = 0;
-
-            let rc = (self.libs.drm.add_fb2)(
+            let fb_id = drm_mode_addfb2(
                 fd,
                 w,
                 h,
                 GBM_FORMAT_XRGB8888,
-                handles.as_ptr(),
-                pitches.as_ptr(),
-                offsets.as_ptr(),
-                &mut fb_id,
-                0,
-            );
-            if rc != 0 {
-                let rc2 = (self.libs.drm.add_fb)(fd, w, h, 24, 32, stride, handle, &mut fb_id);
-                if rc2 != 0 {
-                    return Err(DisplayError::Drm(format!(
-                        "drmModeAddFB2/AddFB failed for GBM BO ({w}x{h} stride={stride} handle={handle}): {}",
-                        io::Error::last_os_error()
-                    )));
-                }
-            }
+                [handle, 0, 0, 0],
+                [stride, 0, 0, 0],
+                [0; 4],
+            )
+            .map_err(|e| {
+                DisplayError::Drm(format!(
+                    "DRM_IOCTL_MODE_ADDFB2 failed for GBM BO ({w}x{h} stride={stride} handle={handle}): {e}"
+                ))
+            })?;
 
-            let fb_data = Box::new(DrmFbData {
-                drm_fd: fd,
-                fb_id,
-                rm_fb: self.libs.drm.rm_fb,
-            });
+            let fb_data = Box::new(DrmFbData { drm_fd: fd, fb_id });
             (self.libs.gbm.bo_set_user_data)(
                 bo,
                 Box::into_raw(fb_data) as *mut c_void,
@@ -78,29 +67,21 @@ impl DrmEglDisplay {
         t_submit: Instant,
     ) -> Result<FlipSubmission, DisplayError> {
         self.disable_direct_overlay_sync();
-        let fd = self.drm_file.as_raw_fd();
-        let mut conn_id = self.connector_id;
-        let rc = unsafe {
-            (self.libs.drm.set_crtc)(
-                fd,
-                self.crtc_id,
-                fb_id,
-                0,
-                0,
-                &mut conn_id,
-                1,
-                &mut self.mode,
-            )
-        };
-        if rc != 0 {
+        if let Err(e) = drm_mode_setcrtc(
+            self.drm_file.as_raw_fd(),
+            self.crtc_id,
+            fb_id,
+            0,
+            0,
+            self.connector_id,
+            self.mode,
+        ) {
             unsafe {
                 (self.libs.gbm.surface_release_buffer)(self.gbm_surface, next_bo);
             }
             return Err(DisplayError::Drm(format!(
-                "initial drmModeSetCrtc(crtc={}, fb={}) failed: {}",
-                self.crtc_id,
-                fb_id,
-                io::Error::last_os_error()
+                "initial DRM_IOCTL_MODE_SETCRTC(crtc={}, fb={}) failed: {e}",
+                self.crtc_id, fb_id
             )));
         }
         if let Some(old_front) = self.flip_tracker.on_initial_modeset(next_bo) {
@@ -134,25 +115,27 @@ impl DrmEglDisplay {
         );
         builder.push_plane_disable(&caps.overlay);
 
-        self.flip_state.waiting.store(true, Ordering::Release);
-        self.flip_state.vsync_us.store(0, Ordering::Release);
-        self.pending_submit_instant = Some(t_submit);
-        let user_data = (&*self.flip_state) as *const PageFlipState as usize as u64;
-        if builder
-            .commit(
-                self.drm_file.as_raw_fd(),
-                DRM_MODE_ATOMIC_NONBLOCK | DRM_MODE_PAGE_FLIP_EVENT,
-                user_data,
-            )
-            .is_ok()
-        {
-            self.flip_tracker.on_flip_submitted(next_bo);
-            self.overlay_flip.on_gles_exit_flip_submitted();
-            return true;
+        let cookie = self.next_flip_cookie();
+        match builder.commit(
+            self.drm_file.as_raw_fd(),
+            DRM_MODE_ATOMIC_NONBLOCK | DRM_MODE_PAGE_FLIP_EVENT,
+            cookie,
+        ) {
+            Ok(()) => {
+                self.pending_flip_cookie = Some(cookie);
+                self.pending_vsync_us = None;
+                self.pending_submit_instant = Some(t_submit);
+                self.flip_tracker.on_flip_submitted(next_bo);
+                self.overlay_flip.on_gles_exit_flip_submitted();
+                true
+            }
+            Err(e) => {
+                eprintln!(
+                    "mzd-display: atomic DP-FG overlay exit failed (falling back to sync disable): {e}"
+                );
+                false
+            }
         }
-        self.flip_state.waiting.store(false, Ordering::Release);
-        self.pending_submit_instant = None;
-        false
     }
 
     fn submit_page_flip_or_recover(
@@ -162,55 +145,37 @@ impl DrmEglDisplay {
         t_submit: Instant,
     ) -> Result<FlipSubmission, DisplayError> {
         let fd = self.drm_file.as_raw_fd();
-        self.flip_state.waiting.store(true, Ordering::Release);
-        self.flip_state.vsync_us.store(0, Ordering::Release);
-        self.pending_submit_instant = Some(t_submit);
-        let state_ptr = (&*self.flip_state) as *const PageFlipState as *mut c_void;
-        let flip_rc = unsafe {
-            (self.libs.drm.page_flip)(fd, self.crtc_id, fb_id, DRM_MODE_PAGE_FLIP_EVENT, state_ptr)
-        };
-
-        if flip_rc == 0 {
+        let cookie = self.next_flip_cookie();
+        if drm_mode_page_flip(fd, self.crtc_id, fb_id, DRM_MODE_PAGE_FLIP_EVENT, cookie).is_ok() {
+            self.pending_flip_cookie = Some(cookie);
+            self.pending_vsync_us = None;
+            self.pending_submit_instant = Some(t_submit);
             self.flip_tracker.on_flip_submitted(next_bo);
             self.overlay_flip.on_gles_flip_submitted();
             return Ok(FlipSubmission::Pending);
         }
 
         // CRTC lost mode (e.g., external preemption) — recover cleanly via SetCrtc.
-        self.flip_state.waiting.store(false, Ordering::Release);
-        self.pending_submit_instant = None;
-        let mut conn_id = self.connector_id;
-        let set_rc = unsafe {
-            (self.libs.drm.set_crtc)(
-                fd,
-                self.crtc_id,
-                fb_id,
-                0,
-                0,
-                &mut conn_id,
-                1,
-                &mut self.mode,
-            )
-        };
-        if set_rc == 0 {
-            if let Some(old_front) = self.flip_tracker.on_set_crtc_recovery(next_bo) {
-                unsafe {
-                    (self.libs.gbm.surface_release_buffer)(self.gbm_surface, old_front);
+        match drm_mode_setcrtc(fd, self.crtc_id, fb_id, 0, 0, self.connector_id, self.mode) {
+            Ok(()) => {
+                if let Some(old_front) = self.flip_tracker.on_set_crtc_recovery(next_bo) {
+                    unsafe {
+                        (self.libs.gbm.surface_release_buffer)(self.gbm_surface, old_front);
+                    }
                 }
+                Ok(FlipSubmission::Completed(
+                    self.record_sync_completion(t_submit),
+                ))
             }
-            Ok(FlipSubmission::Completed(
-                self.record_sync_completion(t_submit),
-            ))
-        } else {
-            unsafe {
-                (self.libs.gbm.surface_release_buffer)(self.gbm_surface, next_bo);
+            Err(e) => {
+                unsafe {
+                    (self.libs.gbm.surface_release_buffer)(self.gbm_surface, next_bo);
+                }
+                Err(DisplayError::Drm(format!(
+                    "DRM_IOCTL_MODE_PAGE_FLIP and fallback SETCRTC both failed (crtc={}, fb={}): {e}",
+                    self.crtc_id, fb_id
+                )))
             }
-            Err(DisplayError::Drm(format!(
-                "drmModePageFlip and fallback SetCrtc both failed (crtc={}, fb={}): {}",
-                self.crtc_id,
-                fb_id,
-                io::Error::last_os_error()
-            )))
         }
     }
 
@@ -227,7 +192,7 @@ impl DrmEglDisplay {
         if ok == EGL_FALSE {
             return Err(DisplayError::Gl(format!(
                 "eglSwapBuffers failed (eglError=0x{:x})",
-                unsafe { (self.libs.egl.get_error)() }
+                unsafe { (self.libs.egl.core.get_error)() }
             )));
         }
 
@@ -258,96 +223,94 @@ impl DrmEglDisplay {
             if self.try_atomic_overlay_exit(next_bo, fb_id, t_submit) {
                 return Ok(FlipSubmission::Pending);
             }
-            // Fallback if atomic exit failed: synchronously disable DP-FG before SetCrtc/page_flip.
             self.disable_direct_overlay_sync();
         }
 
         self.submit_page_flip_or_recover(next_bo, fb_id, t_submit)
     }
 
-    pub(in crate::gl) fn poll_flip(&mut self) -> Result<Option<SwapTelemetry>, DisplayError> {
-        if !self.is_flip_pending() {
-            return Ok(None);
-        }
+    fn read_drm_flip_events(&mut self) -> Result<(), DisplayError> {
         let fd = self.drm_file.as_raw_fd();
-        let mut evctx = DrmEventContext {
-            version: DRM_EVENT_CONTEXT_VERSION,
-            vblank_handler: None,
-            page_flip_handler: Some(page_flip_handler),
-        };
-        let mut pfd = libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-
-        // Drain all already-ready DRM events non-blockingly (bounded so stray events never spin).
-        for _ in 0..8 {
-            if !self.is_flip_pending() {
+        let mut buf = [0u8; 1024];
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut c_void, buf.len()) };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if matches!(
+                err.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            ) {
+                return Ok(());
+            }
+            return Err(DisplayError::Io(err));
+        }
+        let total = n as usize;
+        let mut off = 0usize;
+        while off + size_of::<DrmEventHeader>() <= total {
+            // SAFETY: `buf` has at least `size_of::<DrmEventHeader>()` bytes at `off`.
+            let hdr: DrmEventHeader = unsafe {
+                core::ptr::read_unaligned(buf.as_ptr().add(off) as *const DrmEventHeader)
+            };
+            let ev_len = hdr.length as usize;
+            if ev_len < size_of::<DrmEventHeader>() || off + ev_len > total {
                 break;
             }
-            pfd.revents = 0;
-            let prc = unsafe { libc::poll(&mut pfd, 1, 0) };
-            if prc < 0 {
-                let err = io::Error::last_os_error();
-                if err.raw_os_error() == Some(libc::EINTR) {
-                    continue;
+            if hdr.type_ == DRM_EVENT_FLIP_COMPLETE && ev_len >= size_of::<DrmEventVblank>() {
+                // SAFETY: `ev_len >= size_of::<DrmEventVblank>()` and `off + ev_len <= total`.
+                let ev: DrmEventVblank = unsafe {
+                    core::ptr::read_unaligned(buf.as_ptr().add(off) as *const DrmEventVblank)
+                };
+                if self.pending_flip_cookie == Some(ev.user_data) {
+                    self.pending_vsync_us = Some(
+                        u64::from(ev.tv_sec)
+                            .saturating_mul(1_000_000)
+                            .saturating_add(u64::from(ev.tv_usec)),
+                    );
+                    self.pending_flip_cookie = None;
                 }
-                return Err(DisplayError::Io(err));
             }
-            if prc == 0 {
-                break;
-            }
-            if (pfd.revents & libc::POLLIN) != 0 {
-                let _ = unsafe { (self.libs.drm.handle_event)(fd, &mut evctx) };
-            } else if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
-                return Err(DisplayError::Drm(
-                    "DRM fd reported POLLERR/POLLHUP while polling VSync flip".to_string(),
-                ));
-            } else {
-                break;
-            }
+            off += ev_len;
         }
-
-        if !self.is_flip_pending() {
-            Ok(Some(self.finish_completed_flip()))
-        } else {
-            Ok(None)
-        }
+        Ok(())
     }
 
-    pub(in crate::gl) fn wait_flip(
+    fn drain_flip_events(
         &mut self,
-        timeout: Duration,
+        timeout: Option<Duration>,
     ) -> Result<Option<SwapTelemetry>, DisplayError> {
         if !self.is_flip_pending() {
             return Ok(None);
         }
         let fd = self.drm_file.as_raw_fd();
-        let mut evctx = DrmEventContext {
-            version: DRM_EVENT_CONTEXT_VERSION,
-            vblank_handler: None,
-            page_flip_handler: Some(page_flip_handler),
-        };
         let mut pfd = libc::pollfd {
             fd,
             events: libc::POLLIN,
             revents: 0,
         };
-        let deadline = Instant::now().checked_add(timeout);
+        let deadline = timeout.and_then(|t| Instant::now().checked_add(t));
+        let mut nonblocking_reads = 0usize;
 
         while self.is_flip_pending() {
-            let rem_ms = match deadline {
-                Some(dl) => match dl.checked_duration_since(Instant::now()) {
-                    Some(rem) if !rem.is_zero() => {
-                        rem.as_millis().clamp(1, i32::MAX as u128) as c_int
+            let poll_ms: c_int = match timeout {
+                None => {
+                    if nonblocking_reads >= 8 {
+                        break;
                     }
-                    _ => break,
+                    nonblocking_reads += 1;
+                    0
+                }
+                Some(_) => match deadline {
+                    Some(dl) => match dl.checked_duration_since(Instant::now()) {
+                        Some(rem) if !rem.is_zero() => {
+                            rem.as_millis().clamp(1, i32::MAX as u128) as c_int
+                        }
+                        _ => break,
+                    },
+                    None => i32::MAX,
                 },
-                None => i32::MAX,
             };
+
             pfd.revents = 0;
-            let prc = unsafe { libc::poll(&mut pfd, 1, rem_ms) };
+            let prc = unsafe { libc::poll(&mut pfd, 1, poll_ms) };
             if prc < 0 {
                 let err = io::Error::last_os_error();
                 if err.raw_os_error() == Some(libc::EINTR) {
@@ -359,7 +322,7 @@ impl DrmEglDisplay {
                 break;
             }
             if (pfd.revents & libc::POLLIN) != 0 {
-                let _ = unsafe { (self.libs.drm.handle_event)(fd, &mut evctx) };
+                self.read_drm_flip_events()?;
             } else if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
                 return Err(DisplayError::Drm(
                     "DRM fd reported POLLERR/POLLHUP while waiting for VSync flip".to_string(),
@@ -374,6 +337,17 @@ impl DrmEglDisplay {
         } else {
             Ok(None)
         }
+    }
+
+    pub(in crate::gl) fn poll_flip(&mut self) -> Result<Option<SwapTelemetry>, DisplayError> {
+        self.drain_flip_events(None)
+    }
+
+    pub(in crate::gl) fn wait_flip(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Option<SwapTelemetry>, DisplayError> {
+        self.drain_flip_events(Some(timeout))
     }
 
     pub(in crate::gl) fn swap_buffers(&mut self) -> Result<SwapTelemetry, DisplayError> {
@@ -423,8 +397,7 @@ impl DrmEglDisplay {
             .take()
             .map(|t0| now.saturating_duration_since(t0).as_micros() as u64)
             .unwrap_or(0);
-        let ts = self.flip_state.vsync_us.load(Ordering::Acquire);
-        let kernel_vsync_us = (ts != 0).then_some(ts);
+        let kernel_vsync_us = self.pending_vsync_us.take().filter(|&ts| ts != 0);
 
         let frame_delta_us = match (kernel_vsync_us, self.last_vsync_us) {
             (Some(cur), Some(prev)) if cur >= prev => cur - prev,

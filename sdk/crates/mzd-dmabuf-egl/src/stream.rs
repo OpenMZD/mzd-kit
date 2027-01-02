@@ -200,18 +200,24 @@ impl DmabufTextureStream {
     /// - Superseded unpresented frames are released immediately (`latest-frame-wins`).
     /// - If EGLImage binding fails on a new slot, the previous bound frame remains untouched and
     ///   the bad slot is immediately released back to the producer.
-    /// - On peer disconnect (EOF/error), all EGLImages are destroyed BEFORE DMABUF FDs close, the
+    /// - On peer EOF (`UnexpectedEof`), all EGLImages are destroyed BEFORE DMABUF FDs close, the
     ///   socket is marked disconnected (`!is_connected()`), and `Ok(None)` is returned so callers
     ///   can retry [`Self::reconnect`].
+    /// - On protocol corruption (`InvalidData` / `MSG_CTRUNC`) or socket I/O errors, detaches
+    ///   cleanly and propagates `Err(StreamError::Io(_))` fail-loud.
     pub fn poll_and_bind(&mut self) -> Result<Option<BoundTextureFrame>, StreamError> {
         for _ in 0..64 {
             let ev = match self.ipc.as_mut() {
                 Some(ipc) => match ipc.try_recv() {
                     Ok(Some(ev)) => ev,
                     Ok(None) => break,
-                    Err(_) => {
+                    Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
                         self.detach();
                         return Ok(None);
+                    }
+                    Err(e) => {
+                        self.detach();
+                        return Err(StreamError::Io(e));
                     }
                 },
                 None => return Ok(None),
@@ -305,7 +311,14 @@ impl DmabufTextureStream {
 
     fn send_release_one(&self, idx: u32) {
         if let Some(ref ipc) = self.ipc {
-            let _ = ipc.send_release(idx);
+            if let Err(e) = ipc.send_release(idx) {
+                if !matches!(
+                    e.kind(),
+                    io::ErrorKind::BrokenPipe | io::ErrorKind::NotConnected
+                ) {
+                    eprintln!("mzd-dmabuf-egl: DMABUF_CMD_RELEASE({idx}) failed: {e}");
+                }
+            }
         }
     }
 

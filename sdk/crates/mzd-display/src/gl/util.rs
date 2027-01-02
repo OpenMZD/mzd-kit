@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Shared low-level helpers for GL backends (zero-alloc Y-flip, C-string lookup, dynamic loader).
 
-#[cfg(target_os = "linux")]
-use core::ffi::CStr;
-use core::ffi::{c_char, c_void};
+use core::ffi::{c_char, c_void, CStr};
 use std::ffi::CString;
 
 /// Flip an `RGBA8888` image vertically in-place (OpenGL bottom-up -> `display.shm` top-down)
@@ -63,7 +61,7 @@ where
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub(super) fn last_dlerror() -> String {
     // SAFETY: `dlerror` returns either null or a valid NUL-terminated error string.
     unsafe {
@@ -95,7 +93,7 @@ pub(super) fn dlopen_any(candidates: &[&str], flags: libc::c_int) -> Result<*mut
 ///
 /// # Safety
 /// `handle` must be a valid `dlopen` handle and `T` must match the target symbol's C ABI signature.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub(super) unsafe fn dlsym_req<T: Copy>(handle: *mut c_void, symbol: &str) -> Result<T, String> {
     let csym = CString::new(symbol).map_err(|_| format!("invalid symbol: {symbol}"))?;
     let p = libc::dlsym(handle, csym.as_ptr());
@@ -103,19 +101,4 @@ pub(super) unsafe fn dlsym_req<T: Copy>(handle: *mut c_void, symbol: &str) -> Re
         return Err(format!("dlsym({symbol}) failed: {}", last_dlerror()));
     }
     Ok(core::mem::transmute_copy(&p))
-}
-
-/// Resolve an optional symbol from a live `dlopen` handle into a function pointer type `T`.
-///
-/// # Safety
-/// `handle` must be a valid `dlopen` handle and `T` must match the target symbol's C ABI signature.
-#[cfg(target_os = "linux")]
-pub(super) unsafe fn dlsym_opt<T: Copy>(handle: *mut c_void, symbol: &str) -> Option<T> {
-    let csym = CString::new(symbol).ok()?;
-    let p = libc::dlsym(handle, csym.as_ptr());
-    if p.is_null() {
-        None
-    } else {
-        Some(core::mem::transmute_copy(&p))
-    }
 }

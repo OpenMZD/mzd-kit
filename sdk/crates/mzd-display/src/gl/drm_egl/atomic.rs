@@ -2,11 +2,12 @@
 //! Linux DRM atomic plane discovery, zero-allocation commit builder, and GEM handle helpers.
 
 use super::ffi::{
-    drm_ioctl, DRM_IOCTL_GEM_CLOSE, DRM_IOCTL_MODE_ATOMIC, DRM_IOCTL_MODE_GETPLANE,
+    DRM_IOCTL_GEM_CLOSE, DRM_IOCTL_MODE_ATOMIC, DRM_IOCTL_MODE_GETPLANE,
     DRM_IOCTL_MODE_GETPLANERESOURCES, DRM_IOCTL_MODE_GETPROPERTY, DRM_IOCTL_MODE_OBJ_GETPROPERTIES,
     DRM_IOCTL_SET_CLIENT_CAP,
 };
 use crate::drm_common::DRM_FORMAT_NV12;
+use crate::linux_drm_uapi::drm_ioctl;
 use std::io;
 use std::os::unix::io::RawFd;
 

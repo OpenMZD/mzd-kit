@@ -34,6 +34,8 @@ pub mod drm_common;
 pub mod error;
 #[cfg(feature = "gl")]
 pub mod gl;
+#[cfg(target_os = "linux")]
+mod linux_drm_uapi;
 pub mod yield_ctrl;
 
 pub use display::Display;

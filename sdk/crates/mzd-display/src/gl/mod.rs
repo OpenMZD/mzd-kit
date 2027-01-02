@@ -19,6 +19,8 @@ mod direct_overlay;
 #[cfg(target_os = "linux")]
 mod drm_egl;
 #[cfg(target_os = "linux")]
+mod egl_common;
+#[cfg(target_os = "linux")]
 mod sim_linux;
 #[cfg(target_os = "macos")]
 mod sim_macos;

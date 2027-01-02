@@ -5,8 +5,7 @@
 //! Hard-won Vivante GC2000 / Etnaviv lessons preserved verbatim:
 //! - `NV12` / `YU12` (CODA960 H.264) -> `GL_TEXTURE_EXTERNAL_OES` with BT.709 limited-range hints.
 //! - `RG16` (`DRM_FORMAT_RGB565`, IPU2 IC Reverse camera) -> `GL_TEXTURE_2D` with
-//!   `DRM_FORMAT_MOD_LINEAR` (`0`) when `EGL_EXT_image_dma_buf_import_modifiers` is advertised,
-//!   plus automatic fallback retry without modifier attributes if the driver rejects `mod=0`.
+//!   `DRM_FORMAT_MOD_LINEAR` (`0`) when `EGL_EXT_image_dma_buf_import_modifiers` is advertised.
 //! - Generation + FD + geometry cache key prevents recycled FD aliasing across stream restarts.
 //! - Saves and restores `GL_ACTIVE_TEXTURE` around `glEGLImageTargetTexture2DOES` so caller GL
 //!   state is never silently clobbered.
@@ -225,7 +224,7 @@ impl EglDmabufImporter {
                 None
             };
             let (attribs, _len) = build_dmabuf_egl_attribs_with_modifier(frame, plane0_mod)?;
-            let mut img = unsafe {
+            let img = unsafe {
                 (self.procs.egl_create_image_khr)(
                     self.display,
                     EGL_NO_CONTEXT,
@@ -234,20 +233,6 @@ impl EglDmabufImporter {
                     attribs.as_ptr(),
                 )
             };
-            // Defensive fallback: if driver advertised modifiers ext but rejected explicit mod=0,
-            // retry once without modifier attributes.
-            if img == EGL_NO_IMAGE_KHR && plane0_mod.is_some() {
-                let (fallback_attribs, _) = build_dmabuf_egl_attribs_with_modifier(frame, None)?;
-                img = unsafe {
-                    (self.procs.egl_create_image_khr)(
-                        self.display,
-                        EGL_NO_CONTEXT,
-                        EGL_LINUX_DMA_BUF_EXT,
-                        ptr::null_mut(),
-                        fallback_attribs.as_ptr(),
-                    )
-                };
-            }
             if img == EGL_NO_IMAGE_KHR {
                 return Err(EglImportError::CreateImageFailed {
                     dmabuf_fd: frame.dmabuf_fd,
@@ -286,11 +271,10 @@ impl EglDmabufImporter {
         Ok(target)
     }
 
-    /// Destroy all cached `EGLImageKHR` handles belonging to `generation`.
-    pub fn evict_generation(&mut self, generation: u64) {
+    fn evict_where(&mut self, pred: impl Fn(&DmabufCacheKey) -> bool) {
         let mut idx = 0;
         while idx < self.cache.len() {
-            if self.cache[idx].0.generation == generation {
+            if pred(&self.cache[idx].0) {
                 let (_, img) = self.cache.swap_remove(idx);
                 unsafe {
                     let _ = (self.procs.egl_destroy_image_khr)(self.display, img);
@@ -301,19 +285,14 @@ impl EglDmabufImporter {
         }
     }
 
+    /// Destroy all cached `EGLImageKHR` handles belonging to `generation`.
+    pub fn evict_generation(&mut self, generation: u64) {
+        self.evict_where(|k| k.generation == generation);
+    }
+
     /// Destroy any cached `EGLImageKHR` bound to `dmabuf_fd`.
     pub fn evict_fd(&mut self, dmabuf_fd: i32) {
-        let mut idx = 0;
-        while idx < self.cache.len() {
-            if self.cache[idx].0.dmabuf_fd == dmabuf_fd {
-                let (_, img) = self.cache.swap_remove(idx);
-                unsafe {
-                    let _ = (self.procs.egl_destroy_image_khr)(self.display, img);
-                }
-            } else {
-                idx += 1;
-            }
-        }
+        self.evict_where(|k| k.dmabuf_fd == dmabuf_fd);
     }
 
     /// Destroy all cached `EGLImageKHR` handles.
