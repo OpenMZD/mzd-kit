@@ -49,6 +49,7 @@ typedef void (*setup_mm_fn)(char mode);
 #define PHYS_ANATOP      0x020c8000u
 #define PHYS_WDOG1       0x020bc000u
 #define PHYS_SDMA        0x020ec000u
+#define PHYS_ECSPI2      0x0200c000u /* Renesas VIP MCU SPI bus ONLY (never ECSPI1 0x02008000 SPI-NOR!) */
 #define PHYS_USB         0x02184000u
 #define PHYS_GPIO1       0x0209c000u
 #define PHYS_GPIO3       0x020a4000u
@@ -93,6 +94,48 @@ static void uart2_putc_mapped(volatile uint32_t *uart, char c) {
 
 static uint32_t rd_le32(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+/*
+ * Quiesce ECSPI2 (0x0200c000, Renesas VIP MCU bus; NEVER ECSPI1 0x02008000 SPI-NOR)
+ * after cpsid if and SDMA reset. If Stock 3.0.35 had an active VIP SPI transfer in flight,
+ * leaving ECSPI2_INTREG != 0 and stale RXFIFO words causes target spi_imx_probe() ->
+ * request_irq(64) to immediately invoke spi_imx_isr() while spi_imx->rx is still NULL.
+ * Mirrors Stage 1 ecspi2_quiesce_for_linux() register sequence.
+ */
+static void quiesce_ecspi2(volatile uint32_t *ccm, volatile uint32_t *ecspi2) {
+    const uint32_t ccgr1_ecspi2_mask = 0x3u << 2; /* CCM_CCGR1[3:2] = ecspi2_clk */
+    uint32_t ccgr1 = ccm[0x6c / 4];
+    int ungated_here = (ccgr1 & ccgr1_ecspi2_mask) == 0u;
+
+    if (ungated_here) {
+        ccm[0x6c / 4] = ccgr1 | ccgr1_ecspi2_mask;
+        __asm__ volatile("dsb\n\tisb" ::: "memory");
+    }
+
+    ecspi2[0x10 / 4] = 0u; /* INTREG = 0: mask all ECSPI2 IRQs */
+    ecspi2[0x14 / 4] = 0u; /* DMAREG = 0: disable SDMA requests */
+    ecspi2[0x1c / 4] = 0u; /* PERIODREG = 0 */
+    __asm__ volatile("dsb" ::: "memory");
+
+    /* If a 4 MHz VIP burst is actively shifting (CONREG.EN | CONREG.XCH), let it finish cleanly. */
+    if ((ecspi2[0x08 / 4] & ((1u << 0) | (1u << 2))) == ((1u << 0) | (1u << 2))) {
+        for (volatile unsigned i = 0u; i < 50000u; ++i) {
+            if ((ecspi2[0x08 / 4] & (1u << 2)) == 0u) break;
+        }
+    }
+
+    for (unsigned i = 0u; i < 64u && (ecspi2[0x18 / 4] & (1u << 3)) != 0u; ++i) {
+        (void)ecspi2[0x00 / 4]; /* Drain RXDATA while STATREG.RR (bit 3) is set */
+    }
+    ecspi2[0x18 / 4] = (1u << 7) | (1u << 6); /* STATREG W1C: TC | RO */
+    ecspi2[0x08 / 4] = 0u;                    /* CONREG = 0: disable & reset FIFOs */
+    __asm__ volatile("dsb" ::: "memory");
+
+    if (ungated_here) {
+        ccm[0x6c / 4] = (ccm[0x6c / 4] & ~ccgr1_ecspi2_mask) | (ccgr1 & ccgr1_ecspi2_mask);
+        __asm__ volatile("dsb" ::: "memory");
+    }
 }
 
 static inline uint32_t current_cpu_id(void) {
@@ -331,6 +374,7 @@ int init_module(void) {
     volatile uint32_t *anatop = (volatile uint32_t *)KSYM_ARM_IOREMAP(PHYS_ANATOP, 4096u, MT_DEVICE);
     volatile uint16_t *wdog1 = (volatile uint16_t *)KSYM_ARM_IOREMAP(PHYS_WDOG1, 4096u, MT_DEVICE);
     volatile uint32_t *sdma = (volatile uint32_t *)KSYM_ARM_IOREMAP(PHYS_SDMA, 4096u, MT_DEVICE);
+    volatile uint32_t *ecspi2 = (volatile uint32_t *)KSYM_ARM_IOREMAP(PHYS_ECSPI2, 4096u, MT_DEVICE);
     volatile uint32_t *usb = (volatile uint32_t *)KSYM_ARM_IOREMAP(PHYS_USB, 4096u, MT_DEVICE);
     volatile uint32_t *gpio4 = (volatile uint32_t *)KSYM_ARM_IOREMAP(PHYS_GPIO4, 4096u, MT_DEVICE);
     int want_cold_gpio = (flags & GLKX_FLAG_IBC_COLD_GPIO) != 0u;
@@ -343,7 +387,7 @@ int init_module(void) {
     volatile uint32_t *gpio5 = want_cold_gpio
         ? (volatile uint32_t *)KSYM_ARM_IOREMAP(PHYS_GPIO5, 4096u, MT_DEVICE)
         : NULL;
-    if (!uart2 || !src || !gpc || !ccm || !anatop || !wdog1 || !sdma || !usb || !gpio4 ||
+    if (!uart2 || !src || !gpc || !ccm || !anatop || !wdog1 || !sdma || !ecspi2 || !usb || !gpio4 ||
         (want_cold_gpio && (!gpio1 || !gpio3 || !gpio5))) {
         kprintk("oc_kexec_jump: critical MMIO ioremap failed, aborting safely\n");
         hdr[0] = 0u;
@@ -353,6 +397,7 @@ int init_module(void) {
         if (gpio1) KSYM_IOUNMAP(gpio1);
         if (gpio4) KSYM_IOUNMAP(gpio4);
         if (usb) KSYM_IOUNMAP(usb);
+        if (ecspi2) KSYM_IOUNMAP(ecspi2);
         if (sdma) KSYM_IOUNMAP(sdma);
         if (wdog1) KSYM_IOUNMAP(wdog1);
         if (anatop) KSYM_IOUNMAP(anatop);
@@ -377,6 +422,7 @@ int init_module(void) {
         if (gpio1) KSYM_IOUNMAP(gpio1);
         KSYM_IOUNMAP(gpio4);
         KSYM_IOUNMAP(usb);
+        KSYM_IOUNMAP(ecspi2);
         KSYM_IOUNMAP(sdma);
         KSYM_IOUNMAP(wdog1);
         KSYM_IOUNMAP(anatop);
@@ -436,6 +482,9 @@ int init_module(void) {
         for (volatile unsigned i = 0; i < 100000u; ++i) {
             if ((sdma[0x24 / 4] & 1u) == 0u) break;
         }
+    }
+    if (ccm && ecspi2) {
+        quiesce_ecspi2(ccm, ecspi2);
     }
     if (anatop && ccm && src && gpc) {
         uart2_putc_mapped(uart2, 'P');
