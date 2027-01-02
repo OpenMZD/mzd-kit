@@ -155,7 +155,9 @@ impl LvdsUart {
             &self.tio_rx_off
         };
         let rc = unsafe { libc::tcsetattr(self.file.as_raw_fd(), libc::TCSANOW, tio) };
-        if rc != 0 && !self.tcsetattr_err_logged {
+        if rc == 0 {
+            self.rx_enabled = enabled;
+        } else if !self.tcsetattr_err_logged {
             self.tcsetattr_err_logged = true;
             eprintln!(
                 "mzd-lvds: WARNING: tcsetattr(CREAD={}) failed: {}",
@@ -163,7 +165,6 @@ impl LvdsUart {
                 std::io::Error::last_os_error()
             );
         }
-        self.rx_enabled = enabled;
     }
 
     #[cfg(test)]

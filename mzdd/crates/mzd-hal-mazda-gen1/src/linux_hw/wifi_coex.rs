@@ -236,7 +236,6 @@ pub fn select_idle_wifi_stas_to_evict_excluding(
         .collect()
 }
 
-/// Backwards-compatible internal alias removed; callers pass protected MACs explicitly.
 /// Select every associated local AP STA except peers in `protected_macs` (active `:80`/`:22` TCP).
 pub(super) fn select_all_non_service_wifi_stas_to_evict(
     stations: &[WifiStationInfo],
