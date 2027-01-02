@@ -20,7 +20,6 @@ pub struct AudioHwTarget {
     pub step: u8,
     pub max_volume: u8,
     pub muted: bool,
-    pub duck_db: u8,
     pub bose_amp: bool,
 }
 
@@ -443,12 +442,6 @@ impl AudioController {
 
     pub fn hw_target(&self) -> AudioHwTarget {
         let active = self.active_stream();
-        let duck_db = match active {
-            AudioStream::Call => 24,
-            AudioStream::Voice => 18,
-            AudioStream::Nav | AudioStream::Chime => 12,
-            AudioStream::Media => 0,
-        };
         let tlv_muted = if self.bose_amp {
             self.volumes.stealth_muted
         } else {
@@ -458,7 +451,6 @@ impl AudioController {
             step: self.stream_volume(active),
             max_volume: self.max_volume(),
             muted: tlv_muted,
-            duck_db,
             bose_amp: self.bose_amp,
         }
     }

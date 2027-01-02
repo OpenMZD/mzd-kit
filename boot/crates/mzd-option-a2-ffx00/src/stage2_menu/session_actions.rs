@@ -59,10 +59,6 @@ pub(super) fn handle_boot_installed<S: BootControlStore, H: Stage2HardwareOps>(
     let target = match store.load() {
         Ok(Some(snap)) => match snap.os_meta {
             Some(meta) => Ok(meta),
-            None if snap.has_legacy_v1_mzb1 => Err(
-                "legacy MZB1 v1 install detected; plug in an OS USB drive to upgrade to single-slot MZB1 v2"
-                    .to_string(),
-            ),
             None => Err("no installed OS found in /mzd-boot/os/meta.toml".to_string()),
         },
         Ok(None) => Err("no installed OS found in /mzd-boot/os/meta.toml".to_string()),

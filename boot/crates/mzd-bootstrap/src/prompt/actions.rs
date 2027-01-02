@@ -93,7 +93,6 @@ fn execute_try(
         boot_mount_path: Some(args.usb_dir.clone()),
         quiesce_mount_path: args.usb_dir.clone(),
         extra_cmdline: Some("mzd_boot.live_usb=1".to_string()),
-        skip_bootloop_tracking: true,
         ..PlatformConfig::default()
     };
     let mut plat = native_platform(cfg);
@@ -443,17 +442,13 @@ fn fallthrough_user_msg(reason: &FallthroughReason) -> &'static str {
     match reason {
         FallthroughReason::BundleOpen(_) => "OS bundle on USB is missing or invalid.",
         FallthroughReason::Integrity(_) => "OS bundle failed integrity verification.",
-        FallthroughReason::AttemptsExhausted { .. } | FallthroughReason::CorruptState(_) => {
-            "Boot attempts limit reached on USB drive."
-        }
         FallthroughReason::ReverseEngaged | FallthroughReason::ReverseProbeFailed(_) => {
             "Shift out of Reverse and try again."
         }
-        FallthroughReason::EscapeHatchTriggered(_)
-        | FallthroughReason::EscapeProbeFailed(_)
-        | FallthroughReason::SkipOnceRequested => "Boot was canceled.",
-        FallthroughReason::StatePersistFailed(_)
-        | FallthroughReason::StorageQuiesceFailed(_)
+        FallthroughReason::EscapeHatchTriggered(_) | FallthroughReason::EscapeProbeFailed(_) => {
+            "Boot was canceled."
+        }
+        FallthroughReason::StorageQuiesceFailed(_)
         | FallthroughReason::KernelStagingFailed(_)
         | FallthroughReason::KexecFailed(_) => "USB drive could not be prepared for boot.",
     }

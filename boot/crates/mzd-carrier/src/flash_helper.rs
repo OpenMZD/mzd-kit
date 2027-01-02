@@ -8,7 +8,7 @@
 //! 3. Verified `stage2-overlay.cpio[.gz]` (carrying static ARMv7 musl `/mzd-boot`,
 //!    `/bin/mzd-carrier`, and `/lib/mzd-boot/oc_kexec_jump.ko`)
 
-use crate::kexec_stock::{KexecStockError, MAX_STOCK_INITRD_BYTES};
+use crate::kexec_stock::{KexecError, MAX_STOCK_INITRD_BYTES};
 use crate::sha256::{Digest, Sha256};
 
 /// Stage 2 interactive PID-1 executable path inside `stage2-overlay.cpio[.gz]`.
@@ -26,14 +26,14 @@ const fn align4(n: usize) -> usize {
     (n + 3) & !3
 }
 
-fn validate_scratch_dev_hint(raw: &str) -> Result<(), KexecStockError> {
+fn validate_scratch_dev_hint(raw: &str) -> Result<(), KexecError> {
     let valid = raw.starts_with("/dev/sd")
         && raw.len() >= 8
         && raw.len() <= 9
         && matches!(raw.as_bytes()[7], b'a'..=b'd')
         && (raw.len() == 8 || matches!(raw.as_bytes()[8], b'1'..=b'4'));
     if !valid {
-        return Err(KexecStockError::InvalidInput(format!(
+        return Err(KexecError::InvalidInput(format!(
             "invalid --scratch-dev `{raw}` (expected /dev/sd[a-d] or /dev/sd[a-d][1-4])"
         )));
     }
@@ -41,16 +41,16 @@ fn validate_scratch_dev_hint(raw: &str) -> Result<(), KexecStockError> {
 }
 
 /// Validate a 512-byte factory Stock 3.0.35 sector-0 `TOOB` (all entries strictly in `1..=7,788`).
-pub fn validate_factory_sector0_for_helper(sector0: &[u8; 512]) -> Result<(), KexecStockError> {
+pub fn validate_factory_sector0_for_helper(sector0: &[u8; 512]) -> Result<(), KexecError> {
     let magic = u32::from_le_bytes(sector0[0..4].try_into().unwrap());
     if magic != 0x424f_4f54 {
-        return Err(KexecStockError::InvalidInput(format!(
+        return Err(KexecError::InvalidInput(format!(
             "factory sector 0 missing TOOB magic (got 0x{magic:08x})"
         )));
     }
     let count = u32::from_le_bytes(sector0[4..8].try_into().unwrap()) as usize;
     if count == 0 || count > 22 {
-        return Err(KexecStockError::InvalidInput(format!(
+        return Err(KexecError::InvalidInput(format!(
             "factory sector 0 invalid entry count {count}"
         )));
     }
@@ -61,11 +61,11 @@ pub fn validate_factory_sector0_for_helper(sector0: &[u8; 512]) -> Result<(), Ke
         let esz = u32::from_le_bytes(sector0[off + 4..off + 8].try_into().unwrap());
         let start = u32::from_le_bytes(sector0[off + 12..off + 16].try_into().unwrap());
         let nsec = u32::from_le_bytes(sector0[off + 16..off + 20].try_into().unwrap());
-        let end = start.checked_add(nsec).ok_or_else(|| {
-            KexecStockError::InvalidInput("factory sector 0 overflow".to_string())
-        })?;
+        let end = start
+            .checked_add(nsec)
+            .ok_or_else(|| KexecError::InvalidInput("factory sector 0 overflow".to_string()))?;
         if esz != 20 || start < 1 || nsec == 0 || end > 7_789 {
-            return Err(KexecStockError::InvalidInput(format!(
+            return Err(KexecError::InvalidInput(format!(
                 "factory sector 0 entry[{i}] range [{start}..{end}) outside Stock 1..=7,788"
             )));
         }
@@ -74,7 +74,7 @@ pub fn validate_factory_sector0_for_helper(sector0: &[u8; 512]) -> Result<(), Ke
         }
     }
     if !has_kernel {
-        return Err(KexecStockError::InvalidInput(
+        return Err(KexecError::InvalidInput(
             "factory sector 0 missing type=0 kernel entry".to_string(),
         ));
     }
@@ -193,9 +193,7 @@ pub fn patch_cmdline_for_stage2_menu(stock_cmdline: &str, bench_stdin: bool) -> 
     tokens.join(" ")
 }
 
-fn build_stage2_action_env(
-    inputs: &Stage2OverlayBuildInputs<'_>,
-) -> Result<String, KexecStockError> {
+fn build_stage2_action_env(inputs: &Stage2OverlayBuildInputs<'_>) -> Result<String, KexecError> {
     let mut env_lines = vec![format!(
         "GL_FH_FACTORY_SECTOR0={FLASH_HELPER_DATA_DIR}/factory-sector0.bin"
     )];
@@ -211,7 +209,7 @@ fn build_stage2_action_env(
                 initial_screen.as_str(),
                 "menu" | "confirm-install" | "confirm-restore" | "recovery"
             ) {
-                return Err(KexecStockError::InvalidInput(format!(
+                return Err(KexecError::InvalidInput(format!(
                     "invalid --initial-screen `{initial_screen}` (expected menu, confirm-install, confirm-restore, or recovery)"
                 )));
             }
@@ -278,9 +276,9 @@ fn build_stage2_action_overlay(factory_sector0: &[u8; 512], action_env: &str) ->
 /// `stock_initrd` with 4-byte zero padding (matching `#38` Stage 1's exact concatenation order).
 pub fn build_stage2_overlay_initrd(
     inputs: &Stage2OverlayBuildInputs<'_>,
-) -> Result<Stage2OverlayBuildResult, KexecStockError> {
+) -> Result<Stage2OverlayBuildResult, KexecError> {
     if inputs.stock_initrd.len() < 16 {
-        return Err(KexecStockError::InvalidInput(
+        return Err(KexecError::InvalidInput(
             "stock_initrd is empty or too small for Stage 2 overlay".to_string(),
         ));
     }
@@ -289,7 +287,7 @@ pub fn build_stage2_overlay_initrd(
     if inputs.stage2_overlay.len() < 16
         || inputs.stage2_overlay.len() as u64 > MAX_STAGE2_OVERLAY_BYTES
     {
-        return Err(KexecStockError::InvalidInput(format!(
+        return Err(KexecError::InvalidInput(format!(
             "stage2_overlay size {} outside [16, {MAX_STAGE2_OVERLAY_BYTES}]",
             inputs.stage2_overlay.len()
         )));
@@ -298,7 +296,7 @@ pub fn build_stage2_overlay_initrd(
         || inputs.stage2_overlay.starts_with(b"070702");
     let overlay_is_gzip = inputs.stage2_overlay.starts_with(&[0x1f, 0x8b]);
     if !overlay_is_newc && !overlay_is_gzip {
-        return Err(KexecStockError::InvalidInput(
+        return Err(KexecError::InvalidInput(
             "stage2_overlay must be a gzipped or uncompressed SVR4 newc CPIO archive".to_string(),
         ));
     }
@@ -322,10 +320,10 @@ pub fn build_stage2_overlay_initrd(
         .and_then(|n| n.checked_add(pad2))
         .and_then(|n| n.checked_add(third.len()))
         .ok_or_else(|| {
-            KexecStockError::InvalidInput("Stage 2 overlay initrd size overflow".to_string())
+            KexecError::InvalidInput("Stage 2 overlay initrd size overflow".to_string())
         })?;
     if total_bytes > MAX_STOCK_INITRD_BYTES {
-        return Err(KexecStockError::InvalidInput(format!(
+        return Err(KexecError::InvalidInput(format!(
             "Stage 2 overlay initrd {total_bytes} bytes exceeds max {MAX_STOCK_INITRD_BYTES}"
         )));
     }

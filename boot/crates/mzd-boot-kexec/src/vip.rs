@@ -1,25 +1,25 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Best-effort Renesas VIP SPI `0x0030` + `DO_WDI` RAII keepalive guard for `mzd-carrier kexec-stock`.
+//! Canonical Renesas VIP MCU SPI (`/dev/spidev1.0`) frame codec, stop-and-wait link state
+//! machine, Linux `spidev` transport, and RAII `0x0030` + `DO_WDI` keepalive guard.
 //!
-//! When warm-kexecing from running Stock `74.00.324A` into Linux 7 (`mzd_boot.stock_pid1=1`)
-//! and then into the Stock `3.0.35` PID-1 Flash-Helper via `mzd-carrier kexec-stock`, the
-//! Renesas VIP MCU stays in active-mode (`~6.5–7 s` heartbeat watchdog, rather than cold-boot
-//! `20 s`). Starting this lightweight guard at `kexec-stock` entry sends `0x0030` immediately
-//! (`t = 0 ms`) and every `400 ms` during payload staging / CPIO packing / SHA-256 hashing, then
-//! cleanly joins the worker thread and closes `/dev/spidev1.0` strictly BEFORE `SYS_kexec_load` /
-//! `reboot(LINUX_REBOOT_CMD_KEXEC)`.
-//!
-//! Uses only `std` and `libc` ioctls (no SPI helper crates).
-//! Strictly permits ONLY `/dev/spidev1.0` (`ecspi2`); refuses `spidev0.*` (SPI-NOR).
+//! Strictly permits ONLY `/dev/spidev1.0` (`ecspi2 @ 0x0200c000`); refuses `spidev0.*` (SPI-NOR).
 
 use std::collections::VecDeque;
+use std::path::Path;
 
 /// Strictly permitted Renesas VIP MCU SPI bus (`ecspi2 @ 0x0200c000`).
 pub const VIP_SPI_DEV: &str = "/dev/spidev1.0";
+/// Renesas VIP SPI bus clock (`4 MHz`).
 pub const VIP_SPI_SPEED_HZ: u32 = 4_000_000;
+/// Renesas VIP SPI mode (`SPI_MODE_3`: `CPOL=1 | CPHA=1`).
 pub const VIP_SPI_MODE: u8 = 3;
+/// Fixed Renesas VIP SPI full-duplex frame length (bytes).
 pub const VIP_FRAME_LEN: usize = 20;
+/// Periodic `0x0030` heartbeat & `DO_WDI` keepalive interval (ms).
 pub const VIP_HEARTBEAT_INTERVAL_MS: u64 = 400;
+/// Renesas VIP SPI IRQ GPIO (`GPIO2_IO10`, active-LOW / falling-edge).
+pub const VIP_IRQ_GPIO: u32 = 42;
+/// Hardware watchdog interrupt output GPIO (`DO_WDI`, `gpio84`).
 pub const HW_WDI_GPIO: u32 = 84;
 
 /// Renesas VIP SPI control frames (byte 19 is `0x00`, NOT checksummed).
@@ -97,21 +97,13 @@ pub fn decode_vip_rx(raw: &[u8; VIP_FRAME_LEN]) -> VipRxFrame {
     VipRxFrame::Data { msg_id, len }
 }
 
-/// Snapshot of VIP SPI keepalive counters returned when the guard stops.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct VipHeartbeatStats {
-    pub transfers: u64,
-    pub rx_acks: u64,
-    pub rx_valid: u64,
-    pub rx_nacks: u64,
-    pub hb_queued: u64,
-    pub wdi_kicks: u64,
-    pub cs_change: u8,
-}
-
-/// Minimal stop-and-wait Renesas VIP SPI keepalive state machine.
+/// Canonical stop-and-wait Renesas VIP SPI link state machine.
+///
+/// Handles TX queueing, ACK/NACK pacing, automatic `0x0031` -> `0x0030` heartbeat &
+/// `0x0002` -> `0x0160` handshake replies, and Stock `3.0.35` `spi_imx` adaptive
+/// `cs_change = 0 -> 1` fallback after 12 idle transfers with 0 ACKs and 0 valid frames.
 #[derive(Debug, Default)]
-pub struct VipLinkMini {
+pub struct VipSpiLink {
     tx_queue: VecDeque<[u8; VIP_FRAME_LEN]>,
     in_flight: Option<[u8; VIP_FRAME_LEN]>,
     awaiting_ack: bool,
@@ -120,13 +112,14 @@ pub struct VipLinkMini {
     pub rx_acks: u64,
     pub rx_valid: u64,
     pub rx_nacks: u64,
+    pub rx_bad_csum: u64,
     pub hb_queued: u64,
     pub transfers: u64,
     pub cs_change: u8,
     cs_fallback_done: bool,
 }
 
-impl VipLinkMini {
+impl VipSpiLink {
     pub fn new() -> Self {
         Self::default()
     }
@@ -137,7 +130,8 @@ impl VipLinkMini {
         }
     }
 
-    /// Queue immediate `0x0030` HB_RESP first, followed by active-mode power-hold handshake.
+    /// Queue immediate `0x0030` HB_RESP first, followed by the 5-frame active-mode power-hold
+    /// handshake (`0x0043`, `0x0050`, `0x0051`, `0x0002`, `0x0160`).
     pub fn enqueue_startup_handshake(&mut self) {
         self.enqueue_heartbeat();
         self.enqueue_frame(encode_vip_frame(VIP_MSG_POWER_HOLD, b"1"));
@@ -152,6 +146,14 @@ impl VipLinkMini {
         self.hb_queued = self.hb_queued.saturating_add(1);
     }
 
+    /// Pending control reply (`0` = none, `1` = `ACK`, `2` = `NACK`).
+    #[inline]
+    pub const fn tx_ctrl_kind(&self) -> u8 {
+        self.tx_ctrl_kind
+    }
+
+    /// True iff the stop-and-wait link needs another SPI transfer to flush an ACK/NACK,
+    /// transmit a queued frame, or clock out VIP's ACK for an in-flight frame.
     pub fn has_pending_tx(&self) -> bool {
         self.tx_ctrl_kind != 0
             || self.awaiting_ack
@@ -159,6 +161,7 @@ impl VipLinkMini {
             || !self.tx_queue.is_empty()
     }
 
+    /// Select the next 20-byte TX frame and whether it is a data frame expecting ACK.
     pub fn next_tx_frame(&mut self) -> ([u8; VIP_FRAME_LEN], bool) {
         if self.tx_ctrl_kind == 1 {
             return (VIP_FRAME_ACK, false);
@@ -167,11 +170,11 @@ impl VipLinkMini {
             return (VIP_FRAME_NACK, false);
         }
         if !self.awaiting_ack {
-            if self.in_flight.is_none()
-                && let Some(frame) = self.tx_queue.pop_front()
-            {
-                self.in_flight = Some(frame);
-                self.send_count = 0;
+            if self.in_flight.is_none() {
+                if let Some(frame) = self.tx_queue.pop_front() {
+                    self.in_flight = Some(frame);
+                    self.send_count = 0;
+                }
             }
             if let Some(frame) = self.in_flight {
                 return (frame, true);
@@ -180,6 +183,7 @@ impl VipLinkMini {
         (VIP_FRAME_IDLE, false)
     }
 
+    /// Process one 20-byte RX frame, updating ACK/HB state and adaptive `cs_change` fallback.
     pub fn on_rx_frame(&mut self, raw: &[u8; VIP_FRAME_LEN], sent_data: bool) -> VipRxFrame {
         self.transfers = self.transfers.saturating_add(1);
         let decoded = decode_vip_rx(raw);
@@ -198,6 +202,7 @@ impl VipLinkMini {
                 self.tx_ctrl_kind = 0;
             }
             VipRxFrame::BadChecksum => {
+                self.rx_bad_csum = self.rx_bad_csum.saturating_add(1);
                 self.tx_ctrl_kind = 2;
             }
             VipRxFrame::Data { msg_id, .. } => {
@@ -221,13 +226,68 @@ impl VipLinkMini {
             self.in_flight = None;
             self.send_count = 0;
         }
+
         if !self.cs_fallback_done && self.transfers >= 12 && self.rx_acks == 0 && self.rx_valid == 0
         {
-            self.cs_change = 1;
             self.cs_fallback_done = true;
+            self.cs_change = 1;
+            self.in_flight = None;
+            self.awaiting_ack = false;
+            self.send_count = 0;
+            self.tx_queue.clear();
+            self.enqueue_startup_handshake();
         }
         decoded
     }
+}
+
+/// Snapshot of VIP SPI keepalive counters returned when [`VipHeartbeatGuard`] stops.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VipHeartbeatStats {
+    pub transfers: u64,
+    pub rx_acks: u64,
+    pub rx_valid: u64,
+    pub rx_nacks: u64,
+    pub hb_queued: u64,
+    pub wdi_kicks: u64,
+    pub cs_change: u8,
+}
+
+/// Returns `true` if another live process under `proc_root` (excluding `self_pid`) currently has
+/// `dev_path` open, preventing concurrent stop-and-wait SPI bus contention when an OS VIP daemon
+/// is already actively feeding `/dev/spidev1.0`.
+pub fn another_process_owns_device(proc_root: &Path, self_pid: u32, dev_path: &str) -> bool {
+    let Ok(entries) = std::fs::read_dir(proc_root) else {
+        return false;
+    };
+    let target = Path::new(dev_path);
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.is_empty() || !name_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(pid) = name_str.parse::<u32>() else {
+            continue;
+        };
+        if pid == self_pid {
+            continue;
+        }
+        let fd_dir = entry.path().join("fd");
+        let Ok(fds) = std::fs::read_dir(&fd_dir) else {
+            continue;
+        };
+        for fd in fds.flatten() {
+            if let Ok(link) = std::fs::read_link(fd.path()) {
+                if link == target {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// RAII background Renesas VIP SPI `0x0030` + `DO_WDI` keepalive guard.
@@ -243,7 +303,7 @@ pub struct VipHeartbeatGuard {
 
 impl VipHeartbeatGuard {
     /// Start best-effort VIP SPI `0x0030` keepalive if `/dev/spidev1.0` is available on Linux.
-    /// Returns `None` cleanly on non-Linux hosts or when `/dev/spidev1.0` is absent.
+    /// Returns `None` cleanly on non-Linux hosts or when `/dev/spidev1.0` is absent or busy.
     pub fn start_best_effort() -> Option<Self> {
         #[cfg(target_os = "linux")]
         {
@@ -281,60 +341,19 @@ impl Drop for VipHeartbeatGuard {
     }
 }
 
-/// Returns `true` if another live process under `proc_root` (excluding `self_pid`) currently has
-/// `dev_path` open, preventing concurrent stop-and-wait SPI bus contention when a running OS VIP
-/// daemon is already actively feeding `/dev/spidev1.0`.
-pub fn another_process_owns_device(
-    proc_root: &std::path::Path,
-    self_pid: u32,
-    dev_path: &str,
-) -> bool {
-    let Ok(entries) = std::fs::read_dir(proc_root) else {
-        return false;
-    };
-    let target = std::path::Path::new(dev_path);
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
-            continue;
-        };
-        if name_str.is_empty() || !name_str.bytes().all(|b| b.is_ascii_digit()) {
-            continue;
-        }
-        let Ok(pid) = name_str.parse::<u32>() else {
-            continue;
-        };
-        if pid == self_pid {
-            continue;
-        }
-        let fd_dir = entry.path().join("fd");
-        let Ok(fds) = std::fs::read_dir(&fd_dir) else {
-            continue;
-        };
-        for fd in fds.flatten() {
-            if let Ok(link) = std::fs::read_link(fd.path())
-                && link == target
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 #[cfg(target_os = "linux")]
 mod linux_vip {
     use super::{
-        HW_WDI_GPIO, VIP_FRAME_LEN, VIP_HEARTBEAT_INTERVAL_MS, VIP_SPI_DEV, VIP_SPI_MODE,
-        VIP_SPI_SPEED_HZ, VipHeartbeatGuard, VipHeartbeatStats, VipLinkMini,
-        another_process_owns_device, validate_vip_spi_dev,
+        another_process_owns_device, validate_vip_spi_dev, VipHeartbeatGuard, VipHeartbeatStats,
+        VipSpiLink, HW_WDI_GPIO, VIP_FRAME_LEN, VIP_HEARTBEAT_INTERVAL_MS, VIP_SPI_DEV,
+        VIP_SPI_MODE, VIP_SPI_SPEED_HZ,
     };
     use std::fs::{File, OpenOptions};
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
     use std::os::unix::io::AsRawFd;
     use std::path::Path;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -357,51 +376,98 @@ mod linux_vip {
 
     const _: () = assert!(std::mem::size_of::<SpiIocTransfer>() == 32);
 
-    fn open_vip_spi() -> Option<File> {
-        validate_vip_spi_dev(VIP_SPI_DEV).ok()?;
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(VIP_SPI_DEV)
-            .ok()?;
-        let fd = file.as_raw_fd();
-        let mode: u8 = VIP_SPI_MODE;
-        let bpw: u8 = 8;
-        let speed: u32 = VIP_SPI_SPEED_HZ;
-        // SAFETY: Valid spidev fd and typed scalar pointers matching Linux spidev UAPI.
-        unsafe {
-            if libc::ioctl(fd, SPI_IOC_WR_MODE as _, &mode) < 0 {
-                return None;
-            }
-            if libc::ioctl(fd, SPI_IOC_WR_BITS_PER_WORD as _, &bpw) < 0 {
-                return None;
-            }
-            if libc::ioctl(fd, SPI_IOC_WR_MAX_SPEED_HZ as _, &speed) < 0 {
-                return None;
-            }
-        }
-        Some(file)
+    /// Open, configured Linux `/dev/spidev1.0` transport (`SPI_MODE_3`, 8-bit, 4 MHz).
+    pub struct VipSpiDevice {
+        file: File,
     }
 
-    fn spi_xfer(
-        fd: libc::c_int,
-        tx: &[u8; VIP_FRAME_LEN],
-        rx: &mut [u8; VIP_FRAME_LEN],
-        cs_change: u8,
-    ) -> bool {
-        let mut xfer = SpiIocTransfer {
-            tx_buf: tx.as_ptr() as usize as u64,
-            rx_buf: rx.as_mut_ptr() as usize as u64,
-            len: VIP_FRAME_LEN as u32,
-            speed_hz: VIP_SPI_SPEED_HZ,
-            delay_usecs: 0,
-            bits_per_word: 8,
-            cs_change,
-            pad: [0u8; 4],
-        };
-        // SAFETY: Valid spidev fd and 32-byte SpiIocTransfer pointing to valid 20-byte buffers.
-        unsafe { libc::ioctl(fd, SPI_IOC_MESSAGE_1 as _, &mut xfer) >= 0 }
+    impl VipSpiDevice {
+        /// Open and configure `/dev/spidev1.0`, failing closed on non-char or symlink paths.
+        pub fn open() -> Result<Self, String> {
+            validate_vip_spi_dev(VIP_SPI_DEV)?;
+            let sym = std::fs::symlink_metadata(VIP_SPI_DEV)
+                .map_err(|e| format!("lstat {VIP_SPI_DEV}: {e}"))?;
+            if sym.file_type().is_symlink() || !sym.file_type().is_char_device() {
+                return Err(format!("{VIP_SPI_DEV} is not a non-symlink char device"));
+            }
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(VIP_SPI_DEV)
+                .map_err(|e| format!("open {VIP_SPI_DEV}: {e}"))?;
+            let fd_meta = file
+                .metadata()
+                .map_err(|e| format!("fstat {VIP_SPI_DEV}: {e}"))?;
+            if !fd_meta.file_type().is_char_device() {
+                return Err(format!("{VIP_SPI_DEV} fd is not a char device"));
+            }
+            let fd = file.as_raw_fd();
+            let mode: u8 = VIP_SPI_MODE;
+            let bpw: u8 = 8;
+            let speed: u32 = VIP_SPI_SPEED_HZ;
+            // SAFETY: Valid spidev fd and typed scalar pointers matching Linux spidev UAPI.
+            unsafe {
+                if libc::ioctl(fd, SPI_IOC_WR_MODE as _, &mode) < 0 {
+                    return Err(format!(
+                        "SPI_IOC_WR_MODE({mode}) on {VIP_SPI_DEV} failed: {}",
+                        std::io::Error::last_os_error()
+                    ));
+                }
+                if libc::ioctl(fd, SPI_IOC_WR_BITS_PER_WORD as _, &bpw) < 0 {
+                    return Err(format!(
+                        "SPI_IOC_WR_BITS_PER_WORD({bpw}) on {VIP_SPI_DEV} failed: {}",
+                        std::io::Error::last_os_error()
+                    ));
+                }
+                if libc::ioctl(fd, SPI_IOC_WR_MAX_SPEED_HZ as _, &speed) < 0 {
+                    return Err(format!(
+                        "SPI_IOC_WR_MAX_SPEED_HZ({speed}) on {VIP_SPI_DEV} failed: {}",
+                        std::io::Error::last_os_error()
+                    ));
+                }
+            }
+            Ok(Self { file })
+        }
+
+        /// Execute one full-duplex 20-byte `SPI_IOC_MESSAGE(1)` transfer.
+        pub fn xfer(
+            &self,
+            tx: &[u8; VIP_FRAME_LEN],
+            rx: &mut [u8; VIP_FRAME_LEN],
+            cs_change: u8,
+        ) -> Result<(), String> {
+            let mut xfer = SpiIocTransfer {
+                tx_buf: tx.as_ptr() as usize as u64,
+                rx_buf: rx.as_mut_ptr() as usize as u64,
+                len: VIP_FRAME_LEN as u32,
+                speed_hz: VIP_SPI_SPEED_HZ,
+                delay_usecs: 0,
+                bits_per_word: 8,
+                cs_change,
+                pad: [0u8; 4],
+            };
+            // SAFETY: Valid spidev fd and 32-byte SpiIocTransfer pointing to valid 20-byte buffers.
+            let rc =
+                unsafe { libc::ioctl(self.file.as_raw_fd(), SPI_IOC_MESSAGE_1 as _, &mut xfer) };
+            if rc < 0 {
+                return Err(format!(
+                    "SPI_IOC_MESSAGE(1) on {VIP_SPI_DEV} failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            Ok(())
+        }
+
+        /// Execute one full-duplex 20-byte `SPI_IOC_MESSAGE(1)` transfer, returning `true` on success.
+        pub fn xfer_ok(
+            &self,
+            tx: &[u8; VIP_FRAME_LEN],
+            rx: &mut [u8; VIP_FRAME_LEN],
+            cs_change: u8,
+        ) -> bool {
+            self.xfer(tx, rx, cs_change).is_ok()
+        }
     }
 
     fn toggle_wdi_best_effort(state: &mut bool) -> bool {
@@ -418,19 +484,18 @@ mod linux_vip {
         if another_process_owns_device(Path::new("/proc"), std::process::id(), VIP_SPI_DEV) {
             return None;
         }
-        let spi = open_vip_spi()?;
+        let spi = VipSpiDevice::open().ok()?;
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
 
         // Immediately send the first `0x0030` + handshake burst synchronously on the calling
-        // thread before spawning the background loop so warm-Stock active-mode WDT is fed at t=0!
-        let mut link = VipLinkMini::new();
+        // thread before spawning the background loop so warm-Stock active-mode WDT is fed at t=0.
+        let mut link = VipSpiLink::new();
         link.enqueue_startup_handshake();
-        let fd = spi.as_raw_fd();
         let mut rx = [0u8; VIP_FRAME_LEN];
         for _ in 0..16 {
             let (tx, sd) = link.next_tx_frame();
-            if spi_xfer(fd, &tx, &mut rx, link.cs_change) {
+            if spi.xfer_ok(&tx, &mut rx, link.cs_change) {
                 link.on_rx_frame(&rx, sd);
             } else {
                 break;
@@ -442,10 +507,9 @@ mod linux_vip {
         }
 
         let handle = thread::Builder::new()
-            .name("mzd-carrier-vip".to_string())
+            .name("mzd-vip-hb".to_string())
+            .stack_size(128 * 1024)
             .spawn(move || {
-                let _spi_owned = spi;
-                let fd = _spi_owned.as_raw_fd();
                 let mut rx = [0u8; VIP_FRAME_LEN];
                 let mut wdi_state = false;
                 let mut wdi_kicks: u64 = 0;
@@ -475,7 +539,7 @@ mod linux_vip {
                             break;
                         }
                         let (tx, sd) = link.next_tx_frame();
-                        if spi_xfer(fd, &tx, &mut rx, link.cs_change) {
+                        if spi.xfer_ok(&tx, &mut rx, link.cs_change) {
                             link.on_rx_frame(&rx, sd);
                         } else {
                             break;
@@ -490,15 +554,14 @@ mod linux_vip {
                 }
 
                 // Flush one final `0x0030` heartbeat + DO_WDI toggle right before closing
-                // `/dev/spidev1.0` so the VIP active-mode ~7 s timer starts fresh across
-                // `SYS_kexec_load` + `reboot(LINUX_REBOOT_CMD_KEXEC)` -> Stock 3.0.35 PID-1.
+                // `/dev/spidev1.0` so the VIP active-mode ~7 s timer starts fresh across kexec.
                 link.enqueue_heartbeat();
                 if toggle_wdi_best_effort(&mut wdi_state) {
                     wdi_kicks = wdi_kicks.saturating_add(1);
                 }
                 for _ in 0..8 {
                     let (tx, sd) = link.next_tx_frame();
-                    if spi_xfer(fd, &tx, &mut rx, link.cs_change) {
+                    if spi.xfer_ok(&tx, &mut rx, link.cs_change) {
                         link.on_rx_frame(&rx, sd);
                     } else {
                         break;
@@ -528,6 +591,9 @@ mod linux_vip {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub use linux_vip::VipSpiDevice;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -555,7 +621,7 @@ mod tests {
             }
         );
 
-        let mut link = VipLinkMini::new();
+        let mut link = VipSpiLink::new();
         link.enqueue_startup_handshake();
         // First TX frame MUST be immediate 0x0030 HB_RESP!
         let (tx0, sd0) = link.next_tx_frame();
@@ -577,18 +643,19 @@ mod tests {
         assert!(!ack_sd);
         assert_eq!(ack_tx, VIP_FRAME_ACK);
 
-        // 12 idle transfers with 0 ACKs/valid frames trigger cs_change=1 fallback
-        let mut fb = VipLinkMini::new();
+        // 12 idle transfers with 0 ACKs/valid frames trigger cs_change=1 fallback + re-handshake
+        let mut fb = VipSpiLink::new();
         for _ in 0..12 {
             fb.on_rx_frame(&VIP_FRAME_IDLE, false);
         }
         assert_eq!(fb.cs_change, 1);
+        assert!(fb.has_pending_tx());
     }
 
     #[test]
     fn another_process_owns_device_detects_other_pid_and_ignores_self() {
         let base = std::env::temp_dir().join(format!(
-            "mzd-carrier-vip-proc-test-{}-{}",
+            "mzd-boot-kexec-vip-proc-test-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

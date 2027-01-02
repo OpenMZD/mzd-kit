@@ -19,7 +19,7 @@ pub use ops::{
 };
 #[cfg(target_os = "linux")]
 pub use transport::LinuxMgmtSocket;
-pub use transport::{MockMgmtTransport, open_native_mgmt};
+pub use transport::open_native_mgmt;
 
 use std::fmt;
 use std::time::Duration;

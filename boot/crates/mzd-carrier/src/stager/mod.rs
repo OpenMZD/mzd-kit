@@ -267,48 +267,6 @@ pub trait StagingRegion {
     }
 }
 
-/// In-memory mock DDR3 handoff header region for deterministic host tests (`8 KiB` layout).
-#[derive(Debug, Clone)]
-pub struct MockStagingRegion {
-    pub words: Vec<u32>,
-}
-
-impl MockStagingRegion {
-    pub fn for_header() -> Self {
-        Self {
-            words: vec![0u32; HDR_MAP_BYTES / 4],
-        }
-    }
-
-    /// Return the full 8-word (32-byte) `GLK2` handoff header at `0x37ff1000`.
-    pub fn header_v2(&self) -> [u32; 8] {
-        [
-            self.words[HDR_WORD_OFF],
-            self.words[HDR_WORD_OFF + 1],
-            self.words[HDR_WORD_OFF + 2],
-            self.words[HDR_WORD_OFF + 3],
-            self.words[HDR_WORD_OFF + 4],
-            self.words[HDR_WORD_OFF + 5],
-            self.words[HDR_WORD_OFF + 6],
-            self.words[HDR_WORD_OFF + 7],
-        ]
-    }
-}
-
-impl StagingRegion for MockStagingRegion {
-    fn len_words(&self) -> usize {
-        self.words.len()
-    }
-
-    fn read_word(&self, word_idx: usize) -> u32 {
-        self.words[word_idx]
-    }
-
-    fn write_word(&mut self, word_idx: usize, val: u32) {
-        self.words[word_idx] = val;
-    }
-}
-
 /// Immediately invalidate `hdr[0]` (`GLK2` magic = 0) and scrub `hdr[1..8]` with barriers.
 pub fn clear_handoff_header(region: &mut dyn StagingRegion) {
     if region.len_words() > HDR_WORD_OFF {

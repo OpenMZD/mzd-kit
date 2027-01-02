@@ -269,7 +269,7 @@ pub(super) fn execute_os_update(
 
     let mut emitter = start_update_progress_emitter(hw, &vip_guard, bundle, store);
 
-    if !store.has_valid_or_legacy_v1_mzb1() {
+    if !store.has_valid_mzb1() {
         return fail_update_early(
             hw,
             emitter,

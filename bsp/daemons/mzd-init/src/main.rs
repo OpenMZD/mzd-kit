@@ -205,7 +205,7 @@ fn run_pid1() {
     let _ = thread::Builder::new()
         .name("mzd-boot".into())
         .spawn(move || orchestrate(handle, plan));
-    Supervisor::new(PathBuf::from("/proc"), PathBuf::from("/bin/mzd-carrier")).run_loop(
+    Supervisor::new(PathBuf::from("/proc"), PathBuf::from("/bin/mzd-boot")).run_loop(
         rx,
         wake_rd,
         wake_wr,

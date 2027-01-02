@@ -60,7 +60,6 @@ fn sample_installed_snapshot(name: &str, ver: &str, attempts: u8) -> Stage2BootS
         boot_attempts: attempts,
         max_attempts: 3,
         mzd_boot_sha256: Some("a".repeat(64)),
-        has_legacy_v1_mzb1: false,
     }
 }
 
@@ -602,7 +601,6 @@ fn stage2_mzb1_empty_store_and_carrier_arg_contracts() {
     assert!(try_args.contains(&"--bundle".to_string()));
     assert!(try_args.contains(&"/run/mzd-boot/usb/greenlight.mzd".to_string()));
     assert!(try_args.contains(&"mzd_boot.live_usb=1".to_string()));
-    assert!(try_args.contains(&"--no-bootloop-track".to_string()));
     assert!(!try_args.contains(&"--kexec-module".to_string()));
 
     let stock_file_args = build_stage2_boot_stock_args(
@@ -873,32 +871,6 @@ fn stage2_upfront_storage_classifier_refuses_unsupported_before_install_and_zero
         hw.screens_seen,
         vec![Screen::Error {
             kind: ErrorScreenKind::UnsupportedStorage { code: "CMU-B1-01" },
-            can_return_to_menu: false,
-        }]
-    );
-
-    // Legacy 3-partition Split-TOOB layout MUST ALSO be refused upfront with calm CMU-LEG-01!
-    let mut legacy_store = InMemoryBootControlStore::empty();
-    legacy_store.next_action = Some(Stage2BootIntent::ConfirmInstall);
-    let mut legacy_hw = ScriptedStage2Hw::new();
-    legacy_hw.storage_state = CmuStorageState::LegacyThreePartInstalled;
-    legacy_hw.push_inputs(vec![MenuInput::OkPress], None, None);
-    let legacy_exit = run_stage2_session(&cfg, &mut legacy_store, &mut legacy_hw)
-        .expect("legacy 3-part refusal ok");
-    assert_eq!(
-        legacy_exit,
-        Stage2ExitReason::UnsupportedStorageRefused { code: "CMU-LEG-01" }
-    );
-    assert!(legacy_hw.rebooted);
-    assert_eq!(legacy_hw.actions_log, vec!["reboot"]);
-    assert_eq!(
-        legacy_store.next_action,
-        Some(Stage2BootIntent::ConfirmInstall)
-    );
-    assert_eq!(
-        legacy_hw.screens_seen,
-        vec![Screen::Error {
-            kind: ErrorScreenKind::UnsupportedStorage { code: "CMU-LEG-01" },
             can_return_to_menu: false,
         }]
     );

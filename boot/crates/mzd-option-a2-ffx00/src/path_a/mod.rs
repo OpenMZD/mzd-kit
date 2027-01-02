@@ -192,8 +192,6 @@ pub struct SingleSlotUpdateReport {
     pub rootfs_sha256: String,
     pub mzd_boot_flash: Option<MzdBootFlashReport>,
     pub default_os: DefaultOs,
-    pub upgraded_from_v1: bool,
-    pub cleaned_legacy_slots: bool,
 }
 
 /// Summary report from Option 2A full Uninstall (or resumed Uninstall).

@@ -1,15 +1,269 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Shared fixtures, synthetic payloads, and FDT/GLP1/CPIO test helpers.
+//! Shared fixtures, synthetic payloads, test doubles, and FDT/ZIP test helpers.
 
 use mzd_boot_kexec::kexec::{BUNDLE_README_TEXT, read_mzd_bundle_manifest};
-use mzd_carrier::manifest::{BootManifest, SafetyPolicy};
+use mzd_carrier::kexec_stock::{KexecError, KexecPlan, KexecTransport};
+use mzd_carrier::manifest::{BootManifest, EscapeHatch, SafetyPolicy};
+use mzd_carrier::platform::{ChainloadPlatform, KexecRequest, PlatformError};
 use mzd_carrier::sha256::{Digest, Sha256};
-use mzd_carrier::stager::align_up_32;
-use mzd_carrier::state::state_file_path;
+use mzd_carrier::stager::{
+    AlignedStagePayload, GLKX_FLAG_STOCK_PID1, HDR_MAP_BYTES, HDR_WORD_OFF, IbcEmuMode,
+    PreparedCachedPayload, StagedPayloadPlan, StagedSummary, StagingRegion, align_up_32,
+    clear_handoff_header, resolve_glk2_flags, write_glk2_handoff_header_with_flags,
+};
 use mzd_carrier::verify::{ARM_ZIMAGE_MAGIC_LE, ARM_ZIMAGE_MAGIC_OFFSET, ELF_MAGIC, FDT_MAGIC};
+use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Test-only in-memory DDR3 handoff header region (`8 KiB` layout).
+#[derive(Debug, Clone)]
+pub(crate) struct MockStagingRegion {
+    pub(crate) words: Vec<u32>,
+}
+
+impl MockStagingRegion {
+    pub(crate) fn for_header() -> Self {
+        Self {
+            words: vec![0u32; HDR_MAP_BYTES / 4],
+        }
+    }
+
+    pub(crate) fn header_v2(&self) -> [u32; 8] {
+        [
+            self.words[HDR_WORD_OFF],
+            self.words[HDR_WORD_OFF + 1],
+            self.words[HDR_WORD_OFF + 2],
+            self.words[HDR_WORD_OFF + 3],
+            self.words[HDR_WORD_OFF + 4],
+            self.words[HDR_WORD_OFF + 5],
+            self.words[HDR_WORD_OFF + 6],
+            self.words[HDR_WORD_OFF + 7],
+        ]
+    }
+}
+
+impl StagingRegion for MockStagingRegion {
+    fn len_words(&self) -> usize {
+        self.words.len()
+    }
+
+    fn read_word(&self, word_idx: usize) -> u32 {
+        self.words[word_idx]
+    }
+
+    fn write_word(&mut self, word_idx: usize, val: u32) {
+        self.words[word_idx] = val;
+    }
+}
+
+/// Recorded platform call events for deterministic ordering assertions in tests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PlatformEvent {
+    CheckReverse,
+    CheckEscapeHatch(EscapeHatch),
+    QuiesceStorage,
+    RestoreStorage,
+    StageKernelCachedV2 {
+        payload_bytes: usize,
+        fnv1a: u32,
+        in_place_boot: bool,
+    },
+    ClearStagedKernel,
+    KexecLoadModule {
+        module_len: usize,
+        module_sha256: Digest,
+    },
+}
+
+/// Test-only implementation of [`ChainloadPlatform`] for chainloader state-machine tests.
+#[derive(Debug)]
+pub(crate) struct MockPlatform {
+    pub(crate) reverse_sequence: VecDeque<Result<bool, PlatformError>>,
+    pub(crate) reverse_result: Result<bool, PlatformError>,
+    pub(crate) escape_sequence: VecDeque<Result<bool, PlatformError>>,
+    pub(crate) escape_result: Result<bool, PlatformError>,
+    pub(crate) quiesce_result: Result<(), PlatformError>,
+    pub(crate) restore_result: Result<(), PlatformError>,
+    pub(crate) stage_result: Option<Result<StagedSummary, PlatformError>>,
+    pub(crate) mock_ddr3: Option<MockStagingRegion>,
+    pub(crate) kexec_result: Result<(), PlatformError>,
+    pub(crate) events: Vec<PlatformEvent>,
+    pub(crate) last_kexec_bytes: Option<Vec<u8>>,
+    pub(crate) last_kexec_cmdline: Option<String>,
+    pub(crate) last_kexec_params: Option<String>,
+    pub(crate) mock_pinned_v2_payload: Option<AlignedStagePayload>,
+    pub(crate) v2_payload_live_at_kexec: bool,
+    pub(crate) ibc_emu_mode: IbcEmuMode,
+    pub(crate) extra_cmdline: Option<String>,
+}
+
+impl Default for MockPlatform {
+    fn default() -> Self {
+        Self {
+            reverse_sequence: VecDeque::new(),
+            reverse_result: Ok(false),
+            escape_sequence: VecDeque::new(),
+            escape_result: Ok(false),
+            quiesce_result: Ok(()),
+            restore_result: Ok(()),
+            stage_result: None,
+            mock_ddr3: None,
+            kexec_result: Ok(()),
+            events: Vec::new(),
+            last_kexec_bytes: None,
+            last_kexec_cmdline: None,
+            last_kexec_params: None,
+            mock_pinned_v2_payload: None,
+            v2_payload_live_at_kexec: false,
+            ibc_emu_mode: IbcEmuMode::Disabled,
+            extra_cmdline: None,
+        }
+    }
+}
+
+impl ChainloadPlatform for MockPlatform {
+    fn is_reverse_engaged(&mut self) -> Result<bool, PlatformError> {
+        self.events.push(PlatformEvent::CheckReverse);
+        if let Some(next) = self.reverse_sequence.pop_front() {
+            return next;
+        }
+        self.reverse_result.clone()
+    }
+
+    fn is_escape_hatch_triggered(&mut self, hatch: EscapeHatch) -> Result<bool, PlatformError> {
+        self.events.push(PlatformEvent::CheckEscapeHatch(hatch));
+        if let Some(next) = self.escape_sequence.pop_front() {
+            return next;
+        }
+        self.escape_result.clone()
+    }
+
+    fn quiesce_storage(&mut self) -> Result<(), PlatformError> {
+        self.events.push(PlatformEvent::QuiesceStorage);
+        self.quiesce_result.clone()
+    }
+
+    fn restore_storage(&mut self) -> Result<(), PlatformError> {
+        self.events.push(PlatformEvent::RestoreStorage);
+        self.restore_result.clone()
+    }
+
+    fn stage_kernel_cached_v2(
+        &mut self,
+        prepared: PreparedCachedPayload,
+        plan: &StagedPayloadPlan,
+    ) -> Result<StagedSummary, PlatformError> {
+        if let Some(ref forced) = self.stage_result {
+            let res = forced.clone();
+            if let Ok(summary) = res {
+                self.events.push(PlatformEvent::StageKernelCachedV2 {
+                    payload_bytes: summary.payload_bytes,
+                    fnv1a: summary.fnv1a,
+                    in_place_boot: summary.in_place_boot,
+                });
+            }
+            return res;
+        }
+        let mut region = MockStagingRegion::for_header();
+        let synthetic_vaddr: u32 = 0x1000_4000;
+        if prepared.stock_pid1 && self.ibc_emu_mode.is_enabled() {
+            return Err(PlatformError::KernelStaging(
+                "GLKX_FLAG_STOCK_PID1 is mutually exclusive with IBC emulation".to_string(),
+            ));
+        }
+        let flags = if prepared.stock_pid1 {
+            GLKX_FLAG_STOCK_PID1
+        } else {
+            resolve_glk2_flags(prepared.in_place_boot, self.ibc_emu_mode)
+        };
+        let summary = write_glk2_handoff_header_with_flags(
+            &mut region,
+            plan,
+            prepared.fnv1a,
+            synthetic_vaddr,
+            flags,
+            std::process::id(),
+        )
+        .map_err(|e| PlatformError::KernelStaging(e.to_string()))?;
+        self.mock_ddr3 = Some(region);
+        self.mock_pinned_v2_payload = Some(prepared.buffer);
+        self.events.push(PlatformEvent::StageKernelCachedV2 {
+            payload_bytes: summary.payload_bytes,
+            fnv1a: summary.fnv1a,
+            in_place_boot: summary.in_place_boot,
+        });
+        Ok(summary)
+    }
+
+    fn clear_staged_kernel(&mut self) -> Result<(), PlatformError> {
+        self.events.push(PlatformEvent::ClearStagedKernel);
+        self.mock_pinned_v2_payload = None;
+        if let Some(ref mut region) = self.mock_ddr3 {
+            clear_handoff_header(region);
+        }
+        Ok(())
+    }
+
+    fn kexec_load_module(&mut self, req: &KexecRequest<'_>) -> Result<(), PlatformError> {
+        let digest = Sha256::hash_bytes(req.module_bytes);
+        self.v2_payload_live_at_kexec = self.mock_pinned_v2_payload.is_some();
+        self.events.push(PlatformEvent::KexecLoadModule {
+            module_len: req.module_bytes.len(),
+            module_sha256: digest,
+        });
+        self.last_kexec_bytes = Some(req.module_bytes.to_vec());
+        self.last_kexec_cmdline = req.cmdline.map(str::to_string);
+        self.last_kexec_params = Some(req.module_params.to_string());
+        self.kexec_result.clone()
+    }
+
+    fn ibc_emu_mode(&self) -> IbcEmuMode {
+        self.ibc_emu_mode
+    }
+
+    fn extra_cmdline(&self) -> Option<&str> {
+        self.extra_cmdline.as_deref()
+    }
+}
+
+/// Test-only [`KexecTransport`] recording call order and segment specs.
+#[derive(Debug, Default)]
+pub(crate) struct MockKexecTransport {
+    pub(crate) calls: Vec<String>,
+    pub(crate) last_entry: Option<u32>,
+    pub(crate) last_flags: Option<usize>,
+    pub(crate) last_segments: Vec<(String, u32, usize, usize)>,
+}
+
+impl KexecTransport for MockKexecTransport {
+    fn kexec_load(&mut self, plan: &KexecPlan) -> Result<(), KexecError> {
+        self.calls.push("kexec_load".to_string());
+        self.last_entry = Some(plan.entry_phys);
+        self.last_flags = Some(plan.arch_flags);
+        self.last_segments = plan
+            .segments
+            .iter()
+            .map(|s| (s.name.to_string(), s.phys_addr, s.data.len(), s.mem_size))
+            .collect();
+        Ok(())
+    }
+
+    fn sync_fs(&mut self) {
+        self.calls.push("sync".to_string());
+    }
+
+    fn prepare_emmc_user_area(&mut self) -> Result<(), KexecError> {
+        self.calls.push("prepare_emmc_user_area".to_string());
+        Ok(())
+    }
+
+    fn reboot_kexec(&mut self) -> Result<(), KexecError> {
+        self.calls.push("reboot_kexec".to_string());
+        Ok(())
+    }
+}
 
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -154,11 +408,7 @@ pub(crate) fn write_test_mzd_bundle(out: &Path, spec: &MzdFixtureSpec<'_>) -> Bo
 pub(crate) struct Fixture {
     pub(crate) dir: TempDir,
     pub(crate) bundle_path: PathBuf,
-    pub(crate) manifest: BootManifest,
     pub(crate) kexec_bytes: Vec<u8>,
-    pub(crate) kernel_bytes: Vec<u8>,
-    pub(crate) dtb_bytes: Vec<u8>,
-    pub(crate) initramfs_bytes: Vec<u8>,
 }
 
 impl Fixture {
@@ -170,7 +420,7 @@ impl Fixture {
         let initramfs_bytes = synthetic_initramfs_bytes(b"INITRAMFS-CPIO-GZ");
 
         let bundle_path = dir.path().join("greenlight-0.1.0.mzd");
-        let manifest = write_test_mzd_bundle(
+        let _manifest = write_test_mzd_bundle(
             &bundle_path,
             &MzdFixtureSpec {
                 name: "Greenlight OS 0.1.0",
@@ -186,16 +436,11 @@ impl Fixture {
                 initramfs_sha_override: None,
             },
         );
-        let _ = fs::remove_file(state_file_path(dir.path()));
 
         Self {
             dir,
             bundle_path,
-            manifest,
             kexec_bytes,
-            kernel_bytes,
-            dtb_bytes,
-            initramfs_bytes,
         }
     }
 
@@ -330,50 +575,6 @@ pub(crate) fn synthetic_glk2_jump_module_bytes(tag: &[u8]) -> Vec<u8> {
     v
 }
 
-pub(crate) fn encode_glp1_frame(json: &str, schema: u32, gen_num: u64, ts: u64) -> Vec<u8> {
-    let body = json.as_bytes();
-    let canonical = format!(
-        "GLP1 schema={schema} gen={gen_num} ts={ts} len={}\n",
-        body.len()
-    );
-    let mut crc_buf = Vec::with_capacity(canonical.len() + body.len());
-    crc_buf.extend_from_slice(canonical.as_bytes());
-    crc_buf.extend_from_slice(body);
-    let crc = mzd_carrier::crc32_ieee(&crc_buf);
-    let mut out = format!(
-        "GLP1 crc32={crc:08x} schema={schema} gen={gen_num} ts={ts} len={}\n",
-        body.len()
-    )
-    .into_bytes();
-    out.extend_from_slice(body);
-    out
-}
-
-pub(crate) fn b64_encode_test(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    let mut i = 0;
-    while i < input.len() {
-        let b0 = input[i];
-        let b1 = if i + 1 < input.len() { input[i + 1] } else { 0 };
-        let b2 = if i + 2 < input.len() { input[i + 2] } else { 0 };
-        out.push(TABLE[(b0 >> 2) as usize] as char);
-        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
-        if i + 1 < input.len() {
-            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if i + 2 < input.len() {
-            out.push(TABLE[(b2 & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        i += 3;
-    }
-    out
-}
-
 pub(crate) fn minimal_valid_fdt_with_chosen_bootargs(bootargs: &str) -> Vec<u8> {
     let mut strings = Vec::new();
     let nameoff = strings.len() as u32;
@@ -427,13 +628,13 @@ pub(crate) fn minimal_valid_fdt_with_chosen_bootargs(bootargs: &str) -> Vec<u8> 
 }
 
 /// Write a standard Stored ZIP archive (UNIX host OS=3, regular file mode 0o100644) using
-/// `mzd_carrier::crc32_ieee` so integration tests build valid `.mzd` bundles with zero extra deps.
+/// `crc32fast::hash` so integration tests build valid `.mzd` bundles.
 pub(crate) fn write_stored_zip(out: &Path, entries: &[(&str, &[u8])]) {
     let mut buf = Vec::new();
     let mut cd = Vec::new();
     for &(name, data) in entries {
         let name_b = name.as_bytes();
-        let crc = mzd_carrier::crc32_ieee(data);
+        let crc = crc32fast::hash(data);
         let len = data.len() as u32;
         let lho = buf.len() as u32;
         // Local file header

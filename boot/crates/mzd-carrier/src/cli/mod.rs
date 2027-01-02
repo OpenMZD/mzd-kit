@@ -2,24 +2,15 @@
 //! CLI subcommand modules and shared argument parsing helpers for `mzd-carrier`.
 
 pub(crate) mod boot;
+pub(crate) mod bt_addr;
 pub(crate) mod kexec_stock;
 mod kexec_stock_args;
-pub(crate) mod vault_bt;
 
 pub(crate) fn next_val(args: &[String], idx: &mut usize, flag: &str) -> Result<String, String> {
     *idx += 1;
     args.get(*idx)
         .cloned()
         .ok_or_else(|| format!("missing value for `{flag}`"))
-}
-
-pub(crate) fn parse_u64_hex_or_dec(raw: &str) -> Result<u64, String> {
-    if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
-        u64::from_str_radix(hex, 16).map_err(|_| format!("invalid hex value `{raw}`"))
-    } else {
-        raw.parse::<u64>()
-            .map_err(|_| format!("invalid integer value `{raw}`"))
-    }
 }
 
 pub(crate) fn parse_u32_hex_or_dec(raw: &str, flag: &str) -> Result<u32, String> {

@@ -2,21 +2,17 @@
 //! Background Renesas VIP SPI (`/dev/spidev1.0`) + `DO_WDI` keepalive guard thread.
 
 use super::display_wait::send_lvds_brightness_best_effort;
-use super::{
-    POLLERR, POLLPRI, PollFd, SPI_IOC_MESSAGE_1, SPI_IOC_WR_BITS_PER_WORD, SPI_IOC_WR_MAX_SPEED_HZ,
-    SPI_IOC_WR_MODE, SpiIocTransfer, ioctl, poll,
-};
+use super::{POLLERR, POLLPRI, PollFd, poll};
 use crate::pid1_helper::{
     HW_WDI_ALIASES, HW_WDI_DISABLE_ALIASES, HW_WDI_DISABLE_GPIO, HW_WDI_GPIO,
-    LVDS_BRIGHTNESS_WAKE_SAFE, VIP_FRAME_LEN, VIP_IRQ_GPIO, VIP_SPI_DEV, VIP_SPI_MODE,
-    VIP_SPI_SPEED_HZ, VipIlluminationState, VipKeepaliveStats, VipLinkMini,
-    find_exported_sysfs_gpio_dir, set_sysfs_gpio_output, validate_vip_spi_dev,
+    LVDS_BRIGHTNESS_WAKE_SAFE, VIP_FRAME_LEN, VIP_IRQ_GPIO, VipIlluminationState,
+    VipKeepaliveStats, VipLinkMini, find_exported_sysfs_gpio_dir, set_sysfs_gpio_output,
 };
+use mzd_boot_kexec::vip::VipSpiDevice;
 use std::ffi::c_int;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
@@ -79,81 +75,6 @@ fn wait_vip_irq(irq_gpio: &mut Option<File>, timeout_ms: c_int) -> bool {
     false
 }
 
-fn spi_transfer_20(
-    spi: &File,
-    tx: &[u8; VIP_FRAME_LEN],
-    cs_change: u8,
-) -> Result<[u8; VIP_FRAME_LEN], String> {
-    let mut rx = [0u8; VIP_FRAME_LEN];
-    let mut xfer = SpiIocTransfer {
-        tx_buf: tx.as_ptr() as usize as u64,
-        rx_buf: rx.as_mut_ptr() as usize as u64,
-        len: VIP_FRAME_LEN as u32,
-        speed_hz: VIP_SPI_SPEED_HZ,
-        delay_usecs: 0,
-        bits_per_word: 8,
-        cs_change,
-        pad: [0u8; 4],
-    };
-    // SAFETY: Valid open spidev fd and 32-byte spi_ioc_transfer struct matching Linux ABI.
-    let rc = unsafe { ioctl(spi.as_raw_fd(), SPI_IOC_MESSAGE_1, &mut xfer) };
-    if rc < 0 {
-        return Err(format!(
-            "SPI_IOC_MESSAGE(1) failed: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    Ok(rx)
-}
-
-fn open_and_configure_vip_spi() -> Result<File, String> {
-    validate_vip_spi_dev(VIP_SPI_DEV).map_err(|e| e.to_string())?;
-    let sym =
-        std::fs::symlink_metadata(VIP_SPI_DEV).map_err(|e| format!("lstat {VIP_SPI_DEV}: {e}"))?;
-    if sym.file_type().is_symlink() || !sym.file_type().is_char_device() {
-        return Err(format!("{VIP_SPI_DEV} is not a non-symlink char device"));
-    }
-    let spi = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(crate::os_o_nofollow() | crate::os_o_cloexec())
-        .open(VIP_SPI_DEV)
-        .map_err(|e| format!("open {VIP_SPI_DEV}: {e}"))?;
-    let fd_meta = spi
-        .metadata()
-        .map_err(|e| format!("fstat {VIP_SPI_DEV}: {e}"))?;
-    if !fd_meta.file_type().is_char_device() {
-        return Err(format!("{VIP_SPI_DEV} fd is not a char device"));
-    }
-
-    let fd = spi.as_raw_fd();
-    let mode: u8 = VIP_SPI_MODE;
-    let bpw: u8 = 8;
-    let speed: u32 = VIP_SPI_SPEED_HZ;
-    // SAFETY: Valid spidev fd and correctly sized ioctl pointers.
-    unsafe {
-        if ioctl(fd, SPI_IOC_WR_MODE, &mode) < 0 {
-            return Err(format!(
-                "SPI_IOC_WR_MODE failed: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-        if ioctl(fd, SPI_IOC_WR_BITS_PER_WORD, &bpw) < 0 {
-            return Err(format!(
-                "SPI_IOC_WR_BITS_PER_WORD failed: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-        if ioctl(fd, SPI_IOC_WR_MAX_SPEED_HZ, &speed) < 0 {
-            return Err(format!(
-                "SPI_IOC_WR_MAX_SPEED_HZ failed: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-    }
-    Ok(spi)
-}
-
 fn init_vip_gpio_pins() -> (PathBuf, Option<File>) {
     // Belt-and-suspenders HW WDI safety: keep DO_WDI_DISABLE (`Watchdog Disable` / gpio87)
     // HIGH and pulse DO_WDI (`Watchdog Interrupt` / gpio84) every 400 ms alongside VIP SPI
@@ -200,7 +121,7 @@ fn sync_live_lvds_brightness(link: &VipLinkMini, shared: &VipLoopShared) {
 }
 
 fn run_vip_keepalive_loop(
-    spi: &File,
+    spi: &VipSpiDevice,
     wdi_dir: &Path,
     mut irq_gpio: Option<File>,
     initial_illumination: VipIlluminationState,
@@ -215,6 +136,7 @@ fn run_vip_keepalive_loop(
     let mut initial_pending = is_irq_low(&mut irq_gpio);
     let mut logged_cs_fallback = false;
     let mut last_ok_seen: u64 = 0;
+    let mut rx = [0u8; VIP_FRAME_LEN];
 
     while !shared.stop.load(Ordering::Acquire) {
         let now = Instant::now();
@@ -241,7 +163,7 @@ fn run_vip_keepalive_loop(
 
         if ready {
             let (tx, sent_data) = link.next_tx_frame();
-            if let Ok(rx) = spi_transfer_20(spi, &tx, link.cs_change) {
+            if spi.xfer_ok(&tx, &mut rx, link.link.cs_change) {
                 link.on_rx_frame(&rx, sent_data);
                 if link.ok_presses > last_ok_seen {
                     last_ok_seen = link.ok_presses;
@@ -250,11 +172,11 @@ fn run_vip_keepalive_loop(
                         .store(last_ok_seen as u32, Ordering::Release);
                 }
                 sync_live_lvds_brightness(&link, shared);
-                if link.cs_change == 1 && !logged_cs_fallback {
+                if link.link.cs_change == 1 && !logged_cs_fallback {
                     logged_cs_fallback = true;
                     println!(
                         "GL_FLASH_HELPER_VIP_CS_FALLBACK: cs_change=1 after {} transfers",
-                        link.transfers
+                        link.link.transfers
                     );
                 }
             }
@@ -262,13 +184,13 @@ fn run_vip_keepalive_loop(
     }
 
     VipKeepaliveStats {
-        transfers: link.transfers,
-        rx_acks: link.rx_acks,
-        rx_valid: link.rx_valid,
-        rx_nacks: link.rx_nacks,
-        hb_queued: link.hb_queued,
+        transfers: link.link.transfers,
+        rx_acks: link.link.rx_acks,
+        rx_valid: link.link.rx_valid,
+        rx_nacks: link.link.rx_nacks,
+        hb_queued: link.link.hb_queued,
         wdi_kicks,
-        cs_change: link.cs_change,
+        cs_change: link.link.cs_change,
         illumination: link.illumination,
         last_lvds_brightness: shared.last_sent_brightness.load(Ordering::Acquire),
     }
@@ -322,7 +244,7 @@ impl VipKeepaliveGuard {
         lvds_live_init: bool,
         current_pwm: u16,
     ) -> Result<Self, String> {
-        let spi = open_and_configure_vip_spi()?;
+        let spi = VipSpiDevice::open()?;
         let (wdi_dir, irq_gpio) = init_vip_gpio_pins();
 
         let stop = Arc::new(AtomicBool::new(false));

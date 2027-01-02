@@ -2,16 +2,16 @@
 //! `stager_glk2` integration tests for `mzd-carrier`.
 
 use crate::common::{
-    MzdFixtureSpec, TempDir, build_synthetic_fdt_v17, minimal_valid_fdt_with_chosen_bootargs,
-    reference_c_fnv1a_words, synthetic_dtb_bytes, synthetic_glk2_jump_module_bytes,
-    synthetic_initramfs_bytes, synthetic_kexec_bytes, synthetic_zimage_bytes,
-    synthetic_zimage_with_end_header, write_test_mzd_bundle,
+    MockPlatform, MockStagingRegion, MzdFixtureSpec, PlatformEvent, TempDir,
+    build_synthetic_fdt_v17, minimal_valid_fdt_with_chosen_bootargs, reference_c_fnv1a_words,
+    synthetic_dtb_bytes, synthetic_glk2_jump_module_bytes, synthetic_initramfs_bytes,
+    synthetic_kexec_bytes, synthetic_zimage_bytes, synthetic_zimage_with_end_header,
+    write_test_mzd_bundle,
 };
 use mzd_carrier::manifest::{EscapeHatch, KexecMode, PayloadKind};
-use mzd_carrier::platform::{MockPlatform, PlatformError, PlatformEvent};
+use mzd_carrier::platform::PlatformError;
 use mzd_carrier::sha256::Sha256;
 use mzd_carrier::stager::{GLK2_MAGIC, MAX_STAGED_JUMP_MODULE_BYTES, ZIMAGE_MAGIC, align_up_32};
-use mzd_carrier::state::state_file_path;
 use mzd_carrier::verify::{
     FDT_MAGIC, MAX_DTB_BYTES, UIMAGE_MAGIC_BE, VerifyError, verify_mzd_streaming,
 };
@@ -48,7 +48,7 @@ fn staged_kexec_end_to_end_verifies_glkx_header_fnv1a_and_appended_dtb() {
     expected_combined.extend_from_slice(&dtb_bytes);
     let expected_fnv = reference_c_fnv1a_words(&expected_combined);
 
-    let mut mock = MockPlatform::with_state_inspection(out.path());
+    let mut mock = MockPlatform::default();
     let outcome = execute_boot(&bundle_path, "", &mut mock);
     match outcome {
         BootOutcome::Chainloaded {
@@ -425,8 +425,7 @@ fn assert_external_initramfs_fail_closed_cases(
     use mzd_carrier::IbcEmuMode;
     use mzd_carrier::sha256::Digest;
 
-    // 2. --ibc-emu with external initramfs MUST fail closed BEFORE burning a boot attempt!
-    let _ = fs::remove_file(state_file_path(out_dir));
+    // 2. --ibc-emu with external initramfs MUST fail closed BEFORE quiescing storage!
     let mut mock_ibc = MockPlatform {
         ibc_emu_mode: IbcEmuMode::Standard,
         ..MockPlatform::default()
@@ -438,7 +437,6 @@ fn assert_external_initramfs_fail_closed_cases(
             reason: FallthroughReason::KernelStagingFailed(ref msg)
         } if msg.contains("external manifest.initramfs")
     ));
-    assert!(!state_file_path(out_dir).exists());
 
     // 3. Tampered or empty initramfs MUST fail closed in execute_boot too!
     let bad_bundle = out_dir.join("bad-ir.mzd");
@@ -462,7 +460,6 @@ fn assert_external_initramfs_fail_closed_cases(
             })
         }
     ));
-    assert!(!state_file_path(out_dir).exists());
 
     let empty_bundle = out_dir.join("empty-ir.mzd");
     write_test_mzd_bundle(
@@ -531,7 +528,7 @@ fn staged_execute_boot_verifies_and_stages_external_initramfs_in_glk2() {
 
         let mut mock = MockPlatform {
             extra_cmdline: Some("mzd_boot.stock_pid1=1".to_string()),
-            ..MockPlatform::with_state_inspection(out.path())
+            ..MockPlatform::default()
         };
         match execute_boot(&bundle_path, "", &mut mock) {
             BootOutcome::Chainloaded {
@@ -573,8 +570,7 @@ fn staged_execute_boot_verifies_and_stages_external_initramfs_in_glk2() {
 #[test]
 fn glk2_prepare_cached_payload_handles_all_unaligned_seams_and_splices_dtb() {
     use mzd_carrier::{
-        MockStagingRegion, plan_staged_payload_from_slices, prepare_cached_stage_payload,
-        write_glk2_handoff_header,
+        plan_staged_payload_from_slices, prepare_cached_stage_payload, write_glk2_handoff_header,
     };
 
     // Exercise every (kernel_staged_len % 4, dtb_len % 4) seam combination + appended DTB splice!
@@ -856,9 +852,7 @@ fn glk2_cached_staging_end_to_end_inplace_and_legacy_v1_fallback() {
 }
 
 #[test]
-fn glk2_cached_staging_rollback_clears_header_unpins_payload_and_scrubs_vault() {
-    use mzd_carrier::{DEFAULT_VAULT_CACHE_FILENAME, VaultBundle, VaultEntry, VaultEntryKind};
-
+fn glk2_cached_staging_rollback_clears_header_and_unpins_payload() {
     let make_boot_bundle = |prefix: &str| -> (TempDir, PathBuf) {
         let out_dir = TempDir::new(prefix);
         let ko = synthetic_glk2_jump_module_bytes(b"GLK2-ROLLBACK");
@@ -876,24 +870,10 @@ fn glk2_cached_staging_rollback_clears_header_unpins_payload_and_scrubs_vault() 
                 Some(("os/initramfs.cpio.gz", &ir)),
             ),
         );
-
-        let vault = VaultBundle {
-            entries: vec![VaultEntry {
-                kind: VaultEntryKind::WiFiPsk,
-                mode: 0o600,
-                rel_path: String::new(),
-                data: b"GreenlightSecret1234!".to_vec(),
-            }],
-        };
-        fs::write(
-            out_dir.path().join(DEFAULT_VAULT_CACHE_FILENAME),
-            vault.encode().unwrap(),
-        )
-        .unwrap();
         (out_dir, bundle)
     };
 
-    // 1. Late Reverse right after GLK2 staging & vault staging (Step 6b)
+    // 1. Late Reverse right after GLK2 staging
     let (_dir1, b1) = make_boot_bundle("glk2-late-rev");
     let mut plat1 = MockPlatform {
         reverse_sequence: VecDeque::from([Ok(false), Ok(false), Ok(true)]),
@@ -908,12 +888,10 @@ fn glk2_cached_staging_rollback_clears_header_unpins_payload_and_scrubs_vault() 
     ));
     assert_eq!(plat1.mock_ddr3.as_ref().unwrap().header_v2(), [0u32; 8]);
     assert!(plat1.mock_pinned_v2_payload.is_none());
-    assert!(plat1.mock_vault_blob.is_none());
-    assert!(plat1.events.contains(&PlatformEvent::ClearStagedVault));
     assert!(plat1.events.contains(&PlatformEvent::ClearStagedKernel));
     assert!(plat1.events.contains(&PlatformEvent::RestoreStorage));
 
-    // 2. SYS_init_module failure at Step 7
+    // 2. SYS_init_module failure
     let (_dir2, b2) = make_boot_bundle("glk2-kexec-err");
     let mut plat2 = MockPlatform {
         kexec_result: Err(PlatformError::KexecFailed("simulated EFAULT".to_string())),
@@ -929,8 +907,6 @@ fn glk2_cached_staging_rollback_clears_header_unpins_payload_and_scrubs_vault() 
     assert!(plat2.v2_payload_live_at_kexec);
     assert_eq!(plat2.mock_ddr3.as_ref().unwrap().header_v2(), [0u32; 8]);
     assert!(plat2.mock_pinned_v2_payload.is_none());
-    assert!(plat2.mock_vault_blob.is_none());
-    assert!(plat2.events.contains(&PlatformEvent::ClearStagedVault));
     assert!(plat2.events.contains(&PlatformEvent::ClearStagedKernel));
     assert!(plat2.events.contains(&PlatformEvent::RestoreStorage));
 }
@@ -938,9 +914,8 @@ fn glk2_cached_staging_rollback_clears_header_unpins_payload_and_scrubs_vault() 
 fn assert_ibc_emu_flag_validation_and_descriptor() {
     use mzd_carrier::{
         GLKX_FLAG_IBC_COLD_GPIO, GLKX_FLAG_IBC_EMU, GLKX_FLAG_INPLACE_BOOT, IbcEmuMode,
-        MAX_IBC_EMU_PAYLOAD_BYTES, MockStagingRegion, StageError, StagedPayloadPlan,
-        compute_glk2_header_check, resolve_glk2_flags, validate_glk2_flags,
-        write_glk2_handoff_header_with_flags,
+        MAX_IBC_EMU_PAYLOAD_BYTES, StageError, StagedPayloadPlan, compute_glk2_header_check,
+        resolve_glk2_flags, validate_glk2_flags, write_glk2_handoff_header_with_flags,
     };
 
     assert_eq!(

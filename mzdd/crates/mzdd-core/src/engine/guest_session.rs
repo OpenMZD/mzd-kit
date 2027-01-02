@@ -17,12 +17,11 @@ struct GuestOptOutCaps {
     boot_ui: bool,
 }
 
-/// Owns Guest identity, readiness, opt-out flags, removable USB bundle tracking, WDI heartbeat
-/// counter, and the one-shot first-commander input diagnostic latch.
+/// Owns Guest identity, readiness, opt-out flags, removable USB bundle tracking,
+/// and the one-shot first-commander input diagnostic latch.
 pub(super) struct GuestSessionController {
     boot_phase: u8,
     hal_ready: bool,
-    wdi_seq: u32,
     connected_count: usize,
     input_client_count: usize,
     first_commander_rx: Option<FirstCommanderRx>,
@@ -43,7 +42,6 @@ impl GuestSessionController {
         Self {
             boot_phase: 0,
             hal_ready: false,
-            wdi_seq: 0,
             connected_count: 0,
             input_client_count: 0,
             first_commander_rx: None,
@@ -136,7 +134,6 @@ impl GuestSessionController {
 
     #[inline]
     pub(super) fn on_wdi_kick(&mut self, seq: u32, uptime_ms: u64) -> HalEvent {
-        self.wdi_seq = seq;
         HalEvent::WatchdogHeartbeat { seq, uptime_ms }
     }
 

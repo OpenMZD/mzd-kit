@@ -4,18 +4,17 @@
 //! Stores the vehicle's own verified 512-byte factory `/dev/ffx00` Sector 0 (`TOOB`), the
 //! `boot1` clean-canvas factory fill byte (`0x00` or `0xFF`), and the SHA-256 of protected
 //! Stock `3.0.35` sectors `1..=7,788` in two mirrored A/B slots inside `mmcblk0boot1`'s
-//! existing `0x00000..0x00FFF` control region with **zero overlap** against `GLC1`, `GLB1`,
-//! or `GLM1`:
+//! `0x00000..0x00FFF` control region with **zero overlap** against `MZB1 v2` (`sectors 1 & 5`):
 //!
 //! ```text
 //! Offset            Size     Region
 //! ----------------------------------------------------------------------------
-//! 0x00000..0x00017  24 B     GLC1 Control Block Copy A (mzd-persist)
-//! 0x00400..0x0064F  592 B    MZF1 Factory Sector-0 Anchor Copy A (write-once)
-//! 0x00800..0x00817  24 B     GLC1 Control Block Copy B (mzd-persist)
-//! 0x00C00..0x00E4F  592 B    MZF1 Factory Sector-0 Anchor Copy B (write-once)
-//! 0x01000..0x20FFF  128 KiB  GLB1 Atomic Vault Slots A/B (mzd-persist)
-//! 0x21000..end      dynamic  GLM1 Mesa Warm Shader Cache (mzd-persist)
+//! 0x00000..0x001FF  512 B    Reserved (sector 0)
+//! 0x00200..0x003FF  512 B    MZB1 v2 Control Block Copy A (sector 1)
+//! 0x00400..0x0064F  592 B    MZF1 Factory Sector-0 Anchor Copy A (sectors 2..=3, write-once)
+//! 0x00800..0x009FF  512 B    Reserved (sector 4)
+//! 0x00A00..0x00BFF  512 B    MZB1 v2 Control Block Copy B (sector 5)
+//! 0x00C00..0x00E4F  592 B    MZF1 Factory Sector-0 Anchor Copy B (sectors 6..=7, write-once)
 //! ```
 //!
 //! Safety guarantees:

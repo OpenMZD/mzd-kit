@@ -22,6 +22,8 @@ path = "src/main.rs"
 [dependencies]
 # Pure-Rust dependency closure: builds & tests offline on macOS, Linux, ARMv7 glibc, and static ARMv7 musl.
 crc32fast.workspace = true
+flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs"] }
+mzd-boot-kexec = { path = "../mzd-boot-kexec", version = "0.5.2" }
 mzd-boot-layout = { path = "../mzd-boot-layout", version = "0.5.2" }
 mzd-boot-menu = { path = "../mzd-boot-menu", version = "0.5.2" }
 ruzstd = "0.9"

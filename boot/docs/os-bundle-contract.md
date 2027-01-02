@@ -8,8 +8,8 @@
 
 `boot/` has **zero** compile-time, runtime, or operational dependency on `mzdd`, `libmzd`, `mzd-protocol`, `mzd-pack`, Wayland, or any specific guest OS:
 
-- `mzd-boot-layout`, `mzd-boot-kexec`, `mzd-boot-menu`, and `mzd-boot-cli` (`mzd-boot`) carry **zero external crate dependencies** and enforce `#![forbid(unsafe_code)]` across all planning, `MZB1 v2`, `os/meta.toml`, storage classification (`classify_cmu_storage`), SHA-256, manifest, FDT, TOOB, zImage, proportional Inter UI renderer, and PNG validation modules.
-- `mzd-carrier` (Stock Linux 3.0.35 static musl carrier) and `mzd-option-a2-ffx00` (atomic `/dev/ffx00` Stage 1 + Pure-Stock-`3.0.35` Stage 2 orchestrator) depend only on `libc` and never touch `/run/mzd/*` or any Layer-1/Layer-2 daemon.
+- `mzd-boot-layout` and `mzd-boot-cli` (`mzd-boot`) enforce `#![forbid(unsafe_code)]` across planning, `MZB1 v2`, `os/meta.toml`, storage classification (`classify_cmu_storage`), and CLI orchestration, using only minimal pure-Rust standard crates (`crc32fast`, `sha2`, `serde`, `toml`, `thiserror`) with zero Layer-1/Layer-2 dependencies.
+- `mzd-boot-kexec`, `mzd-boot-menu`, `mzd-carrier` (Stock Linux 3.0.35 static musl carrier), and `mzd-option-a2-ffx00` (atomic `/dev/ffx00` Stage 1 + Pure-Stock-`3.0.35` Stage 2 orchestrator) use only minimal standard crates (`libc`, `zip`, `flate2`, `ruzstd`, `serde`, `toml`, `crc32fast`, `thiserror`) and never touch `/run/mzd/*` or any Layer-1/Layer-2 daemon.
 - `mzd-bootstrap` + `boot/usb-bootstrapper/tweaks.sh` (6-line POSIX `/bin/sh` trampoline) know only the single-file `.mzd` OS bundle boundary and invoke `mzd_carrier` in-process (zero Stock rootfs writes).
 
 This boundary is mechanically enforced by `scripts/check-safety-invariants.sh` (`[12/20]`).
@@ -39,7 +39,7 @@ board = "mazda-gen1-imx6q"
 "boot/kexec.ko" = "<64-hex>"             # optional Stock 3.0.35 kexec jump module
 
 [safety]
-max_unsettled_boots = 2                  # bounded 1..=10; decremented atomically before kexec
+max_unsettled_boots = 2                  # bounded 1..=10; validated by schema v2 (Live-USB Try Mode is zero-write)
 defer_on_reverse = true                  # FMVSS 111: exit 13 without kexec while Reverse GPIO is active
 escape_hatch = "hold-back"               # "hold-back" (Commander Back key / escape flag) or "none"
 ```
@@ -65,19 +65,14 @@ And checked against all release-readiness gates (including static musl ELF ABI a
 mzd-pack verify --strict-consumer --bundle /path/to/my-os.mzd
 ```
 
-### Runtime Live-USB Boot, Settle & Escape Semantics
+### Runtime Live-USB Boot & Escape Semantics
 
-1. **Pre-Boot Anti-Bootloop Decrement:** Before `kexec`, `mzd-carrier` atomically decrements `remaining_attempts` in `cmu-boot.state` (`status=unsettled`) and `fsync`s the file and directory.
-2. **OS-Agnostic Healthy Settle:** Once the booted OS confirms its own critical health criteria (display scanout, Renesas VIP heartbeat, hardware `DO_WDI` watchdog), it invokes:
-   ```sh
-   mzd-carrier settle --boot-dir <MNT>
-   ```
-   This atomically resets `status=settled` and restores `remaining_attempts = max_unsettled_boots`. `mzd-boot` does **not** require `mzdd` or `/run/mzd/healthy`: the OS decides what constitutes healthy.
-3. **Automatic Fall-Through to Stock:** If `remaining_attempts == 0`, SHA-256 fails, or the USB/SD drive is removed, `mzd-carrier` exits cleanly (`10..15`) and Stock Mazda Connect boots untouched.
-4. **FMVSS 111 Reverse Deferral (`exit 13`):** When `defer_on_reverse = true` and Reverse gear is engaged, `mzd-carrier` / `mzd-boot live-usb-boot` exits `13` **without** burning a boot attempt; `mzd-bootstrap-hook.sh` yields immediately to Stock's backup camera and auto-retries once Reverse stays clear for 2 consecutive reads.
-5. **Headless Escape Hatches:**
+1. **Zero-Write Try Mode Execution:** `mzd-carrier boot --bundle <FILE.mzd>` verifies the `.mzd` manifest and payload SHA-256 digests read-only, stages `zImage` + `board.dtb` + optional `initramfs` in RAM, and invokes `kexec` without writing to internal flash or USB state files.
+2. **Automatic Fall-Through to Stock:** If SHA-256 verification fails or the USB/SD drive is removed, `mzd-carrier` exits cleanly (`10..15`) and Stock Mazda Connect boots untouched.
+3. **FMVSS 111 Reverse Deferral (`exit 13`):** When `defer_on_reverse = true` and Reverse gear is engaged, `mzd-carrier` / `mzd-boot live-usb-boot` exits `13`; `mzd-bootstrap-hook.sh` yields immediately to Stock's backup camera and auto-retries once Reverse stays clear for 2 consecutive reads.
+4. **Headless Escape Hatches:**
    - Pull the Live USB/SD drive -> immediate 100% Stock Mazda Connect boot.
-   - Hold Commander **Back** (`escape_hatch = "hold-back"`) or touch `/tmp/mzd-escape-hatch` -> skips kexec for the current boot without burning an attempt.
+   - Hold Commander **Back** (`escape_hatch = "hold-back"`) or touch `/tmp/mzd-escape-hatch` -> skips kexec for the current boot.
    - Drop a regular 0-byte `skip-once` or `boot-stock` file on the USB root -> one-shot skip / immediate Stock handoff.
 
 ---
@@ -101,7 +96,6 @@ mmcblk0p4:/mzd-boot/
 2. **Dual-Sector `MZB1 v2` (`mmcblk0boot1` sectors `1` & `5`, `schema_ver = 2`, `STAGE1_ABI_VERSION = 2`):**
    - **Zero-write steady-state boots (`mzb_w = 0`):** Once settled (`trial_pending == 0`, `boot_attempts == 0`, `next_action == NONE`), Stage 1 boots `p4:/mzd-boot/os/boot/` (`mzd_boot.target=os`) with **zero `boot1` writes**.
    - **3-strike trial & fallback:** Fresh installs/updates arm `trial_pending = 1` (up to `max_attempts = 3`). Healthy OS startup settles `MZB1 v2` via `mzd-boot mzb1 settle` (sole settle authority). Exhausting 3 strikes routes automatically to Stage 2 Recovery on kernel-RO `p3` (`MZB1_RC_STRIKE_EXHAUSTED`, 12 s auto-boot to preserved Stock Mazda Connect).
-   - **Legacy `MZB1 v1` fail-closed route:** Stage 1 v2 recognizes CRC-valid `schema_ver == 1` blocks with zero `boot1` writes and routes straight to Stage 2 on `p3` for seamless in-place `v1 → v2` migration.
 
 ---
 

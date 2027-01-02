@@ -34,17 +34,14 @@ mod tests;
 
 use crate::sha256::Digest;
 
-pub use archive::{archive_dir_to_tar, archive_dir_to_tar_with_policy, verify_tar_file_sha256};
+pub use archive::{archive_dir_to_tar, verify_tar_file_sha256};
 pub use cpio_zst::{
     CpioZstExtractReport, MAX_CPIO_ZST_COMPRESSED_BYTES, MAX_CPIO_ZST_UNCOMPRESSED_BYTES,
     MAX_INITRAMFS_FRAMES, MAX_ZSTD_WINDOW_BYTES, extract_cpio_zst_reader_to_dir_with_writeback,
     extract_cpio_zst_to_dir_with_writeback, has_cpio_zst_or_newc_magic, verify_cpio_zst_bytes,
     verify_cpio_zst_file, verify_cpio_zst_reader,
 };
-pub use extract::{
-    extract_tar_to_dir, extract_tar_to_dir_with_policy, extract_tar_to_dir_with_writeback,
-};
-pub use header::validate_tar_file_header;
+pub use extract::extract_tar_to_dir;
 pub use tree::{
     hash_dir_tree, hash_dir_tree_with_policy, measure_dir_tree, verify_dir_tree_metadata_counts,
 };
@@ -59,7 +56,6 @@ pub(crate) const SHA256_POOL_SLOTS: usize = 6;
 /// Recycled 64 KiB buffer pool depth for concurrent `f_hasher` + `tree_sha256` (`4 * 64 KiB = 256 KiB`).
 pub(crate) const TREE_HASH_POOL_SLOTS: usize = 4;
 pub(crate) const MAX_LONG_NAME_BYTES: usize = 4096;
-pub(crate) const MAX_PAX_HEADER_BYTES: usize = 64 * 1024;
 /// Minimum incremental writeback batch (`64 KiB` — ensures small archives still exercise pacing).
 pub(crate) const WRITEBACK_BATCH_MIN_BYTES: u64 = 64 * 1024;
 /// Maximum incremental writeback batch (`512 KiB` = ~250 ms on Toshiba `MMC04G` ~2 MiB/s write).

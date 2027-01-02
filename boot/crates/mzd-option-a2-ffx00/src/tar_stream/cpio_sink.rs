@@ -10,7 +10,7 @@ use super::extract::open_extracted_file;
 use super::tree::{
     ensure_verified_parent_dir, validate_extract_relpath, validate_symlink_for_policy,
 };
-use super::writeback::{WritebackBackend, WritebackPacer};
+use super::writeback::WritebackPacer;
 use super::{IO_CHUNK, MAX_LONG_NAME_BYTES, TarTreePolicy};
 use crate::OptionA2Error;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -168,9 +168,9 @@ impl VerifySink {
     }
 }
 
-pub(super) struct DiskExtractor<'a, B: WritebackBackend> {
+pub(super) struct DiskExtractor<'a> {
     dst_dir: &'a Path,
-    pacer: &'a mut Option<WritebackPacer<B>>,
+    pacer: &'a mut Option<WritebackPacer>,
     io_buf: Vec<u8>,
     deferred_dir_modes: BTreeMap<PathBuf, u32>,
     deferred_file_modes: BTreeMap<PathBuf, u32>,
@@ -189,11 +189,11 @@ struct FileStreamSpec<'a> {
     force_chmod: bool,
 }
 
-impl<'a, B: WritebackBackend> DiskExtractor<'a, B> {
+impl<'a> DiskExtractor<'a> {
     pub(super) fn new(
         dst_dir: &'a Path,
         _total_archive_bytes: u64,
-        pacer: &'a mut Option<WritebackPacer<B>>,
+        pacer: &'a mut Option<WritebackPacer>,
     ) -> Self {
         Self {
             dst_dir,
@@ -477,12 +477,12 @@ impl<'a, B: WritebackBackend> DiskExtractor<'a, B> {
     }
 }
 
-pub(super) enum CpioSink<'a, B: WritebackBackend> {
-    Disk(DiskExtractor<'a, B>),
+pub(super) enum CpioSink<'a> {
+    Disk(DiskExtractor<'a>),
     VerifyOnly(VerifySink),
 }
 
-impl<B: WritebackBackend> CpioSink<'_, B> {
+impl CpioSink<'_> {
     pub(super) fn on_trailer(&mut self) {
         match self {
             Self::Disk(d) => d.hardlinks.clear(),

@@ -418,11 +418,7 @@ pub(super) fn run_upfront_install_preflight<O: PathAOps>(
             "install requires /dev/mmcblk0boot1 for MZB1 + MZF1".to_string(),
         )
     })?;
-    crate::preflight::verify_boot1_clean_canvas(
-        boot1,
-        true,
-        crate::preflight::DEFAULT_GREENLIGHT_BOOT1_MAGICS,
-    )?;
+    crate::preflight::verify_boot1_clean_canvas(boot1, true)?;
     let raw_mbr = ops.read_mbr()?;
     let factory_mbr = parse_factory_mbr_sector(&raw_mbr, ops.disk_geometry())
         .map_err(|e| OptionA2Error::SafetyInterlock(e.to_string()))?;

@@ -19,7 +19,7 @@ pub(super) fn run_hosted_usb_prompt_drm(
     let mut disp = DrmDumbDisplay::open(drm_device)?;
     let mut canvas = Canvas::new();
     render_menu(state, &mut canvas);
-    disp.present(&canvas, None)?; // mzdd owns LVDS backlight in hosted mode!
+    disp.present(&canvas)?; // mzdd owns LVDS backlight in hosted mode!
 
     let stdin_fd: RawFd = 0;
     // SAFETY: Standard fcntl F_GETFL/F_SETFL on stdin fd 0.
@@ -64,7 +64,7 @@ pub(super) fn run_hosted_usb_prompt_drm(
                 }
                 if dirty {
                     render_menu(state, &mut canvas);
-                    disp.present(&canvas, None)?;
+                    disp.present(&canvas)?;
                 }
             }
         }

@@ -244,48 +244,7 @@ pub fn is_pu_device_path(target: &str) -> bool {
             .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// Parse the single-character Linux process state from `/proc/<pid>/stat` (e.g. `'R'`, `'S'`,
-/// `'D'`, `'T'`, `'t'`, `'Z'`). Uses the last `')'` so process names containing spaces or
-/// parentheses are parsed unambiguously.
-pub fn parse_proc_stat_state(raw: &str) -> Option<char> {
-    let close_paren = raw.rfind(')')?;
-    raw[close_paren + 1..].trim_start().chars().next()
-}
-
-/// Read whether every thread of `pid` under `proc_dir` is already stopped (`'T'`/`'t'`) or exited.
-/// Returns `Ok(true)` if the process is gone or all threads are stopped, `Ok(false)` if any thread
-/// is still runnable/sleeping/in-syscall (`'R'`/`'S'`/`'D'`).
-pub fn is_pid_fully_stopped_or_gone(proc_dir: &Path, pid: u32) -> bool {
-    let pid_dir = proc_dir.join(pid.to_string());
-    if !pid_dir.exists() {
-        return true;
-    }
-    let task_dir = pid_dir.join("task");
-    if let Ok(tasks) = fs::read_dir(&task_dir) {
-        let mut saw_task = false;
-        for entry in tasks.flatten() {
-            saw_task = true;
-            let stat_path = entry.path().join("stat");
-            if let Ok(raw) = read_bounded_to_string(&stat_path, 4096)
-                && let Some(st) = parse_proc_stat_state(&raw)
-                && !matches!(st, 'T' | 't' | 'Z' | 'X')
-            {
-                return false;
-            }
-        }
-        if saw_task {
-            return true;
-        }
-    }
-    match read_bounded_to_string(&pid_dir.join("stat"), 4096) {
-        Ok(raw) => match parse_proc_stat_state(&raw) {
-            Some(st) => matches!(st, 'T' | 't' | 'Z' | 'X'),
-            None => false,
-        },
-        Err(e) if e.kind() == io::ErrorKind::NotFound => true,
-        Err(_) => false,
-    }
-}
+pub use mzd_boot_kexec::kexec::lvds::{is_pid_fully_stopped_or_gone, parse_proc_stat_state};
 
 /// Extract the optional pathname column from a Linux `/proc/<pid>/maps` line
 /// (`addr perms offset dev inode    pathname...`), resilient to arbitrary column padding

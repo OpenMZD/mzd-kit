@@ -69,7 +69,7 @@ impl VipKeepalive {
                 out_events,
                 VIP_PUMP_MAX_BURST,
                 self.vip_irq.is_open(),
-                |tx, rx, cs_change| dev.xfer(tx, rx, cs_change),
+                |tx, rx, cs_change| dev.xfer_ok(tx, rx, cs_change),
                 || self.vip_irq.is_asserted(),
                 thread::sleep,
             )

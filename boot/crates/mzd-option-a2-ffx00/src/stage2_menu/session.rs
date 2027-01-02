@@ -277,14 +277,6 @@ fn check_upfront_storage_guard<S: BootControlStore, H: Stage2HardwareOps>(
             ));
             run_storage_refusal_screen(&cfg.version, code, &detail, store, hw).map(Some)
         }
-        CmuStorageState::LegacyThreePartInstalled => {
-            let code = "CMU-LEG-01";
-            let detail = "legacy 3-partition Split-TOOB layout is retired; restore factory Mazda Connect with a legacy recovery build before reinstalling Two-Stage";
-            mzd_boot_menu::diag_log::log_stderr(&format!(
-                "STAGE2_STORAGE_REFUSED: code={code} reason={detail}"
-            ));
-            run_storage_refusal_screen(&cfg.version, code, detail, store, hw).map(Some)
-        }
         CmuStorageState::IncompleteRecovery { ref detail } => {
             mzd_boot_menu::diag_log::log_stdout(&format!(
                 "STAGE2_STORAGE_CLASS: IncompleteRecovery detail={detail}"

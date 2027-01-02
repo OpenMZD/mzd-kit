@@ -554,7 +554,6 @@ fn compute_alsa_ops_handles_bose_steady_and_dynamic_trim_transitions() {
         step: 24,
         max_volume: 63,
         muted: false,
-        duck_db: 0,
         bose_amp: true,
     };
     // Initial Bose ACC-ON: sets Line Playback Switch unmute, leaves PCM unity untouched.
@@ -569,7 +568,6 @@ fn compute_alsa_ops_handles_bose_steady_and_dynamic_trim_transitions() {
         step: 20,
         max_volume: 40,
         muted: false,
-        duck_db: 0,
         bose_amp: false,
     };
     let (m_changed, v_changed, pcm) = compute_alsa_ops(std_target, Some(bose_hot));

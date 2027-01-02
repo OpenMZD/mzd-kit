@@ -205,7 +205,6 @@ pub(in crate::pid1_helper) fn run_pid1_stage2_menu(
     let storage_unsupported = matches!(
         initial_storage_state,
         mzd_boot_layout::classifier::CmuStorageState::UnsupportedStorage(_)
-            | mzd_boot_layout::classifier::CmuStorageState::LegacyThreePartInstalled
     );
     if !storage_unsupported {
         mount_stage2_initial_partitions(&mmc, &p3_dir, &data_dir);

@@ -56,19 +56,6 @@ fn stage1_toob(cmdline_sector: u32) -> [u8; 512] {
     ])
 }
 
-fn split_toob(cmdline_sector: u32) -> [u8; 512] {
-    make_toob(&[
-        (TOOB_TYPE_KERNEL, 5_000_000, cmdline_sector + 16, 9_766),
-        (TOOB_TYPE_CMDLINE, 24, cmdline_sector, 1),
-        (
-            TOOB_TYPE_INITRD,
-            4_500_000,
-            cmdline_sector + 16 + 9_776,
-            8_790,
-        ),
-    ])
-}
-
 fn bone_stock_snapshot() -> CmuStorageSnapshot {
     CmuStorageSnapshot {
         emmc_total_sectors: HARDWARE_EMMC_TOTAL_SECTORS,
@@ -158,32 +145,29 @@ fn classifies_bone_stock_two_stage_recovery_and_legacy_states() {
         CmuStorageState::IncompleteRecovery { .. }
     ));
 
-    // 4. LegacyThreePartInstalled (read-only recognition preserved for calm refusal!)
-    let leg_p3 = MbrPartition {
+    // 4. Unexpected 3-partition MBR is rejected fail-closed as UnsupportedStorage.
+    let p3_only = MbrPartition {
         index: 3,
         start_sector: ts_plan.installed.p3.start_sector,
         sector_count: ts_plan.installed.p3.sector_count + ts_plan.installed.p4.sector_count,
         partition_type: MBR_TYPE_LINUX,
         bootable: false,
     };
-    let leg_mbr = build_mbr_from_parts([
+    let three_part_mbr = build_mbr_from_parts([
         Some(ts_plan.installed.p1),
         Some(ts_plan.installed.p2),
-        Some(leg_p3),
+        Some(p3_only),
         None,
     ]);
-    let legacy = CmuStorageSnapshot {
+    let three_part = CmuStorageSnapshot {
         emmc_total_sectors: HARDWARE_EMMC_TOTAL_SECTORS,
-        emmc_mbr: Some(leg_mbr),
-        boot1: Boot1ProbeState::HasLegacyGreenlight,
+        emmc_mbr: Some(three_part_mbr),
+        boot1: Boot1ProbeState::HasFactoryAnchor,
         ffx00_total_sectors: Some(44_744),
-        ffx00_sector0: Some(split_toob(8_192)),
+        ffx00_sector0: Some(stage1_toob(8_192)),
         has_incomplete_recovery_journal: false,
     };
-    assert_eq!(
-        classify_cmu_storage(&legacy),
-        CmuStorageState::LegacyThreePartInstalled
-    );
+    assert_unsupported_code(&three_part, "CMU-MBR-07");
 }
 
 #[test]

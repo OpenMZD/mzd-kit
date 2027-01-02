@@ -164,7 +164,8 @@ pub fn read_regular_bounded_cancellable(
     }
     let (mut file, initial_len) = open_regular_bounded_ro(path, max_bytes)?;
     let mut out = Vec::with_capacity(initial_len as usize);
-    let mut chunk = [0u8; 64 * 1024];
+    // Heap-allocated to stay safely within Stock Linux 3.0.35's 128 KiB `RLIMIT_STACK`.
+    let mut chunk = vec![0u8; 64 * 1024];
     loop {
         let Some(n) = read_chunk_retry_eintr(&mut file, &mut chunk, cancel)
             .map_err(|e| ToobError(format!("read {}: {e}", path.display())))?
@@ -207,7 +208,8 @@ pub fn stream_hash_regular_bounded_cancellable(
     }
     let (mut file, _initial_len) = open_regular_bounded_ro(path, max_bytes)?;
     let mut hasher = Sha256::new();
-    let mut chunk = [0u8; 64 * 1024];
+    // Heap-allocated to stay safely within Stock Linux 3.0.35's 128 KiB `RLIMIT_STACK`.
+    let mut chunk = vec![0u8; 64 * 1024];
     let mut total: u64 = 0;
     let mut prefix = [0u8; 16];
     let mut prefix_len = 0usize;
@@ -681,6 +683,66 @@ mod tests {
             read_chunk_retry_eintr(&mut r2, &mut buf, &cancel_now).unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn read_regular_bounded_and_extract_stock_fit_under_128kib_stack() {
+        let dir = std::env::temp_dir().join(format!(
+            "mzd-kexec-128k-stack-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let toob_path = dir.join("stock-toob.bin");
+
+        // Synthetic 160 KiB TOOB image (> 64 KiB read chunk so multi-chunk loop executes).
+        let mut img = vec![0u8; 320 * TOOB_SECTOR_SIZE];
+        img[0..4].copy_from_slice(&TOOB_MAGIC.to_le_bytes());
+        img[4..8].copy_from_slice(&2u32.to_le_bytes());
+        let kernel_len = 128 * 1024usize;
+        let kernel_sectors = (kernel_len / TOOB_SECTOR_SIZE) as u32;
+        img[0x40..0x44].copy_from_slice(&0u32.to_le_bytes());
+        img[0x44..0x48].copy_from_slice(&20u32.to_le_bytes());
+        img[0x48..0x4c].copy_from_slice(&(kernel_len as u32).to_le_bytes());
+        img[0x4c..0x50].copy_from_slice(&1u32.to_le_bytes());
+        img[0x50..0x54].copy_from_slice(&kernel_sectors.to_le_bytes());
+        img[512 + 0x24..512 + 0x28].copy_from_slice(&ARM_ZIMAGE_MAGIC_LE);
+
+        let cmd = b"console=ttymxc1,115200\0";
+        let cmd_sec = 1 + kernel_sectors;
+        img[0x54..0x58].copy_from_slice(&2u32.to_le_bytes());
+        img[0x58..0x5c].copy_from_slice(&20u32.to_le_bytes());
+        img[0x5c..0x60].copy_from_slice(&(cmd.len() as u32).to_le_bytes());
+        img[0x60..0x64].copy_from_slice(&cmd_sec.to_le_bytes());
+        img[0x64..0x68].copy_from_slice(&1u32.to_le_bytes());
+        let cmd_off = (cmd_sec as usize) * TOOB_SECTOR_SIZE;
+        img[cmd_off..cmd_off + cmd.len()].copy_from_slice(cmd);
+        std::fs::write(&toob_path, &img).unwrap();
+
+        let expected_sha = Sha256::hash_bytes(&img);
+        let p = toob_path.clone();
+        let handle = std::thread::Builder::new()
+            .name("toob-128k-stack".to_string())
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                let raw = read_regular_bounded(&p, MAX_TOOB_IMAGE_BYTES).unwrap();
+                assert_eq!(raw.len(), img.len());
+                let cancel = AtomicBool::new(false);
+                let hashed =
+                    stream_hash_regular_bounded_cancellable(&p, MAX_TOOB_IMAGE_BYTES, &cancel)
+                        .unwrap()
+                        .unwrap();
+                assert_eq!(hashed.digest, expected_sha);
+                let extracted = extract_stock_from_toob_image(&p).unwrap();
+                assert_eq!(extracted.zimage.len(), kernel_len);
+                assert_eq!(extracted.cmdline, "console=ttymxc1,115200");
+            })
+            .expect("spawn 128 KiB stack thread");
+        handle.join().expect("128 KiB stack thread panicked");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(target_os = "linux")]

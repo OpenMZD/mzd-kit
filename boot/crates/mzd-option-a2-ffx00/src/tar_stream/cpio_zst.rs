@@ -6,7 +6,7 @@
 
 use super::cpio_reader::{BoundedCpioReader, PeekSource, ProgressTracker};
 use super::cpio_sink::{CpioSink, DiskExtractor, VerifySink};
-use super::writeback::{OsWritebackBackend, WritebackBackend, WritebackPacer};
+use super::writeback::WritebackPacer;
 use super::{MAX_LONG_NAME_BYTES, TarWritebackMode};
 use crate::OptionA2Error;
 use crate::sha256::Digest;
@@ -69,7 +69,7 @@ where
         .map_err(|e| OptionA2Error::Io(format!("create_dir_all {}: {e}", dst_dir.display())))?;
     let mut pacer = match writeback {
         TarWritebackMode::Disabled => None,
-        TarWritebackMode::Incremental => Some(WritebackPacer::new(OsWritebackBackend, total_bytes)),
+        TarWritebackMode::Incremental => Some(WritebackPacer::new(total_bytes)),
     };
     let mut sink = CpioSink::Disk(DiskExtractor::new(dst_dir, total_bytes, &mut pacer));
     run_cpio_zst_reader(
@@ -156,7 +156,7 @@ pub fn verify_cpio_zst_reader<R: Read>(
             "initramfs archive {label} size {total_bytes} outside 1..={MAX_CPIO_ZST_COMPRESSED_BYTES}"
         )));
     }
-    let mut sink = CpioSink::<OsWritebackBackend>::VerifyOnly(VerifySink::default());
+    let mut sink = CpioSink::VerifyOnly(VerifySink::default());
     let rep = run_cpio_zst_reader(
         reader,
         label,
@@ -190,7 +190,7 @@ where
     let total_bytes = validate_archive_regular_file(archive_path)?;
     fs::create_dir_all(dst_dir)
         .map_err(|e| OptionA2Error::Io(format!("create_dir_all {}: {e}", dst_dir.display())))?;
-    let mut pacer: Option<WritebackPacer<OsWritebackBackend>> = None;
+    let mut pacer: Option<WritebackPacer> = None;
     let mut sink = CpioSink::Disk(DiskExtractor::new(dst_dir, total_bytes, &mut pacer));
     let file = File::open(archive_path)
         .map_err(|e| OptionA2Error::Io(format!("open {}: {e}", archive_path.display())))?;
@@ -306,9 +306,9 @@ fn read_cpio_header<R: Read>(
     Ok((hdr, name))
 }
 
-fn read_one_cpio_archive<R: Read, B: WritebackBackend, F: FnMut(u64, u64)>(
+fn read_one_cpio_archive<R: Read, F: FnMut(u64, u64)>(
     reader: &mut BoundedCpioReader<'_, R>,
-    sink: &mut CpioSink<'_, B>,
+    sink: &mut CpioSink<'_>,
     progress: &mut ProgressTracker<'_, F>,
 ) -> Result<(), OptionA2Error> {
     loop {
@@ -327,12 +327,12 @@ fn read_one_cpio_archive<R: Read, B: WritebackBackend, F: FnMut(u64, u64)>(
     }
 }
 
-fn decode_zstd_frame<R: Read, B: WritebackBackend, F: FnMut(u64, u64)>(
+fn decode_zstd_frame<R: Read, F: FnMut(u64, u64)>(
     source: &mut PeekSource<'_, R>,
     max_window: u64,
     uncompressed_bytes: &mut u64,
     max_uncompressed: u64,
-    sink: &mut CpioSink<'_, B>,
+    sink: &mut CpioSink<'_>,
     progress: &mut ProgressTracker<'_, F>,
 ) -> Result<(), OptionA2Error> {
     let mut frame_dec = FrameDecoder::new();
@@ -381,19 +381,18 @@ fn decode_zstd_frame<R: Read, B: WritebackBackend, F: FnMut(u64, u64)>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_cpio_zst_reader<R, B, F>(
+fn run_cpio_zst_reader<R, F>(
     reader: R,
     label: &str,
     total_archive_bytes: u64,
     expected_sha256: Option<Digest>,
     max_uncompressed: u64,
     max_window: u64,
-    sink: &mut CpioSink<'_, B>,
+    sink: &mut CpioSink<'_>,
     on_progress: F,
 ) -> Result<CpioZstExtractReport, OptionA2Error>
 where
     R: Read,
-    B: WritebackBackend,
     F: FnMut(u64, u64),
 {
     let compressed_consumed = Cell::new(0u64);

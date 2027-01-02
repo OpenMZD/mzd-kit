@@ -45,12 +45,6 @@ pub(super) const EBUSY_ERRNO: i32 = 16;
 pub(super) const EINVAL_ERRNO: i32 = 22;
 pub(super) const ENOTTY_ERRNO: i32 = 25;
 
-// SPI ioctls (Linux UAPI)
-pub(super) const SPI_IOC_WR_MODE: c_ulong = 0x4001_6b01;
-pub(super) const SPI_IOC_WR_BITS_PER_WORD: c_ulong = 0x4001_6b03;
-pub(super) const SPI_IOC_WR_MAX_SPEED_HZ: c_ulong = 0x4004_6b04;
-pub(super) const SPI_IOC_MESSAGE_1: c_ulong = 0x4020_6b00;
-
 // DRM UAPI constants & ioctls (verified identical across x86_64/armhf Linux UAPI)
 pub(super) const DRM_IOCTL_SET_MASTER: c_ulong = 0x0000_641e;
 pub(super) const DRM_IOCTL_DROP_MASTER: c_ulong = 0x0000_641f;
@@ -97,22 +91,6 @@ pub(super) struct PollFd {
     pub(super) fd: c_int,
     pub(super) events: i16,
     pub(super) revents: i16,
-}
-
-#[repr(C)]
-#[derive(Default)]
-pub(super) struct SpiIocTransfer {
-    pub(super) tx_buf: u64,
-    pub(super) rx_buf: u64,
-    pub(super) len: u32,
-    pub(super) speed_hz: u32,
-    pub(super) delay_usecs: u16,
-    pub(super) bits_per_word: u8,
-    pub(super) cs_change: u8,
-    pub(super) tx_nbits: u8,
-    pub(super) rx_nbits: u8,
-    pub(super) word_delay_usecs: u8,
-    pub(super) pad: u8,
 }
 
 #[repr(C)]

@@ -209,7 +209,6 @@ impl Default for OemBusTxPolicy {
 pub struct OemControls {
     pub policy: OemBusTxPolicy,
     hud_owner: Option<HudGuidanceSource>,
-    hud_brightness_pct: u8,
     pub settings: VehicleSettingsController,
 }
 
@@ -218,7 +217,6 @@ impl OemControls {
         Self {
             policy,
             hud_owner: None,
-            hud_brightness_pct: 80,
             settings: VehicleSettingsController::new(policy.bcm_live_tx, policy.hud_live_tx),
         }
     }
@@ -290,7 +288,6 @@ impl OemControls {
         if percent > 100 {
             return Err(AckStatus::InvalidValue);
         }
-        self.hud_brightness_pct = percent;
         Ok(())
     }
 

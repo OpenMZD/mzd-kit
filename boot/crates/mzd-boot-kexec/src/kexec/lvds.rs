@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Pre-kexec LVDS backlight blanking, HDCP-off UART1 disarm, and Stock `lvds_service` pause guard.
+//! Silicon-proven pre-kexec LVDS backlight blanking, 2-pass GMSL HDCP-off UART1 disarm,
+//! and Stock `74.00.324A` `lvds_service` pause guard.
 
-use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::io;
+use std::path::Path;
+#[cfg(target_os = "linux")]
+use std::path::PathBuf;
 
 /// Mazda Gen-1 11-byte write-only LVDS backlight PWM=0 frame (`0..=10_000`, checksum `0x87`).
 pub const LVDS_BACKLIGHT_BLANK_CMD: [u8; 11] = [
@@ -22,7 +27,8 @@ pub const STOCK_LVDS_SERVICE_COMM: &str = "lvds_service";
 /// `PWM=0` (`15 ms`) -> `2×` (`SER_HDCP_OFF` `15 ms` -> `DESER_HDCP_OFF` `15 ms`) = `75 ms`.
 ///
 /// Disarms Stock `74.00.324A`'s active GMSL HDCP cipher cleanly BEFORE
-/// `oc_kexec_jump.ko` / `SYS_reboot(KEXEC)` resets IPU1/LDB so Stage 2 boots with 0-snow video.
+/// `oc_kexec_jump.ko` / `SYS_reboot(KEXEC)` resets IPU1/LDB so Stage 2 / target OS boots
+/// with zero HDCP RGB snow.
 pub fn run_lvds_pre_kexec_disarm<W, S>(mut write_frame: W, mut sleep_ms: S) -> bool
 where
     W: FnMut(&[u8]) -> bool,
@@ -47,7 +53,7 @@ where
 }
 
 /// Read `/proc/<pid>/comm` (rejecting symlinks/non-files) and check exact match with `target_comm`.
-fn proc_pid_comm_matches(proc_dir: &Path, pid: u32, target_comm: &str) -> bool {
+pub fn proc_pid_comm_matches(proc_dir: &Path, pid: u32, target_comm: &str) -> bool {
     let comm_path = proc_dir.join(pid.to_string()).join("comm");
     let Ok(meta) = std::fs::symlink_metadata(&comm_path) else {
         return false;
@@ -85,35 +91,81 @@ pub fn discover_pids_by_comm(proc_dir: &Path, target_comm: &str, self_pid: u32) 
     out
 }
 
-/// RAII guard that pauses Stock `74.00.324A`'s `lvds_service` (`SIGSTOP`) so it cannot collide on
-/// `/dev/ttymxc0` during the 75 ms pre-kexec HDCP-off disarm window, and sends `SIGCONT` on `Drop`
-/// (verifying `/proc/<pid>/comm` still matches to prevent signaling a reused PID) if kexec fails.
-pub struct LvdsServicePauseGuard<O: crate::platform::ProcessQuiesceOps> {
+/// Parse the single-character Linux process state from `/proc/<pid>/stat` (e.g. `'R'`, `'S'`,
+/// `'D'`, `'T'`, `'t'`, `'Z'`). Uses the last `')'` so process names containing spaces or
+/// parentheses are parsed unambiguously.
+pub fn parse_proc_stat_state(raw: &str) -> Option<char> {
+    let close_paren = raw.rfind(')')?;
+    raw[close_paren + 1..].trim_start().chars().next()
+}
+
+/// Return `true` iff every thread of `pid` under `proc_dir` is already stopped (`'T'`/`'t'`)
+/// or exited.
+pub fn is_pid_fully_stopped_or_gone(proc_dir: &Path, pid: u32) -> bool {
+    let pid_dir = proc_dir.join(pid.to_string());
+    if !pid_dir.exists() {
+        return true;
+    }
+    let task_dir = pid_dir.join("task");
+    if let Ok(tasks) = std::fs::read_dir(&task_dir) {
+        let mut saw_task = false;
+        for entry in tasks.flatten() {
+            saw_task = true;
+            if let Ok(raw) = std::fs::read_to_string(entry.path().join("stat")) {
+                if let Some(st) = parse_proc_stat_state(&raw) {
+                    if !matches!(st, 'T' | 't' | 'Z' | 'X') {
+                        return false;
+                    }
+                }
+            }
+        }
+        if saw_task {
+            return true;
+        }
+    }
+    match std::fs::read_to_string(pid_dir.join("stat")) {
+        Ok(raw) => {
+            parse_proc_stat_state(&raw).is_some_and(|st| matches!(st, 'T' | 't' | 'Z' | 'X'))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
+/// RAII Linux guard that pauses Stock `74.00.324A`'s `lvds_service` (`SIGSTOP`) so it cannot
+/// collide on `/dev/ttymxc0` during the 75 ms pre-kexec HDCP-off disarm window, and sends
+/// `SIGCONT` on `Drop` (verifying `/proc/<pid>/comm` still matches) if kexec fails.
+#[cfg(target_os = "linux")]
+pub struct LvdsServicePauseGuard {
     proc_dir: PathBuf,
     target_comm: &'static str,
     stopped_pids: Vec<u32>,
-    ops: O,
 }
 
-impl<O: crate::platform::ProcessQuiesceOps> LvdsServicePauseGuard<O> {
+#[cfg(target_os = "linux")]
+impl LvdsServicePauseGuard {
     const STOP_POLL_MS: u64 = 5;
     const STOP_MAX_POLLS: usize = 4; // up to 20 ms
     const UART_DRAIN_MS: u64 = 5;
 
-    pub fn pause_matching(
-        proc_dir: &Path,
-        target_comm: &'static str,
-        self_pid: u32,
-        mut ops: O,
-    ) -> Self {
+    pub fn pause_matching(proc_dir: &Path, target_comm: &'static str, self_pid: u32) -> Self {
         let candidates = discover_pids_by_comm(proc_dir, target_comm, self_pid);
         let mut stopped_pids = Vec::new();
         for pid in candidates {
-            match ops.sigstop(pid) {
-                Ok(true) => stopped_pids.push(pid),
-                Ok(false) => {}
-                Err(e) => {
-                    eprintln!("WARN: lvds_service SIGSTOP pid {pid} failed: {e}");
+            let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
+                continue;
+            };
+            if raw_pid <= 1 {
+                continue;
+            }
+            // SAFETY: Validated non-PID-1 PID discovered under `proc_dir`.
+            let rc = unsafe { libc::kill(raw_pid, libc::SIGSTOP) };
+            if rc == 0 {
+                stopped_pids.push(pid);
+            } else {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() != Some(libc::ESRCH) {
+                    eprintln!("WARN: lvds_service SIGSTOP pid {pid} failed: {err}");
                 }
             }
         }
@@ -121,50 +173,49 @@ impl<O: crate::platform::ProcessQuiesceOps> LvdsServicePauseGuard<O> {
             for _ in 0..Self::STOP_MAX_POLLS {
                 if stopped_pids
                     .iter()
-                    .all(|&pid| crate::platform::is_pid_fully_stopped_or_gone(proc_dir, pid))
+                    .all(|&pid| is_pid_fully_stopped_or_gone(proc_dir, pid))
                 {
                     break;
                 }
-                ops.sleep_ms(Self::STOP_POLL_MS);
+                std::thread::sleep(std::time::Duration::from_millis(Self::STOP_POLL_MS));
             }
-            ops.sleep_ms(Self::UART_DRAIN_MS);
+            std::thread::sleep(std::time::Duration::from_millis(Self::UART_DRAIN_MS));
         }
         Self {
             proc_dir: proc_dir.to_path_buf(),
             target_comm,
             stopped_pids,
-            ops,
         }
     }
 
-    pub fn stopped_pids(&self) -> &[u32] {
-        &self.stopped_pids
-    }
-
-    pub fn ops(&self) -> &O {
-        &self.ops
-    }
-}
-
-impl<O: crate::platform::ProcessQuiesceOps> Drop for LvdsServicePauseGuard<O> {
-    fn drop(&mut self) {
-        for pid in self.stopped_pids.drain(..).rev() {
-            if proc_pid_comm_matches(&self.proc_dir, pid, self.target_comm) {
-                self.ops.sigcont(pid);
-            }
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl LvdsServicePauseGuard<crate::platform::LinuxProcessQuiesceOps> {
     pub fn pause_stock_lvds_service() -> Self {
         Self::pause_matching(
             Path::new("/proc"),
             STOCK_LVDS_SERVICE_COMM,
             std::process::id(),
-            crate::platform::LinuxProcessQuiesceOps,
         )
+    }
+
+    pub fn stopped_pids(&self) -> &[u32] {
+        &self.stopped_pids
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for LvdsServicePauseGuard {
+    fn drop(&mut self) {
+        for pid in self.stopped_pids.drain(..).rev() {
+            if proc_pid_comm_matches(&self.proc_dir, pid, self.target_comm) {
+                if let Ok(raw_pid) = libc::pid_t::try_from(pid) {
+                    if raw_pid > 1 {
+                        // SAFETY: Validated PID still matching `target_comm` in `/proc/<pid>/comm`.
+                        unsafe {
+                            let _ = libc::kill(raw_pid, libc::SIGCONT);
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -208,15 +259,15 @@ pub fn blank_lvds_backlight_with_stopped_count(stopped_lvds_service: usize) {
         .open("/dev/ttymxc0")
     {
         Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
             eprintln!(
-                "mzd-carrier: lvds pre-kexec blank+hdcp-off skipped (/dev/ttymxc0 absent; stopped_lvds_service={stopped_lvds_service})"
+                "mzd-boot-kexec: lvds pre-kexec blank+hdcp-off skipped (/dev/ttymxc0 absent; stopped_lvds_service={stopped_lvds_service})"
             );
             return;
         }
         Err(e) => {
             eprintln!(
-                "mzd-carrier: lvds pre-kexec blank+hdcp-off failed (stopped_lvds_service={stopped_lvds_service}): open /dev/ttymxc0: {e}"
+                "mzd-boot-kexec: lvds pre-kexec blank+hdcp-off failed (stopped_lvds_service={stopped_lvds_service}): open /dev/ttymxc0: {e}"
             );
             return;
         }
@@ -237,8 +288,8 @@ pub fn blank_lvds_backlight_with_stopped_count(stopped_lvds_service: usize) {
         // SAFETY: Valid open write-only TTY fd and updated KernelTermios pointer.
         if unsafe { libc::ioctl(fd, TCSETS as _, &tio) } != 0 {
             eprintln!(
-                "mzd-carrier: lvds pre-kexec TCSETS /dev/ttymxc0 warn (stopped_lvds_service={stopped_lvds_service}): {}",
-                std::io::Error::last_os_error()
+                "mzd-boot-kexec: lvds pre-kexec TCSETS /dev/ttymxc0 warn (stopped_lvds_service={stopped_lvds_service}): {}",
+                io::Error::last_os_error()
             );
         }
     }
@@ -256,8 +307,8 @@ pub fn blank_lvds_backlight_with_stopped_count(stopped_lvds_service: usize) {
                     )
                 };
                 if n < 0 {
-                    let err = std::io::Error::last_os_error();
-                    if err.kind() == std::io::ErrorKind::Interrupted {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
                         continue;
                     }
                     write_err = Some(format!("write /dev/ttymxc0: {err}"));
@@ -275,19 +326,22 @@ pub fn blank_lvds_backlight_with_stopped_count(stopped_lvds_service: usize) {
     );
     if ok {
         eprintln!(
-            "mzd-carrier: lvds pre-kexec blank+hdcp-off ok (stopped_lvds_service={stopped_lvds_service})"
+            "mzd-boot-kexec: lvds pre-kexec blank+hdcp-off ok (stopped_lvds_service={stopped_lvds_service})"
         );
     } else {
         eprintln!(
-            "mzd-carrier: lvds pre-kexec blank+hdcp-off failed (stopped_lvds_service={stopped_lvds_service}): {}",
+            "mzd-boot-kexec: lvds pre-kexec blank+hdcp-off failed (stopped_lvds_service={stopped_lvds_service}): {}",
             write_err.as_deref().unwrap_or("incomplete sequence")
         );
     }
 }
 
-/// Convenience wrapper for callers without an already-constructed [`LvdsServicePauseGuard`]:
-/// pauses Stock `lvds_service` (`SIGSTOP` -> RAII `SIGCONT`) across the 75 ms PWM=0 + 2-pass
+/// Pause Stock `lvds_service` (`SIGSTOP` -> RAII `SIGCONT`) across the 75 ms PWM=0 + 2-pass
 /// GMSL HDCP-off disarm.
+///
+/// Kexec callers must hold [`LvdsServicePauseGuard`] and call
+/// [`blank_lvds_backlight_with_stopped_count`] directly across the reboot/kexec syscall so
+/// `lvds_service` stays paused until handover instead of resuming on return.
 #[cfg(target_os = "linux")]
 pub fn blank_lvds_backlight_best_effort() {
     let lvds_guard = LvdsServicePauseGuard::pause_stock_lvds_service();

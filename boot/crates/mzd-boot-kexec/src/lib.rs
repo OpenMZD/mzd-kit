@@ -8,4 +8,5 @@ pub mod kexec;
 pub mod manifest;
 pub use mzd_boot_layout::sha256;
 pub mod toob;
+pub mod vip;
 pub mod zimage;

@@ -2,15 +2,13 @@
 //! Board-agnostic IEC 62106 / NRSC-4-B FM RDS & RBDS 4-block group decoder.
 //!
 //! Decodes standard 4 × 16-bit RDS/RBDS groups (`[Block A, Block B, Block C, Block D]`) into
-//! normalized station metadata ([`RdsMetadataUpdate`]: `PS`, `RT`, `PTY`, `PI`) and optional
-//! Group 4A Clock Time observations ([`RdsClockTime`]).
+//! normalized station metadata ([`RdsMetadataUpdate`]: `PS`, `RT`, `PTY`, `PI`).
 //!
 //! Designed strictly `#![forbid(unsafe_code)]`, zero external crates, zero heap growth on
 //! malformed input.
 
 #![forbid(unsafe_code)]
 
-use crate::time::civil_to_utc_ms;
 use mzd_protocol::VehicleRegion;
 
 /// Standard 4-block (64-bit payload) IEC 62106 / NRSC-4-B RDS/RBDS group.
@@ -81,15 +79,6 @@ impl RdsMetadataUpdate {
             && self.pty.is_none()
             && self.hd_subchannel.is_none()
     }
-}
-
-/// Decoded RDS Group 4A Clock Time & Date (`CT`, IEC 62106 §3.1.5.6).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RdsClockTime {
-    /// UTC timestamp in milliseconds since Unix epoch (`1970-01-01T00:00:00Z`).
-    pub utc_ms: i64,
-    /// Signed local time offset from UTC in minutes (multiple of 30 minutes, `-720..=+720`).
-    pub utc_offset_min: i16,
 }
 
 /// Map 5-bit RDS/RBDS Program Type (`0..=31`) to a human-readable label for `region`.
@@ -217,59 +206,6 @@ pub fn decode_rds_g0_string(bytes: &[u8]) -> String {
         }
     }
     out.trim().to_string()
-}
-
-/// Decode an IEC 62106 §3.1.5.6 Group 4A Clock Time & Date (`CT`) group.
-///
-/// Returns `None` if `group` is not Group 4A or carries out-of-range fields.
-/// Note: per `#22` Design Principle #6, this applies zero opinionated year bounds; any valid
-/// Modified Julian Date (`MJD`, where `40587 == 1970-01-01`) is converted honestly.
-pub fn decode_rds_clock_time(group: RdsRawGroup) -> Option<RdsClockTime> {
-    if group.group_type() != 4 || group.is_version_b() {
-        return None;
-    }
-    // 17-bit Modified Julian Date: Block B [1:0] << 15 | Block C [15:1]
-    let mjd = (((group.block_b & 0x0003) as u32) << 15) | ((group.block_c >> 1) as u32);
-    // 5-bit UTC hour: Block C [0] << 4 | Block D [15:12]
-    let hour = (((group.block_c & 0x0001) << 4) | ((group.block_d >> 12) & 0x000F)) as u32;
-    // 6-bit UTC minute: Block D [11:6]
-    let minute = ((group.block_d >> 6) & 0x003F) as u32;
-    // Local time offset: Block D [5] sign (1 = negative), [4:0] magnitude in half-hours (0..=24)
-    let offset_neg = (group.block_d & 0x0020) != 0;
-    let offset_half_hours = (group.block_d & 0x001F) as i16;
-    if mjd == 0 || hour > 23 || minute > 59 || offset_half_hours > 24 {
-        return None;
-    }
-
-    // MJD 40587 == 1970-01-01 (Unix day 0). Convert via civil date or exact day arithmetic:
-    let (year, month, day) = mjd_to_civil(mjd)?;
-    let utc_ms = civil_to_utc_ms(year, month, day, hour, minute, 0, 0)?;
-    let offset_abs = offset_half_hours * 30;
-    let utc_offset_min = if offset_neg { -offset_abs } else { offset_abs };
-    Some(RdsClockTime {
-        utc_ms,
-        utc_offset_min,
-    })
-}
-
-/// Convert Modified Julian Date (`MJD`) to Gregorian `(year, month, day)` using exact integer math.
-/// (`MJD 40587 == 1970-01-01`, `MJD 0 == 1858-11-17`).
-const fn mjd_to_civil(mjd: u32) -> Option<(i32, u32, u32)> {
-    // Howard Hinnant civil-from-days algorithm shifted by Unix epoch (MJD 40587 -> z = 0).
-    let z = (mjd as i64) - 40_587 + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + if m <= 2 { 1 } else { 0 };
-    if year < i32::MIN as i64 || year > i32::MAX as i64 {
-        return None;
-    }
-    Some((year as i32, m as u32, d as u32))
 }
 
 /// Stateful IEC 62106 / NRSC-4-B RDS/RBDS multi-group accumulator (`PS`, `RT`, `PTY`, `PI`).
@@ -570,40 +506,6 @@ mod tests {
             .push_group(mk_rt_2b_group(0xD392, 5, false, 1, [b'!', 0x0D]))
             .expect("2B RT");
         assert_eq!(rt2b.radio_text.as_deref(), Some("Hi!"));
-    }
-
-    #[test]
-    fn group_4a_clock_time_decodes_mjd_utc_and_signed_offset_including_1975() {
-        // 1975-06-15T14:30:00Z -> MJD 42578 (0xA652), offset -06:00 (neg=1, 12 half-hours)
-        let mjd: u32 = 42_578;
-        let hour: u32 = 14;
-        let min: u32 = 30;
-        let block_b = (4u16 << 12) | ((mjd >> 15) as u16 & 0x0003);
-        let block_c = (((mjd & 0x7FFF) as u16) << 1) | ((hour >> 4) as u16 & 0x0001);
-        let block_d = (((hour & 0x0F) as u16) << 12) | ((min as u16) << 6) | 0x0020 | 12;
-        let ct = decode_rds_clock_time(RdsRawGroup {
-            block_a: 0x1234,
-            block_b,
-            block_c,
-            block_d,
-        })
-        .expect("valid Group 4A CT");
-        assert_eq!(
-            ct.utc_ms,
-            civil_to_utc_ms(1975, 6, 15, 14, 30, 0, 0).unwrap()
-        );
-        assert_eq!(ct.utc_offset_min, -360);
-
-        // Out-of-range hour (25) fails closed.
-        let bad_c = (((mjd & 0x7FFF) as u16) << 1) | 1;
-        let bad_d = (9u16 << 12) | (min as u16) << 6;
-        assert!(decode_rds_clock_time(RdsRawGroup {
-            block_a: 0x1234,
-            block_b,
-            block_c: bad_c,
-            block_d: bad_d,
-        })
-        .is_none());
     }
 
     #[test]

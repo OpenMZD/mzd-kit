@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Real Linux platform implementation (ARMv7 Linux 3.0.35 carrier & mainline Linux 7).
 
-use super::devmem::{MappedDevMem, write_vault_handoff_mem};
+use super::devmem::MappedDevMem;
 use super::gpio::{parse_gpio_value, resolve_gpio_active_low};
 use super::quiesce::{
     LinuxQuiesceOps, QuiesceOps, QuiesceRollbackState, plan_quiesce_targets,
@@ -18,10 +18,6 @@ use crate::stager::{
     AlignedStagePayload, GLKX_FLAG_STOCK_PID1, HDR_MAP_BYTES, IbcEmuMode, PreparedCachedPayload,
     StagedPayloadPlan, StagedSummary, USER_VADDR_LIMIT_32, clear_handoff_header,
     resolve_glk2_flags, write_glk2_handoff_header_with_flags,
-};
-use crate::vault::{
-    DEFAULT_VAULT_CACHE_FILENAME, LEGACY_VAULT_CACHE_FILENAME, VaultPackSources,
-    collect_vault_bundle, load_vault_cache_file, zeroize_bytes,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -67,8 +63,6 @@ pub struct LinuxPlatform {
     quiesce_rollback: QuiesceRollbackState,
     /// Tracks whether `stage_kernel_cached_v2()` mapped/touched the DDR3 handoff header.
     staged_in_ram: bool,
-    /// Tracks whether `stage_vault_for_boot()` wrote a `GLV1` vault into DDR3 `0x37ff2000`.
-    vault_staged_in_ram: bool,
     /// Contiguous `mlock`ed userspace payload kept alive across `SYS_init_module` in `GLK2` mode.
     pinned_v2_payload: Option<PinnedStagePayload>,
 }
@@ -91,7 +85,6 @@ impl LinuxPlatform {
             cfg,
             quiesce_rollback: QuiesceRollbackState::default(),
             staged_in_ram: false,
-            vault_staged_in_ram: false,
             pinned_v2_payload: None,
         }
     }
@@ -218,55 +211,6 @@ impl LinuxPlatform {
         }
         false
     }
-
-    fn resolve_vault_blob(&self, boot_dir: &Path) -> Option<Vec<u8>> {
-        // 1. Explicit `--vault-file` or `<boot_dir>/mzd-vault.bin` (with read-only legacy fallback).
-        let file_cand = self.cfg.vault_file.clone().unwrap_or_else(|| {
-            let primary = boot_dir.join(DEFAULT_VAULT_CACHE_FILENAME);
-            if primary.exists() {
-                primary
-            } else {
-                let legacy = boot_dir.join(LEGACY_VAULT_CACHE_FILENAME);
-                if legacy.exists() { legacy } else { primary }
-            }
-        });
-        if file_cand.exists() {
-            match load_vault_cache_file(&file_cand) {
-                Ok(b) => return Some(b),
-                Err(e) => {
-                    eprintln!(
-                        "WARN: stage_vault_for_boot: ignoring invalid vault cache {} ({e}); Linux 7 will fall back to /dev/sda4",
-                        file_cand.display()
-                    );
-                }
-            }
-        }
-
-        // 2. Optional `--vault-dir` (`GL_DATA` directory) fallback when no pre-packed cache exists.
-        if let Some(ref vdir) = self.cfg.vault_dir {
-            let sources = VaultPackSources {
-                data_dir: Some(vdir.clone()),
-                ..VaultPackSources::default()
-            };
-            match collect_vault_bundle(&sources).and_then(|b| {
-                if b.is_empty() {
-                    Ok(Vec::new())
-                } else {
-                    b.encode()
-                }
-            }) {
-                Ok(b) if !b.is_empty() => return Some(b),
-                Ok(_) => {}
-                Err(e) => {
-                    eprintln!(
-                        "WARN: stage_vault_for_boot: skipping vault dir {} ({e}); Linux 7 will fall back to /dev/sda4",
-                        vdir.display()
-                    );
-                }
-            }
-        }
-        None
-    }
 }
 
 impl ChainloadPlatform for LinuxPlatform {
@@ -392,30 +336,6 @@ impl ChainloadPlatform for LinuxPlatform {
         Ok(())
     }
 
-    fn stage_vault_for_boot(&mut self, boot_dir: &Path) -> Result<usize, PlatformError> {
-        let mut resolved_blob = self.resolve_vault_blob(boot_dir);
-        let staged_len = resolved_blob.as_ref().map_or(0, Vec::len);
-        let write_res = write_vault_handoff_mem(
-            &self.cfg.dev_mem_path,
-            self.cfg.vault_phys_offset,
-            resolved_blob.as_deref(),
-        );
-        if let Some(ref mut b) = resolved_blob {
-            zeroize_bytes(b);
-        }
-        write_res?;
-        self.vault_staged_in_ram = staged_len > 0;
-        Ok(staged_len)
-    }
-
-    fn clear_staged_vault(&mut self) -> Result<(), PlatformError> {
-        if !self.vault_staged_in_ram {
-            return Ok(());
-        }
-        self.vault_staged_in_ram = false;
-        write_vault_handoff_mem(&self.cfg.dev_mem_path, self.cfg.vault_phys_offset, None)
-    }
-
     fn kexec_load_module(&mut self, req: &KexecRequest<'_>) -> Result<(), PlatformError> {
         use std::ffi::CString;
 
@@ -455,7 +375,6 @@ impl ChainloadPlatform for LinuxPlatform {
             &self.cfg.proc_dir,
             crate::kexec_stock::STOCK_LVDS_SERVICE_COMM,
             self_pid,
-            LinuxProcessQuiesceOps,
         );
         crate::kexec_stock::blank_lvds_backlight_with_stopped_count(
             _lvds_guard.stopped_pids().len(),
@@ -498,9 +417,5 @@ impl ChainloadPlatform for LinuxPlatform {
 
     fn extra_cmdline(&self) -> Option<&str> {
         self.cfg.extra_cmdline.as_deref()
-    }
-
-    fn skip_bootloop_tracking(&self) -> bool {
-        self.cfg.skip_bootloop_tracking
     }
 }

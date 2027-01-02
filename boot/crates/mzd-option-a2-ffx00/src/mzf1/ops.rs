@@ -99,7 +99,7 @@ fn detect_boot1_factory_fill(file: &File, size: u64, path: &Path) -> Result<u8, 
         return Ok(0xff);
     }
 
-    // Pre-MZF1 mzd-persist (`GLC1` @ 0) or Two-Stage Stage 1 (`MZB1` @ sectors 1/5):
+    // Two-Stage Stage 1 (`MZB1 v2` @ sectors 1/5):
     // verify unused MZF1 slots (0x00400/0x00C00) are pure 0x00 or 0xFF!
     let mut first4 = [0u8; 4];
     read_exact_at(file, &mut first4, 0, path)?;
@@ -108,11 +108,9 @@ fn detect_boot1_factory_fill(file: &File, size: u64, path: &Path) -> Result<u8, 
         let mut s5 = [0u8; mzd_boot_layout::mzb1::MZB1_SIZE];
         read_exact_at(file, &mut s1, mzd_boot_layout::mzb1::MZB1_OFFSET_A, path).is_ok()
             && read_exact_at(file, &mut s5, mzd_boot_layout::mzb1::MZB1_OFFSET_B, path).is_ok()
-            && (mzd_boot_layout::mzb1::Mzb1ControlBlock::arbitrate(&s1, &s5).is_ok()
-                || mzd_boot_layout::mzb1::is_legacy_v1_sector(&s1)
-                || mzd_boot_layout::mzb1::is_legacy_v1_sector(&s5))
+            && mzd_boot_layout::mzb1::Mzb1ControlBlock::arbitrate(&s1, &s5).is_ok()
     };
-    if &first4 != b"GLC1" && !has_valid_mzb1 {
+    if !has_valid_mzb1 {
         return Err(OptionA2Error::SafetyInterlock(format!(
             "refusing to write MZF1 onto unrecognized non-blank boot1 {} (first4={:02x?})",
             path.display(),

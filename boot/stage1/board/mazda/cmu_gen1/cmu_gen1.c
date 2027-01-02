@@ -12,7 +12,6 @@
  *     boot/crates/mzd-boot-layout/src/mzb1.rs
  *   - Direct FDT Linux boot (p4:/mzd-boot/os/boot/{zImage,board.dtb[,initramfs][,cmdline]})
  *   - Canonical IBC 1.68.21 ATAGS boot for preserved Stock 3.0.35 and Stage 2 overlay
- *   - Fail-closed legacy MZB1 v1 route to Stage 2 Recovery (0 boot1 writes)
  *   - Non-destructive RAM-benchmark mode when MZB1 is absent (zero eMMC writes)
  */
 
@@ -689,9 +688,6 @@ struct mzb1_runtime {
 	bool valid;
 	bool copy_a_valid;
 	bool copy_b_valid;
-	bool legacy_v1;
-	u64 legacy_v1_seq;
-	u8 legacy_v1_stage2_part;
 	u32 active_sector;
 	u32 next_write_sector;
 	u32 boot1_magics[8];
@@ -733,21 +729,6 @@ static void mzb1_read_boot1(struct blk_desc *desc, struct mzb1_runtime *rt)
 			rt->valid = true;
 			rt->active_sector = MZB1_SECTOR_B;
 			rt->next_write_sector = MZB1_SECTOR_A;
-		} else {
-			bool leg_a = mzb1_is_legacy_v1(a);
-			bool leg_b = mzb1_is_legacy_v1(b);
-
-			if (leg_a || leg_b) {
-				const struct mzb1_block *leg =
-					(leg_a && (!leg_b || a->seq >= b->seq)) ? a : b;
-				u8 part = leg->stage2_part_num;
-
-				rt->legacy_v1 = true;
-				rt->legacy_v1_seq = leg->seq;
-				rt->legacy_v1_stage2_part =
-					(part >= MZB1_MIN_DATA_PART && part <= MZB1_MAX_DATA_PART)
-					? part : MZB1_DEFAULT_STAGE2_PART;
-			}
 		}
 	}
 
@@ -2001,44 +1982,15 @@ int board_late_init(void)
 			printf("[MZD1_ERR] Stage 2 boot failed rc=%d\n", rc);
 			record_failure_rc_best_effort(desc, &mzb, MZB1_RC_STAGE2_LOAD_ERR);
 		}
-	} else if (mzb.legacy_v1 && mmc && desc && mmc_ret == 0) {
-		/*
-		 * Fail-closed legacy MZB1 v1 handling: route straight to Stage 2
-		 * on p3 with ZERO boot1 writes (never drop to blank-MZB1 RAM-bench
-		 * mode when an installed legacy v1 CMU upgrades Stage 1 first).
-		 */
-		struct mzd_s1_prof prof;
-		int rc;
-
-		memset(&prof, 0, sizeof(prof));
-		prof.core_us = pm_delta_to_us(pm_late_start);
-		prof.vip_us = gpt_delta_to_us(gpt_vip_s, gpt_vip_e) + vip_extra_us;
-		prof.mmc_us = us_mmc_init;
-		prof.mzb_r_us = gpt_delta_to_us(gpt_mzb_s, gpt_mzb_e);
-		prof.mode = mmc_mode_short_tag(mmc->selected_mode);
-		prof.width = mmc->bus_width;
-		prof.clk_mhz = mmc->clock / 1000000U;
-		prof.sclk_mhz = mxc_get_clock(MXC_ESDHC3_CLK) / 1000000U;
-		prof.sd3_mux = read_sd3_upper_mux_nibbles();
-		prof.mmc_retries = mmc_retries;
-		prof.warm = is_warm_reset ? 1U : 0U;
-
-		unsilence_console();
-		printf("[MZD1_WARN] legacy MZB1 schema_ver=1 (seq=%llu); entering Stage 2 on p%u (0 boot1 writes)\n",
-		       (unsigned long long)mzb.legacy_v1_seq,
-		       mzb.legacy_v1_stage2_part);
-		rc = try_boot_stage2(mmc, desc, mzb.legacy_v1_stage2_part, NULL,
-				     ibc_rev, ibc_cmdline, MZB1_RC_OK, true, &prof, &vip_sess);
-		printf("[MZD1_ERR] legacy MZB1 Stage 2 boot failed rc=%d\n", rc);
 	}
 
 	/* ====================================================================
 	 * Blank/Absent MZB1 Path (ZERO eMMC writes): RAM-Bench & Stage 2 Probe
-	 * Only runs when MZB1 is completely absent; if MZB1 (v2 or legacy v1)
-	 * was present and all boot targets failed, fall straight through to
-	 * emergency diagnostics + 'r' prompt.
+	 * Only runs when MZB1 is completely absent; if MZB1 v2 was present and
+	 * all boot targets failed, fall straight through to emergency
+	 * diagnostics + WDOG1 recovery reset.
 	 * ==================================================================== */
-	if (!mzb.valid && !mzb.legacy_v1) {
+	if (!mzb.valid) {
 		gpt_raw_s = read_gpt1();
 		if (mmc && desc && mmc_ret == 0) {
 			lbaint_t bench_lba =
@@ -2152,10 +2104,10 @@ int board_late_init(void)
 		       mmc_ret, mmc_retries, mmc_dev);
 	}
 
-	printf("[MZD1_BOOT1] s0=0x%08x s1=0x%08x s2=0x%08x s4=0x%08x s5=0x%08x s6=0x%08x mzb1_valid=%d legacy_v1=%d",
+	printf("[MZD1_BOOT1] s0=0x%08x s1=0x%08x s2=0x%08x s4=0x%08x s5=0x%08x s6=0x%08x mzb1_valid=%d",
 	       mzb.boot1_magics[0], mzb.boot1_magics[1], mzb.boot1_magics[2],
 	       mzb.boot1_magics[4], mzb.boot1_magics[5], mzb.boot1_magics[6],
-	       mzb.valid ? 1 : 0, mzb.legacy_v1 ? 1 : 0);
+	       mzb.valid ? 1 : 0);
 	if (mzb.valid) {
 		printf(" trial=%u seq=%llu att=%u/%u act=%u os_p=%u s2_p=%u rc=%u",
 		       mzb.active.trial_pending,
@@ -2189,11 +2141,10 @@ int board_late_init(void)
 	quiesce_usdhc3_for_linux(mmc_ret == 0 ? mmc : NULL, mmc_ret == 0 ? desc : NULL);
 
 	if (mzd_stage1_should_auto_reset_on_halt(mmc && mmc_ret == 0,
-						 mzb.valid || mzb.legacy_v1,
+						 mzb.valid,
 						 entry_r1)) {
-		printf("[MZD1_FATAL_RESET] mmc_ret=%d retries=%u mzb1=%d legacy_v1=%d entry_r1=0x%08x; triggering WDOG1 reset...\n",
-		       mmc_ret, mmc_retries, mzb.valid ? 1 : 0,
-		       mzb.legacy_v1 ? 1 : 0, entry_r1);
+		printf("[MZD1_FATAL_RESET] mmc_ret=%d retries=%u mzb1=%d entry_r1=0x%08x; triggering WDOG1 reset...\n",
+		       mmc_ret, mmc_retries, mzb.valid ? 1 : 0, entry_r1);
 		uart2_flush_and_quiesce(false);
 		udelay(20000);
 		writew(0x0004U, MZD_WDOG1_WCR);

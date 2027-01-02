@@ -6,10 +6,9 @@ use crate::{
     FFX00_MAX_TOTAL_SECTORS, FFX00_MIN_TOTAL_SECTORS, FFX00_PAYLOAD_OFFSET_FROM_CMDLINE,
     FFX00_SLOT_ALIGN_SECTORS, FFX00_TOTAL_SECTORS, IBC_SIM_SPP_VALUES, IBC_TAIL_HEADROOM_SECTORS,
     LINUX7_CMDLINE_SECTOR, LINUX7_KERNEL_START_SECTOR, LINUX7_MAX_END_SECTOR_EXCL, OptionA2Error,
-    SECTOR_SIZE, SPLIT_INITRD_ALIGN_SECTORS, SPLIT_KERNEL_MAX_BYTES, STOCK_EMBED_SECTOR_COUNT,
-    STOCK_PROTECTED_FIRST_SECTOR, STOCK_PROTECTED_LAST_SECTOR_INCL, STOCK_TAIL_GUARD_SECTORS,
-    TOOB_ENTRIES_OFFSET, TOOB_ENTRY_SIZE, TOOB_MAGIC, TOOB_MAX_ENTRIES, TOOB_TYPE_CMDLINE,
-    TOOB_TYPE_INITRD, TOOB_TYPE_KERNEL,
+    SECTOR_SIZE, STOCK_EMBED_SECTOR_COUNT, STOCK_PROTECTED_FIRST_SECTOR,
+    STOCK_PROTECTED_LAST_SECTOR_INCL, STOCK_TAIL_GUARD_SECTORS, TOOB_ENTRIES_OFFSET,
+    TOOB_ENTRY_SIZE, TOOB_MAGIC, TOOB_MAX_ENTRIES, TOOB_TYPE_CMDLINE, TOOB_TYPE_KERNEL,
 };
 
 /// One parsed 20-byte `TOOB` table entry from sector 0.
@@ -460,7 +459,7 @@ pub const fn align_up_u32(val: u32, align: u32) -> Option<u32> {
     }
 }
 
-/// Return `true` iff `sector0` matches an existing valid Option A2 / Stage 1 / Split-TOOB table
+/// Return `true` iff `sector0` matches an existing valid 2-entry Stage 1 `TOOB` table
 /// inside the dynamic `[512 .. total_sectors - 64)` slot window.
 pub fn is_valid_option_a2_toob_for_total(sector0: &[u8], total_sectors: u32) -> bool {
     let Ok(table) = parse_toob_sector_for_total(sector0, total_sectors) else {
@@ -469,9 +468,8 @@ pub fn is_valid_option_a2_toob_for_total(sector0: &[u8], total_sectors: u32) -> 
     let max_end_excl = total_sectors.saturating_sub(IBC_TAIL_HEADROOM_SECTORS);
     let k = table.entries.iter().find(|e| e.kind == TOOB_TYPE_KERNEL);
     let c = table.entries.iter().find(|e| e.kind == TOOB_TYPE_CMDLINE);
-    let i = table.entries.iter().find(|e| e.kind == TOOB_TYPE_INITRD);
-    match (table.entries.len(), k, c, i) {
-        (2, Some(k), Some(c), None) => {
+    match (table.entries.len(), k, c) {
+        (2, Some(k), Some(c)) => {
             let Some(k_end) = k.end_sector_excl() else {
                 return false;
             };
@@ -482,24 +480,6 @@ pub fn is_valid_option_a2_toob_for_total(sector0: &[u8], total_sectors: u32) -> 
                     == c.start_sector
                         .saturating_add(FFX00_PAYLOAD_OFFSET_FROM_CMDLINE)
                 && k_end <= max_end_excl
-        }
-        (3, Some(k), Some(c), Some(i)) => {
-            let Some(k_end) = k.end_sector_excl() else {
-                return false;
-            };
-            let Some(i_end) = i.end_sector_excl() else {
-                return false;
-            };
-            c.num_sectors == 1
-                && c.start_sector >= FFX00_SLOT_ALIGN_SECTORS
-                && c.start_sector.is_multiple_of(FFX00_SLOT_ALIGN_SECTORS)
-                && k.start_sector
-                    == c.start_sector
-                        .saturating_add(FFX00_PAYLOAD_OFFSET_FROM_CMDLINE)
-                && (k.payload_bytes as usize) <= SPLIT_KERNEL_MAX_BYTES
-                && i.start_sector >= k_end
-                && i.start_sector.is_multiple_of(SPLIT_INITRD_ALIGN_SECTORS)
-                && i_end <= max_end_excl
         }
         _ => false,
     }

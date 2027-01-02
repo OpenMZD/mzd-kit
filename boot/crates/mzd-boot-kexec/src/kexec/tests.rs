@@ -15,6 +15,40 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 static TEST_SEQ: AtomicUsize = AtomicUsize::new(0);
 
+#[derive(Debug, Default)]
+struct MockKexecTransport {
+    calls: Vec<String>,
+    last_entry: Option<u32>,
+    last_segments: Vec<(String, u32, usize, usize)>,
+}
+
+impl KexecTransport for MockKexecTransport {
+    fn kexec_load(&mut self, plan: &KexecPlan) -> Result<(), KexecError> {
+        self.calls.push("kexec_load".to_string());
+        self.last_entry = Some(plan.entry_phys);
+        self.last_segments = plan
+            .segments
+            .iter()
+            .map(|s| (s.name.to_string(), s.phys_addr, s.data.len(), s.mem_size))
+            .collect();
+        Ok(())
+    }
+
+    fn sync_fs(&mut self) {
+        self.calls.push("sync".to_string());
+    }
+
+    fn prepare_emmc_user_area(&mut self) -> Result<(), KexecError> {
+        self.calls.push("prepare_emmc_user_area".to_string());
+        Ok(())
+    }
+
+    fn reboot_kexec(&mut self) -> Result<(), KexecError> {
+        self.calls.push("reboot_kexec".to_string());
+        Ok(())
+    }
+}
+
 fn temp_dir(tag: &str) -> PathBuf {
     let id = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
     let dir =

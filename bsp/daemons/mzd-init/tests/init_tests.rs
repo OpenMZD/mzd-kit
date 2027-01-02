@@ -274,7 +274,7 @@ fn supervisor_shutdown_cmd_exits_run_loop_promptly() {
     let (handle, rx, wake_rd, wake_wr) = create_wakeup_channel();
     let t0 = Instant::now();
     let jh = std::thread::spawn(move || {
-        Supervisor::new(PathBuf::from("/proc"), PathBuf::from("/bin/mzd-carrier"))
+        Supervisor::new(PathBuf::from("/proc"), PathBuf::from("/bin/mzd-boot"))
             .run_loop(rx, wake_rd, wake_wr, false);
     });
     handle.send(SupervisorCmd::Shutdown);

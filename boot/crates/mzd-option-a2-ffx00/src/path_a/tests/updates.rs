@@ -16,10 +16,7 @@ use crate::tar_stream::hash_dir_tree;
 use crate::{
     OptionA2Error, WriteSafetyAuth, inspect_installed_stage1_mzd1, write_atomic_regular_backup,
 };
-use mzd_boot_layout::mzb1::{
-    MZB1_MAGIC, MZB1_OFFSET_A, MZB1_OFFSET_B, MZB1_SIZE, Mzb1ControlBlock, Mzb1NextAction,
-    crc32_ieee,
-};
+use mzd_boot_layout::mzb1::{Mzb1ControlBlock, Mzb1NextAction};
 use mzd_boot_layout::mzb1_io::{read_mzb1_from_boot1, write_mzb1_atomic_to_boot1};
 use mzd_boot_layout::mzd1::build_synthetic_mzd1_image;
 use mzd_boot_layout::os_meta::{
@@ -95,31 +92,7 @@ fn verify_os_swap_crash_recovery_matrix(p4_dir: &Path, bundle_v1: &Path, bundle_
     );
 }
 
-fn seed_legacy_v1_boot1(boot1: &Path) {
-    let mut b1_bytes = vec![0u8; 512 * 1024];
-    let mut v1_sec = [0u8; MZB1_SIZE];
-    v1_sec[0..4].copy_from_slice(&MZB1_MAGIC);
-    v1_sec[0x004..0x006].copy_from_slice(&1u16.to_le_bytes()); // legacy schema_ver = 1
-    v1_sec[0x008..0x010].copy_from_slice(&9u64.to_le_bytes()); // seq = 9
-    v1_sec[0x010] = 0; // active_slot = A
-    v1_sec[0x011] = 0xFF; // pending_slot = none
-    v1_sec[0x012] = 1; // default_os = Stock
-    v1_sec[0x014] = 3; // max_attempts = 3
-    v1_sec[0x016] = 3; // stage2_part_num = 3
-    v1_sec[0x017] = 4; // os_part_num = 4
-    v1_sec[0x01C..0x020].copy_from_slice(&1u32.to_le_bytes()); // min_stage1_abi = 1
-    v1_sec[0x020..0x028].copy_from_slice(&2_500_000u64.to_le_bytes());
-    v1_sec[0x028..0x030].copy_from_slice(&32_768u64.to_le_bytes());
-    v1_sec[0x030..0x038].copy_from_slice(&2_532_768u64.to_le_bytes());
-    v1_sec[0x038..0x040].copy_from_slice(&4_000_000u64.to_le_bytes());
-    let v1_crc = crc32_ieee(&v1_sec[..0x1FC]);
-    v1_sec[0x1FC..0x200].copy_from_slice(&v1_crc.to_le_bytes());
-    b1_bytes[MZB1_OFFSET_A as usize..MZB1_OFFSET_A as usize + MZB1_SIZE].copy_from_slice(&v1_sec);
-    b1_bytes[MZB1_OFFSET_B as usize..MZB1_OFFSET_B as usize + MZB1_SIZE].copy_from_slice(&v1_sec);
-    fs::write(boot1, &b1_bytes).unwrap();
-}
-
-fn make_update_opts_for_v1_test(
+fn make_update_opts(
     p4_dir: &Path,
     p3_dir: &Path,
     ffx00: &Path,
@@ -144,14 +117,13 @@ fn make_update_opts_for_v1_test(
     }
 }
 
-struct V1UpgradeFixtures {
+struct UpdateTestFixtures {
     bundle_v1: PathBuf,
     bundle_v2_full: PathBuf,
-    bundle_os_only: PathBuf,
     bundle_abi1: PathBuf,
 }
 
-fn build_v1_upgrade_fixtures(root: &Path) -> V1UpgradeFixtures {
+fn build_update_test_fixtures(root: &Path) -> UpdateTestFixtures {
     let (s1_v2, ov_v2) = make_synthetic_boot_pair("v2", 0, 0x77);
     let ei_v2 = make_synthetic_early_init_zst("v2");
     let os_v1_cpio = build_newc_archive(&[CpioEntry {
@@ -167,7 +139,7 @@ fn build_v1_upgrade_fixtures(root: &Path) -> V1UpgradeFixtures {
     }])
     .unwrap();
     let old_s1 = build_synthetic_mzd1_image(1, 0, 0, 1, &vec![0x12u8; 76 * 1024]);
-    V1UpgradeFixtures {
+    UpdateTestFixtures {
         bundle_v1: build_test_mzd_bundle(
             &root.join("v1.mzd"),
             &TestMzdBundleSpec::two_stage(
@@ -192,10 +164,6 @@ fn build_v1_upgrade_fixtures(root: &Path) -> V1UpgradeFixtures {
                 ei_v2.clone(),
             ),
         ),
-        bundle_os_only: build_test_mzd_bundle(
-            &root.join("v2-os-only.mzd"),
-            &TestMzdBundleSpec::os_only("greenlight", "Greenlight", "2.0.0", os_v2_cpio.clone()),
-        ),
         bundle_abi1: build_test_mzd_bundle(
             &root.join("v2-abi1.mzd"),
             &TestMzdBundleSpec::two_stage(
@@ -212,7 +180,7 @@ fn build_v1_upgrade_fixtures(root: &Path) -> V1UpgradeFixtures {
 }
 
 #[test]
-fn single_slot_atomic_update_crash_recovery_and_v1_to_v2_upgrade() {
+fn single_slot_atomic_update_crash_recovery_and_abi_guard() {
     let root =
         std::env::temp_dir().join(format!("mzd-path-a-single-slot-rec-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
@@ -224,37 +192,31 @@ fn single_slot_atomic_update_crash_recovery_and_v1_to_v2_upgrade() {
     let ffx00 = root.join("ffx00.img");
     let (factory_s0, stock_sha) = make_synthetic_ffx00(&ffx00);
     write_atomic_regular_backup(&p3_dir.join(FACTORY_SECTOR0_REL_PATH), &factory_s0).unwrap();
-    let fx = build_v1_upgrade_fixtures(&root);
+    let fx = build_update_test_fixtures(&root);
 
     // 1. Crash recovery matrix on p4:/mzd-boot/{os,os.next,os.prev}
     verify_os_swap_crash_recovery_matrix(&p4_dir, &fx.bundle_v1, &fx.bundle_v2_full);
 
-    // 2. Seamless in-place MZB1 v1 -> MZB1 v2 upgrade from legacy A/B car!
-    let _ = fs::remove_dir_all(&p4_dir);
-    fs::create_dir_all(p4_dir.join("mzd-boot/slots/a/rootfs")).unwrap();
-    fs::create_dir_all(p4_dir.join("mzd-boot/slots/b/rootfs")).unwrap();
-    fs::write(p4_dir.join("mzd-boot/boot-state.toml"), b"schema = 1\n").unwrap();
-
-    let boot1 = root.join("boot1-v1.img");
-    seed_legacy_v1_boot1(&boot1);
-
-    // (a) Upgrading v1 WITHOUT boot/loader.bin MUST fail closed leaving slots/ untouched!
-    let missing_s1 = execute_single_slot_update(&make_update_opts_for_v1_test(
+    // 2. Updating without a valid MZB1 v2 control block MUST fail closed!
+    let boot1 = root.join("boot1-v2.img");
+    fs::write(&boot1, vec![0u8; 512 * 1024]).unwrap();
+    let missing_mzb1 = execute_single_slot_update(&make_update_opts(
         &p4_dir,
         &p3_dir,
         &ffx00,
         &boot1,
-        fx.bundle_os_only,
+        fx.bundle_v2_full.clone(),
         stock_sha,
-        false,
+        true,
     ))
-    .expect_err("v1 upgrade without v2 Bootloader must fail closed");
-    assert!(matches!(missing_s1, OptionA2Error::SafetyInterlock(_)));
-    assert!(p4_dir.join("mzd-boot/slots").is_dir());
-    assert!(p4_dir.join("mzd-boot/boot-state.toml").is_file());
+    .expect_err("update without valid MZB1 v2 must fail closed");
+    assert!(matches!(missing_mzb1, OptionA2Error::SafetyInterlock(_)));
 
-    // (b) Upgrading v1 with an OLD abi_ver=1 Stage 1 MUST fail closed leaving slots/ untouched!
-    let bad_abi = execute_single_slot_update(&make_update_opts_for_v1_test(
+    // Seed valid MZB1 v2 on boot1.
+    write_mzb1_atomic_to_boot1(&boot1, &Mzb1ControlBlock::default(), true).unwrap();
+
+    // 3. Updating with an old abi_ver=1 Stage 1 MUST fail closed!
+    let bad_abi = execute_single_slot_update(&make_update_opts(
         &p4_dir,
         &p3_dir,
         &ffx00,
@@ -265,11 +227,9 @@ fn single_slot_atomic_update_crash_recovery_and_v1_to_v2_upgrade() {
     ))
     .expect_err("abi_ver=1 Bootloader must fail closed for MZB1 v2");
     assert!(bad_abi.to_string().contains("ABI v1"));
-    assert!(p4_dir.join("mzd-boot/slots").is_dir());
 
-    // (c) Upgrading v1 with valid abi_ver=2 Stage 1 commits os/, MZD1 v2, MZB1 v2 (seq >= 10),
-    //     and cleans retired slots/ + boot-state.toml strictly post-commit!
-    let upg = execute_single_slot_update(&make_update_opts_for_v1_test(
+    // 4. Valid abi_ver=2 update commits os/, MZD1 v2, and MZB1 v2 atomically!
+    let upg = execute_single_slot_update(&make_update_opts(
         &p4_dir,
         &p3_dir,
         &ffx00,
@@ -278,11 +238,8 @@ fn single_slot_atomic_update_crash_recovery_and_v1_to_v2_upgrade() {
         stock_sha,
         true,
     ))
-    .expect("v1 -> v2 seamless in-place upgrade must succeed");
-    assert!(upg.upgraded_from_v1);
-    assert!(upg.cleaned_legacy_slots);
-    assert!(!p4_dir.join("mzd-boot/slots").exists());
-    assert!(!p4_dir.join("mzd-boot/boot-state.toml").exists());
+    .expect("valid v2 update must succeed");
+    assert_eq!(upg.default_os, DefaultOs::Custom);
     assert!(p4_dir.join("mzd-boot/os/boot/zImage").is_file());
     assert_eq!(
         load_os_meta(&p4_dir.join(OS_META_REL_PATH))
@@ -293,10 +250,7 @@ fn single_slot_atomic_update_crash_recovery_and_v1_to_v2_upgrade() {
     );
     let new_mzb = read_mzb1_from_boot1(&boot1, true).unwrap().unwrap();
     assert_eq!(new_mzb.block.schema_ver, 2);
-    assert!(new_mzb.block.seq >= 10);
     assert!(new_mzb.block.trial_pending);
-    assert_eq!(new_mzb.block.p3_start_lba, 2_500_000);
-    assert_eq!(new_mzb.block.p4_start_lba, 2_532_768);
     assert_eq!(new_mzb.block.default_os, DefaultOs::Custom);
     assert_eq!(new_mzb.block.next_action, Mzb1NextAction::InstallComplete);
     assert!(new_mzb.copy_a_valid && new_mzb.copy_b_valid);

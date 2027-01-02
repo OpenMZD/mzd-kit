@@ -5,7 +5,7 @@ edition = "2024"
 license.workspace = true
 repository.workspace = true
 rust-version = "1.88"
-description = "Zero-brick Stock Linux 3.0.35 OS-agnostic carrier chainloader (mzd-carrier), GLK2 stager, kexec-stock, bt-addr & RAM vault for Mazda Connect Gen-1"
+description = "Zero-brick Stock Linux 3.0.35 OS-agnostic carrier chainloader (mzd-carrier), GLK2 stager, kexec-stock & bt-addr for Mazda Connect Gen-1"
 
 [lib]
 name = "mzd_carrier"
@@ -16,15 +16,12 @@ name = "mzd-carrier"
 path = "src/main.rs"
 
 [dependencies]
-base64.workspace = true
-crc32fast.workspace = true
 libc.workspace = true
 mzd-boot-kexec = { path = "../mzd-boot-kexec" }
-serde.workspace = true
-serde_json.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+crc32fast.workspace = true
 mzd-option-a2-ffx00 = { path = "../mzd-option-a2-ffx00" }
 
 [lints]

@@ -9,10 +9,8 @@ pub mod manifest;
 pub mod platform;
 pub use mzd_boot_kexec::sha256;
 pub mod stager;
-pub mod state;
-pub mod vault;
 pub mod verify;
-pub mod vip_keepalive;
+pub use mzd_boot_kexec::vip as vip_keepalive;
 
 pub use bt_mgmt::{
     AF_BLUETOOTH, BTPROTO_HCI, BdAddr, BtMgmtError, ControllerInfo, ControllerProbe,
@@ -23,10 +21,9 @@ pub use bt_mgmt::{
     MGMT_OP_SET_PUBLIC_ADDRESS, MGMT_OPTION_EXTERNAL_CONFIG, MGMT_OPTION_PUBLIC_ADDRESS,
     MGMT_SETTING_CONNECTABLE, MGMT_SETTING_FAST_CONNECTABLE, MGMT_SETTING_POWERED,
     MGMT_STATUS_INVALID_INDEX, MGMT_STATUS_INVALID_PARAMS, MGMT_STATUS_NOT_SUPPORTED,
-    MGMT_STATUS_REJECTED, MGMT_STATUS_SUCCESS, MgmtFrame, MgmtTransport, MockMgmtTransport,
-    SetAddrOutcome, apply_controller_settings, decode_mgmt_frame, encode_mgmt_cmd,
-    ensure_public_address, open_native_mgmt, probe_controller_once, validate_mgmt_write_len,
-    wait_for_controller,
+    MGMT_STATUS_REJECTED, MGMT_STATUS_SUCCESS, MgmtFrame, MgmtTransport, SetAddrOutcome,
+    apply_controller_settings, decode_mgmt_frame, encode_mgmt_cmd, ensure_public_address,
+    open_native_mgmt, probe_controller_once, validate_mgmt_write_len, wait_for_controller,
 };
 pub use engine::{BootOutcome, DryRunOutcome, FallthroughReason, dry_run, execute_boot};
 pub use flash_helper::{
@@ -38,12 +35,12 @@ pub use kexec_stock::{
     ARM_SHIM_BYTES, ATAG_CMDLINE, ATAG_CORE, ATAG_INITRD2, ATAG_MEM, ATAG_NONE, ATAG_RAMDISK,
     ATAG_REVISION, ATAGS_PAGE_OFFSET, DEFAULT_EMMC_USER_DEV, DEFAULT_STOCK_ATAG_REVISION,
     DEFAULT_STOCK_MACH_TYPE, DEFAULT_STOCK_MEM_SIZE_BYTES, ExtractedToobStock, KEXEC_ARCH_ARM,
-    KEXEC_PAGE_SIZE, KexecSegmentSpec, KexecStockError, KexecStockPlan, KexecTransport,
+    KEXEC_PAGE_SIZE, KexecError, KexecPlan, KexecSegmentSpec, KexecTransport,
     LINUX_REBOOT_CMD_KEXEC, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2, MAX_STOCK_CMDLINE_BYTES,
     MAX_STOCK_INITRD_BYTES, MAX_STOCK_ZIMAGE_SOLO, MAX_STOCK_ZIMAGE_WITH_INITRD,
-    MAX_TOOB_IMAGE_BYTES, MockKexecTransport, PHYS_ATAGS_ADDR, PHYS_ATAGS_PAGE, PHYS_DRAM_BASE,
-    PHYS_SHIM_PAGE, PHYS_STOCK_INITRD, PHYS_STOCK_ZIMAGE, StockKexecInputs, align_up_page,
-    build_arm_kexec_shim, build_ibc_atags_page, execute_stock_kexec, execute_stock_pid1_via_module,
+    MAX_TOOB_IMAGE_BYTES, PHYS_ATAGS_ADDR, PHYS_ATAGS_PAGE, PHYS_DRAM_BASE, PHYS_SHIM_PAGE,
+    PHYS_STOCK_INITRD, PHYS_STOCK_ZIMAGE, StockKexecInputs, align_up_page, build_arm_kexec_shim,
+    build_ibc_atags_page, execute_stock_kexec, execute_stock_pid1_via_module,
     extract_stock_from_toob_bytes, extract_stock_from_toob_image, native_kexec_transport,
     plan_stock_kexec, read_regular_bounded, switch_emmc_to_user_area, validate_kexec_segments,
 };
@@ -52,8 +49,7 @@ pub use manifest::{
     ManifestError, PayloadKind, SafeRelPath, SafetyPolicy, Sha256Manifest,
 };
 pub use platform::{
-    ChainloadPlatform, KexecRequest, MockPlatform, PlatformConfig, PlatformError, PlatformEvent,
-    ReversePolarity, read_vault_handoff_mem, write_vault_handoff_mem,
+    ChainloadPlatform, KexecRequest, PlatformConfig, PlatformError, ReversePolarity,
 };
 pub use sha256::{Digest, DigestParseError, Sha256};
 pub use stager::{
@@ -62,8 +58,8 @@ pub use stager::{
     GLKX_FLAG_IBC_EMU, GLKX_FLAG_INPLACE_BOOT, GLKX_FLAG_STOCK_PID1, GLKX_FLAGS_ALLOWED,
     GLKX_IBC_EMU_ABI_MARKER, GLKX_STOCK_PID1_ABI_MARKER, GLKX_V2_ABI_MARKER, HDR_MAP_BYTES,
     IbcEmuMode, MAX_IBC_EMU_PAYLOAD_BYTES, MAX_STAGED_JUMP_MODULE_BYTES, MAX_STAGED_PAYLOAD_BYTES,
-    MAX_STOCK_PID1_PAYLOAD_BYTES, MIN_STAGED_PAYLOAD_BYTES, MockStagingRegion, PHYS_LEGACY_ZIMAGE,
-    PHYS_STAGING, PHYS_TRAMP, PreparedCachedPayload, SP1H_ATAGS_OFF, SP1H_HDR_XOR_MASK, SP1H_MAGIC,
+    MAX_STOCK_PID1_PAYLOAD_BYTES, MIN_STAGED_PAYLOAD_BYTES, PHYS_LEGACY_ZIMAGE, PHYS_STAGING,
+    PHYS_TRAMP, PreparedCachedPayload, SP1H_ATAGS_OFF, SP1H_HDR_XOR_MASK, SP1H_MAGIC,
     SP1H_MAX_ATAGS_BYTES, SP1H_ZIMAGE_OFF, StageError, StagedPayloadPlan, StagedSummary,
     StagingRegion, USER_VADDR_LIMIT_32, ZIMAGE_MAGIC, align_up_4096, clear_handoff_header,
     compute_glk2_header_check, compute_sp1h_header_check, dtb_has_chosen_property,
@@ -72,19 +68,6 @@ pub use stager::{
     prepare_cached_stage_payload, prepare_cached_stage_payload_with_initramfs,
     prepare_stock_pid1_stage_payload, resolve_glk2_flags, validate_glk2_flags,
     write_glk2_handoff_header, write_glk2_handoff_header_with_flags,
-};
-pub use state::{
-    AttemptPlan, BootState, BootStatus, DEFAULT_STATE_FILENAME, StateError, clear_skip_once,
-    load_state, plan_next_attempt, request_skip_once, save_state_atomic, settle_boot,
-    state_file_path,
-};
-pub use vault::{
-    DEFAULT_VAULT_CACHE_FILENAME, LEGACY_VAULT_CACHE_FILENAME, MAX_VAULT_ENTRY_COUNT,
-    MAX_VAULT_HANDOFF_BYTES, MAX_VAULT_PAYLOAD_BYTES, PHYS_VAULT, VAULT_HEADER_LEN, VAULT_MAGIC,
-    VAULT_VERSION, VaultBundle, VaultEntry, VaultEntryKind, VaultHandoffError, VaultPackSources,
-    VaultPackWriteOutcome, VaultUnpackPaths, VaultUnpackSummary, atomic_write_nofollow,
-    collect_vault_bundle, crc32_ieee, load_vault_cache_file, unpack_bundle_to_roots,
-    write_vault_cache_guarded, zeroize_bytes,
 };
 pub use verify::{
     MAX_DTB_BYTES, MAX_INITRAMFS_BYTES, MAX_KERNEL_BYTES, MAX_KEXEC_MODULE_BYTES,

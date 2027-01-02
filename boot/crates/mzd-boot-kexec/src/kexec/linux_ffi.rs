@@ -39,34 +39,6 @@ pub(super) mod sys {
     pub const MS_NOEXEC: usize = 0x8;
     pub const MNT_DETACH: i32 = 0x2;
     pub const EVIOCGKEY_96: usize = 0x8060_4518;
-    pub const TCGETS: usize = 0x5401;
-    pub const TCSETS: usize = 0x5402;
-    pub const B230400: u32 = 0o010003;
-    pub const CBAUD: u32 = 0o010017;
-    pub const CSIZE: u32 = 0o000060;
-    pub const CS8: u32 = 0o000060;
-    pub const CREAD: u32 = 0o000200;
-    pub const PARENB: u32 = 0o000400;
-    pub const PARODD: u32 = 0o001000;
-    pub const CSTOPB: u32 = 0o000100;
-    pub const CLOCAL: u32 = 0o004000;
-    pub const CRTSCTS: u32 = 0o20000000000;
-    pub const O_NOCTTY_FLAG: i32 = 0o400;
-
-    /// Exact 36-byte Linux kernel `struct termios` UAPI (`TCGETS`/`TCSETS`, identical on
-    /// ARMv7/AArch64/x86_64 across glibc and musl).
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    pub struct KernelTermios {
-        pub c_iflag: u32,
-        pub c_oflag: u32,
-        pub c_cflag: u32,
-        pub c_lflag: u32,
-        pub c_line: u8,
-        pub c_cc: [u8; 19],
-    }
-
-    const _: () = assert!(core::mem::size_of::<KernelTermios>() == 36);
 
     #[repr(C)]
     pub struct RawKexecSegment {
@@ -80,7 +52,6 @@ pub(super) mod sys {
         pub fn syscall(num: isize, ...) -> isize;
         pub fn sync();
         pub fn ioctl(fd: i32, request: usize, ...) -> i32;
-        pub fn write(fd: i32, buf: *const c_void, count: usize) -> isize;
         pub fn mount(
             source: *const u8,
             target: *const u8,
@@ -91,11 +62,6 @@ pub(super) mod sys {
         pub fn umount2(target: *const u8, flags: i32) -> i32;
     }
 }
-
-/// Mazda Gen-1 11-byte write-only LVDS backlight PWM=0 frame (`0..=10_000`, checksum `0x87`).
-pub const LVDS_BACKLIGHT_BLANK_CMD: [u8; 11] = [
-    0x79, 0x04, 0x00, 0x06, 0x01, 0x01, 0x02, 0x00, 0x00, 0x00, 0x87,
-];
 
 /// Perform a read-only 1-sector cache-dropped read on `/dev/mmcblk0` so Linux's
 /// `mmc_blk_part_switch()` restores `EXT_CSD[179] PARTITION_ACCESS = 0` before kexec.
@@ -167,54 +133,6 @@ pub fn switch_emmc_to_user_area(dev_path: &Path) -> Result<bool, KexecError> {
     })?;
     Ok(true)
 }
-
-/// Best-effort write-only LVDS backlight PWM=0 blanking (`230400 8E1`, `CREAD=0`, zero touch RX)
-/// with 25 ms drain/settle BEFORE tearing down DRM or resetting IPU/MAX9259 across `kexec`.
-/// Prevents pulsing static / unlocked GMSL snow when jumping back to Stock `3.0.35` or another OS.
-#[cfg(target_os = "linux")]
-pub fn blank_lvds_backlight_best_effort() {
-    use core::ffi::c_void;
-    use std::os::unix::fs::OpenOptionsExt;
-    use std::os::unix::io::AsRawFd;
-    use std::time::Duration;
-
-    let Ok(file) = OpenOptions::new()
-        .write(true)
-        .custom_flags(sys::O_NOCTTY_FLAG | O_NOFOLLOW_FLAG | O_CLOEXEC_FLAG)
-        .open("/dev/ttymxc0")
-    else {
-        return;
-    };
-    let fd = file.as_raw_fd();
-    // SAFETY: Zeroed 36-byte Linux UAPI `struct termios` matches ARMv7/x86_64/AArch64.
-    let mut tio: sys::KernelTermios = unsafe { core::mem::zeroed() };
-    // SAFETY: Valid TTY fd and initialized KernelTermios pointer.
-    if unsafe { sys::ioctl(fd, sys::TCGETS, &mut tio) } == 0 {
-        tio.c_iflag = 0;
-        tio.c_oflag = 0;
-        tio.c_lflag = 0;
-        tio.c_cflag = (tio.c_cflag
-            & !(sys::CSIZE | sys::PARODD | sys::CSTOPB | sys::CRTSCTS | sys::CBAUD | sys::CREAD))
-            | sys::CS8
-            | sys::PARENB
-            | sys::CLOCAL
-            | sys::B230400;
-        // SAFETY: Valid TTY fd and properly populated `KernelTermios` struct.
-        let _ = unsafe { sys::ioctl(fd, sys::TCSETS, &tio) };
-    }
-    // SAFETY: Valid open write-only TTY fd and 11-byte static PWM=0 command frame.
-    let _ = unsafe {
-        sys::write(
-            fd,
-            LVDS_BACKLIGHT_BLANK_CMD.as_ptr().cast::<c_void>(),
-            LVDS_BACKLIGHT_BLANK_CMD.len(),
-        )
-    };
-    std::thread::sleep(Duration::from_millis(25));
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn blank_lvds_backlight_best_effort() {}
 
 #[cfg(target_os = "linux")]
 pub(super) fn linux_evdev_back_pressed() -> bool {
@@ -319,9 +237,10 @@ impl KexecTransport for LinuxKexecTransport {
 
     fn reboot_kexec(&mut self) -> Result<(), KexecError> {
         use core::ffi::c_void;
-        // Fade LVDS backlight PWM=0 cleanly BEFORE IPU/MAX9259 kexec reset so the LCD never
-        // flashes pulsing static during Stock 3.0.35 or OS handover.
-        blank_lvds_backlight_best_effort();
+        // Keep Stock `lvds_service` SIGSTOP'd across `SYS_reboot(LINUX_REBOOT_CMD_KEXEC)` so it
+        // cannot race PWM/HDCP writes after disarm; `Drop` resumes it only if `SYS_reboot` fails.
+        let _lvds_guard = super::lvds::LvdsServicePauseGuard::pause_stock_lvds_service();
+        super::lvds::blank_lvds_backlight_with_stopped_count(_lvds_guard.stopped_pids().len());
         // SAFETY: `SYS_reboot(LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2, LINUX_REBOOT_CMD_KEXEC, NULL)`
         // invokes the kernel's validated kexec reboot path with no user buffer dereference.
         let rc = unsafe {

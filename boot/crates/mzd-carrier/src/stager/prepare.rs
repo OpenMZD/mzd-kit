@@ -10,8 +10,8 @@ use super::{
     dtb_has_chosen_property, plan_staged_payload_from_slices, validate_glk2_flags,
 };
 use crate::kexec_stock::{
-    ATAG_CORE, KexecSegmentSpec, KexecStockPlan, MAX_STOCK_INITRD_BYTES,
-    MAX_STOCK_ZIMAGE_WITH_INITRD, PHYS_ATAGS_PAGE, PHYS_STOCK_INITRD, PHYS_STOCK_ZIMAGE,
+    ATAG_CORE, KexecPlan, KexecSegmentSpec, MAX_STOCK_INITRD_BYTES, MAX_STOCK_ZIMAGE_WITH_INITRD,
+    PHYS_ATAGS_PAGE, PHYS_STOCK_INITRD, PHYS_STOCK_ZIMAGE,
 };
 use crate::verify::{ARM_ZIMAGE_MAGIC_LE, ARM_ZIMAGE_MAGIC_OFFSET, FDT_MAGIC};
 
@@ -356,22 +356,20 @@ struct StockPid1Layout<'a> {
     payload_aligned_bytes: usize,
 }
 
-fn resolve_stock_pid1_layout(plan: &KexecStockPlan) -> Result<StockPid1Layout<'_>, StageError> {
+fn resolve_stock_pid1_layout(plan: &KexecPlan) -> Result<StockPid1Layout<'_>, StageError> {
     let atags_seg = plan
         .segments
         .iter()
         .find(|s| s.name == "ibc-atags" && s.phys_addr == PHYS_ATAGS_PAGE)
         .ok_or_else(|| {
-            StageError::IntegrityMismatch("KexecStockPlan missing `ibc-atags` segment".to_string())
+            StageError::IntegrityMismatch("KexecPlan missing `ibc-atags` segment".to_string())
         })?;
     let zimage_seg = plan
         .segments
         .iter()
         .find(|s| s.name == "stock-zimage" && s.phys_addr == PHYS_STOCK_ZIMAGE)
         .ok_or_else(|| {
-            StageError::IntegrityMismatch(
-                "KexecStockPlan missing `stock-zimage` segment".to_string(),
-            )
+            StageError::IntegrityMismatch("KexecPlan missing `stock-zimage` segment".to_string())
         })?;
     let initrd_seg = plan
         .segments
@@ -460,9 +458,9 @@ fn resolve_stock_pid1_layout(plan: &KexecStockPlan) -> Result<StockPid1Layout<'_
 
 /// Assemble a contiguous, 4-byte-aligned, 32-byte-padded `GLKX_FLAG_STOCK_PID1` userspace buffer
 /// (`[ SP1H @ +0x00 | ATAGS @ +0x100 | Stock zImage @ +0x1000 | Stock+Stage2 initrd ]`) from a
-/// validated [`KexecStockPlan`] for direct Stock `3.0.35` -> Stock `3.0.35` PID-1 handoff.
+/// validated [`KexecPlan`] for direct Stock `3.0.35` -> Stock `3.0.35` PID-1 handoff.
 pub fn prepare_stock_pid1_stage_payload(
-    plan: &KexecStockPlan,
+    plan: &KexecPlan,
 ) -> Result<(StagedPayloadPlan, PreparedCachedPayload), StageError> {
     let layout = resolve_stock_pid1_layout(plan)?;
 

@@ -5,7 +5,7 @@
 use mzd_boot_layout::classifier::{
     Boot1ProbeState, CmuStorageSnapshot, CmuStorageState, classify_cmu_storage,
 };
-use mzd_boot_layout::mzb1_io::{has_legacy_v1_mzb1_on_boot1, read_mzb1_from_boot1};
+use mzd_boot_layout::mzb1_io::read_mzb1_from_boot1;
 use std::fs::OpenOptions;
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
@@ -81,17 +81,8 @@ pub fn probe_boot1_state(boot1_path: Option<&Path>, allow_regular_file: bool) ->
     {
         return Boot1ProbeState::HasMzb1;
     }
-    if has_legacy_v1_mzb1_on_boot1(path, allow_regular_file).unwrap_or(false) {
-        return Boot1ProbeState::HasLegacyMzb1V1;
-    }
     if crate::mzf1::read_mzf1_anchor(path).ok().flatten().is_some() {
-        return Boot1ProbeState::HasLegacyGreenlight;
-    }
-    if crate::preflight::DEFAULT_GREENLIGHT_BOOT1_MAGICS
-        .iter()
-        .any(|m| m.as_slice() == first4.as_slice())
-    {
-        return Boot1ProbeState::HasLegacyGreenlight;
+        return Boot1ProbeState::HasFactoryAnchor;
     }
     Boot1ProbeState::UnknownNonZero { first4 }
 }

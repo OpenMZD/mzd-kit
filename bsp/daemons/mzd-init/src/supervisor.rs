@@ -147,15 +147,15 @@ pub fn create_wakeup_channel() -> (SupervisorHandle, Receiver<SupervisorCmd>, Ra
 pub struct Supervisor {
     services: Vec<ManagedService>,
     proc_dir: PathBuf,
-    carrier_bin: PathBuf,
+    boot_bin: PathBuf,
 }
 
 impl Supervisor {
-    pub fn new(proc_dir: PathBuf, carrier_bin: PathBuf) -> Self {
+    pub fn new(proc_dir: PathBuf, boot_bin: PathBuf) -> Self {
         Self {
             services: Vec::new(),
             proc_dir,
-            carrier_bin,
+            boot_bin,
         }
     }
 
@@ -278,18 +278,18 @@ impl Supervisor {
             if let Some(ref stock) = svc.spec.crash_rescue_stock
                 && record_crash_and_check_rescue(&mut svc.recent_crashes, now)
                 && is_regular(stock)
-                && is_exec(&self.carrier_bin)
+                && is_exec(&self.boot_bin)
             {
                 svc.recent_crashes.clear();
                 svc.stopped = true;
                 svc.next_start_at = None;
                 init_log(&format!(
-                    "CRASH_RESCUE: service={} -> kexec-stock {}",
+                    "CRASH_RESCUE: service={} -> mzd-boot reboot-stock {}",
                     svc.spec.name,
                     stock.display()
                 ));
-                let _ = Command::new(&self.carrier_bin)
-                    .args(["kexec-stock", "--ffx00-image", &stock.to_string_lossy()])
+                let _ = Command::new(&self.boot_bin)
+                    .args(["reboot-stock", "--stock-toob", &stock.to_string_lossy()])
                     .stdin(Stdio::null())
                     .spawn();
                 continue;

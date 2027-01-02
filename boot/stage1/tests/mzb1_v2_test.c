@@ -8,9 +8,7 @@
  *      matching boot/crates/mzd-boot-layout/src/mzb1.rs.
  *   2. Fail-closed mzb1_validate() rejection of invalid fields, reserved0 != 0,
  *      trial_pending > 1, bad schema_ver, and bad CRC-32.
- *   3. Fail-closed mzb1_is_legacy_v1() detection of valid-CRC schema_ver == 1
- *      blocks vs corrupted/blank/v2 sectors.
- *   4. Full 12-case single-slot mzb1_plan_boot() state-machine truth table
+ *   3. Full 12-case single-slot mzb1_plan_boot() state-machine truth table
  *      (including zero-write steady-state fast path and 3-strike Stage 2 recovery).
  */
 
@@ -96,7 +94,6 @@ static void test_golden_crc_and_validation(void)
 		exit(1);
 	}
 	EXPECT(mzb1_validate(&b), "golden v2 block must validate");
-	EXPECT(!mzb1_is_legacy_v1(&b), "v2 block must not match legacy_v1");
 
 	/* NULL and corrupted CRC */
 	EXPECT(!mzb1_validate(NULL), "NULL must fail mzb1_validate");
@@ -177,42 +174,6 @@ static void test_golden_crc_and_validation(void)
 	bad.os_part_num = 5U;
 	bad.crc32 = mzb1_crc32_ieee(&bad, MZB1_CRC_OFFSET);
 	EXPECT(!mzb1_validate(&bad), "os_part_num=5 must fail");
-}
-
-static void test_legacy_v1_detection(void)
-{
-	struct mzb1_block v1, blank;
-
-	/* Valid-CRC legacy v1 block (v1 active_slot=0, pending_slot=0xFF) */
-	memset(&v1, 0, sizeof(v1));
-	v1.magic = MZB1_MAGIC_LE;
-	v1.schema_ver = MZB1_SCHEMA_VER_LEGACY_V1;
-	v1.seq = 7ULL;
-	v1.trial_pending = 0U;	/* v1 active_slot = A */
-	v1.reserved0 = 0xFFU;	/* v1 pending_slot = NONE */
-	v1.default_os = MZB1_DEFAULT_CUSTOM;
-	v1.max_attempts = 3U;
-	v1.stage2_part_num = 3U;
-	v1.os_part_num = 4U;
-	v1.min_stage1_abi = 1U;
-	v1.crc32 = mzb1_crc32_ieee(&v1, MZB1_CRC_OFFSET);
-
-	EXPECT(!mzb1_validate(&v1), "legacy v1 must be rejected by v2 mzb1_validate");
-	EXPECT(mzb1_is_legacy_v1(&v1), "valid-CRC legacy v1 must be detected");
-
-	/* Corrupted legacy v1 fails closed (treated as invalid, not legacy v1) */
-	v1.crc32 ^= 0x80U;
-	EXPECT(!mzb1_validate(&v1), "corrupt v1 must fail validate");
-	EXPECT(!mzb1_is_legacy_v1(&v1), "corrupt v1 must fail legacy_v1");
-
-	/* Blank 0x00 and erased 0xFF sectors fail both */
-	memset(&blank, 0, sizeof(blank));
-	EXPECT(!mzb1_validate(&blank), "zero sector must fail validate");
-	EXPECT(!mzb1_is_legacy_v1(&blank), "zero sector must fail legacy_v1");
-	memset(&blank, 0xFF, sizeof(blank));
-	EXPECT(!mzb1_validate(&blank), "0xFF sector must fail validate");
-	EXPECT(!mzb1_is_legacy_v1(&blank), "0xFF sector must fail legacy_v1");
-	EXPECT(!mzb1_is_legacy_v1(NULL), "NULL must fail legacy_v1");
 }
 
 static void test_12_case_state_machine_truth_table(void)
@@ -580,11 +541,10 @@ static void test_ibc_stock_tokens_and_back_window_policy(void)
 int main(void)
 {
 	test_golden_crc_and_validation();
-	test_legacy_v1_detection();
 	test_12_case_state_machine_truth_table();
 	test_bt_mac_le_parser();
 	test_ibc_stock_tokens_and_back_window_policy();
-	printf("MZB1_V2_C11_TESTS_OK: golden_crc=0x%08x cases=12 legacy_v1=PASS bt_mac_le=PASS stock_parity_back=PASS\n",
+	printf("MZB1_V2_C11_TESTS_OK: golden_crc=0x%08x cases=12 bt_mac_le=PASS stock_parity_back=PASS\n",
 	       MZB1_GOLDEN_V2_CRC32);
 	return 0;
 }
