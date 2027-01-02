@@ -337,9 +337,9 @@ impl DrmFailoverController {
     }
 
     pub fn set_mode(&mut self, mode: DrmFailoverMode) {
-        self.mode_atomic
-            .store(encode_mode_byte(mode), Ordering::Release);
-        if mode == DrmFailoverMode::Off {
+        let encoded = encode_mode_byte(mode);
+        self.mode_atomic.store(encoded, Ordering::Release);
+        if encoded == MODE_OFF {
             self.stop();
             return;
         }

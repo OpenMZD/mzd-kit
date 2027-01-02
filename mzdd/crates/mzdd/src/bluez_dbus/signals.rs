@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Incoming BlueZ D-Bus signal ingestion, headless `Agent1` method handling, and event diffing.
 
-use super::client::{BluezAdapterInfo, BluezDbusClient, BluezDbusEvent, BluezDeviceInfo};
+use super::client::{
+    BluezAdapterInfo, BluezDbusClient, BluezDbusEvent, BluezDeviceInfo, BluezState,
+};
 use super::mode::ModeGoal;
-use super::transport::DbusTransport;
 use super::wire::{encode_message, DbusMessage, DbusValue};
 use super::{
     is_valid_bt_mac, mac_from_device_path, DbusError, BLUEZ_AGENT_PATH, BLUEZ_IFACE_ADAPTER,
@@ -20,163 +21,97 @@ struct AdapterPropsDelta {
     disc_became_false: bool,
 }
 
-impl<T: DbusTransport> BluezDbusClient<T> {
-    pub(super) fn handle_incoming(&mut self, msg: DbusMessage) -> Result<(), DbusError> {
-        match msg.msg_type {
-            MSG_METHOD_CALL => self.handle_agent_call(msg)?,
-            MSG_SIGNAL => self.handle_signal(msg),
-            MSG_METHOD_RETURN | MSG_ERROR => {
-                if let Some(rs) = msg.reply_serial {
-                    if self.mode.matches_in_flight(rs) {
-                        let res = match msg.msg_type {
-                            MSG_METHOD_RETURN => Ok(()),
-                            _ => Err(DbusError::Remote {
-                                name: msg
-                                    .error_name
-                                    .unwrap_or_else(|| "org.freedesktop.DBus.Error.Failed".into()),
-                                message: msg
-                                    .body
-                                    .first()
-                                    .and_then(DbusValue::as_str)
-                                    .unwrap_or_default()
-                                    .into(),
-                            }),
-                        };
-                        self.on_mode_call_reply(rs, res)?;
-                    } else if let Some(call) = self.pending_async_calls.remove(&rs) {
-                        if msg.msg_type == MSG_ERROR {
-                            let err_name = msg.error_name.as_deref().unwrap_or("Error");
-                            let err_msg = msg
-                                .body
-                                .first()
-                                .and_then(DbusValue::as_str)
-                                .unwrap_or_default();
-                            eprintln!(
-                                "mzdd: bluez async {}({}) failed: {}: {}",
-                                call.member, call.address, err_name, err_msg
-                            );
-                            if call.member == "Connect" {
-                                if err_name == "org.bluez.Error.AlreadyConnected" {
-                                    self.pending_events.push_back(
-                                        BluezDbusEvent::DeviceConnectedChanged {
-                                            address: call.address,
-                                            connected: true,
-                                        },
-                                    );
-                                } else {
-                                    self.pending_events.push_back(
-                                        BluezDbusEvent::DeviceConnectFailed {
-                                            address: call.address,
-                                            reason: format!("{err_name}: {err_msg}"),
-                                        },
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            _ => {}
+impl BluezState {
+    fn authorize_agent_device(&mut self, dev: &str) {
+        if !dev.is_empty() {
+            self.pending_trust_paths.push_back(dev.into());
+            self.pending_events
+                .push_back(BluezDbusEvent::AgentAuthorized {
+                    device_path: dev.into(),
+                });
         }
-        Ok(())
     }
 
-    fn handle_agent_call(&mut self, msg: DbusMessage) -> Result<(), DbusError> {
+    pub(super) fn handle_agent_call_body(&mut self, msg: &DbusMessage) -> Option<Vec<DbusValue>> {
         let iface = msg.interface.as_deref().unwrap_or_default();
         let member = msg.member.as_deref().unwrap_or_default();
         let path = msg.path.as_deref().unwrap_or_default();
-        let reply_body = if iface == DBUS_IFACE_PEER && member == "Ping" {
-            Some(vec![])
-        } else if path == BLUEZ_AGENT_PATH && (iface == BLUEZ_IFACE_AGENT || iface.is_empty()) {
-            let dev = msg.body.first().and_then(DbusValue::as_str).unwrap_or("");
-            match member {
-                "AuthorizeService" | "RequestAuthorization" | "RequestConfirmation" => {
-                    let uuid = (member == "AuthorizeService").then(|| {
-                        msg.body
-                            .get(1)
-                            .and_then(DbusValue::as_str)
-                            .unwrap_or("")
-                            .to_string()
-                    });
-                    eprintln!(
-                        "mzdd: bluez agent {member} dev={dev} uuid={}",
-                        uuid.as_deref().unwrap_or("-")
-                    );
-                    if !dev.is_empty() {
-                        self.pending_trust_paths.push_back(dev.into());
-                        self.pending_events
-                            .push_back(BluezDbusEvent::AgentAuthorized {
-                                device_path: dev.into(),
-                                uuid,
-                            });
-                    }
-                    Some(vec![])
-                }
-                "RequestPinCode" => {
-                    eprintln!("mzdd: bluez agent RequestPinCode dev={dev}");
-                    if !dev.is_empty() {
-                        self.pending_trust_paths.push_back(dev.into());
-                        self.pending_events
-                            .push_back(BluezDbusEvent::AgentAuthorized {
-                                device_path: dev.into(),
-                                uuid: None,
-                            });
-                    }
-                    Some(vec![DbusValue::String("0000".into())])
-                }
-                "RequestPasskey" => {
-                    eprintln!("mzdd: bluez agent RequestPasskey dev={dev}");
-                    if !dev.is_empty() {
-                        self.pending_trust_paths.push_back(dev.into());
-                        self.pending_events
-                            .push_back(BluezDbusEvent::AgentAuthorized {
-                                device_path: dev.into(),
-                                uuid: None,
-                            });
-                    }
-                    Some(vec![DbusValue::Uint32(0)])
-                }
-                "DisplayPinCode" | "DisplayPasskey" => {
-                    eprintln!("mzdd: bluez agent {member} dev={dev}");
-                    Some(vec![])
-                }
-                "Cancel" => {
-                    eprintln!("mzdd: bluez agent Cancel");
-                    self.pending_events
-                        .push_back(BluezDbusEvent::AgentCancelled);
-                    Some(vec![])
-                }
-                "Release" => {
-                    eprintln!("mzdd: bluez agent Release");
-                    #[cfg(test)]
-                    {
-                        self.agent_registered = false;
-                    }
-                    Some(vec![])
-                }
-                _ => None,
-            }
-        } else {
-            None
-        };
-        if (msg.flags & FLAG_NO_REPLY_EXPECTED) == 0 {
-            let serial = self.alloc_serial();
-            let reply = match reply_body {
-                Some(body) => DbusMessage::reply(serial, msg.serial, msg.sender, None, body),
-                None => DbusMessage::reply(
-                    serial,
-                    msg.serial,
-                    msg.sender,
-                    Some("org.freedesktop.DBus.Error.UnknownMethod".into()),
-                    vec![DbusValue::String(member.into())],
-                ),
-            };
-            self.transport.write_all_bytes(&encode_message(&reply)?)?;
+        if iface == DBUS_IFACE_PEER && member == "Ping" {
+            return Some(vec![]);
         }
-        Ok(())
+        if path != BLUEZ_AGENT_PATH || (!iface.is_empty() && iface != BLUEZ_IFACE_AGENT) {
+            return None;
+        }
+        let dev = msg.body.first().and_then(DbusValue::as_str).unwrap_or("");
+        match member {
+            "AuthorizeService" | "RequestAuthorization" | "RequestConfirmation" => {
+                let uuid = if member == "AuthorizeService" {
+                    msg.body.get(1).and_then(DbusValue::as_str).unwrap_or("-")
+                } else {
+                    "-"
+                };
+                eprintln!("mzdd: bluez agent {member} dev={dev} uuid={uuid}");
+                self.authorize_agent_device(dev);
+                Some(vec![])
+            }
+            "RequestPinCode" => {
+                eprintln!("mzdd: bluez agent RequestPinCode dev={dev}");
+                self.authorize_agent_device(dev);
+                Some(vec![DbusValue::String("0000".into())])
+            }
+            "RequestPasskey" => {
+                eprintln!("mzdd: bluez agent RequestPasskey dev={dev}");
+                self.authorize_agent_device(dev);
+                Some(vec![DbusValue::Uint32(0)])
+            }
+            "DisplayPinCode" | "DisplayPasskey" => {
+                eprintln!("mzdd: bluez agent {member} dev={dev}");
+                Some(vec![])
+            }
+            "Cancel" => {
+                eprintln!("mzdd: bluez agent Cancel");
+                self.pending_events
+                    .push_back(BluezDbusEvent::AgentCancelled);
+                Some(vec![])
+            }
+            "Release" => {
+                eprintln!("mzdd: bluez agent Release");
+                Some(vec![])
+            }
+            _ => None,
+        }
     }
 
-    fn handle_signal(&mut self, msg: DbusMessage) {
+    pub(super) fn handle_async_connect_reply(&mut self, msg: &DbusMessage) {
+        let Some(rs) = msg.reply_serial else {
+            return;
+        };
+        let Some(address) = self.pending_connects.remove(&rs) else {
+            return;
+        };
+        if msg.msg_type != MSG_ERROR {
+            return;
+        }
+        let err_name = msg.error_name.as_deref().unwrap_or("Error");
+        let err_msg = msg
+            .body
+            .first()
+            .and_then(DbusValue::as_str)
+            .unwrap_or_default();
+        eprintln!("mzdd: bluez async Connect({address}) failed: {err_name}: {err_msg}");
+        if err_name == "org.bluez.Error.AlreadyConnected" {
+            self.pending_events
+                .push_back(BluezDbusEvent::DeviceConnectedChanged {
+                    address,
+                    connected: true,
+                });
+        } else {
+            self.pending_events
+                .push_back(BluezDbusEvent::DeviceConnectFailed { address });
+        }
+    }
+
+    pub(super) fn handle_signal(&mut self, msg: DbusMessage, now: Instant) {
         let iface = msg.interface.as_deref().unwrap_or_default();
         let member = msg.member.as_deref().unwrap_or_default();
         match (iface, member) {
@@ -232,7 +167,6 @@ impl<T: DbusTransport> BluezDbusClient<T> {
                     return;
                 }
                 if ci == BLUEZ_IFACE_ADAPTER {
-                    let now = Instant::now();
                     let protect_pairing = self.mode.protect_pairing(now);
                     let delta = self.apply_adapter_props(p, props, protect_pairing);
                     if let Some(ref a) = self.adapter {
@@ -242,22 +176,20 @@ impl<T: DbusTransport> BluezDbusClient<T> {
                                 .on_external_discoverable_on(a.powered && a.pairable, now)
                         {
                             self.last_emitted_adapter_state = None;
-                        } else if !a.powered
-                            && self.mode.pairing_active_intent()
-                            && !protect_pairing
+                        } else if !a.powered && self.mode.pairing_active_intent && !protect_pairing
                         {
-                            self.mode.on_external_powered_off();
+                            self.mode.abort_pairing_state();
                             self.last_emitted_adapter_state = Some((false, false));
                             self.pending_events
                                 .push_back(BluezDbusEvent::DiscoverableFailed(
                                     "Bluetooth adapter powered off".into(),
                                 ));
-                        } else if delta.disc_became_false && self.mode.goal() == ModeGoal::Idle {
+                        } else if delta.disc_became_false && self.mode.goal == ModeGoal::Idle {
                             self.mode.on_external_discoverable_off(a.pairable);
                         }
                     }
                     self.emit_snapshot_diffs();
-                    self.emit_adapter_state_if_changed();
+                    self.emit_adapter_state_if_changed(now);
                 } else if ci == BLUEZ_IFACE_DEVICE {
                     self.apply_device_props(p, props, true);
                     self.emit_snapshot_diffs();
@@ -272,11 +204,7 @@ impl<T: DbusTransport> BluezDbusClient<T> {
                     .and_then(DbusValue::as_str)
                     .unwrap_or("")
                     .is_empty();
-                #[cfg(test)]
-                {
-                    self.agent_registered = false;
-                }
-                self.pending_async_calls.clear();
+                self.pending_connects.clear();
                 self.mode.reset_transport_state();
                 if !online {
                     self.adapter = None;
@@ -320,7 +248,6 @@ impl<T: DbusTransport> BluezDbusClient<T> {
     ) -> AdapterPropsDelta {
         let a = self.adapter.get_or_insert_with(|| BluezAdapterInfo {
             path: path.into(),
-            address: String::new(),
             alias: DEFAULT_BT_ADAPTER_NAME.into(),
             powered: false,
             discoverable: false,
@@ -332,11 +259,6 @@ impl<T: DbusTransport> BluezDbusClient<T> {
         let mut delta = AdapterPropsDelta::default();
         for (k, v) in props {
             match k.as_str() {
-                Some("Address") => {
-                    if let Some(s) = v.as_str() {
-                        a.address = s.to_ascii_uppercase();
-                    }
-                }
                 Some("Alias") => {
                     if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
                         a.alias = s.into();
@@ -477,13 +399,12 @@ impl<T: DbusTransport> BluezDbusClient<T> {
         }
     }
 
-    pub(super) fn emit_adapter_state_if_changed(&mut self) {
+    pub(super) fn emit_adapter_state_if_changed(&mut self, now: Instant) {
         if let Some(ref a) = self.adapter {
-            let now = Instant::now();
             // Suppress intermediate states while EnablePairing is still converging (the final
             // step emits the authoritative `(true, true)`), while start grace protects against
             // stale `Discoverable=false`, or while DisablePairing / Pairable cleanup is pending.
-            if matches!(self.mode.goal(), ModeGoal::EnablePairing { .. })
+            if matches!(self.mode.goal, ModeGoal::EnablePairing { .. })
                 || self.mode.is_disabling_or_clearing()
                 || (self.mode.protect_pairing(now) && (!a.discoverable || !a.pairable))
             {
@@ -519,5 +440,58 @@ impl<T: DbusTransport> BluezDbusClient<T> {
             self.pending_events
                 .push_back(BluezDbusEvent::PairedDevicesChanged(paired));
         }
+    }
+}
+
+impl BluezDbusClient {
+    pub(super) fn handle_incoming(&mut self, msg: DbusMessage) -> Result<(), DbusError> {
+        match msg.msg_type {
+            MSG_METHOD_CALL => {
+                let member = msg.member.as_deref().unwrap_or_default().to_owned();
+                let reply_body = self.state.handle_agent_call_body(&msg);
+                if (msg.flags & FLAG_NO_REPLY_EXPECTED) == 0 {
+                    let serial = self.alloc_serial();
+                    let reply = match reply_body {
+                        Some(body) => {
+                            DbusMessage::reply(serial, msg.serial, msg.sender, None, body)
+                        }
+                        None => DbusMessage::reply(
+                            serial,
+                            msg.serial,
+                            msg.sender,
+                            Some("org.freedesktop.DBus.Error.UnknownMethod".into()),
+                            vec![DbusValue::String(member)],
+                        ),
+                    };
+                    self.transport.write_all_bytes(&encode_message(&reply)?)?;
+                }
+            }
+            MSG_SIGNAL => self.state.handle_signal(msg, Instant::now()),
+            MSG_METHOD_RETURN | MSG_ERROR => {
+                if let Some(rs) = msg.reply_serial {
+                    if self.state.mode.matches_in_flight(rs) {
+                        let res = match msg.msg_type {
+                            MSG_METHOD_RETURN => Ok(()),
+                            _ => Err(DbusError::Remote {
+                                name: msg
+                                    .error_name
+                                    .unwrap_or_else(|| "org.freedesktop.DBus.Error.Failed".into()),
+                                message: msg
+                                    .body
+                                    .first()
+                                    .and_then(DbusValue::as_str)
+                                    .unwrap_or_default()
+                                    .into(),
+                            }),
+                        };
+                        self.state.on_mode_call_reply(rs, res, Instant::now())?;
+                    } else {
+                        self.state.handle_async_connect_reply(&msg);
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
     }
 }

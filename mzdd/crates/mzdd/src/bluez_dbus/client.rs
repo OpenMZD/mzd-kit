@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! High-level BlueZ 5 D-Bus client: RPC transport, message framing, and device commands.
+//! High-level BlueZ 5 D-Bus client: pure protocol/cache state, concrete Unix transport RPC
+//! framing, and device commands.
 
 use super::mode::AdapterModeState;
-use super::transport::{sasl_auth_external, DbusTransport, UnixDbusTransport};
+use super::transport::{sasl_auth_external, UnixDbusTransport};
 use super::wire::{decode_message, encode_message, peek_message_len, DbusMessage, DbusValue};
 use super::{
     device_object_path, is_valid_bt_mac, DbusError, BLUEZ_IFACE_ADAPTER, BLUEZ_IFACE_DEVICE,
@@ -17,14 +18,14 @@ use std::time::{Duration, Instant};
 const SYNC_CALL_TIMEOUT: Duration = Duration::from_millis(1_500);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BluezDeviceInfo {
-    pub path: String,
-    pub address: String,
-    pub name: String,
-    pub paired: bool,
-    pub bonded: bool,
-    pub trusted: bool,
-    pub connected: bool,
+pub(crate) struct BluezDeviceInfo {
+    pub(crate) path: String,
+    pub(crate) address: String,
+    pub(crate) name: String,
+    pub(crate) paired: bool,
+    pub(crate) bonded: bool,
+    pub(crate) trusted: bool,
+    pub(crate) connected: bool,
 }
 
 impl BluezDeviceInfo {
@@ -36,23 +37,22 @@ impl BluezDeviceInfo {
     /// `device_set_bonded()` in BlueZ 5.66 stores a persistent link key/LTK and marks the device
     /// paired, so `paired || bonded` is the authoritative paired state.
     #[inline]
-    pub fn is_paired_or_bonded(&self) -> bool {
+    pub(crate) fn is_paired_or_bonded(&self) -> bool {
         self.paired || self.bonded
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BluezAdapterInfo {
-    pub path: String,
-    pub address: String,
-    pub alias: String,
-    pub powered: bool,
-    pub discoverable: bool,
-    pub pairable: bool,
+pub(crate) struct BluezAdapterInfo {
+    pub(crate) path: String,
+    pub(crate) alias: String,
+    pub(crate) powered: bool,
+    pub(crate) discoverable: bool,
+    pub(crate) pairable: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BluezDbusEvent {
+pub(crate) enum BluezDbusEvent {
     AdapterAliasChanged(String),
     AdapterStateChanged {
         discoverable: bool,
@@ -65,7 +65,6 @@ pub enum BluezDbusEvent {
     },
     DeviceConnectFailed {
         address: String,
-        reason: String,
     },
     DiscoverableFailed(String),
     /// Explicit pairing disable (`set_discoverable(false, 0)`) succeeded cleanly on BlueZ,
@@ -73,7 +72,6 @@ pub enum BluezDbusEvent {
     PairingCleared,
     AgentAuthorized {
         device_path: String,
-        uuid: Option<String>,
     },
     AgentCancelled,
     BluezOwnerChanged {
@@ -83,42 +81,82 @@ pub enum BluezDbusEvent {
     AdapterRemoved,
 }
 
-pub(super) struct PendingAsyncCall {
-    pub(super) member: &'static str,
-    pub(super) address: String,
-}
-
-pub struct BluezDbusClient<T: DbusTransport> {
-    pub(super) transport: T,
-    next_serial: u32,
-    unique_name: String,
-    rx_buf: Vec<u8>,
-    pub(super) deferred: VecDeque<DbusMessage>,
+/// Pure, socket-free BlueZ 5 protocol cache, event differ, and Adapter1 mode state machine.
+pub(super) struct BluezState {
     pub(super) adapter: Option<BluezAdapterInfo>,
     pub(super) devices: BTreeMap<String, BluezDeviceInfo>,
-    #[cfg(test)]
-    pub(super) agent_registered: bool,
     pub(super) last_emitted_paired: Option<Vec<BluetoothDevice>>,
     pub(super) last_emitted_alias: Option<String>,
     pub(super) last_emitted_adapter_state: Option<(bool, bool)>,
     pub(super) pending_events: VecDeque<BluezDbusEvent>,
     pub(super) pending_trust_paths: VecDeque<String>,
-    pub(super) pending_async_calls: BTreeMap<u32, PendingAsyncCall>,
+    pub(super) pending_connects: BTreeMap<u32, String>,
     pub(super) mode: AdapterModeState,
-    #[cfg(test)]
-    pub(super) pairing_cmd_gen: u64,
 }
 
-impl BluezDbusClient<UnixDbusTransport> {
-    pub fn connect_system_bus() -> Result<Self, DbusError> {
+impl BluezState {
+    pub(super) fn new() -> Self {
+        Self {
+            adapter: None,
+            devices: BTreeMap::new(),
+            last_emitted_paired: None,
+            last_emitted_alias: None,
+            last_emitted_adapter_state: None,
+            pending_events: VecDeque::new(),
+            pending_trust_paths: VecDeque::new(),
+            pending_connects: BTreeMap::new(),
+            mode: AdapterModeState::new(),
+        }
+    }
+
+    pub(super) fn adapter_path_or_err(&self) -> Result<String, DbusError> {
+        self.adapter
+            .as_ref()
+            .map(|a| a.path.clone())
+            .ok_or(DbusError::NoAdapter)
+    }
+
+    pub(super) fn paired_devices(&self) -> Vec<BluetoothDevice> {
+        let mut out: Vec<BluetoothDevice> = self
+            .devices
+            .values()
+            .filter(|d| d.is_paired_or_bonded() && is_valid_bt_mac(&d.address))
+            .map(|d| BluetoothDevice {
+                address: d.address.clone(),
+                name: d.name.clone(),
+                connected: d.connected,
+                connecting: false,
+            })
+            .collect();
+        out.sort_by(|a, b| a.address.cmp(&b.address));
+        out
+    }
+
+    pub(super) fn drain_events(&mut self) -> Vec<BluezDbusEvent> {
+        self.pending_events.drain(..).collect()
+    }
+}
+
+pub(crate) struct BluezDbusClient {
+    pub(super) transport: UnixDbusTransport,
+    next_serial: u32,
+    unique_name: String,
+    rx_buf: Vec<u8>,
+    pub(super) deferred: VecDeque<DbusMessage>,
+    pub(super) state: BluezState,
+}
+
+impl BluezDbusClient {
+    pub(crate) fn connect_system_bus() -> Result<Self, DbusError> {
         Self::from_transport(UnixDbusTransport::connect_system_bus()?, unsafe {
             libc::geteuid()
         })
     }
-}
 
-impl<T: DbusTransport> BluezDbusClient<T> {
-    pub fn from_transport(mut transport: T, uid: u32) -> Result<Self, DbusError> {
+    pub(super) fn from_transport(
+        mut transport: UnixDbusTransport,
+        uid: u32,
+    ) -> Result<Self, DbusError> {
         sasl_auth_external(&mut transport, uid)?;
         let mut client = Self {
             transport,
@@ -126,19 +164,7 @@ impl<T: DbusTransport> BluezDbusClient<T> {
             unique_name: String::new(),
             rx_buf: Vec::with_capacity(4096),
             deferred: VecDeque::new(),
-            adapter: None,
-            devices: BTreeMap::new(),
-            #[cfg(test)]
-            agent_registered: false,
-            last_emitted_paired: None,
-            last_emitted_alias: None,
-            last_emitted_adapter_state: None,
-            pending_events: VecDeque::new(),
-            pending_trust_paths: VecDeque::new(),
-            pending_async_calls: BTreeMap::new(),
-            mode: AdapterModeState::new(),
-            #[cfg(test)]
-            pairing_cmd_gen: 0,
+            state: BluezState::new(),
         };
         let hello = client.call_sync(DBUS_SERVICE, DBUS_PATH, DBUS_SERVICE, "Hello", vec![])?;
         client.unique_name = hello
@@ -167,101 +193,59 @@ impl<T: DbusTransport> BluezDbusClient<T> {
         Ok(client)
     }
 
-    pub fn unique_name(&self) -> &str {
+    pub(crate) fn unique_name(&self) -> &str {
         &self.unique_name
     }
 
-    pub fn adapter(&self) -> Option<&BluezAdapterInfo> {
-        self.adapter.as_ref()
+    pub(crate) fn adapter(&self) -> Option<&BluezAdapterInfo> {
+        self.state.adapter.as_ref()
     }
 
-    pub fn device_name_for_path(&self, path: &str) -> Option<&str> {
-        self.devices.get(path).map(|d| d.name.as_str())
+    pub(crate) fn device_name_for_path(&self, path: &str) -> Option<&str> {
+        self.state.devices.get(path).map(|d| d.name.as_str())
     }
 
-    pub fn is_device_connected(&self, mac: &str) -> bool {
-        self.devices
+    pub(crate) fn is_device_connected(&self, mac: &str) -> bool {
+        self.state
+            .devices
             .values()
             .find(|d| d.address.eq_ignore_ascii_case(mac))
             .is_some_and(|d| d.connected)
     }
 
-    pub fn is_device_paired_or_bonded(&self, path: &str) -> bool {
-        self.devices
+    pub(crate) fn is_device_paired_or_bonded(&self, path: &str) -> bool {
+        self.state
+            .devices
             .get(path)
             .is_some_and(BluezDeviceInfo::is_paired_or_bonded)
     }
 
-    #[cfg(test)]
-    pub fn pairing_cmd_gen(&self) -> u64 {
-        self.pairing_cmd_gen
+    pub(crate) fn paired_devices(&self) -> Vec<BluetoothDevice> {
+        self.state.paired_devices()
     }
 
-    #[cfg(test)]
-    pub fn agent_registered(&self) -> bool {
-        self.agent_registered
-    }
-
-    #[cfg(test)]
-    pub fn transport_mut(&mut self) -> &mut T {
-        &mut self.transport
-    }
-
-    #[cfg(test)]
-    pub(crate) fn advance_mode_clock_for_test(&mut self, delta: Duration) {
-        self.mode.advance_clock_for_test(delta);
-    }
-
-    pub fn paired_devices(&self) -> Vec<BluetoothDevice> {
-        let mut out: Vec<BluetoothDevice> = self
-            .devices
-            .values()
-            .filter(|d| d.is_paired_or_bonded() && is_valid_bt_mac(&d.address))
-            .map(|d| BluetoothDevice {
-                address: d.address.clone(),
-                name: d.name.clone(),
-                connected: d.connected,
-                connecting: false,
-            })
-            .collect();
-        out.sort_by(|a, b| a.address.cmp(&b.address));
-        out
-    }
-
-    fn device_async_call(&mut self, mac: &str, member: &'static str) -> Result<u32, DbusError> {
-        let p = self.resolve_device_path(mac)?;
-        let serial = self.send_call(BLUEZ_SERVICE, &p, BLUEZ_IFACE_DEVICE, member, vec![])?;
-        self.pending_async_calls.insert(
-            serial,
-            PendingAsyncCall {
-                member,
-                address: mac.to_ascii_uppercase(),
-            },
-        );
-        Ok(serial)
-    }
-
-    pub fn connect_device(&mut self, mac: &str) -> Result<u32, DbusError> {
+    pub(crate) fn connect_device(&mut self, mac: &str) -> Result<u32, DbusError> {
         if !is_valid_bt_mac(mac) {
             return Err(DbusError::InvalidArg(format!("invalid MAC: {mac}")));
         }
         if self.is_device_connected(mac) {
-            self.pending_events
+            self.state
+                .pending_events
                 .push_back(BluezDbusEvent::DeviceConnectedChanged {
                     address: mac.to_ascii_uppercase(),
                     connected: true,
                 });
             return Ok(0);
         }
-        self.device_async_call(mac, "Connect")
+        let p = self.resolve_device_path(mac)?;
+        let serial = self.send_call(BLUEZ_SERVICE, &p, BLUEZ_IFACE_DEVICE, "Connect", vec![])?;
+        self.state
+            .pending_connects
+            .insert(serial, mac.to_ascii_uppercase());
+        Ok(serial)
     }
 
-    #[cfg(test)]
-    pub fn pair_device(&mut self, mac: &str) -> Result<u32, DbusError> {
-        self.device_async_call(mac, "Pair")
-    }
-
-    pub fn disconnect_device(&mut self, mac: &str) -> Result<(), DbusError> {
+    pub(crate) fn disconnect_device(&mut self, mac: &str) -> Result<(), DbusError> {
         let p = self.resolve_device_path(mac)?;
         if let Err(e) = self.call_sync(BLUEZ_SERVICE, &p, BLUEZ_IFACE_DEVICE, "Disconnect", vec![])
         {
@@ -275,29 +259,37 @@ impl<T: DbusTransport> BluezDbusClient<T> {
         Ok(())
     }
 
-    pub fn set_device_trusted(&mut self, mac: &str, trusted: bool) -> Result<(), DbusError> {
+    pub(crate) fn set_device_trusted(&mut self, mac: &str, trusted: bool) -> Result<(), DbusError> {
         let p = self.resolve_device_path(mac)?;
         self.set_property(&p, BLUEZ_IFACE_DEVICE, "Trusted", DbusValue::Bool(trusted))?;
-        if let Some(d) = self.devices.get_mut(&p) {
+        if let Some(d) = self.state.devices.get_mut(&p) {
             d.trusted = trusted;
         }
         Ok(())
     }
 
     fn remove_device_path(&mut self, adapter_path: &str, dev_path: &str) -> Result<(), DbusError> {
-        let _ = self.call_sync(
+        if let Err(e) = self.call_sync(
             BLUEZ_SERVICE,
             dev_path,
             BLUEZ_IFACE_DEVICE,
             "Disconnect",
             vec![],
-        );
-        let _ = self.set_property(
+        ) {
+            if e.is_transport_fatal() {
+                return Err(e);
+            }
+        }
+        if let Err(e) = self.set_property(
             dev_path,
             BLUEZ_IFACE_DEVICE,
             "Trusted",
             DbusValue::Bool(false),
-        );
+        ) {
+            if e.is_transport_fatal() {
+                return Err(e);
+            }
+        }
         if let Err(e) = self.call_sync(
             BLUEZ_SERVICE,
             adapter_path,
@@ -312,35 +304,49 @@ impl<T: DbusTransport> BluezDbusClient<T> {
                 return Err(e);
             }
         }
-        self.devices.remove(dev_path);
+        self.state.devices.remove(dev_path);
         Ok(())
     }
 
-    pub fn forget_device(&mut self, mac: &str) -> Result<(), DbusError> {
-        let adapter_path = self.adapter_path_or_err()?;
+    pub(crate) fn forget_device(&mut self, mac: &str) -> Result<(), DbusError> {
+        let adapter_path = self.state.adapter_path_or_err()?;
         let dev_path = self.resolve_device_path(mac)?;
         self.remove_device_path(&adapter_path, &dev_path)?;
-        self.emit_snapshot_diffs();
+        self.state.emit_snapshot_diffs();
         Ok(())
     }
 
-    pub fn remove_all_devices(&mut self) -> Result<usize, DbusError> {
-        let adapter_path = self.adapter_path_or_err()?;
-        let _ = self.refresh_managed_objects();
-        let paths: Vec<String> = self.devices.keys().cloned().collect();
-        let removed = paths
-            .iter()
-            .filter(|p| self.remove_device_path(&adapter_path, p).is_ok())
-            .count();
-        self.emit_snapshot_diffs();
-        Ok(removed)
-    }
-
-    pub(super) fn adapter_path_or_err(&self) -> Result<String, DbusError> {
-        self.adapter
-            .as_ref()
-            .map(|a| a.path.clone())
-            .ok_or(DbusError::NoAdapter)
+    pub(crate) fn remove_all_devices(&mut self) -> Result<usize, DbusError> {
+        let adapter_path = self.state.adapter_path_or_err()?;
+        if let Err(e) = self.refresh_managed_objects() {
+            if e.is_transport_fatal() {
+                return Err(e);
+            }
+            eprintln!("mzdd: bluez remove_all refresh warn: {e}");
+        }
+        let paths: Vec<String> = self.state.devices.keys().cloned().collect();
+        let mut removed = 0usize;
+        let mut first_err: Option<DbusError> = None;
+        for p in &paths {
+            match self.remove_device_path(&adapter_path, p) {
+                Ok(()) => removed += 1,
+                Err(e) if e.is_transport_fatal() => {
+                    self.state.emit_snapshot_diffs();
+                    return Err(e);
+                }
+                Err(e) => {
+                    eprintln!("mzdd: bluez remove_device({p}) failed: {e}");
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        self.state.emit_snapshot_diffs();
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(removed),
+        }
     }
 
     fn resolve_device_path(&self, mac: &str) -> Result<String, DbusError> {
@@ -348,13 +354,14 @@ impl<T: DbusTransport> BluezDbusClient<T> {
             return Err(DbusError::InvalidArg(format!("invalid MAC: {mac}")));
         }
         if let Some(d) = self
+            .state
             .devices
             .values()
             .find(|d| d.address.eq_ignore_ascii_case(mac))
         {
             return Ok(d.path.clone());
         }
-        let adapter_path = self.adapter_path_or_err()?;
+        let adapter_path = self.state.adapter_path_or_err()?;
         device_object_path(&adapter_path, mac).ok_or_else(|| DbusError::InvalidArg(mac.into()))
     }
 

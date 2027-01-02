@@ -87,7 +87,12 @@ impl FailoverKms {
     }
 
     fn probe_card(path: &str) -> Option<ProbedDrmCard> {
-        let file = OpenOptions::new().read(true).write(true).open(path).ok()?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+            .open(path)
+            .ok()?;
         let fd = file.as_raw_fd();
         let mut res = DrmModeCardRes::default();
         drm_ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &mut res).ok()?;

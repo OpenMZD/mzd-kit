@@ -78,8 +78,8 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
     s[..end].trim_end()
 }
 
-/// Extract `[guest]` -> `name = "..."` from `/etc/mzd/guest.toml` without `serde` or `toml`.
-pub fn parse_guest_toml_name(raw: &str) -> Option<String> {
+/// Extract `[guest]` -> `<field> = "..."` from `/etc/mzd/guest.toml` without `serde` or `toml`.
+pub(crate) fn parse_guest_toml_field(raw: &str, field: &str) -> Option<String> {
     let mut in_guest = false;
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -97,7 +97,7 @@ pub fn parse_guest_toml_name(raw: &str) -> Option<String> {
         let Some((key, val)) = trimmed.split_once('=') else {
             continue;
         };
-        if key.trim() != "name" {
+        if key.trim() != field {
             continue;
         }
         let val = val.trim();
@@ -127,6 +127,11 @@ pub fn parse_guest_toml_name(raw: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Extract `[guest]` -> `name = "..."` from `/etc/mzd/guest.toml` without `serde` or `toml`.
+pub fn parse_guest_toml_name(raw: &str) -> Option<String> {
+    parse_guest_toml_field(raw, "name")
 }
 
 fn is_semver_token(tok: &str) -> bool {

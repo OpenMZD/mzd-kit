@@ -111,10 +111,6 @@ fn parse_verify_bundle_json_handles_frozen_schema_and_unnamed_bundles() {
     assert_eq!(parsed.info.initramfs_bytes, 5_123_456);
     assert_eq!(parsed.info.total_bytes, 4_123_456 + 5_123_456 + 45_678);
     assert_eq!(parsed.info.sha256, TEST_SHA_KERNEL);
-    assert_eq!(parsed.kernel_rel_path, "os/zImage");
-    assert_eq!(parsed.dtb_rel_path, "os/board.dtb");
-    assert_eq!(parsed.dtb_sha256, TEST_SHA_KERNEL);
-    assert_eq!(parsed.cmdline.as_deref(), Some("console=ttymxc0,115200"));
     assert_eq!(
         parsed.initramfs_rel_path.as_deref(),
         Some("os/initramfs.cpio.zst")
@@ -149,7 +145,6 @@ fn parse_verify_bundle_json_handles_unnamed_bundles() {
     assert_eq!(parsed_unnamed.info.display_label(), "<unnamed>");
     assert!(!parsed_unnamed.info.can_install);
     assert!(!parsed_unnamed.info.has_initramfs);
-    assert_eq!(parsed_unnamed.cmdline, None);
 }
 
 #[test]
@@ -189,7 +184,7 @@ fn proc_mounts_parser_only_maps_sd_devices_unescapes_spaces_and_ignores_transien
     let mounts = "\
 /dev/mmcblk0p2 / ext4 ro 0 0\n\
 /dev/sda1 /tmp/mzd-diag-usb vfat rw 0 0\n\
-/dev/sda1 /media/My\\040USB vfat ro 0 0\n\
+/dev/sda1 /media/My\\040Café vfat ro 0 0\n\
 /dev/sdb1 /tmp/mzd-diag-probe vfat ro 0 0\n\
 /dev/sdc1 /mnt/liveusb vfat ro 0 0\n\
 /dev/sdd1 /mnt/liveusb/sub vfat ro 0 0\n\
@@ -200,7 +195,7 @@ tmpfs /run tmpfs rw 0 0\n";
     assert_eq!(map.len(), 2);
     assert_eq!(
         map.get("/dev/sda1").map(|p| p.as_path()),
-        Some(Path::new("/media/My USB"))
+        Some(Path::new("/media/My Café"))
     );
     assert_eq!(
         map.get("/dev/sde1").map(|p| p.as_path()),

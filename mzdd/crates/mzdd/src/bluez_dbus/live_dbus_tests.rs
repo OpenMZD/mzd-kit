@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Live Linux `dbus-daemon` integration tests for [`BluezDbusClient`].
 
-use super::super::transport::{sasl_auth_external, DbusTransport, UnixDbusTransport};
+use super::super::transport::{sasl_auth_external, UnixDbusTransport};
 use super::super::wire::{
     decode_message, encode_message, peek_message_len, DbusMessage, DbusValue, WireWriter,
 };
@@ -10,8 +10,7 @@ use super::super::{
     BLUEZ_IFACE_DEVICE, BLUEZ_SERVICE, DBUS_IFACE_OBJMGR, DBUS_IFACE_PROPS, DBUS_PATH,
     DBUS_SERVICE, HDR_INTERFACE, HDR_MEMBER, HDR_PATH, HDR_SIGNATURE, MSG_METHOD_CALL, MSG_SIGNAL,
 };
-use super::check_real_dbus_daemon_requirement;
-use super::mock_transport::{dict_sv, obj_entry, pv};
+use super::{check_real_dbus_daemon_requirement, dict_sv, obj_entry, pv};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};

@@ -3,15 +3,11 @@
 
 #[cfg(target_os = "linux")]
 use super::persist_mount::{
-    ensure_non_symlink_mount_dir, is_non_symlink_block_dev, is_p3_persist_mounted,
-    is_p3_persist_mounted_rw, path_a_p4_root_has_os_meta, remount_p3_persist_rw, syncfs_dir,
-    PATH_A_PERSIST_MNT,
+    is_non_symlink_block_dev, is_p3_persist_mounted, is_p3_persist_mounted_rw,
+    path_a_p4_root_has_os_meta, remount_p3_persist_rw, syncfs_dir, PATH_A_PERSIST_MNT,
 };
 #[cfg(any(target_os = "linux", test))]
 use std::path::{Path, PathBuf};
-
-#[cfg(target_os = "linux")]
-const PATH_A_INTENT_MNT: &str = "/run/mzd-boot/p3-intent";
 
 /// Planned `#38` Stage 1 `MZB1` handoff for a Path A `next-action` request:
 /// - `menu` and `boot-stock` write ONLY `MZB1.next_action` on `boot1` (ZERO `p4` remount).
@@ -120,96 +116,6 @@ pub(crate) fn write_path_a_next_action_atomic(
 }
 
 #[cfg(target_os = "linux")]
-struct TempExt4IntentMount {
-    cmnt: std::ffi::CString,
-    ro_remount_flags: libc::c_ulong,
-}
-
-#[cfg(target_os = "linux")]
-impl TempExt4IntentMount {
-    fn mount_rw(data_dev: &str, mnt_dir: &Path) -> Result<Self, String> {
-        use std::ffi::CString;
-
-        ensure_non_symlink_mount_dir(mnt_dir)?;
-        let cdev = CString::new(data_dev).map_err(|e| e.to_string())?;
-        let cmnt = CString::new(mnt_dir.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
-        let cfs = CString::new("ext4").map_err(|e| e.to_string())?;
-        let base_flags = libc::MS_NOATIME | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
-        let rw_flags = base_flags | libc::MS_SYNCHRONOUS;
-        let ro_flags = base_flags | libc::MS_RDONLY;
-
-        let rc = unsafe {
-            libc::mount(
-                cdev.as_ptr(),
-                cmnt.as_ptr(),
-                cfs.as_ptr(),
-                rw_flags,
-                std::ptr::null(),
-            )
-        };
-        if rc != 0 {
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() != Some(libc::EBUSY) {
-                return Err(format!("mount {data_dev} rw: {err}"));
-            }
-            let ro_rc = unsafe {
-                libc::mount(
-                    cdev.as_ptr(),
-                    cmnt.as_ptr(),
-                    cfs.as_ptr(),
-                    ro_flags,
-                    std::ptr::null(),
-                )
-            };
-            if ro_rc != 0 {
-                let ro_err = std::io::Error::last_os_error();
-                return Err(format!("mount {data_dev} ro fallback: {ro_err}"));
-            }
-            let rem_rc = unsafe {
-                libc::mount(
-                    std::ptr::null(),
-                    cmnt.as_ptr(),
-                    std::ptr::null(),
-                    libc::MS_REMOUNT | rw_flags,
-                    std::ptr::null(),
-                )
-            };
-            if rem_rc != 0 {
-                let rem_err = std::io::Error::last_os_error();
-                unsafe {
-                    let _ = libc::umount2(cmnt.as_ptr(), 0);
-                }
-                return Err(format!("remount {} rw: {rem_err}", mnt_dir.display()));
-            }
-        }
-        Ok(Self {
-            cmnt,
-            ro_remount_flags: libc::MS_REMOUNT | ro_flags | libc::MS_SYNCHRONOUS,
-        })
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl Drop for TempExt4IntentMount {
-    fn drop(&mut self) {
-        unsafe {
-            libc::sync();
-            let _ = libc::mount(
-                std::ptr::null(),
-                self.cmnt.as_ptr(),
-                std::ptr::null(),
-                self.ro_remount_flags,
-                std::ptr::null(),
-            );
-            libc::sync();
-            if libc::umount2(self.cmnt.as_ptr(), 0) != 0 {
-                let _ = libc::umount2(self.cmnt.as_ptr(), libc::MNT_DETACH);
-            }
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
 pub(super) fn write_next_action_on_data_partition(
     data_dev: &str,
     valid: &str,
@@ -218,29 +124,26 @@ pub(super) fn write_next_action_on_data_partition(
         return Err(format!("{data_dev} is not a non-symlink block device"));
     }
 
-    // Shared-superblock safety: when `/mnt/p3-persist` is already mounted ext4 (RW, or RO during
-    // early async boot promotion), promote to RW if needed, write `next-action` directly in-place
-    // + `syncfs`, and NEVER issue `MS_REMOUNT | MS_RDONLY` (which would flip `SB_RDONLY` across
-    // all live bind-mounted `/var` persist directories).
-    if is_p3_persist_mounted() {
-        if !is_p3_persist_mounted_rw() {
-            remount_p3_persist_rw()?;
-        }
-        let persist_root = Path::new(PATH_A_PERSIST_MNT);
-        if !path_a_p4_root_has_os_meta(persist_root) {
-            return Err(format!(
-                "live persist mount {PATH_A_PERSIST_MNT} is missing /mzd-boot/os/meta.toml"
-            ));
-        }
-        write_path_a_next_action_atomic(persist_root, valid)?;
-        syncfs_dir(persist_root)
-            .map_err(|e| format!("syncfs {PATH_A_PERSIST_MNT} after next-action={valid}: {e}"))?;
-        return Ok(());
+    // Shared-superblock safety: require live `/mnt/p3-persist` mount (mounted by `mzd-init` on
+    // every installed Two-Stage boot), promote RO->RW if still in early boot promotion, write
+    // `next-action` atomically + `syncfs`, and never perform a temporary double-mount that could
+    // flip `SB_RDONLY` on the shared ext4 superblock.
+    if !is_p3_persist_mounted() {
+        return Err(format!(
+            "Two-Stage persistence partition {PATH_A_PERSIST_MNT} is not mounted"
+        ));
     }
-
-    let mnt_dir = Path::new(PATH_A_INTENT_MNT);
-    let guard = TempExt4IntentMount::mount_rw(data_dev, mnt_dir)?;
-    write_path_a_next_action_atomic(mnt_dir, valid)?;
-    drop(guard);
+    if !is_p3_persist_mounted_rw() {
+        remount_p3_persist_rw()?;
+    }
+    let persist_root = Path::new(PATH_A_PERSIST_MNT);
+    if !path_a_p4_root_has_os_meta(persist_root) {
+        return Err(format!(
+            "live persist mount {PATH_A_PERSIST_MNT} is missing /mzd-boot/os/meta.toml"
+        ));
+    }
+    write_path_a_next_action_atomic(persist_root, valid)?;
+    syncfs_dir(persist_root)
+        .map_err(|e| format!("syncfs {PATH_A_PERSIST_MNT} after next-action={valid}: {e}"))?;
     Ok(())
 }

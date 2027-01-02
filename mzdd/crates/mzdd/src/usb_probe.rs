@@ -266,7 +266,7 @@ pub fn parse_proc_mounts(contents: &str) -> HashMap<String, PathBuf> {
             continue;
         };
         if dev.starts_with("/dev/sd") {
-            let unescaped = unescape_mount_path(mnt);
+            let unescaped = crate::path_a::unescape_proc_mount_path(mnt);
             if is_ignored_transient_mount(&unescaped) {
                 continue;
             }
@@ -275,31 +275,6 @@ pub fn parse_proc_mounts(contents: &str) -> HashMap<String, PathBuf> {
         }
     }
     map
-}
-
-fn unescape_mount_path(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = String::with_capacity(s.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 3 < bytes.len() {
-            let d0 = bytes[i + 1];
-            let d1 = bytes[i + 2];
-            let d2 = bytes[i + 3];
-            if (b'0'..=b'7').contains(&d0)
-                && (b'0'..=b'7').contains(&d1)
-                && (b'0'..=b'7').contains(&d2)
-            {
-                let v = ((d0 - b'0') << 6) | ((d1 - b'0') << 3) | (d2 - b'0');
-                out.push(v as char);
-                i += 4;
-                continue;
-            }
-        }
-        out.push(bytes[i] as char);
-        i += 1;
-    }
-    out
 }
 
 /// Decide whether `EvtUsbBundleReady.can_install` should be advertised:
@@ -328,7 +303,6 @@ pub struct UsbBundleProbe {
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 struct ActiveUsbMount {
-    dev_name: String,
     device_key: String,
     mount_point: PathBuf,
     owned_mount: bool,
@@ -479,7 +453,6 @@ impl UsbBundleProbe {
                     continue;
                 }
                 self.active = Some(ActiveUsbMount {
-                    dev_name: cand.dev_name,
                     device_key: cand.device_key,
                     mount_point,
                     owned_mount,
@@ -500,7 +473,6 @@ impl UsbBundleProbe {
 
     pub fn release_active_mount(&mut self) {
         if let Some(active) = self.active.take() {
-            let _ = &active.dev_name;
             if active.owned_mount {
                 #[cfg(target_os = "linux")]
                 linux_umount_clean(&active.mount_point);

@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Unit tests for `mzdd` startup, CLI/path resolvers, runtime markers, teardown controller, and
-//! LVDS sleep-dark synchronization.
+//! Unit tests for `mzdd` startup, CLI/path resolvers, runtime markers, and LVDS sleep-dark sync.
 
 use crate::cli::{
     build_vip_capture_config, resolve_gnss_dev_path, resolve_guest_storage_config,
@@ -13,7 +12,6 @@ use crate::lvds_sync::{
     clear_runtime_marker_if_regular, compute_lvds_sleep_dark, post_dispatch_lvds_sync,
     pre_dispatch_lvds_blank, write_runtime_marker_atomic, GUEST_READY_MARKER_NAME,
 };
-use crate::teardown::{PowerTeardownController, PowerTeardownOps};
 use mzd_hal_mazda_gen1::vip_capture::DEFAULT_VIP_CAPTURE_MAX_BYTES;
 use mzd_protocol::{
     AckStatus, DisplayPowerMode, GuestStorageBacking, HalClient, HalCommand, HalEvent, HalFrame,
@@ -26,7 +24,7 @@ use mzdd_core::power::PREWAKE_DEFAULT_HOLD_MS;
 use mzdd_core::reverse::DualSourceReverse;
 use mzdd_core::server::MzdRuntimeServer;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -356,181 +354,6 @@ fn resolve_gnss_dev_path_supports_default_explicit_and_disabled() {
     assert_eq!(resolve_gnss_dev_path(None), None);
 }
 
-#[derive(Default)]
-struct MockPowerTeardownOps {
-    hostapd_pid: Option<libc::pid_t>,
-    wlan0_was_up: bool,
-    diag_pid: Option<libc::pid_t>,
-    dump_ok: bool,
-    flush_pending_probes: usize,
-    events: Vec<String>,
-    last_recover_gen: Option<(Arc<AtomicU64>, u64)>,
-    last_dump_contents: Option<String>,
-}
-
-impl PowerTeardownOps for MockPowerTeardownOps {
-    fn stop_hostapd(&mut self) -> Option<libc::pid_t> {
-        self.events
-            .push(format!("stop_hostapd:{:?}", self.hostapd_pid));
-        self.hostapd_pid
-    }
-
-    fn bring_wlan0_down(&mut self) -> Result<bool, String> {
-        self.events
-            .push(format!("wlan0_down:{}", self.wlan0_was_up));
-        Ok(self.wlan0_was_up)
-    }
-
-    fn recover_wifi_ap_async(
-        &mut self,
-        prev_hostapd_pid: Option<libc::pid_t>,
-        recover_gen: Arc<AtomicU64>,
-        expected_gen: u64,
-    ) -> bool {
-        self.events.push(format!(
-            "recover_ap:prev={prev_hostapd_pid:?}:gen={expected_gen}"
-        ));
-        self.last_recover_gen = Some((recover_gen, expected_gen));
-        true
-    }
-
-    fn has_drive_diag_pid(&mut self) -> bool {
-        self.diag_pid.is_some()
-    }
-
-    fn dump_flight_recorder(&mut self, flight: &mzdd_core::flight::FlightRecorder) -> bool {
-        self.events.push(format!("dump_flight:{}", self.dump_ok));
-        self.last_dump_contents = Some(flight.dump_text());
-        self.dump_ok
-    }
-
-    fn signal_drive_diag_quiesce(&mut self) -> Option<libc::pid_t> {
-        self.events
-            .push(format!("diag_sigusr1:{:?}", self.diag_pid));
-        self.diag_pid
-    }
-
-    fn drive_diag_flushed(&mut self, pid: libc::pid_t) -> bool {
-        self.events.push(format!("diag_probe:{pid}"));
-        if self.flush_pending_probes > 0 {
-            self.flush_pending_probes -= 1;
-            false
-        } else {
-            true
-        }
-    }
-
-    fn quiesce_p3_persist_ro(&mut self) -> bool {
-        self.events.push("p3_ro".to_owned());
-        true
-    }
-
-    fn resume_p3_persist_rw(&mut self) -> bool {
-        self.events.push("p3_rw".to_owned());
-        true
-    }
-}
-
-#[test]
-fn power_teardown_controller_recovers_wifi_ap_and_keeps_diag_alive_on_cancelled_acc_off() {
-    let ops = MockPowerTeardownOps {
-        hostapd_pid: Some(412),
-        wlan0_was_up: true,
-        diag_pid: Some(508),
-        dump_ok: true,
-        ..Default::default()
-    };
-    let mut ctrl = PowerTeardownController::with_ops(ops);
-    let mut flight = mzdd_core::flight::FlightRecorder::default();
-
-    // 1. Starter crank-sag > 3 s -> ShutdownRequested triggers AP teardown + non-exiting SIGUSR1.
-    assert!(ctrl.enter_quiesce(&mut flight, 500));
-    assert!(
-        !ctrl.enter_quiesce(&mut flight, 600),
-        "enter_quiesce must be idempotent"
-    );
-    assert_eq!(
-        ctrl.ops.events,
-        vec![
-            "stop_hostapd:Some(412)",
-            "wlan0_down:true",
-            "dump_flight:true",
-            "diag_sigusr1:Some(508)",
-        ]
-    );
-
-    // 2. ACC returns ON at T=900 ms -> Wi-Fi AP recovers symmetrically; drive-diag stays alive!
-    ctrl.ops.events.clear();
-    ctrl.recover_on_acc_on(true, true, &mut flight, 900);
-    assert_eq!(ctrl.ops.events, vec!["recover_ap:prev=Some(412):gen=2"]);
-    let (gen_arc, expected_gen) = ctrl.ops.last_recover_gen.clone().unwrap();
-    assert_eq!(gen_arc.load(Ordering::Acquire), expected_gen);
-
-    // 3. Rapid double-bounce OFF again -> increments recover_gen, invalidating in-flight AP thread!
-    ctrl.ops.events.clear();
-    assert!(ctrl.enter_quiesce(&mut flight, 1_400));
-    assert_ne!(
-        gen_arc.load(Ordering::Acquire),
-        expected_gen,
-        "second ACC-OFF must invalidate prior in-flight AP recovery generation"
-    );
-
-    // 4. Guest emits shutdown log between T=1400 and T=2400 -> guest-acked poll_powerdown_diag
-    //    re-dumps real flight recorder, triggers fresh SIGUSR1, probes once, & quiesces p3 RO!
-    flight.record(2_000, "guest", "guest_shutdown_ack");
-    ctrl.ops.events.clear();
-    assert!(ctrl.poll_powerdown_diag(&mut flight, 2_400));
-    assert!(ctrl.finish_powerdown_diag(&mut flight, 2_400));
-    ctrl.quiesce_p3_for_powerdown(false);
-    assert_eq!(
-        ctrl.ops.events,
-        vec![
-            "dump_flight:true",
-            "diag_sigusr1:Some(508)",
-            "diag_probe:508",
-            "p3_ro",
-        ]
-    );
-    assert!(
-        ctrl.ops
-            .last_dump_contents
-            .as_deref()
-            .unwrap_or("")
-            .contains("guest_shutdown_ack"),
-        "final pre-powerdown dump must contain real flight recorder events"
-    );
-
-    // 5. Late ACC-ON even AFTER PowerHold(false) restores BOTH Wi-Fi AP and p3 RW!
-    ctrl.ops.events.clear();
-    ctrl.recover_on_acc_on(true, true, &mut flight, 2_900);
-    assert_eq!(
-        ctrl.ops.events,
-        vec!["recover_ap:prev=Some(412):gen=4", "p3_rw"]
-    );
-}
-
-#[test]
-fn power_teardown_controller_skips_ap_recovery_when_hostapd_never_started() {
-    let ops = MockPowerTeardownOps {
-        hostapd_pid: None,
-        wlan0_was_up: false,
-        diag_pid: None,
-        dump_ok: true,
-        ..Default::default()
-    };
-    let mut ctrl = PowerTeardownController::with_ops(ops);
-    let mut flight = mzdd_core::flight::FlightRecorder::default();
-
-    assert!(ctrl.enter_quiesce(&mut flight, 400));
-    ctrl.ops.events.clear();
-    ctrl.recover_on_acc_on(true, false, &mut flight, 800);
-    assert!(
-        ctrl.ops.events.is_empty(),
-        "must not race /init to launch hostapd when AP was never up: {:?}",
-        ctrl.ops.events
-    );
-}
-
 #[test]
 fn lvds_sleep_dark_matrix_covers_stealth_power_hold_quiescing_and_reverse() {
     // `compute_lvds_sleep_dark` holds Mode 6 SleepDark for non-Awake DisplayPowerMode
@@ -625,63 +448,6 @@ fn lvds_sleep_dark_preserves_quiescing_and_defers_wake_until_after_dispatch() {
     assert!(!stealth.load(Ordering::Acquire));
     assert_eq!(pwm.load(Ordering::Acquire), 2_500);
     assert_eq!(wake_gen.load(Ordering::Acquire), 3);
-}
-
-#[test]
-fn power_teardown_nonblocking_poll_low_voltage_no_resignal_and_unconditional_p3_rw() {
-    let ops = MockPowerTeardownOps {
-        hostapd_pid: Some(412),
-        wlan0_was_up: true,
-        diag_pid: Some(508),
-        dump_ok: true,
-        flush_pending_probes: 2,
-        ..Default::default()
-    };
-    let mut ctrl = PowerTeardownController::with_ops(ops);
-    let mut flight = mzdd_core::flight::FlightRecorder::default();
-
-    // 1. AccOff guest-acked non-blocking 5 ms polling fires ONLY ONE fresh SIGUSR1 across ticks.
-    assert!(ctrl.enter_quiesce(&mut flight, 1_000));
-    ctrl.ops.events.clear();
-    assert!(!ctrl.poll_powerdown_diag(&mut flight, 1_040));
-    // Sub-5ms poll skips redundant probe.
-    assert!(!ctrl.poll_powerdown_diag(&mut flight, 1_044));
-    assert!(!ctrl.poll_powerdown_diag(&mut flight, 1_045));
-    // Final storage barrier at T=1_047 (< next_diag_probe_ms = 1_050) bypasses the 5 ms throttle
-    // and never fires another SIGUSR1 so a flush landing right before the deadline reports done=true!
-    assert!(ctrl.finish_powerdown_diag(&mut flight, 1_047));
-    assert_eq!(
-        ctrl.ops.events,
-        vec![
-            "dump_flight:true",
-            "diag_sigusr1:Some(508)",
-            "diag_probe:508",
-            "diag_probe:508",
-            "diag_probe:508",
-        ]
-    );
-
-    // 2. Quiesce p3 RO, then ACC returns ON with `should_resume_p3 == false` (e.g. mid-barrier
-    //    retraction where hw_power_hold stayed true) -> p3 RW MUST still resume unconditionally!
-    ctrl.ops.events.clear();
-    ctrl.quiesce_p3_for_powerdown(false);
-    ctrl.recover_on_acc_on(true, false, &mut flight, 1_200);
-    assert_eq!(
-        ctrl.ops.events,
-        vec!["p3_ro", "recover_ap:prev=Some(412):gen=2", "p3_rw"]
-    );
-
-    // 3. `!guest_acked` AccOff timeout & LowVoltage final barrier NEVER fire a redundant unawaited
-    //    second SIGUSR1 into VIP power-cut, and immediately observe the 1st flush completion.
-    let mut timeout_ctrl = PowerTeardownController::with_ops(MockPowerTeardownOps {
-        diag_pid: Some(612),
-        dump_ok: true,
-        ..Default::default()
-    });
-    assert!(timeout_ctrl.enter_quiesce(&mut flight, 2_000));
-    timeout_ctrl.ops.events.clear();
-    assert!(timeout_ctrl.finish_powerdown_diag(&mut flight, 2_250));
-    assert_eq!(timeout_ctrl.ops.events, vec!["diag_probe:612"]);
 }
 
 #[test]

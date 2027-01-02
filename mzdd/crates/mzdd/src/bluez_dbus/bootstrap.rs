@@ -2,7 +2,6 @@
 //! BlueZ 5 adapter/device bootstrap, agent registration, and managed-object enumeration.
 
 use super::client::BluezDbusClient;
-use super::transport::DbusTransport;
 use super::wire::DbusValue;
 use super::{
     DbusError, BLUEZ_AGENT_CAPABILITY, BLUEZ_AGENT_PATH, BLUEZ_IFACE_ADAPTER,
@@ -12,7 +11,7 @@ use super::{
 use mzdd_core::engine::DEFAULT_BT_ADAPTER_NAME;
 use std::time::Duration;
 
-impl<T: DbusTransport> BluezDbusClient<T> {
+impl BluezDbusClient {
     fn set_property_retry_busy(
         &mut self,
         path: &str,
@@ -56,7 +55,7 @@ impl<T: DbusTransport> BluezDbusClient<T> {
     /// while adding every paired BR/EDR device to the kernel accept list (`MGMT_OP_ADD_DEVICE`),
     /// so `hci_update_scan_sync()` keeps BR/EDR Page Scan enabled for inbound paired-phone
     /// reconnects without exposing the adapter to unpaired devices.
-    pub fn bootstrap_bluez(&mut self, adapter_alias: &str) -> Result<bool, DbusError> {
+    pub(crate) fn bootstrap_bluez(&mut self, adapter_alias: &str) -> Result<bool, DbusError> {
         let alias = {
             let t = adapter_alias.trim();
             if t.is_empty() {
@@ -69,7 +68,7 @@ impl<T: DbusTransport> BluezDbusClient<T> {
             return Ok(false);
         }
         self.refresh_managed_objects_internal(false)?;
-        let Some(p) = self.adapter.as_ref().map(|a| a.path.clone()) else {
+        let Some(p) = self.state.adapter.as_ref().map(|a| a.path.clone()) else {
             return Ok(false);
         };
         self.register_default_agent()?;
@@ -80,22 +79,22 @@ impl<T: DbusTransport> BluezDbusClient<T> {
             "Alias",
             DbusValue::String(alias.into()),
         )?;
-        if let Some(ref mut a) = self.adapter {
+        if let Some(ref mut a) = self.state.adapter {
             a.powered = true;
             a.alias = alias.into();
         }
-        self.emit_snapshot_diffs();
-        if !self.mode.pairing_active_intent() {
+        self.state.emit_snapshot_diffs();
+        if !self.state.mode.pairing_active_intent {
             // Delegate idle Pairable=false / Discoverable=false to the single-owner async mode
             // reconciler so boot cleanup never blocks on 1.5 s sync timeouts or collides with a
             // concurrent EnablePairing request if cprxd is mid-5.12 s BR/EDR page in hci_sync.
-            self.mode.request_disable_pairing(false);
+            self.state.mode.request_disable_pairing(false);
             self.pump_mode_machine()?;
         }
         Ok(true)
     }
 
-    pub fn register_default_agent(&mut self) -> Result<(), DbusError> {
+    pub(crate) fn register_default_agent(&mut self) -> Result<(), DbusError> {
         if let Err(e) = self.call_sync(
             BLUEZ_SERVICE,
             "/org/bluez",
@@ -117,14 +116,10 @@ impl<T: DbusTransport> BluezDbusClient<T> {
             "RequestDefaultAgent",
             vec![DbusValue::ObjectPath(BLUEZ_AGENT_PATH.into())],
         )?;
-        #[cfg(test)]
-        {
-            self.agent_registered = true;
-        }
         Ok(())
     }
 
-    pub fn refresh_managed_objects(&mut self) -> Result<(), DbusError> {
+    pub(crate) fn refresh_managed_objects(&mut self) -> Result<(), DbusError> {
         self.refresh_managed_objects_internal(true)
     }
 
@@ -139,17 +134,17 @@ impl<T: DbusTransport> BluezDbusClient<T> {
             "GetManagedObjects",
             vec![],
         )?;
-        self.adapter = None;
-        self.devices.clear();
+        self.state.adapter = None;
+        self.state.devices.clear();
         if let Some(objects) = reply.first().and_then(DbusValue::as_dict) {
             for (pv, iv) in objects {
                 if let (Some(path), Some(ifaces)) = (pv.as_str(), iv.as_dict()) {
-                    self.ingest_interfaces(path, ifaces, false);
+                    self.state.ingest_interfaces(path, ifaces, false);
                 }
             }
         }
         if emit_diffs {
-            self.emit_snapshot_diffs();
+            self.state.emit_snapshot_diffs();
         }
         Ok(())
     }
