@@ -78,6 +78,22 @@ impl Fb0Display {
         }
     }
 
+    /// Attach to an already-active, actively scanning `/dev/fb0` best-effort without forcing
+    /// `FBIOPUT_VSCREENINFO`, cycling `FBIOBLANK`, or clearing live framebuffer pixels
+    /// (used after Stage 2 PID-1 self-reexec while LVDS is already awake and lit).
+    pub fn attach_active_best_effort() -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            Self {
+                inner: linux_fb0::Fb0Handle::attach_active(),
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Self {}
+        }
+    }
+
     /// Return `true` iff `/dev/fb0` was opened, modeset, and mapped cleanly on Linux.
     pub fn is_active(&self) -> bool {
         #[cfg(target_os = "linux")]
@@ -274,6 +290,14 @@ mod linux_fb0 {
 
     impl Fb0Handle {
         pub(super) fn open() -> Option<Self> {
+            Self::open_with_mode(true)
+        }
+
+        pub(super) fn attach_active() -> Option<Self> {
+            Self::open_with_mode(false)
+        }
+
+        fn open_with_mode(force_modeset_and_clear: bool) -> Option<Self> {
             let file = OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -286,31 +310,39 @@ mod linux_fb0 {
             if unsafe { ioctl(fd, FBIOGET_VSCREENINFO, &mut var) } != 0 {
                 return None;
             }
-            // Force a real `mxcfb_set_par()` + IPU1/LDB clock bring-up on Stock 3.0.35
-            // (`mxc_ipuv3_fb` boots with `late_init=1`, skipping modeset when kexec'd from a
-            // headless boot). Cycling `POWERDOWN -> UNBLANK` also forces `cur_blank` transition so
-            // `mxcfb_blank()` enables the LDB channel cleanly before MAX9259 LVDS wake!
-            var.xoffset = 0;
-            var.yoffset = 0;
-            var.activate = FB_ACTIVATE_NOW | FB_ACTIVATE_FORCE;
-            // SAFETY: Valid `/dev/fb0` fd and UAPI-matching `var` + standard fbdev blank ioctls.
-            unsafe {
-                let _ = ioctl(fd, FBIOPUT_VSCREENINFO, &mut var);
-                let _ = ioctl(fd, FBIOBLANK, FB_BLANK_POWERDOWN);
+            if force_modeset_and_clear {
+                // Force a real `mxcfb_set_par()` + IPU1/LDB clock bring-up on Stock 3.0.35
+                // (`mxc_ipuv3_fb` boots with `late_init=1`, skipping modeset when kexec'd from a
+                // headless boot). Cycling `POWERDOWN -> UNBLANK` also forces `cur_blank`
+                // transition so `mxcfb_blank()` enables the LDB channel cleanly before MAX9259
+                // LVDS wake!
+                var.xoffset = 0;
+                var.yoffset = 0;
+                var.activate = FB_ACTIVATE_NOW | FB_ACTIVATE_FORCE;
+                // SAFETY: Valid `/dev/fb0` fd and UAPI-matching `var` + standard fbdev blank ioctls.
+                unsafe {
+                    let _ = ioctl(fd, FBIOPUT_VSCREENINFO, &mut var);
+                    let _ = ioctl(fd, FBIOBLANK, FB_BLANK_POWERDOWN);
+                }
+                thread::sleep(Duration::from_millis(10));
+                // SAFETY: Valid `/dev/fb0` fd; unblank and re-read active `var` after modeset.
+                unsafe {
+                    let _ = ioctl(fd, FBIOBLANK, FB_BLANK_UNBLANK);
+                }
+                if unsafe { ioctl(fd, FBIOGET_VSCREENINFO, &mut var) } != 0 {
+                    return None;
+                }
             }
-            thread::sleep(Duration::from_millis(10));
-            // SAFETY: Valid `/dev/fb0` fd; re-read active `var`/`fix` after forced modeset.
+            // SAFETY: Valid `/dev/fb0` fd and UAPI-matching `FbFixScreeninfo`.
             let mut fix: FbFixScreeninfo = unsafe { std::mem::zeroed() };
-            unsafe {
-                let _ = ioctl(fd, FBIOBLANK, FB_BLANK_UNBLANK);
-            }
-            if unsafe { ioctl(fd, FBIOGET_VSCREENINFO, &mut var) } != 0
-                || unsafe { ioctl(fd, FBIOGET_FSCREENINFO, &mut fix) } != 0
-            {
+            if unsafe { ioctl(fd, FBIOGET_FSCREENINFO, &mut fix) } != 0 {
                 return None;
             }
-            var.xoffset = 0;
-            var.yoffset = 0;
+            let panned_to_origin = !force_modeset_and_clear && var.xoffset == 0 && var.yoffset == 0;
+            if force_modeset_and_clear {
+                var.xoffset = 0;
+                var.yoffset = 0;
+            }
             let xres = var.xres as usize;
             let yres = var.yres as usize;
             let line_length = fix.line_length as usize;
@@ -337,11 +369,13 @@ mod linux_fb0 {
             if ptr == MAP_FAILED {
                 return None;
             }
-            // Clear framebuffer to solid black immediately on open so unblanked scanout
-            // never displays stale DDR3 contents prior to the first `present()`.
-            // SAFETY: `ptr` is valid for `smem_len` writable bytes from `mmap_offset`.
-            unsafe {
-                ptr::write_bytes(ptr as *mut u8, 0, smem_len);
+            if force_modeset_and_clear {
+                // Clear framebuffer to solid black immediately on cold open so unblanked scanout
+                // never displays stale DDR3 contents prior to the first `present()`.
+                // SAFETY: `ptr` is valid for `smem_len` writable bytes from `mmap_offset`.
+                unsafe {
+                    ptr::write_bytes(ptr as *mut u8, 0, smem_len);
+                }
             }
             Some(Self {
                 file,
@@ -353,7 +387,7 @@ mod linux_fb0 {
                 line_length,
                 red_offset: var.red.offset,
                 var,
-                panned_to_origin: false,
+                panned_to_origin,
             })
         }
 
