@@ -138,7 +138,7 @@ impl AudioController {
     }
 
     pub(super) fn sync_tau_router_and_flush_mute(&mut self, now_ms: u64) -> Vec<HwBusCommand> {
-        if !self.bose_amp || self.volumes.stealth_muted || self.tau_gate.changing_input() {
+        if self.volumes.stealth_muted || self.tau_gate.changing_input() {
             return Vec::new();
         }
         self.tau_router.media_input = self.tau_gate.media_input();
@@ -225,7 +225,6 @@ impl AudioController {
             resolved_stream: stream,
             resolved_volume: cur_vol,
             vol_changed,
-            mute_changed: false,
             stream_switched,
             in_boot_burst,
             ui_event,
@@ -273,11 +272,12 @@ impl AudioController {
         true
     }
 
-    /// Ingest a hardware Bose TAU `0x01aa` (`EntertainmentMuteStatus`) update and return
+    /// Ingest a hardware TAU `0x01aa` (`EntertainmentMuteStatus`) update and return
     /// `(changed, VolumeUiEvent)`.
     pub fn on_entertainment_mute(&mut self, muted: bool, now_ms: u64) -> (bool, VolumeUiEvent) {
         let prev_muted = self.volumes.music_muted;
         self.volumes.music_muted = muted;
+        self.tau_gate.clear_cached_ent_muted();
         if !muted && self.volumes.media == 0 && self.volumes.remembered_media > 0 {
             self.volumes.media = self.volumes.remembered_media;
         } else if self.volumes.media > 0 {

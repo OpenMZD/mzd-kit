@@ -1810,3 +1810,49 @@ fn maintenance_action_engine_arms_monotonic_release_pulses_and_flushes_on_shutdo
         MaintenanceReleaseKind::OilMonitor
     )));
 }
+
+#[test]
+fn emergency_preemption_during_post_0051_window_logs_fired_and_low_voltage_trip() {
+    use crate::bus::VipPowerDiagEvent;
+    use crate::power::{ACC_OFF_DEBOUNCE_MS, CRITICAL_BATTERY_MV, PUBLIC_CAN_STATE_SLEEP};
+
+    let enter_post_0051 = || {
+        let mut eng =
+            MzdCoreEngine::new(EngineConfig::default(), Arc::new(DualSourceReverse::new()));
+        let _ = eng.on_gpio106_acc(false, 1_000);
+        let q0 = 1_000 + ACC_OFF_DEBOUNCE_MS;
+        let _ = eng.tick(q0);
+        let _ = eng.on_bus_events(
+            &[HwBusEvent::VipPowerDiag(
+                VipPowerDiagEvent::PublicCanStatus {
+                    state: PUBLIC_CAN_STATE_SLEEP,
+                    aux: 0,
+                },
+            )],
+            q0 + 10,
+        );
+        let (_, pd) = eng.handle_command(HalCommand::PowerdownReady, q0 + 20);
+        assert_eq!(pd.bus_tx, vec![HwBusCommand::PowerdownReady]);
+        (eng, q0 + 50)
+    };
+
+    // 1. SafeShutdown (0x00E1) during the 100 ms post-0x0051 window emits PowerHold(false)
+    //    and records safe_shutdown_fired.
+    let (mut ss_eng, t_preempt) = enter_post_0051();
+    let ss_out = ss_eng.on_bus_events(&[HwBusEvent::SafeShutdown], t_preempt);
+    assert_eq!(ss_out.bus_tx, vec![HwBusCommand::PowerHold(false)]);
+    assert!(ss_out
+        .power_logs
+        .iter()
+        .any(|l| l.contains("safe_shutdown_fired")));
+
+    // 2. CRITICAL_BATTERY_MV during the 100 ms post-0x0051 window emits PowerHold(false)
+    //    and records low_voltage_trip.
+    let (mut lv_eng, t_preempt_lv) = enter_post_0051();
+    let lv_out = lv_eng.on_bus_events(&[HwBusEvent::BatteryMv(CRITICAL_BATTERY_MV)], t_preempt_lv);
+    assert_eq!(lv_out.bus_tx, vec![HwBusCommand::PowerHold(false)]);
+    assert!(lv_out
+        .power_logs
+        .iter()
+        .any(|l| l.contains("low_voltage_trip")));
+}

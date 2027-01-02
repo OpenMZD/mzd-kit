@@ -79,17 +79,15 @@ impl ReactorCtx {
                 HwBusCommand::PowerHold(true) | HwBusCommand::ClearPowerdownReady
             )
         });
-        let acc_active =
-            !self.server.engine.power.is_quiescing() && self.server.engine.power.acc_on();
+        let not_quiescing = !self.server.engine.power.is_quiescing();
+        let acc_active = not_quiescing && self.server.engine.power.acc_on();
         if !powerdown_pending {
-            if !self.server.engine.power.is_quiescing() {
+            if not_quiescing {
                 self.power_teardown.reset_shutdown_tail_staged();
             }
             self.power_teardown.recover_on_acc_on(
                 acc_active,
-                power_hold_resumed
-                    || agg.persistence.any()
-                    || !self.server.engine.power.is_quiescing(),
+                not_quiescing || power_hold_resumed,
                 &mut self.server.engine.flight,
                 now_ms,
             );
@@ -107,12 +105,14 @@ impl ReactorCtx {
             powerdown_pending = false;
         }
 
-        if powerdown_pending {
+        if powerdown_pending && agg.bus_tx.contains(&HwBusCommand::PowerdownReady) {
             self.run_powerdown_storage_barrier(agg, now_ms);
-        } else if agg.persistence.guest_storage_sync {
-            self.server.flush_persistence(agg);
-        } else if agg.persistence.hw_prefs {
-            self.server.submit_hw_prefs_async(agg);
+        } else if !powerdown_pending && !self.power_teardown.is_p3_quiesced_ro() {
+            if agg.persistence.guest_storage_sync {
+                self.server.flush_persistence(agg);
+            } else if agg.persistence.hw_prefs {
+                self.server.submit_hw_prefs_async(agg);
+            }
         }
     }
 
@@ -180,14 +180,10 @@ impl ReactorCtx {
         let held = self.server.engine.power.is_power_hold_active()
             || agg.bus_tx.contains(&HwBusCommand::PowerHold(false));
         let now = self.server.monotonic_ms();
-        if retracted_powerdown_ready {
-            self.server.engine.power.retract_unqueued_powerdown(held);
-        } else {
-            self.server
-                .engine
-                .power
-                .retract_unqueued_power_hold_release(held, now);
-        }
+        self.server
+            .engine
+            .power
+            .retract_unqueued_powerdown(retracted_powerdown_ready, held, now);
         agg.bus_tx.retain(|c| !is_power_release(c));
         if self.server.engine.dual_rev.is_effective_reverse() && !self.hw_inbox.reverse_pending() {
             for act in self.server.engine.power.on_reverse_changed(true, now) {

@@ -219,13 +219,20 @@ impl PowerSupervisor {
 
     /// Retract a `PowerdownReady` / `PowerHold(false)` transition that never entered the VIP TX
     /// FIFO because a GPIO ACC-ON or Reverse edge intervened during the synchronous storage
-    /// barrier, preserving the original quiesce reason and deadline for the next hardware drain.
-    pub fn retract_unqueued_powerdown(&mut self, held: bool) {
+    /// barrier, preserving the original quiesce reason and deadline (or retaining
+    /// `powerdown_signaled_at_ms = Some(...)` when `0x0051 = '1'` was already sent on an earlier
+    /// tick so a following ACC-ON or Reverse transition still emits `ClearPowerdownReady`).
+    pub fn retract_unqueued_powerdown(
+        &mut self,
+        retracted_powerdown_ready: bool,
+        held: bool,
+        now_ms: u64,
+    ) {
         match self.lifecycle {
             PowerLifecycle::AwaitingCanSleep {
                 ref mut powerdown_signaled_at_ms,
                 ..
-            } => {
+            } if retracted_powerdown_ready => {
                 *powerdown_signaled_at_ms = None;
                 self.hw_power_hold = held;
             }
@@ -235,13 +242,26 @@ impl PowerSupervisor {
                 guest_acked,
                 stealth_dark,
             } => {
-                self.lifecycle = PowerLifecycle::Quiescing {
-                    reason,
-                    started_ms,
-                    guest_acked,
-                    flush_pending: false,
-                    fade_pending: false,
-                    stealth_dark,
+                self.lifecycle = if retracted_powerdown_ready {
+                    PowerLifecycle::Quiescing {
+                        reason,
+                        started_ms,
+                        guest_acked,
+                        flush_pending: false,
+                        fade_pending: false,
+                        stealth_dark,
+                    }
+                } else {
+                    PowerLifecycle::AwaitingCanSleep {
+                        reason,
+                        started_ms,
+                        entered_ms: now_ms,
+                        guest_acked,
+                        stealth_dark,
+                        powerdown_signaled_at_ms: Some(
+                            now_ms.saturating_sub(POWERDOWN_HOLD_RELEASE_DELAY_MS),
+                        ),
+                    }
                 };
                 self.hw_power_hold = held;
             }
@@ -249,51 +269,13 @@ impl PowerSupervisor {
         }
     }
 
-    /// Retract a `PowerHold(false)` release that never entered the VIP TX FIFO when
-    /// `PowerdownReady` (`0x0051 = '1'`) was already transmitted on an earlier tick, keeping
-    /// `powerdown_signaled_at_ms = Some(...)` so an immediately following ACC-ON or Reverse
-    /// transition still emits `ClearPowerdownReady` (`0x0051 = '0'`).
-    pub fn retract_unqueued_power_hold_release(&mut self, held: bool, now_ms: u64) {
-        if let PowerLifecycle::PoweringDown {
-            reason,
-            started_ms,
-            guest_acked,
-            stealth_dark,
-        } = self.lifecycle
-        {
-            self.lifecycle = PowerLifecycle::AwaitingCanSleep {
-                reason,
-                started_ms,
-                entered_ms: now_ms,
-                guest_acked,
-                stealth_dark,
-                powerdown_signaled_at_ms: Some(
-                    now_ms.saturating_sub(POWERDOWN_HOLD_RELEASE_DELAY_MS),
-                ),
-            };
-            self.hw_power_hold = held;
-        }
-    }
-
-    pub fn on_guest_powerdown_ready(&mut self) -> Vec<PowerAction> {
-        self.on_guest_powerdown_ready_checked(false)
+    pub fn on_guest_powerdown_ready(&mut self, now_ms: u64) -> Vec<PowerAction> {
+        self.on_guest_powerdown_ready_checked(now_ms, false)
             .unwrap_or_default()
     }
 
-    /// Guest confirmed `$MZD_GUEST_DIR` flush complete (`CmdPowerdownReady`).
-    pub fn on_guest_powerdown_ready_checked(
-        &mut self,
-        reverse_active: bool,
-    ) -> Result<Vec<PowerAction>, AckStatus> {
-        let fallback_ms = match self.lifecycle {
-            PowerLifecycle::Quiescing { started_ms, .. } => started_ms,
-            _ => 0,
-        };
-        self.on_guest_powerdown_ready_at(fallback_ms, reverse_active)
-    }
-
     /// Guest confirmed `$MZD_GUEST_DIR` flush complete (`CmdPowerdownReady`) at monotonic `now_ms`.
-    pub fn on_guest_powerdown_ready_at(
+    pub fn on_guest_powerdown_ready_checked(
         &mut self,
         now_ms: u64,
         reverse_active: bool,
@@ -560,6 +542,11 @@ impl PowerSupervisor {
                 powerdown_signaled_at_ms,
                 ..
             } => (reason, stealth_dark, powerdown_signaled_at_ms.is_some()),
+            PowerLifecycle::PoweringDown {
+                reason,
+                stealth_dark,
+                ..
+            } => (reason, stealth_dark, true),
             _ => return Vec::new(),
         };
         self.deferred_shutdown_reason.get_or_insert(reason);

@@ -131,7 +131,14 @@ fn audio_controller_enforces_bose_eq_music_mute_and_mic_bias() {
     );
     assert!(std_audio.set_eq(AudioEqParam::Bass, 2, false, 100).is_ok());
 
-    let _ = std_audio.set_mute(true);
+    let mute_tx = std_audio.set_mute(true);
+    assert_eq!(
+        mute_tx,
+        vec![HwBusCommand::TauMute {
+            muted: true,
+            mute_type: MUTE_TYPE_SOFT,
+        }]
+    );
     assert!(std_audio.is_muted_for_state());
     let tx = std_audio.set_focus(AudioStream::Voice, true, 100);
     assert!(!std_audio.is_muted_for_state());
@@ -139,7 +146,14 @@ fn audio_controller_enforces_bose_eq_music_mute_and_mic_bias() {
     let tx_off = std_audio.set_focus(AudioStream::Voice, false, 500);
     assert_eq!(tx_off, vec![HwBusCommand::MicPower(false)]);
 
+    // TLV320 Line Playback Switch tracks stealth mute uniformly on both non-Bose and Bose;
+    // TAU owns entertainment soft-mute and master volume on both trims (#52).
+    assert!(!std_audio.hw_target().muted);
+    std_audio.set_stealth_muted(true);
     assert!(std_audio.hw_target().muted);
+    std_audio.set_stealth_muted(false);
+    assert!(!std_audio.hw_target().muted);
+
     let mut bose_audio = AudioController::new(true, false);
     let _ = bose_audio.set_mute(true);
     assert!(bose_audio.is_muted_for_state());
@@ -148,6 +162,121 @@ fn audio_controller_enforces_bose_eq_music_mute_and_mic_bias() {
     assert!(bose_audio.hw_target().muted);
     bose_audio.set_stealth_muted(false);
     assert!(!bose_audio.hw_target().muted);
+}
+
+#[test]
+fn non_bose_audio_emits_tau_volume_mute_and_stream_routing() {
+    let mut audio = AudioController::new(false, false);
+    audio.tau_gate.on_vbs_ready(100);
+    audio.tau_gate.on_last_mode(default_last_mode(false));
+    let _ = drain_spaced_route(&mut audio.tau_gate, 110);
+    assert!(audio.tau_gate.is_routed());
+
+    assert_eq!(
+        audio.set_volume(22, None, 200),
+        vec![HwBusCommand::TauVolume(22)]
+    );
+    assert_eq!(
+        audio.set_mute(true),
+        vec![HwBusCommand::TauMute {
+            muted: true,
+            mute_type: MUTE_TYPE_SOFT,
+        }]
+    );
+    assert!(!audio.hw_target().muted);
+
+    // Routed non-Bose TAU switches prompt streams and flushes deferred soft-mute identically to Bose.
+    assert_eq!(
+        audio.set_focus(AudioStream::Voice, true, 300),
+        vec![
+            HwBusCommand::MicPower(true),
+            HwBusCommand::TauSourceSelect {
+                new_src: AUDIO_SRC_RINGTONE_PROMPT,
+                old_src: AUDIO_SRC_CMUMEDIA,
+            },
+        ]
+    );
+    assert!(audio.set_mute(false).is_empty());
+    assert_eq!(
+        audio.set_focus(AudioStream::Voice, false, 600),
+        vec![
+            HwBusCommand::MicPower(false),
+            HwBusCommand::TauSourceSelect {
+                new_src: AUDIO_SRC_CMUMEDIA,
+                old_src: AUDIO_SRC_RINGTONE_PROMPT,
+            },
+            HwBusCommand::TauMute {
+                muted: false,
+                mute_type: MUTE_TYPE_SOFT,
+            },
+        ]
+    );
+}
+
+#[test]
+fn cached_last_mode_ent_muted_clears_on_confirm_explicit_mute_and_post_route_acc_wake() {
+    // 1. Confirming initial boot route clears ent_muted so LateBoseReroute never unmutes user.
+    let mut gate = TauRouteGate::default();
+    gate.on_vbs_ready(100);
+    gate.on_last_mode(default_last_mode(true));
+    let boot_trace = drain_spaced_route(&mut gate, 110);
+    assert!(boot_trace.iter().any(|(_, c)| matches!(
+        c,
+        HwBusCommand::TauMute {
+            muted: false,
+            mute_type: MUTE_TYPE_SOFT,
+        }
+    )));
+    assert!(
+        gate.on_sound_select_status_at(
+            SoundSelectStatusSnapshot {
+                active_src: AUDIO_SRC_CMUMEDIA,
+                ..SoundSelectStatusSnapshot::default()
+            },
+            400,
+            true,
+        )
+        .1
+    );
+    assert!(!gate.cached_last_mode().unwrap().ent_muted);
+    let _ = gate.on_amp_trim(true, false, true, 500);
+    let reroute = drain_spaced_route(&mut gate, 600);
+    assert!(!reroute.is_empty());
+    assert!(reroute.iter().all(|(_, c)| !matches!(
+        c,
+        HwBusCommand::TauMute {
+            muted: false,
+            mute_type: MUTE_TYPE_SOFT,
+        }
+    )));
+
+    // 2. Explicit set_mute / on_entertainment_mute clears ent_muted before ClosedLoopRetry fires.
+    let mut audio = AudioController::new(true, false);
+    audio.tau_gate.on_vbs_ready(100);
+    audio.tau_gate.on_last_mode(default_last_mode(true));
+    let _ = drain_spaced_route(&mut audio.tau_gate, 110);
+    let _ = audio.set_mute(true);
+    assert!(!audio.tau_gate.cached_last_mode().unwrap().ent_muted);
+    let retry = drain_spaced_route(&mut audio.tau_gate, 110 + TAU_ROUTE_RETRY_OFFSETS_MS[0]);
+    assert!(!retry.is_empty());
+    assert!(retry.iter().all(|(_, c)| !matches!(
+        c,
+        HwBusCommand::TauMute {
+            muted: false,
+            mute_type: MUTE_TYPE_SOFT,
+        }
+    )));
+
+    // 3. Door-Open Pre-Wake (still AwaitingReady) preserves ent_muted across on_acc_wake,
+    //    whereas a post-route ACC wake clears stale ent_muted.
+    let mut prewake = TauRouteGate::default();
+    prewake.on_vbs_ready(100);
+    prewake.on_last_mode(default_last_mode(true));
+    prewake.on_acc_wake(500, false);
+    assert!(prewake.cached_last_mode().unwrap().ent_muted);
+    let _ = drain_spaced_route(&mut prewake, 500 + TAU_PREWAKE_NONBOSE_SETTLE_MS);
+    prewake.on_acc_wake(5_000, false);
+    assert!(!prewake.cached_last_mode().unwrap().ent_muted);
 }
 
 #[test]
@@ -424,7 +553,7 @@ fn partial_mask_sticky_flags_and_sw_mute_during_nav_preserve_latch_and_flush_pen
             3_220,
         )
         .unwrap();
-    assert!(!nav_echo.mute_changed && !nav_echo.vol_changed);
+    assert!(!nav_echo.vol_changed);
     assert!(!nav_echo.ui_event.user_initiated);
     assert_eq!(
         nav_echo.ui_event.event_origin,
@@ -1051,7 +1180,7 @@ fn assert_muted_voice_cycle_double_frame_silent(audio: &mut AudioController, c: 
         .on_amp_status2(amp2_frame(AudioStream::Voice, false, 31), c.t_voice_rx)
         .unwrap();
     assert_eq!(voice_sync.resolved_stream, AudioStream::Voice);
-    assert!(!voice_sync.mute_changed && !voice_sync.ui_event.user_initiated);
+    assert!(!voice_sync.ui_event.user_initiated);
     assert!(audio.is_music_muted());
 
     // Returning Voice -> Media sends +113 ms sw_mute=false then +144 ms sw_mute=true.
@@ -1070,7 +1199,7 @@ fn assert_muted_voice_cycle_double_frame_silent(audio: &mut AudioController, c: 
     let f2 = audio
         .on_amp_status2(amp2_frame(AudioStream::Media, true, 4), c.t_f2)
         .unwrap();
-    assert!(!f2.stream_switched && !f2.mute_changed && !f2.vol_changed);
+    assert!(!f2.stream_switched && !f2.vol_changed);
     assert!(!f2.ui_event.user_initiated);
     assert_eq!(f2.ui_event.event_origin, VolumeEventOrigin::HardwareSync);
     assert!(f2.ui_event.music_muted && audio.is_music_muted());
@@ -1215,14 +1344,12 @@ fn bose_nav_to_voice_intermediate_flags_preserves_media_mute_without_hud_pop() {
         (
             inter.resolved_stream,
             inter.stream_switched,
-            inter.mute_changed,
             inter.vol_changed,
             inter.ui_event.user_initiated,
             inter.ui_event.event_origin,
         ),
         (
             AudioStream::Nav,
-            false,
             false,
             false,
             false,
@@ -1287,14 +1414,14 @@ fn bose_mute_authority_uses_01aa_and_0242_never_019b_sw_mute_even_outside_grace(
     let echo = audio
         .on_amp_status2(amp2_frame(AudioStream::Media, true, 10), 10_280)
         .unwrap();
-    assert!(!echo.mute_changed && !echo.ui_event.user_initiated);
+    assert!(!echo.ui_event.user_initiated);
 
     // 2. Both at +600 ms AND past grace (10,601 ms, e.g. engine cranking `0x019b` `sw_mute`
     //    flash), `0x019b` MUST NEVER flip `music_muted` or pop `UserMute` (#52)!
     let at_boundary = audio
         .on_amp_status2(amp2_frame(AudioStream::Media, false, 10), 10_600)
         .unwrap();
-    assert!(!at_boundary.mute_changed && !at_boundary.ui_event.user_initiated);
+    assert!(!at_boundary.ui_event.user_initiated);
     assert!(audio.is_music_muted());
 
     let (ch_u, ui_u) = audio.on_entertainment_mute(false, 10_650);
@@ -1311,7 +1438,7 @@ fn bose_mute_authority_uses_01aa_and_0242_never_019b_sw_mute_even_outside_grace(
             15_000,
         )
         .unwrap();
-    assert!(!crank_flash.mute_changed && !crank_flash.ui_event.user_initiated);
+    assert!(!crank_flash.ui_event.user_initiated);
     assert!(!audio.is_music_muted());
 
     // 3. `sw_mute`-only `0x019b` frame (no volume/group state) is completely ignored.
@@ -1402,7 +1529,7 @@ fn stale_inflight_media_019b_during_voice_preserves_deferred_bose_soft_mute() {
     let stale = audio
         .on_amp_status2(amp2_frame(AudioStream::Media, false, 8), 5_020)
         .unwrap();
-    assert!(!stale.mute_changed);
+    assert!(!stale.vol_changed);
     assert!(audio.is_music_muted());
 
     // Exiting Voice back to Media still flushes the deferred TauMute(true, SOFT).

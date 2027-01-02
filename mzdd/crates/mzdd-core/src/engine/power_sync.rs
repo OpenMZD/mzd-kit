@@ -69,12 +69,10 @@ impl MzdCoreEngine {
         if !rev {
             self.audio.set_stealth_muted(true);
             out.audio_hw = Some(self.audio.hw_target());
-            if self.audio.is_bose() {
-                out.bus_tx.push(HwBusCommand::TauMute {
-                    muted: true,
-                    mute_type: crate::audio::MUTE_TYPE_EVENT,
-                });
-            }
+            out.bus_tx.push(HwBusCommand::TauMute {
+                muted: true,
+                mute_type: crate::audio::MUTE_TYPE_EVENT,
+            });
         }
         out.hal_events.push(HalEvent::ShutdownRequested {
             reason,
@@ -129,7 +127,7 @@ impl MzdCoreEngine {
                     self.record_power_diag(
                         now_ms,
                         format!(
-                            "powerdown_ready vip_tx=0x0051:1,0x0043:{} public_can={:?} guest_ack={} batt_mv={:?}",
+                            "powerdown_ready vip_tx=0x0051:1 power_hold={} public_can={:?} guest_ack={} batt_mv={:?}",
                             u8::from(self.power.is_power_hold_active()),
                             self.power.public_can_state(),
                             self.power.guest_powerdown_acked(),
@@ -481,10 +479,14 @@ impl MzdCoreEngine {
         let was_pending = self.power.is_safe_shutdown_pending();
         let was_deferred = self.power.has_deferred_shutdown();
         let acts = self.power.on_safe_shutdown_with_reverse(now_ms, rev);
-        let fired = acts
-            .iter()
-            .any(|a| matches!(a, PowerAction::EmitShutdown { .. }))
-            || (!was_deferred && self.power.has_deferred_shutdown());
+        let fired = acts.iter().any(|a| {
+            matches!(
+                a,
+                PowerAction::EmitShutdown { .. }
+                    | PowerAction::SignalPowerdownReady
+                    | PowerAction::SetPowerHold(false)
+            )
+        }) || (!was_deferred && self.power.has_deferred_shutdown());
         if self.power.is_safe_shutdown_pending() && !was_pending {
             self.record_power_diag(
                 now_ms,
@@ -534,6 +536,7 @@ impl MzdCoreEngine {
                         reason: ShutdownReason::LowVoltage,
                         ..
                     } | PowerAction::SignalPowerdownReady
+                        | PowerAction::SetPowerHold(false)
                 )
             }) || (!was_deferred && self.power.has_deferred_shutdown());
             if tripped {
@@ -552,19 +555,16 @@ impl MzdCoreEngine {
         }
     }
 
-    pub(super) fn tick_power(&mut self, now_ms: u64, rev: bool, out: &mut EngineStepOutput) {
-        let prev_phase = self.power.power_phase();
-        let prev_display_mode = self.power.display_power_mode();
-        let was_quiescing = self.power.is_quiescing();
-        let was_awaiting_can = self.power.is_awaiting_can_sleep();
-        let was_ss_pending = self.power.is_safe_shutdown_pending();
-        let was_ss_seen = self.power.is_safe_shutdown_seen();
-        let was_deferred = self.power.has_deferred_shutdown();
-        let p_acts = self.power.tick(now_ms, rev);
-        let new_phase = self.power.power_phase();
+    pub(super) fn record_awaiting_can_sleep_if_entered(
+        &mut self,
+        was_awaiting_can: bool,
+        acts: &[PowerAction],
+        now_ms: u64,
+        out: &mut EngineStepOutput,
+    ) {
         if !was_awaiting_can
             && self.power.is_awaiting_can_sleep()
-            && !p_acts
+            && !acts
                 .iter()
                 .any(|a| matches!(a, PowerAction::SignalPowerdownReady))
         {
@@ -579,6 +579,19 @@ impl MzdCoreEngine {
                 out,
             );
         }
+    }
+
+    pub(super) fn tick_power(&mut self, now_ms: u64, rev: bool, out: &mut EngineStepOutput) {
+        let prev_phase = self.power.power_phase();
+        let prev_display_mode = self.power.display_power_mode();
+        let was_quiescing = self.power.is_quiescing();
+        let was_awaiting_can = self.power.is_awaiting_can_sleep();
+        let was_ss_pending = self.power.is_safe_shutdown_pending();
+        let was_ss_seen = self.power.is_safe_shutdown_seen();
+        let was_deferred = self.power.has_deferred_shutdown();
+        let p_acts = self.power.tick(now_ms, rev);
+        let new_phase = self.power.power_phase();
+        self.record_awaiting_can_sleep_if_entered(was_awaiting_can, &p_acts, now_ms, out);
         let emit_shutdown_reason = p_acts.iter().find_map(|a| match a {
             PowerAction::EmitShutdown { reason, .. } => Some(*reason),
             _ => None,

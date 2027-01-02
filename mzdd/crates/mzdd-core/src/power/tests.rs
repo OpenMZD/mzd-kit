@@ -555,7 +555,7 @@ fn power_lifecycle_preserves_stealth_dark_across_reverse_pause_and_guest_ack() {
 
     // Guest powerdown-ready in Reverse fails closed with InhibitedByReverse.
     assert_eq!(
-        p.on_guest_powerdown_ready_checked(true),
+        p.on_guest_powerdown_ready_checked(45_070, true),
         Err(AckStatus::InhibitedByReverse)
     );
     assert_eq!(
@@ -573,7 +573,7 @@ fn power_lifecycle_preserves_stealth_dark_across_reverse_pause_and_guest_ack() {
     );
     assert!(p.is_stealth_dark());
     assert!(p
-        .on_guest_powerdown_ready_at(45_110, false)
+        .on_guest_powerdown_ready_checked(45_110, false)
         .unwrap()
         .is_empty());
     complete_can_sleep_powerdown(&mut p, 45_115);
@@ -682,7 +682,7 @@ fn quiesce_flush_only_arms_on_acc_off_and_retract_preserves_original_deadline() 
         Some(1_000 + ACC_OFF_DEBOUNCE_MS + u64::from(GUEST_QUIESCE_BUDGET_MS))
     );
     assert!(p
-        .on_guest_powerdown_ready_checked(false)
+        .on_guest_powerdown_ready_checked(1_000 + ACC_OFF_DEBOUNCE_MS + 10, false)
         .unwrap()
         .is_empty());
     assert!(p.awaiting_quiesce_flush());
@@ -707,7 +707,7 @@ fn quiesce_flush_only_arms_on_acc_off_and_retract_preserves_original_deadline() 
     assert_eq!(p.power_phase(), PowerPhase::PoweringDown);
 
     // Retracting an unqueued release restores exact Quiescing reason, deadline, and power hold.
-    p.retract_unqueued_powerdown(true);
+    p.retract_unqueued_powerdown(true, true, t_sig + POWERDOWN_HOLD_RELEASE_DELAY_MS);
     assert_eq!(p.power_phase(), PowerPhase::Quiescing);
     assert!(p.is_power_hold_active());
     assert_eq!(p.quiesce_reason(), Some(ShutdownReason::AccOff));
@@ -725,7 +725,7 @@ fn quiesce_flush_only_arms_on_acc_off_and_retract_preserves_original_deadline() 
     });
     assert!(!lv.on_safe_shutdown(1_000).is_empty());
     lv.begin_quiesce_flush();
-    let lv_rel = lv.on_guest_powerdown_ready_checked(false).unwrap();
+    let lv_rel = lv.on_guest_powerdown_ready_checked(1_010, false).unwrap();
     assert_eq!(
         lv_rel,
         vec![
@@ -772,7 +772,7 @@ fn sim_door_unlock_allows_acc_off_quiescing_and_powering_down() {
     let mut pd = PowerSupervisor::new(sim_cfg);
     pd.set_can_sleep_gate(false);
     let _ = pd.on_sim_acc_changed(false, IgnitionState::Off, 1_000, false, true);
-    let _ = pd.on_guest_powerdown_ready();
+    let _ = pd.on_guest_powerdown_ready(1_010);
     assert_eq!(pd.power_phase(), PowerPhase::PoweringDown);
     assert!(!pd.is_power_hold_active());
     assert!(pd.on_door_unlock(1_200).is_empty());
@@ -934,7 +934,9 @@ fn quiesce_fade_gating_honors_250ms_ceiling_and_never_delays_low_voltage_or_ther
     let _ = p.tick(1_000 + ACC_OFF_DEBOUNCE_MS, false);
     p.set_quiesce_fade_pending(true);
     assert!(p.awaiting_quiesce_fade());
-    assert!(p.on_guest_powerdown_ready().is_empty());
+    assert!(p
+        .on_guest_powerdown_ready(1_000 + ACC_OFF_DEBOUNCE_MS + 10)
+        .is_empty());
     assert!(p.tick(1_000 + ACC_OFF_DEBOUNCE_MS + 200, false).is_empty());
     p.poll_quiesce_fade(true);
     assert!(!p.awaiting_quiesce_fade());
@@ -962,7 +964,9 @@ fn quiesce_fade_gating_honors_250ms_ceiling_and_never_delays_low_voltage_or_ther
         false,
     );
     p_cap.set_quiesce_fade_pending(true);
-    assert!(p_cap.on_guest_powerdown_ready().is_empty());
+    assert!(p_cap
+        .on_guest_powerdown_ready(1_000 + ACC_OFF_DEBOUNCE_MS + 20)
+        .is_empty());
     let t_cap = 1_000 + ACC_OFF_DEBOUNCE_MS + u64::from(GUEST_QUIESCE_BUDGET_MS);
     assert_eq!(
         p_cap.tick(t_cap, false),
@@ -983,7 +987,7 @@ fn quiesce_fade_gating_honors_250ms_ceiling_and_never_delays_low_voltage_or_ther
             "{reason:?} must never arm fade_pending"
         );
         assert_eq!(
-            em.on_guest_powerdown_ready(),
+            em.on_guest_powerdown_ready(5_010),
             vec![
                 PowerAction::SignalPowerdownReady,
                 PowerAction::SetPowerHold(false),
@@ -1009,7 +1013,7 @@ fn acc_ever_on_stays_false_across_idle_prewake_and_latches_on_real_acc() {
     let _ = idle_pw.tick(PREWAKE_DEFAULT_HOLD_MS, false);
     let _ =
         idle_pw.on_public_can_status(PUBLIC_CAN_STATE_SLEEP, PREWAKE_DEFAULT_HOLD_MS + 5, false);
-    let _ = idle_pw.on_guest_powerdown_ready_at(PREWAKE_DEFAULT_HOLD_MS + 10, false);
+    let _ = idle_pw.on_guest_powerdown_ready_checked(PREWAKE_DEFAULT_HOLD_MS + 10, false);
     let _ = idle_pw.tick(
         PREWAKE_DEFAULT_HOLD_MS + 10 + POWERDOWN_HOLD_RELEASE_DELAY_MS,
         false,
@@ -1034,7 +1038,7 @@ fn acc_ever_on_stays_false_across_idle_prewake_and_latches_on_real_acc() {
         10_000 + ACC_OFF_DEBOUNCE_MS + 5,
         false,
     );
-    let _ = driven_pw.on_guest_powerdown_ready_at(10_000 + ACC_OFF_DEBOUNCE_MS + 10, false);
+    let _ = driven_pw.on_guest_powerdown_ready_checked(10_000 + ACC_OFF_DEBOUNCE_MS + 10, false);
     let _ = driven_pw.tick(
         10_000 + ACC_OFF_DEBOUNCE_MS + 10 + POWERDOWN_HOLD_RELEASE_DELAY_MS,
         false,
@@ -1128,7 +1132,7 @@ fn can_sleep_gated_shutdown_handshake_and_safety_timeouts() {
     let q0 = 1_000 + ACC_OFF_DEBOUNCE_MS;
     assert_eq!(p.tick(q0, false).len(), 1);
     assert!(p
-        .on_guest_powerdown_ready_at(q0 + 50, false)
+        .on_guest_powerdown_ready_checked(q0 + 50, false)
         .unwrap()
         .is_empty());
     assert!(p.is_awaiting_can_sleep());
@@ -1155,7 +1159,7 @@ fn can_sleep_gated_shutdown_handshake_and_safety_timeouts() {
     let uq0 = 2_000 + ACC_OFF_DEBOUNCE_MS;
     let _ = unk.tick(uq0, false);
     assert!(unk
-        .on_guest_powerdown_ready_at(uq0 + 20, false)
+        .on_guest_powerdown_ready_checked(uq0 + 20, false)
         .unwrap()
         .is_empty());
     let udl = uq0 + 20 + CAN_SLEEP_UNKNOWN_TIMEOUT_MS;
@@ -1173,7 +1177,7 @@ fn can_sleep_gated_shutdown_handshake_and_safety_timeouts() {
     });
     let _ = pw_clamp.tick(PREWAKE_DEFAULT_HOLD_MS, false);
     assert!(pw_clamp
-        .on_guest_powerdown_ready_at(PREWAKE_DEFAULT_HOLD_MS + 50, false)
+        .on_guest_powerdown_ready_checked(PREWAKE_DEFAULT_HOLD_MS + 50, false)
         .unwrap()
         .is_empty());
     assert_eq!(pw_clamp.quiesce_deadline_ms(), Some(52_000));
@@ -1189,7 +1193,9 @@ fn can_sleep_recovery_retraction_and_emergency_bypass() {
     let _ = mid_rev.tick(q0, false);
     let _ = mid_rev.on_public_can_status(PUBLIC_CAN_STATE_SLEEP, q0 + 10, false);
     assert_eq!(
-        mid_rev.on_guest_powerdown_ready_at(q0 + 20, false).unwrap(),
+        mid_rev
+            .on_guest_powerdown_ready_checked(q0 + 20, false)
+            .unwrap(),
         vec![PowerAction::SignalPowerdownReady]
     );
     assert!(mid_rev
@@ -1205,7 +1211,7 @@ fn can_sleep_recovery_retraction_and_emergency_bypass() {
     let _ = ret_hold.on_public_can_status(PUBLIC_CAN_STATE_SLEEP, q0 + 10, false);
     assert_eq!(
         ret_hold
-            .on_guest_powerdown_ready_at(q0 + 20, false)
+            .on_guest_powerdown_ready_checked(q0 + 20, false)
             .unwrap(),
         vec![PowerAction::SignalPowerdownReady]
     );
@@ -1213,7 +1219,7 @@ fn can_sleep_recovery_retraction_and_emergency_bypass() {
         ret_hold.tick(q0 + 20 + POWERDOWN_HOLD_RELEASE_DELAY_MS, false),
         vec![PowerAction::SetPowerHold(false)]
     );
-    ret_hold.retract_unqueued_power_hold_release(true, q0 + 120);
+    ret_hold.retract_unqueued_powerdown(false, true, q0 + 120);
     assert!(ret_hold
         .on_gpio106_acc(true, q0 + 125, false)
         .contains(&PowerAction::ClearPowerdownReady));
@@ -1224,7 +1230,7 @@ fn can_sleep_recovery_retraction_and_emergency_bypass() {
     let _ = em.on_gpio106_acc(false, 1_000, false);
     let _ = em.tick(q0, false);
     assert!(em
-        .on_guest_powerdown_ready_at(q0 + 20, false)
+        .on_guest_powerdown_ready_checked(q0 + 20, false)
         .unwrap()
         .is_empty());
     assert!(em.is_awaiting_can_sleep());
@@ -1239,4 +1245,57 @@ fn can_sleep_recovery_retraction_and_emergency_bypass() {
         (em.power_phase(), em.quiesce_reason()),
         (PowerPhase::PoweringDown, Some(ShutdownReason::LowVoltage))
     );
+}
+
+#[test]
+fn reverse_during_powering_down_clears_powerdown_ready_reasserts_hold_and_resumes_shutdown() {
+    let q0 = 1_000 + ACC_OFF_DEBOUNCE_MS;
+    let mut p = PowerSupervisor::new(PowerConfig::default());
+    let _ = p.on_gpio106_acc(false, 1_000, false);
+    let _ = p.tick(q0, false);
+    let _ = p.on_public_can_status(PUBLIC_CAN_STATE_SLEEP, q0 + 10, false);
+    assert_eq!(
+        p.on_guest_powerdown_ready_checked(q0 + 20, false).unwrap(),
+        vec![PowerAction::SignalPowerdownReady]
+    );
+    assert_eq!(
+        p.tick(q0 + 20 + POWERDOWN_HOLD_RELEASE_DELAY_MS, false),
+        vec![PowerAction::SetPowerHold(false)]
+    );
+    assert_eq!(p.power_phase(), PowerPhase::PoweringDown);
+    assert!(!p.is_power_hold_active());
+
+    // Engaging Reverse during PoweringDown (FMVSS 111) cancels 0x0051, reasserts 0x0043='1'
+    // (re-enabling VIP heartbeats), exits PoweringDown so p3 RW can resume, and arms deferral.
+    let rev_on = p.on_reverse_changed(true, q0 + 150);
+    assert_eq!(
+        rev_on,
+        vec![
+            PowerAction::ClearPowerdownReady,
+            PowerAction::SetPowerHold(true),
+        ]
+    );
+    assert!(!p.is_quiescing());
+    assert_eq!(p.power_phase(), PowerPhase::AccOffDebounce);
+    assert!(p.is_power_hold_active());
+    assert!(p.has_deferred_shutdown());
+
+    // Exiting Reverse re-enters Quiescing and cleanly completes shutdown again.
+    let rev_off = p.on_reverse_changed(false, q0 + 500);
+    assert_eq!(
+        rev_off,
+        vec![PowerAction::EmitShutdown {
+            reason: ShutdownReason::AccOff,
+            deadline_ms: GUEST_QUIESCE_BUDGET_MS,
+        }]
+    );
+    assert_eq!(
+        p.on_guest_powerdown_ready_checked(q0 + 520, false).unwrap(),
+        vec![PowerAction::SignalPowerdownReady]
+    );
+    assert_eq!(
+        p.tick(q0 + 520 + POWERDOWN_HOLD_RELEASE_DELAY_MS, false),
+        vec![PowerAction::SetPowerHold(false)]
+    );
+    assert_eq!(p.power_phase(), PowerPhase::PoweringDown);
 }

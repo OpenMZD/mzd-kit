@@ -264,12 +264,10 @@ impl MzdCoreEngine {
     ) {
         let first_amp = !self.audio.has_seen_amp_status();
         let prev_hw = self.audio.hw_target();
-        let prev_mute = self.audio.is_music_muted();
         let audio_allowed = self.is_tau_audio_allowed();
         if let Some(outcome) = self.audio.on_amp_status2(st, now_ms) {
             let new_hw = self.audio.hw_target();
-            let cur_mute = self.audio.is_music_muted();
-            if new_hw != prev_hw || cur_mute != prev_mute {
+            if new_hw != prev_hw {
                 out.audio_hw = Some(new_hw);
             }
             if !outcome.in_boot_burst && !self.audio.tau_gate.in_post_acc_settle(now_ms) {
@@ -285,7 +283,7 @@ impl MzdCoreEngine {
                     ),
                 );
             }
-            if first_amp || outcome.vol_changed || outcome.mute_changed || outcome.stream_switched {
+            if first_amp || outcome.vol_changed || outcome.stream_switched {
                 let (nav_f, bthf_f, ring_f) = self.audio.amp_flags();
                 let raw_suffix = if st.raw_len > 0 {
                     format!(" raw={}", crate::bus::format_hex_bytes(st.raw_slice()))
@@ -415,6 +413,24 @@ impl MzdCoreEngine {
         out.hal_events.push(HalEvent::VolumeUi(ui));
     }
 
+    fn sync_silent_media_mute(&mut self, muted: bool, now_ms: u64, out: &mut EngineStepOutput) {
+        let prev_hw = self.audio.hw_target();
+        if self.audio.on_last_mode_mute(muted) {
+            let new_hw = self.audio.hw_target();
+            if new_hw != prev_hw {
+                out.audio_hw = Some(new_hw);
+            }
+            out.hal_events.push(self.audio_event(now_ms));
+            out.hal_events
+                .push(HalEvent::VolumeUi(self.audio.volume_ui_event(
+                    AudioStream::Media,
+                    now_ms,
+                    false,
+                    VolumeEventOrigin::HardwareSync,
+                )));
+        }
+    }
+
     pub(super) fn handle_bus_last_mode(
         &mut self,
         lm: CachedLastMode,
@@ -432,21 +448,7 @@ impl MzdCoreEngine {
             );
         }
         self.audio.tau_gate.on_last_mode(lm);
-        let prev_hw = self.audio.hw_target();
-        if self.audio.on_last_mode_mute(lm.ent_muted) {
-            let new_hw = self.audio.hw_target();
-            if new_hw != prev_hw {
-                out.audio_hw = Some(new_hw);
-            }
-            out.hal_events.push(self.audio_event(now_ms));
-            out.hal_events
-                .push(HalEvent::VolumeUi(self.audio.volume_ui_event(
-                    AudioStream::Media,
-                    now_ms,
-                    false,
-                    VolumeEventOrigin::HardwareSync,
-                )));
-        }
+        self.sync_silent_media_mute(lm.ent_muted, now_ms, out);
     }
 
     pub(super) fn handle_bus_prompt_volumes(
@@ -607,9 +609,8 @@ impl MzdCoreEngine {
                 )
             });
             out.bus_tx.extend(em.cmds);
-            if sent_boot_soft_unmute && self.audio.on_last_mode_mute(false) {
-                out.audio_hw = Some(self.audio.hw_target());
-                out.hal_events.push(self.audio_event(now_ms));
+            if sent_boot_soft_unmute {
+                self.sync_silent_media_mute(false, now_ms, out);
             }
             if em.seq_completed {
                 if matches!(em.reason, TauRouteReason::ClosedLoopRetry { .. })
