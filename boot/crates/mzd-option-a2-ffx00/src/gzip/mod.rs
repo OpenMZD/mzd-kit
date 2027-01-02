@@ -10,7 +10,7 @@
 mod tests;
 
 use crate::OptionA2Error;
-use flate2::read::MultiGzDecoder;
+use flate2::bufread::MultiGzDecoder;
 use std::io::Read;
 
 /// Decompress one or more concatenated RFC 1952 gzip members from `input` into a freshly

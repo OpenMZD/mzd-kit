@@ -181,3 +181,20 @@ fn truncated_fextra_and_second_member_header_fail_closed() {
         Err(OptionA2Error::IntegrityMismatch(_))
     ));
 }
+
+#[test]
+fn decompress_gzip_bounded_fits_under_128kib_stack() {
+    let payload: Vec<u8> = (0..140_000usize)
+        .map(|i| ((i.wrapping_mul(37)) ^ (i >> 5)) as u8)
+        .collect();
+    let gz = wrap_gzip_stored(&payload, true);
+    let handle = std::thread::Builder::new()
+        .name("gzip-128k-stack".to_string())
+        .stack_size(128 * 1024)
+        .spawn(move || {
+            let decoded = decompress_gzip_bounded(&gz, 200_000).unwrap();
+            assert_eq!(decoded, payload);
+        })
+        .expect("spawn 128 KiB stack thread");
+    handle.join().expect("128 KiB stack thread panicked");
+}

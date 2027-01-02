@@ -126,7 +126,6 @@ Implemented in [`mzdd/crates/mzdd-core/src/rds.rs`](../mzdd/crates/mzdd-core/src
 - **Regional PTY tables (`Block B [9:5]`):** Uses **NRSC-4-B (RBDS)** for `VehicleRegion::NorthAmerica` (and `Unknown` fallback, matching `RadioBand::region_grid`) and **IEC 62106 (RDS)** for `VehicleRegion::Europe` / `Japan`.
 - **Group 0A/0B (`PS`):** Assembles 4 × 2-byte segments (`Block B [1:0]`, `Block D`) in any order, decodes using the **IEC 62106 Annex E Table E.1 (Basic G0)** character set, and emits `STATION_NAME` once all 4 segments are present.
 - **Group 2A/2B (`RT`):** Assembles 64-byte (`2A`: 4 B/seg) or 32-byte (`2B`: 2 B/seg) RadioText, clears on A/B flag (`Block B [4]`) toggles, terminates cleanly on `0x0D` (CR) across received segments only, and emits `RADIO_TEXT`.
-- **Group 4A (`CT`):** Pure helper `decode_rds_clock_time` converts 17-bit MJD + UTC hour/minute + signed half-hour local offset with zero opinionated year bounds (not auto-injected into `EvtTimeObservation` until live TAU verification).
 - **Group 8A (`TMC`):** Extracts `PI` and `PTY` without touching or corrupting `PS`/`RT` state.
 
 ---
@@ -136,6 +135,6 @@ Implemented in [`mzdd/crates/mzdd-core/src/rds.rs`](../mzdd/crates/mzdd-core/src
 | Component | Current Status | Backing Receipt | Needed for `Verified on car` |
 | --- | --- | --- | --- |
 | SDLP framing, literal `0x7D` escaping, CRC-16/KERMIT, `0x01..0x05` codecs | **Simulator only** (unit + fuzz tested) | `mzdd/crates/mzd-hal-mazda-gen1/src/sdlp.rs` | Live `/dev/ttymxc4` capture on real car with TAU connected |
-| IEC 62106 / NRSC-4-B 4-block group decoder (`PS`/`RT`/`PTY`/`CT`/`8A`) | **Simulator only** (unit tested) | `mzdd/crates/mzdd-core/src/rds.rs` | Replay real-car TAU group trace into `mzdd-core` |
+| IEC 62106 / NRSC-4-B 4-block group decoder (`PS`/`RT`/`PTY`/`8A`) | **Simulator only** (unit tested) | `mzdd/crates/mzdd-core/src/rds.rs` | Replay real-car TAU group trace into `mzdd-core` |
 | Analog FM RDS `PS`/`RT`/`PTY`/`PI` & HD `SIS`/`PSD` over VIP SPI `VBS_RADIO` | **Documented (not yet wired)** | [`docs/VIP_SPI_MAP.md` §11.2](VIP_SPI_MAP.md#112-tau-radio-rds-radiotext-hd-radio-siriusxm-dab--0x01af) (`#26` / `#8`) | Capture live car VIP SPI `0x0196`/`0x0197`/`0x0198` & `0x01BB`→`0x01BC` frames with TAU tuned to live FM/HD stations |
 | Direct tune (`0x01A1`) & seek (`0x0192`) + RSSI/stereo readback | **Verified on bench** (TX encoding only) | `mzdd/crates/mzd-hal-mazda-gen1/src/vip.rs` | Live-car FM/AM tune/seek + signal/stereo readback verification (`#26`) |

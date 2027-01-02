@@ -237,9 +237,10 @@ impl KexecTransport for LinuxKexecTransport {
 
     fn reboot_kexec(&mut self) -> Result<(), KexecError> {
         use core::ffi::c_void;
-        // Pause Stock `lvds_service` (if running) and issue PWM=0 + 2-pass GMSL HDCP-off disarm
-        // BEFORE IPU/MAX9259 kexec reset so the LCD never flashes static or HDCP RGB snow.
-        super::lvds::blank_lvds_backlight_best_effort();
+        // Keep Stock `lvds_service` SIGSTOP'd across `SYS_reboot(LINUX_REBOOT_CMD_KEXEC)` so it
+        // cannot race PWM/HDCP writes after disarm; `Drop` resumes it only if `SYS_reboot` fails.
+        let _lvds_guard = super::lvds::LvdsServicePauseGuard::pause_stock_lvds_service();
+        super::lvds::blank_lvds_backlight_with_stopped_count(_lvds_guard.stopped_pids().len());
         // SAFETY: `SYS_reboot(LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2, LINUX_REBOOT_CMD_KEXEC, NULL)`
         // invokes the kernel's validated kexec reboot path with no user buffer dereference.
         let rc = unsafe {

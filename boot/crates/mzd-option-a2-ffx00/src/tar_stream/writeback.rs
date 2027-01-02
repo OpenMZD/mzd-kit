@@ -6,31 +6,13 @@
 use super::{WRITEBACK_BATCH_MAX_BYTES, WRITEBACK_BATCH_MIN_BYTES, WRITEBACK_MAX_BATCH_FILES};
 use std::fs::File;
 
-pub(super) trait WritebackBackend {
-    fn kick_async(&mut self, file: &File, offset: u64, len: u64);
-    fn wait_range(&mut self, file: &File, offset: u64, len: u64);
-}
-
-pub(super) struct OsWritebackBackend;
-
-impl WritebackBackend for OsWritebackBackend {
-    fn kick_async(&mut self, file: &File, offset: u64, len: u64) {
-        crate::sync_file_range_writeback(file, offset, len, false);
-    }
-
-    fn wait_range(&mut self, file: &File, offset: u64, len: u64) {
-        crate::sync_file_range_writeback(file, offset, len, true);
-    }
-}
-
 struct PendingWritebackSlice {
     file: File,
     offset: u64,
     len: u64,
 }
 
-pub(super) struct WritebackPacer<B: WritebackBackend> {
-    pub(super) backend: B,
+pub(super) struct WritebackPacer {
     batch_bytes: u64,
     max_batch_files: usize,
     inflight: Vec<PendingWritebackSlice>,
@@ -40,18 +22,13 @@ pub(super) struct WritebackPacer<B: WritebackBackend> {
     midfile_bytes: u64,
 }
 
-impl<B: WritebackBackend> WritebackPacer<B> {
-    pub(super) fn new(backend: B, total_tar_bytes: u64) -> Self {
+impl WritebackPacer {
+    pub(super) fn new(total_bytes: u64) -> Self {
         let batch_bytes =
-            (total_tar_bytes / 16).clamp(WRITEBACK_BATCH_MIN_BYTES, WRITEBACK_BATCH_MAX_BYTES);
-        Self::with_limits(backend, batch_bytes, WRITEBACK_MAX_BATCH_FILES)
-    }
-
-    pub(super) fn with_limits(backend: B, batch_bytes: u64, max_batch_files: usize) -> Self {
+            (total_bytes / 16).clamp(WRITEBACK_BATCH_MIN_BYTES, WRITEBACK_BATCH_MAX_BYTES);
         Self {
-            backend,
             batch_bytes: batch_bytes.max(1),
-            max_batch_files: max_batch_files.max(1),
+            max_batch_files: WRITEBACK_MAX_BATCH_FILES.max(1),
             inflight: Vec::new(),
             inflight_bytes: 0,
             staging: Vec::new(),
@@ -79,8 +56,7 @@ impl<B: WritebackBackend> WritebackPacer<B> {
             return false;
         }
         for slice in self.inflight.drain(..) {
-            self.backend
-                .wait_range(&slice.file, slice.offset, slice.len);
+            crate::sync_file_range_writeback(&slice.file, slice.offset, slice.len, true);
             self.inflight_bytes = self.inflight_bytes.saturating_sub(slice.len);
         }
         debug_assert_eq!(self.inflight_bytes, 0);
@@ -92,8 +68,7 @@ impl<B: WritebackBackend> WritebackPacer<B> {
             return false;
         }
         for slice in self.staging.drain(..) {
-            self.backend
-                .wait_range(&slice.file, slice.offset, slice.len);
+            crate::sync_file_range_writeback(&slice.file, slice.offset, slice.len, true);
             self.staging_bytes = self.staging_bytes.saturating_sub(slice.len);
         }
         debug_assert_eq!(self.staging_bytes, 0);
@@ -107,9 +82,9 @@ impl<B: WritebackBackend> WritebackPacer<B> {
         chunk_len: u64,
         prev_inflight: &mut Option<(u64, u64)>,
     ) -> bool {
-        self.backend.kick_async(file, chunk_off, chunk_len);
+        crate::sync_file_range_writeback(file, chunk_off, chunk_len, false);
         if let Some((prev_off, prev_len)) = prev_inflight.replace((chunk_off, chunk_len)) {
-            self.backend.wait_range(file, prev_off, prev_len);
+            crate::sync_file_range_writeback(file, prev_off, prev_len, true);
             self.midfile_bytes = self.midfile_bytes.saturating_sub(prev_len);
             true
         } else if !self.inflight.is_empty() {
@@ -133,9 +108,9 @@ impl<B: WritebackBackend> WritebackPacer<B> {
     ) -> bool {
         let mut waited = false;
         if tail_len > 0 {
-            self.backend.kick_async(&file, tail_off, tail_len);
+            crate::sync_file_range_writeback(&file, tail_off, tail_len, false);
             if let Some((prev_off, prev_len)) = prev_inflight {
-                self.backend.wait_range(&file, prev_off, prev_len);
+                crate::sync_file_range_writeback(&file, prev_off, prev_len, true);
                 self.midfile_bytes = self.midfile_bytes.saturating_sub(prev_len);
                 waited = true;
             }
