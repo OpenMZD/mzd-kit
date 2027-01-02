@@ -23,25 +23,58 @@ fn temp_dir(name: &str) -> PathBuf {
     dir
 }
 
-/// Probe offscreen GL availability before spawning mock server threads.
-/// On headless Linux CI / Docker containers without `libEGL.so.1`, `GlDisplay::open_sim_shm`
-/// returns `DisplayError::LibraryLoad`; skip cleanly (matching `mzd-display` tests).
-fn require_sim_gl_or_skip(_dir: &Path) -> bool {
-    let probe_path = endpoint_path(_dir, "probe-display.shm");
-    let _host = DisplayShmHost::create(&probe_path).unwrap();
-    match GlDisplay::open_sim_shm(&probe_path, GlConfig::default()) {
-        Ok(disp) => {
-            drop(disp);
-            let _ = std::fs::remove_file(&probe_path);
-            true
-        }
+/// Open offscreen GL directly against `disp_path`.
+/// On headless Linux CI containers without `libEGL.so.1`, `GlDisplay::open_sim_shm` returns
+/// `DisplayError::LibraryLoad`; skip cleanly (matching `mzd-display` tests).
+fn open_sim_gl_or_skip(disp_path: &Path, dir: &Path) -> Option<GlDisplay> {
+    match GlDisplay::open_sim_shm(disp_path, GlConfig::default()) {
+        Ok(disp) => Some(disp),
         #[cfg(target_os = "linux")]
         Err(DisplayError::LibraryLoad(msg)) => {
             assert!(!msg.is_empty());
-            let _ = std::fs::remove_dir_all(_dir);
-            false
+            let _ = std::fs::remove_dir_all(dir);
+            None
         }
-        Err(e) => panic!("GlDisplay::open_sim_shm failed unexpectedly: {e}"),
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(dir);
+            panic!("GlDisplay::open_sim_shm failed unexpectedly: {e}");
+        }
+    }
+}
+
+struct MockMzddFixture {
+    dir: PathBuf,
+    disp_path: PathBuf,
+    disp_host: DisplayShmHost,
+    shm_writer: StateShmWriter,
+    inp_srv: InputServer,
+    hal_srv: HalServer,
+    display: GlDisplay,
+}
+
+impl MockMzddFixture {
+    fn open_or_skip(name: &str, initial: &StateSnapshot, drop_master: bool) -> Option<Self> {
+        let dir = temp_dir(name);
+        let disp_path = endpoint_path(&dir, DISPLAY_SHM_FILE);
+        let disp_host = DisplayShmHost::create(&disp_path).unwrap();
+        let mut display = open_sim_gl_or_skip(&disp_path, &dir)?;
+        if drop_master {
+            display.drop_master().unwrap();
+            assert!(!display.is_master());
+        }
+        let shm_writer =
+            StateShmWriter::create(&endpoint_path(&dir, STATE_SHM_FILE), initial).unwrap();
+        let inp_srv = InputServer::bind(&endpoint_path(&dir, INPUT_SOCK_FILE)).unwrap();
+        let hal_srv = HalServer::bind(&endpoint_path(&dir, HAL_SOCK_FILE)).unwrap();
+        Some(Self {
+            dir,
+            disp_path,
+            disp_host,
+            shm_writer,
+            inp_srv,
+            hal_srv,
+            display,
+        })
     }
 }
 
@@ -57,24 +90,7 @@ fn accept_guest_sockets(inp_srv: &mut InputServer, hal_srv: &HalServer) -> HalCo
     }
 }
 
-fn recv_cmd_and_ack(hal_conn: &mut HalConn, send_ack: bool) -> HalCommand {
-    let ok = HalAck {
-        status: AckStatus::Ok,
-        detail: String::new(),
-        persisted: false,
-    };
-    loop {
-        if let Some(HalFrame::Command { id, want_ack, cmd }) = hal_conn.try_recv().unwrap() {
-            if send_ack && want_ack {
-                hal_conn.send_ack(id, ok).unwrap();
-            }
-            return cmd;
-        }
-        thread::sleep(Duration::from_millis(2));
-    }
-}
-
-fn recv_cmd_with_hook<F>(hal_conn: &mut HalConn, before_ack: F) -> HalCommand
+fn recv_cmd_with_hook<F>(hal_conn: &mut HalConn, send_ack: bool, before_ack: F) -> HalCommand
 where
     F: FnOnce(),
 {
@@ -86,13 +102,25 @@ where
     loop {
         if let Some(HalFrame::Command { id, want_ack, cmd }) = hal_conn.try_recv().unwrap() {
             before_ack();
-            if want_ack {
+            if send_ack && want_ack {
                 hal_conn.send_ack(id, ok).unwrap();
             }
             return cmd;
         }
         thread::sleep(Duration::from_millis(2));
     }
+}
+
+fn recv_cmd_and_ack(hal_conn: &mut HalConn, send_ack: bool) -> HalCommand {
+    recv_cmd_with_hook(hal_conn, send_ack, || {})
+}
+
+fn wait_for_frame(ro_disp: &DisplayShmHost, min_seq: u32, msg: &str) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while ro_disp.current_seq() < min_seq && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(ro_disp.current_seq() >= min_seq, "{msg}");
 }
 
 #[test]
@@ -144,14 +172,12 @@ fn send_cmd_checked_buffers_interleaved_yield_and_shutdown_events() {
 #[test]
 fn gles2_shaders_compile_and_render_day_and_night_frames() {
     let dir = temp_dir("render");
-    if !require_sim_gl_or_skip(&dir) {
-        return;
-    }
     let disp_path = endpoint_path(&dir, DISPLAY_SHM_FILE);
     let disp_host = DisplayShmHost::create(&disp_path).unwrap();
-    let mut display = GlDisplay::open_sim_shm(&disp_path, GlConfig::default())
-        .expect("GlDisplay::open_sim_shm should succeed on macOS/Linux");
-    let mut renderer = GlRenderer::new(&display).expect("GL shader compile/link must succeed");
+    let Some(display) = open_sim_gl_or_skip(&disp_path, &dir) else {
+        return;
+    };
+    let mut renderer = GlRenderer::new(display).expect("GL shader compile/link must succeed");
 
     let day = MzdStateShm {
         flags: MzdFlags::ACC_ON | MzdFlags::HAL_READY,
@@ -159,7 +185,7 @@ fn gles2_shaders_compile_and_render_day_and_night_frames() {
         max_volume: 63,
         ..MzdStateShm::default()
     };
-    renderer.draw_frame(&mut display, &day, 0.5);
+    renderer.draw_frame(&day, 0.5);
     let mut day_px = vec![0u32; DISPLAY_SHM_PIXEL_COUNT];
     let seq1 = disp_host
         .read_latest_xrgb(&mut day_px)
@@ -176,7 +202,7 @@ fn gles2_shaders_compile_and_render_day_and_night_frames() {
         max_volume: 63,
         ..MzdStateShm::default()
     };
-    renderer.draw_frame(&mut display, &night, 1.5);
+    renderer.draw_frame(&night, 1.5);
     let mut night_px = vec![0u32; DISPLAY_SHM_PIXEL_COUNT];
     let seq2 = disp_host
         .read_latest_xrgb(&mut night_px)
@@ -185,21 +211,11 @@ fn gles2_shaders_compile_and_render_day_and_night_frames() {
     assert_ne!(day_px, night_px, "day and night shader frames must differ");
 
     drop(renderer);
-    drop(display);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn gles2_starter_e2e_yield_reclaim_and_shutdown() {
-    let dir = temp_dir("e2e");
-    if !require_sim_gl_or_skip(&dir) {
-        return;
-    }
-    let shm_path = endpoint_path(&dir, STATE_SHM_FILE);
-    let inp_path = endpoint_path(&dir, INPUT_SOCK_FILE);
-    let hal_path = endpoint_path(&dir, HAL_SOCK_FILE);
-    let disp_path = endpoint_path(&dir, DISPLAY_SHM_FILE);
-
     let initial = StateSnapshot {
         flags: MzdFlags::ACC_ON | MzdFlags::HAL_READY | MzdFlags::BOSE_AMP,
         backlight_pct: 70,
@@ -207,44 +223,38 @@ fn gles2_starter_e2e_yield_reclaim_and_shutdown() {
         max_volume: 63,
         ..StateSnapshot::default()
     };
-    let mut shm_writer = StateShmWriter::create(&shm_path, &initial).unwrap();
-    let disp_host = DisplayShmHost::create(&disp_path).unwrap();
-    let mut inp_srv = InputServer::bind(&inp_path).unwrap();
-    let hal_srv = HalServer::bind(&hal_path).unwrap();
-    let display =
-        GlDisplay::open_sim_shm(&disp_path, GlConfig::default()).expect("GlDisplay::open_sim_shm");
+    let Some(mut fx) = MockMzddFixture::open_or_skip("e2e", &initial, false) else {
+        return;
+    };
 
     let srv_handle = thread::spawn(move || {
-        let mut hal_conn = accept_guest_sockets(&mut inp_srv, &hal_srv);
+        let mut hal_conn = accept_guest_sockets(&mut fx.inp_srv, &fx.hal_srv);
         assert_eq!(
             recv_cmd_and_ack(&mut hal_conn, true),
             HalCommand::GuestReady { caps: 0 }
         );
 
-        // Request cooperative Reverse DRM yield -> expect CmdDrmYielded.
         let mut rev = initial;
         rev.flags |= MzdFlags::REVERSE_ACTIVE;
-        shm_writer.publish(&rev);
+        fx.shm_writer.publish(&rev);
         hal_conn
             .send_event(HalEvent::YieldDrmMaster {
                 reason: DrmYieldReason::Reverse,
                 deadline_ms: 150,
             })
             .unwrap();
-        let yielded = recv_cmd_with_hook(&mut hal_conn, || {
+        let yielded = recv_cmd_with_hook(&mut hal_conn, true, || {
             rev.flags |= MzdFlags::DRM_FAILOVER;
-            shm_writer.publish(&rev);
+            fx.shm_writer.publish(&rev);
         });
         assert_eq!(yielded, HalCommand::DrmYielded);
 
-        // Exit Reverse -> expect CmdClaimDrmMaster.
-        shm_writer.publish(&initial);
+        fx.shm_writer.publish(&initial);
         assert_eq!(
             recv_cmd_and_ack(&mut hal_conn, true),
             HalCommand::ClaimDrmMaster
         );
 
-        // Clean ACC-OFF shutdown -> expect CmdPowerdownReady.
         hal_conn
             .send_event(HalEvent::ShutdownRequested {
                 reason: ShutdownReason::AccOff,
@@ -257,25 +267,16 @@ fn gles2_starter_e2e_yield_reclaim_and_shutdown() {
         );
     });
 
-    run_guest_with_display(&dir, display).expect("hello-gles2 must exit cleanly");
+    run_guest_with_display(&fx.dir, fx.display).expect("hello-gles2 must exit cleanly");
     srv_handle.join().unwrap();
 
     let mut frame = vec![0u32; DISPLAY_SHM_PIXEL_COUNT];
-    assert!(disp_host.read_latest_xrgb(&mut frame).is_some());
-    let _ = std::fs::remove_dir_all(&dir);
+    assert!(fx.disp_host.read_latest_xrgb(&mut frame).is_some());
+    let _ = std::fs::remove_dir_all(&fx.dir);
 }
 
 #[test]
 fn gles2_cold_boot_reverse_waits_and_reclaims_master_via_for_startup() {
-    let dir = temp_dir("cold-boot-rev");
-    if !require_sim_gl_or_skip(&dir) {
-        return;
-    }
-    let shm_path = endpoint_path(&dir, STATE_SHM_FILE);
-    let inp_path = endpoint_path(&dir, INPUT_SOCK_FILE);
-    let hal_path = endpoint_path(&dir, HAL_SOCK_FILE);
-    let disp_path = endpoint_path(&dir, DISPLAY_SHM_FILE);
-
     let rev_boot = StateSnapshot {
         flags: MzdFlags::ACC_ON
             | MzdFlags::HAL_READY
@@ -293,20 +294,14 @@ fn gles2_cold_boot_reverse_waits_and_reclaims_master_via_for_startup() {
         max_volume: 63,
         ..StateSnapshot::default()
     };
-    let mut shm_writer = StateShmWriter::create(&shm_path, &rev_boot).unwrap();
-    let disp_host = DisplayShmHost::create(&disp_path).unwrap();
-    let mut inp_srv = InputServer::bind(&inp_path).unwrap();
-    let hal_srv = HalServer::bind(&hal_path).unwrap();
+    let Some(mut fx) = MockMzddFixture::open_or_skip("cold-boot-rev", &rev_boot, true) else {
+        return;
+    };
 
-    // Simulate opening DRM while `mzdd` holds DRM master (`master_held == false`).
-    let mut display = GlDisplay::open_sim_shm(&disp_path, GlConfig::default()).unwrap();
-    display.drop_master().unwrap();
-    assert!(!display.is_master());
-
-    let disp_path_srv = disp_path.clone();
+    let disp_path_srv = fx.disp_path.clone();
     let srv_handle = thread::spawn(move || {
         let ro_disp = DisplayShmHost::open_readonly(&disp_path_srv).unwrap();
-        let mut hal_conn = accept_guest_sockets(&mut inp_srv, &hal_srv);
+        let mut hal_conn = accept_guest_sockets(&mut fx.inp_srv, &fx.hal_srv);
 
         assert_eq!(
             recv_cmd_and_ack(&mut hal_conn, true),
@@ -319,19 +314,15 @@ fn gles2_cold_boot_reverse_waits_and_reclaims_master_via_for_startup() {
             "hello-gles2 must not present frames while cold-boot Reverse failover holds"
         );
 
-        shm_writer.publish(&cleared);
+        fx.shm_writer.publish(&cleared);
         assert_eq!(
             recv_cmd_and_ack(&mut hal_conn, true),
             HalCommand::ClaimDrmMaster
         );
-
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while ro_disp.current_seq() < 2 && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(5));
-        }
-        assert!(
-            ro_disp.current_seq() >= 2,
-            "hello-gles2 must render after reclaiming DRM master"
+        wait_for_frame(
+            &ro_disp,
+            2,
+            "hello-gles2 must render after reclaiming DRM master",
         );
 
         hal_conn
@@ -346,27 +337,18 @@ fn gles2_cold_boot_reverse_waits_and_reclaims_master_via_for_startup() {
         );
     });
 
-    run_guest_with_display(&dir, display)
+    run_guest_with_display(&fx.dir, fx.display)
         .expect("hello-gles2 cold-boot reverse lifecycle must succeed");
     srv_handle.join().unwrap();
 
     let mut frame = vec![0u32; DISPLAY_SHM_PIXEL_COUNT];
-    assert!(disp_host.read_latest_xrgb(&mut frame).is_some());
+    assert!(fx.disp_host.read_latest_xrgb(&mut frame).is_some());
     assert!(frame.iter().any(|&p| p != 0));
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&fx.dir);
 }
 
 #[test]
 fn gles2_startup_non_reverse_failover_claims_and_reclaims_master() {
-    let dir = temp_dir("startup-failover");
-    if !require_sim_gl_or_skip(&dir) {
-        return;
-    }
-    let shm_path = endpoint_path(&dir, STATE_SHM_FILE);
-    let inp_path = endpoint_path(&dir, INPUT_SOCK_FILE);
-    let hal_path = endpoint_path(&dir, HAL_SOCK_FILE);
-    let disp_path = endpoint_path(&dir, DISPLAY_SHM_FILE);
-
     let failover_boot = StateSnapshot {
         flags: MzdFlags::ACC_ON | MzdFlags::HAL_READY | MzdFlags::DRM_FAILOVER,
         backlight_pct: 70,
@@ -381,34 +363,26 @@ fn gles2_startup_non_reverse_failover_claims_and_reclaims_master() {
         max_volume: 63,
         ..StateSnapshot::default()
     };
-    let mut shm_writer = StateShmWriter::create(&shm_path, &failover_boot).unwrap();
-    let disp_host = DisplayShmHost::create(&disp_path).unwrap();
-    let mut inp_srv = InputServer::bind(&inp_path).unwrap();
-    let hal_srv = HalServer::bind(&hal_path).unwrap();
+    let Some(mut fx) = MockMzddFixture::open_or_skip("startup-failover", &failover_boot, true)
+    else {
+        return;
+    };
 
-    let mut display = GlDisplay::open_sim_shm(&disp_path, GlConfig::default()).unwrap();
-    display.drop_master().unwrap();
-    assert!(!display.is_master());
-
-    let disp_path_srv = disp_path.clone();
+    let disp_path_srv = fx.disp_path.clone();
     let srv_handle = thread::spawn(move || {
         let ro_disp = DisplayShmHost::open_readonly(&disp_path_srv).unwrap();
-        let mut hal_conn = accept_guest_sockets(&mut inp_srv, &hal_srv);
+        let mut hal_conn = accept_guest_sockets(&mut fx.inp_srv, &fx.hal_srv);
 
         assert_eq!(
             recv_cmd_and_ack(&mut hal_conn, true),
             HalCommand::GuestReady { caps: 0 }
         );
-        let claim = recv_cmd_with_hook(&mut hal_conn, || shm_writer.publish(&cleared));
+        let claim = recv_cmd_with_hook(&mut hal_conn, true, || fx.shm_writer.publish(&cleared));
         assert_eq!(claim, HalCommand::ClaimDrmMaster);
-
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while ro_disp.current_seq() < 2 && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(5));
-        }
-        assert!(
-            ro_disp.current_seq() >= 2,
-            "hello-gles2 must render after reclaiming from non-Reverse failover"
+        wait_for_frame(
+            &ro_disp,
+            2,
+            "hello-gles2 must render after reclaiming from non-Reverse failover",
         );
 
         hal_conn
@@ -423,11 +397,11 @@ fn gles2_startup_non_reverse_failover_claims_and_reclaims_master() {
         );
     });
 
-    run_guest_with_display(&dir, display)
+    run_guest_with_display(&fx.dir, fx.display)
         .expect("hello-gles2 non-reverse startup failover claim must succeed");
     srv_handle.join().unwrap();
 
     let mut frame = vec![0u32; DISPLAY_SHM_PIXEL_COUNT];
-    assert!(disp_host.read_latest_xrgb(&mut frame).is_some());
-    let _ = std::fs::remove_dir_all(&dir);
+    assert!(fx.disp_host.read_latest_xrgb(&mut frame).is_some());
+    let _ = std::fs::remove_dir_all(&fx.dir);
 }

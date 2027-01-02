@@ -1,6 +1,6 @@
 # `hello-cmu`: Minimal 2D `mzd-kit` Guest Starter (Rust & C11)
 
-Copy-pasteable 2D starter showing the core Layer-2 `/run/mzd/*` binary contracts and zero-opinion `mzd-display` rendering with **zero JSON** (`src/main.rs` holds the concise runtime loop; `src/ui/` renders the 3-page ISO 15008 showcase UI using pure-Rust `ab_glyph` for embedded Inter anti-aliased typography; C11 lives in `c/hello_cmu.c`):
+Copy-pasteable 2D starter showing the core Layer-2 `/run/mzd/*` binary contracts and zero-opinion `mzd-display` rendering with **zero JSON** (`src/main.rs` holds the concise runtime loop; `src/ui/` renders the single-page ISO 15008 dashboard UI using pure-Rust `ab_glyph` for embedded Inter anti-aliased typography; C11 lives in `c/hello_cmu.c`):
 
 1. **`mzd-display::Display`** (`default-features = false`, zero EGL/Mesa/X11): renders the same ISO 15008 `800×480` XRGB8888 dashboard both inside `mzd-vm` (`$MZD_SIM_DISPLAY_SHM`) and on physical Mazda Connect Gen-1 7″ LVDS glass (`$MZD_DRM_DEVICE` pure-`libc` DRM dumb buffers).
 2. **`mzd-display::CooperativeDrmYield`**: zero-allocation cooperative FMVSS 111 Reverse / BootPrompt DRM master handoff (`EvtYieldDrmMaster -> drop_master() -> CmdDrmYielded -> CmdClaimDrmMaster -> reclaim_master()`).

@@ -1,28 +1,24 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Unit tests for `hello-cmu` UI invariants, typography, gestures, and carousel spring physics.
+//! Unit tests for `hello-cmu` UI invariants, typography, fingerprint skip, and touch sliders.
 
-use super::font::{draw_text_clipped, FontEngine, FontWeight, TextStyle};
+use super::font::{draw_text_i32, FontEngine, FontWeight, TextStyle};
 use super::input::apply_touch_event;
-use super::pages::render_dashboard_pixels;
+use super::render::render_dashboard_pixels;
 use super::state::{
     perceptual_volume_fill, volume_from_bar_frac, ActiveGesture, DashboardState, RenderFingerprint,
 };
-use super::{
-    BL_BAR_Y, ISO15008_MIN_TEXT_PX, MUTED_SLATE_XRGB, SLIDER_W, SLIDER_X, STAGE_CENTER_BTN_X,
-    STAGE_CENTER_BTN_Y, STAGE_PAD_X, STAGE_PAD_Y, VOL_BAR_Y,
-};
+use super::{BL_BAR_Y, ISO15008_MIN_TEXT_PX, MUTED_SLATE_XRGB, SLIDER_W, SLIDER_X, VOL_BAR_Y};
 use mzd_protocol::{
     AudioStream, HalCommand, InputPhase, MzdFlags, MzdInputEvent, MzdStateShm, DISPLAY_SHM_HEIGHT,
     DISPLAY_SHM_PIXEL_COUNT, DISPLAY_SHM_WIDTH,
 };
-use std::time::{Duration, Instant};
 
 #[test]
 fn ux_invariants_iso15008_floor_and_muted_quiescent_slate() {
-    // Even if called with cap_px < 22, draw_text_clipped must clamp to >= 22 px cap-height
+    // Even if called with cap_px < 22, draw_text_i32 must clamp to >= 22 px cap-height
     // and produce smooth anti-aliased intermediate shades.
     let mut probe = vec![0u32; DISPLAY_SHM_PIXEL_COUNT];
-    draw_text_clipped(
+    draw_text_i32(
         &mut probe,
         16,
         16,
@@ -105,7 +101,6 @@ fn right_card_multi_digit_counters_never_clip() {
         );
     }
 
-    // Render an actual frame with 7-digit State & Frame counters and verify zero clipping.
     let snap = MzdStateShm {
         seq: 1_234_567,
         flags: MzdFlags::ACC_ON | MzdFlags::HAL_READY | MzdFlags::BOSE_AMP,
@@ -161,7 +156,6 @@ fn volume_and_backlight_bars_are_directly_touch_draggable_1_to_1() {
     };
     let mut brightness = 50u8;
     let mut ui = DashboardState::default();
-    let t0 = Instant::now();
 
     // Touch down near right end of Volume bar -> locks to VolumeSlider & emits SetVolume.
     let down = MzdInputEvent::touch(
@@ -172,7 +166,7 @@ fn volume_and_backlight_bars_are_directly_touch_draggable_1_to_1() {
         (VOL_BAR_Y + 12) as i16,
         0,
     );
-    let cmd = apply_touch_event(&down, &snap, &mut brightness, &mut ui, t0);
+    let cmd = apply_touch_event(&down, &snap, &mut brightness, &mut ui);
     assert_eq!(ui.gesture, ActiveGesture::VolumeSlider);
     assert_eq!(
         cmd,
@@ -191,13 +185,7 @@ fn volume_and_backlight_bars_are_directly_touch_draggable_1_to_1() {
         (VOL_BAR_Y + 12) as i16,
         1,
     );
-    let cmd2 = apply_touch_event(
-        &mv,
-        &snap,
-        &mut brightness,
-        &mut ui,
-        t0 + Duration::from_millis(16),
-    );
+    let cmd2 = apply_touch_event(&mv, &snap, &mut brightness, &mut ui);
     let expected_mid = volume_from_bar_frac(0.5, 63);
     assert_eq!(
         cmd2,
@@ -217,152 +205,15 @@ fn volume_and_backlight_bars_are_directly_touch_draggable_1_to_1() {
         (VOL_BAR_Y + 12) as i16,
         2,
     );
-    let _ = apply_touch_event(
-        &up,
-        &snap,
-        &mut brightness,
-        &mut ui,
-        t0 + Duration::from_millis(32),
-    );
+    let _ = apply_touch_event(&up, &snap, &mut brightness, &mut ui);
     assert_eq!(ui.gesture, ActiveGesture::None);
     assert!(ui.vol_drag_frac.is_none());
 
     // Touch & drag Backlight bar to 80% -> emits SetBrightness { percent: 80 }.
     let bl_x = (SLIDER_X as f32 + SLIDER_W as f32 * 0.80).round() as i16;
     let bl_down = MzdInputEvent::touch(4, 0, InputPhase::Down, bl_x, (BL_BAR_Y + 12) as i16, 3);
-    let bl_cmd = apply_touch_event(
-        &bl_down,
-        &snap,
-        &mut brightness,
-        &mut ui,
-        t0 + Duration::from_millis(50),
-    );
+    let bl_cmd = apply_touch_event(&bl_down, &snap, &mut brightness, &mut ui);
     assert_eq!(ui.gesture, ActiveGesture::BacklightSlider);
     assert_eq!(bl_cmd, Some(HalCommand::SetBrightness { percent: 80 }));
     assert_eq!(brightness, 80);
-}
-
-#[test]
-fn carousel_swipe_follows_finger_1_to_1_and_springs_cleanly_to_idle() {
-    let snap = MzdStateShm {
-        flags: MzdFlags::ACC_ON | MzdFlags::HAL_READY | MzdFlags::BOSE_AMP,
-        volume: 32,
-        max_volume: 63,
-        backlight_pct: 60,
-        battery_mv: 12_600,
-        steering_deg_x10: 180,
-        speed_kph_x10: 480,
-        gear: 4,
-        ..MzdStateShm::default()
-    };
-    let mut brightness = 60u8;
-    let mut ui = DashboardState::default();
-    let t0 = Instant::now();
-
-    // Start swipe in left card area (outside sliders), drag left 200 px (0.25 page) & release fast.
-    let _ = apply_touch_event(
-        &MzdInputEvent::touch(1, 0, InputPhase::Down, 260, 220, 0),
-        &snap,
-        &mut brightness,
-        &mut ui,
-        t0,
-    );
-    assert_eq!(ui.gesture, ActiveGesture::CarouselSwipe);
-
-    let _ = apply_touch_event(
-        &MzdInputEvent::touch(2, 0, InputPhase::Move, 60, 220, 1),
-        &snap,
-        &mut brightness,
-        &mut ui,
-        t0 + Duration::from_millis(32),
-    );
-    assert!(
-        (ui.carousel_pos - 0.25).abs() < 0.01,
-        "carousel must follow finger 1:1 (200px / 800px = 0.25), got {}",
-        ui.carousel_pos
-    );
-
-    let _ = apply_touch_event(
-        &MzdInputEvent::touch(3, 0, InputPhase::Up, 60, 220, 2),
-        &snap,
-        &mut brightness,
-        &mut ui,
-        t0 + Duration::from_millis(48),
-    );
-    assert_eq!(
-        ui.target_page, 1,
-        "fast leftward flick must advance to Page 1"
-    );
-    assert!(
-        ui.is_animating(),
-        "spring must animate smoothly after release"
-    );
-
-    // Step 60 fps spring frames until settled -> must settle strictly to 1.0 and stop animating!
-    let mut fb = vec![0u32; DISPLAY_SHM_PIXEL_COUNT];
-    for _ in 0..90 {
-        ui.step_animations(1.0 / 60.0);
-        render_dashboard_pixels(&mut fb, &snap, &mut ui);
-    }
-    assert_eq!(ui.carousel_pos, 1.0);
-    assert!(
-        !ui.is_animating(),
-        "spring must snap cleanly to rest so idle CPU returns to ~0%"
-    );
-
-    // Page 2 Bose Balance/Fader 2D pad drag + Center Stage spring reset.
-    ui.carousel_pos = 2.0;
-    ui.target_page = 2;
-    let _ = apply_touch_event(
-        &MzdInputEvent::touch(
-            4,
-            0,
-            InputPhase::Down,
-            (STAGE_PAD_X + 320) as i16,
-            (STAGE_PAD_Y + 60) as i16,
-            3,
-        ),
-        &snap,
-        &mut brightness,
-        &mut ui,
-        t0 + Duration::from_secs(2),
-    );
-    assert_eq!(ui.gesture, ActiveGesture::StagePad);
-    assert!(ui.stage_x > 0.5 && ui.stage_y < -0.5);
-    render_dashboard_pixels(&mut fb, &snap, &mut ui);
-    let _ = apply_touch_event(
-        &MzdInputEvent::touch(
-            5,
-            0,
-            InputPhase::Up,
-            (STAGE_PAD_X + 320) as i16,
-            (STAGE_PAD_Y + 60) as i16,
-            4,
-        ),
-        &snap,
-        &mut brightness,
-        &mut ui,
-        t0 + Duration::from_secs(2),
-    );
-    // Tap Center Stage button -> springs smoothly back to (0, 0).
-    let _ = apply_touch_event(
-        &MzdInputEvent::touch(
-            6,
-            0,
-            InputPhase::Down,
-            (STAGE_CENTER_BTN_X + 80) as i16,
-            (STAGE_CENTER_BTN_Y + 25) as i16,
-            5,
-        ),
-        &snap,
-        &mut brightness,
-        &mut ui,
-        t0 + Duration::from_secs(2),
-    );
-    assert!(ui.stage_centering && ui.is_animating());
-    for _ in 0..90 {
-        ui.step_animations(1.0 / 60.0);
-    }
-    assert_eq!((ui.stage_x, ui.stage_y), (0.0, 0.0));
-    assert!(!ui.is_animating());
 }

@@ -2,7 +2,7 @@
 //! OpenGL ES 2.0 / macOS CGL shader pipeline and optional Linux DMABUF video overlay for `hello-gles2`.
 
 use core::ffi::{c_char, c_float, c_int, c_uint, c_void};
-use mzd_display::{DisplayError, DrmMasterControl, GlDisplay};
+use mzd_display::{DisplayBackendKind, DisplayError, DrmMasterControl, GlDisplay};
 use mzd_protocol::MzdStateShm;
 use std::ffi::CString;
 use std::ptr;
@@ -114,24 +114,12 @@ unsafe fn load_proc<T: Copy>(display: &GlDisplay, name: &str) -> Result<T, Strin
     Ok(std::mem::transmute_copy(&ptr))
 }
 
-unsafe fn load_proc_fallback<T: Copy>(
-    display: &GlDisplay,
-    primary: &str,
-    fallback: &str,
-) -> Result<T, String> {
-    load_proc(display, primary).or_else(|_| load_proc(display, fallback))
-}
-
 impl GlProcs {
     fn load(display: &GlDisplay) -> Result<Self, String> {
         unsafe {
             Ok(Self {
                 viewport: load_proc(display, "glViewport")?,
-                bind_framebuffer: load_proc_fallback(
-                    display,
-                    "glBindFramebuffer",
-                    "glBindFramebufferEXT",
-                )?,
+                bind_framebuffer: load_proc(display, "glBindFramebuffer")?,
                 clear_color: load_proc(display, "glClearColor")?,
                 clear: load_proc(display, "glClear")?,
                 create_shader: load_proc(display, "glCreateShader")?,
@@ -319,12 +307,17 @@ impl VideoOverlay {
                 return None;
             }
         };
-        let oes_prog = VideoProgram::compile(
+        let oes_prog = match VideoProgram::compile(
             procs,
             mzd_dmabuf_egl::shaders::FULLSCREEN_QUAD_VERT,
             mzd_dmabuf_egl::shaders::EXTERNAL_OES_FRAG,
-        )
-        .ok();
+        ) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                eprintln!("[hello-gles2] warn: DMABUF external-OES shader unavailable: {e}");
+                None
+            }
+        };
         Some(Self {
             stream,
             oes_prog,
@@ -341,21 +334,30 @@ impl VideoOverlay {
         };
         if !self.stream.is_connected() && retry_due {
             self.last_reconnect = Some(Instant::now());
-            let _ = self.stream.reconnect();
+            if let Err(e) = self.stream.reconnect() {
+                if !matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                ) {
+                    eprintln!("[hello-gles2] warn: DMABUF reconnect failed: {e}");
+                }
+            }
         }
-        let Ok(Some(frame)) = self.stream.poll_and_bind() else {
-            return false;
-        };
-        let (prog, target) = match frame.texture_target {
-            mzd_dmabuf_egl::TextureTarget::ExternalOes => {
-                (self.oes_prog, mzd_dmabuf_egl::GL_TEXTURE_EXTERNAL_OES)
-            }
-            mzd_dmabuf_egl::TextureTarget::Texture2d => {
-                (Some(self.tex2d_prog), mzd_dmabuf_egl::GL_TEXTURE_2D)
+        let frame = match self.stream.poll_and_bind() {
+            Ok(Some(frame)) => frame,
+            Ok(None) => return false,
+            Err(e) => {
+                eprintln!("[hello-gles2] warn: DMABUF poll_and_bind failed: {e}");
+                return false;
             }
         };
-        let Some(vp) = prog else {
-            return false;
+        let target = frame.texture_target.gl_enum();
+        let vp = match frame.texture_target {
+            mzd_dmabuf_egl::TextureTarget::ExternalOes => match self.oes_prog {
+                Some(vp) => vp,
+                None => return false,
+            },
+            mzd_dmabuf_egl::TextureTarget::Texture2d => self.tex2d_prog,
         };
         // Top-down DMABUF -> bottom-up GL quad (crop-exact on macroblock-padded NV12).
         let uv = frame.uv_crop_bottom_up();
@@ -374,9 +376,10 @@ impl VideoOverlay {
     }
 }
 
-/// Owns all GL programs, VBOs, and optional Linux DMABUF stream.
+/// Owns all GL programs, VBOs, optional Linux DMABUF stream, and the backing `GlDisplay`.
 ///
-/// **Drop contract:** ALWAYS drop `GlRenderer` strictly BEFORE dropping `GlDisplay`!
+/// Rust runs [`Drop::drop`] (which destroys DMABUF `EGLImageKHR`s + GL resources) strictly BEFORE
+/// dropping struct fields, so `display` is always torn down last.
 pub(crate) struct GlRenderer {
     #[cfg(target_os = "linux")]
     video: Option<VideoOverlay>,
@@ -386,11 +389,13 @@ pub(crate) struct GlRenderer {
     u_night: c_int,
     u_vol_frac: c_int,
     vbo: c_uint,
+    // Must stay the final field so `Drop::drop` cleans up GL/EGLImage handles while context lives.
+    display: GlDisplay,
 }
 
 impl GlRenderer {
-    pub(crate) fn new(display: &GlDisplay) -> Result<Self, String> {
-        let procs = GlProcs::load(display)?;
+    pub(crate) fn new(display: GlDisplay) -> Result<Self, String> {
+        let procs = GlProcs::load(&display)?;
         let dash_prog = procs.compile_program(QUAD_VERT, DASH_FRAG)?;
         let u_time = procs.uniform_loc(dash_prog, "uTime");
         let u_night = procs.uniform_loc(dash_prog, "uNight");
@@ -416,7 +421,7 @@ impl GlRenderer {
         }
 
         #[cfg(target_os = "linux")]
-        let video = VideoOverlay::try_new(display, &procs);
+        let video = VideoOverlay::try_new(&display, &procs);
 
         Ok(Self {
             #[cfg(target_os = "linux")]
@@ -427,21 +432,26 @@ impl GlRenderer {
             u_night,
             u_vol_frac,
             vbo,
+            display,
         })
     }
 
-    pub(crate) fn draw_frame(
-        &mut self,
-        display: &mut GlDisplay,
-        snap: &MzdStateShm,
-        elapsed_s: f32,
-    ) {
+    pub(crate) fn backend(&self) -> DisplayBackendKind {
+        self.display.backend()
+    }
+
+    pub(crate) fn draw_frame(&mut self, snap: &MzdStateShm, elapsed_s: f32) {
         let p = self.procs;
         let stride = (4 * std::mem::size_of::<c_float>()) as c_int;
         let uv_off = (2 * std::mem::size_of::<c_float>()) as *const c_void;
         unsafe {
-            (p.bind_framebuffer)(GL_FRAMEBUFFER, display.default_framebuffer());
-            (p.viewport)(0, 0, display.width() as c_int, display.height() as c_int);
+            (p.bind_framebuffer)(GL_FRAMEBUFFER, self.display.default_framebuffer());
+            (p.viewport)(
+                0,
+                0,
+                self.display.width() as c_int,
+                self.display.height() as c_int,
+            );
             (p.clear_color)(0.02, 0.03, 0.05, 1.0);
             (p.clear)(GL_COLOR_BUFFER_BIT);
             (p.bind_buffer)(GL_ARRAY_BUFFER, self.vbo);
@@ -468,7 +478,7 @@ impl GlRenderer {
             }
         }
 
-        if let Err(e) = display.swap_buffers() {
+        if let Err(e) = self.display.swap_buffers() {
             eprintln!("[hello-gles2] warn: swap_buffers failed: {e}");
         }
 
@@ -507,61 +517,16 @@ impl Drop for GlRenderer {
     }
 }
 
-/// Holds an active `GlRenderer` + `GlDisplay` with enforced teardown order:
-/// `GlRenderer` (DMABUF `EGLImageKHR`s + GL textures/programs/VBO) ALWAYS drops before `GlDisplay`.
-pub(crate) struct ActiveGl {
-    renderer: Option<GlRenderer>,
-    display: Option<GlDisplay>,
-}
-
-impl ActiveGl {
-    pub(crate) fn new(display: GlDisplay) -> Result<Self, String> {
-        let renderer = match GlRenderer::new(&display) {
-            Ok(r) => r,
-            Err(e) => {
-                drop(display);
-                return Err(e);
-            }
-        };
-        Ok(Self {
-            renderer: Some(renderer),
-            display: Some(display),
-        })
-    }
-
-    fn display(&self) -> &GlDisplay {
-        self.display.as_ref().expect("ActiveGl display alive")
-    }
-
-    fn display_mut(&mut self) -> &mut GlDisplay {
-        self.display.as_mut().expect("ActiveGl display alive")
-    }
-
-    pub(crate) fn draw_frame(&mut self, snap: &MzdStateShm, elapsed_s: f32) {
-        if let (Some(renderer), Some(display)) = (self.renderer.as_mut(), self.display.as_mut()) {
-            renderer.draw_frame(display, snap, elapsed_s);
-        }
-    }
-}
-
-impl Drop for ActiveGl {
-    fn drop(&mut self) {
-        // Strict drop order: destroy DMABUF EGLImages + GL programs/VBO BEFORE tearing down GlDisplay.
-        drop(self.renderer.take());
-        drop(self.display.take());
-    }
-}
-
-impl DrmMasterControl for ActiveGl {
+impl DrmMasterControl for GlRenderer {
     fn is_master(&self) -> bool {
-        self.display().is_master()
+        self.display.is_master()
     }
 
     fn drop_master(&mut self) -> Result<(), DisplayError> {
-        self.display_mut().drop_master()
+        self.display.drop_master()
     }
 
     fn reclaim_master(&mut self) -> Result<(), DisplayError> {
-        self.display_mut().reclaim_master()
+        self.display.reclaim_master()
     }
 }

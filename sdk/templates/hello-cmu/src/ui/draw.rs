@@ -33,12 +33,6 @@ pub(super) fn blend_xrgb(dst: u32, src: u32, alpha: u8) -> u32 {
     (r << 16) | (g << 8) | b
 }
 
-pub(super) fn lerp_xrgb(a: u32, b: u32, t: f32) -> u32 {
-    let t = t.clamp(0.0, 1.0);
-    let alpha = (t * 255.0 + 0.5) as u8;
-    blend_xrgb(a, b, alpha)
-}
-
 pub(super) fn fill_rect(pixels: &mut [u32], x: usize, y: usize, rw: usize, rh: usize, col: u32) {
     const W: usize = DISPLAY_SHM_WIDTH as usize;
     const H: usize = DISPLAY_SHM_HEIGHT as usize;
