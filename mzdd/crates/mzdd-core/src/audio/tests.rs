@@ -280,6 +280,56 @@ fn cached_last_mode_ent_muted_clears_on_confirm_explicit_mute_and_post_route_acc
 }
 
 #[test]
+fn pre_route_entertainment_mute_preserves_boot_soft_unmute_while_post_route_clears_it() {
+    // 1. Cold-boot / Pre-Wake `0x01aa` muted=true status echo arriving while `TauRouteGate`
+    //    is still `AwaitingReady` MUST NOT wipe `cached_last_mode.ent_muted` before Attempt #1.
+    let mut audio = AudioController::new(true, false);
+    audio.tau_gate.on_vbs_ready(100);
+    audio.tau_gate.on_last_mode(default_last_mode(true));
+    let _ = audio.on_entertainment_mute(true, 110);
+    assert!(audio.tau_gate.cached_last_mode().unwrap().ent_muted);
+    let boot_trace = drain_spaced_route(&mut audio.tau_gate, 120);
+    assert!(boot_trace.iter().any(|(_, c)| matches!(
+        c,
+        HwBusCommand::TauMute {
+            muted: false,
+            mute_type: MUTE_TYPE_SOFT,
+        }
+    )));
+
+    // 2. Post-route `0x01aa` muted=true (explicit user mute) DOES clear `ent_muted`, so
+    //    neither ClosedLoopRetry nor LateBoseReroute silently unmutes the user!
+    let _ = audio.on_entertainment_mute(true, 400);
+    assert!(!audio.tau_gate.cached_last_mode().unwrap().ent_muted);
+    let retry = drain_spaced_route(&mut audio.tau_gate, 120 + TAU_ROUTE_RETRY_OFFSETS_MS[0]);
+    assert!(!retry.is_empty());
+    assert!(retry.iter().all(|(_, c)| !matches!(
+        c,
+        HwBusCommand::TauMute {
+            muted: false,
+            mute_type: MUTE_TYPE_SOFT,
+        }
+    )));
+
+    let mut late = AudioController::new(false, false);
+    late.tau_gate.on_vbs_ready(100);
+    late.tau_gate.on_last_mode(default_last_mode(true));
+    let _ = drain_spaced_route(&mut late.tau_gate, 110);
+    let _ = late.on_entertainment_mute(true, 350);
+    assert!(!late.tau_gate.cached_last_mode().unwrap().ent_muted);
+    let _ = late.tau_gate.on_amp_trim(true, false, true, 400);
+    let reroute = drain_spaced_route(&mut late.tau_gate, 500);
+    assert!(!reroute.is_empty());
+    assert!(reroute.iter().all(|(_, c)| !matches!(
+        c,
+        HwBusCommand::TauMute {
+            muted: false,
+            mute_type: MUTE_TYPE_SOFT,
+        }
+    )));
+}
+
+#[test]
 fn tau_route_gate_soft_unmutes_when_last_mode_ent_muted() {
     let mut gate = TauRouteGate::default();
     gate.on_vbs_ready(800);

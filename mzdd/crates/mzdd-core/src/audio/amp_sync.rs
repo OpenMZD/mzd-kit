@@ -277,7 +277,13 @@ impl AudioController {
     pub fn on_entertainment_mute(&mut self, muted: bool, now_ms: u64) -> (bool, VolumeUiEvent) {
         let prev_muted = self.volumes.music_muted;
         self.volumes.music_muted = muted;
-        self.tau_gate.clear_cached_ent_muted();
+        // Preserve `cached_last_mode.ent_muted` across pre-route `0x01aa` `muted=true` boot echoes
+        // while `TauRouteGate` is still `AwaitingReady`, so cold-boot / Pre-Wake soft-unmute still
+        // fires on Attempt #1. Once routing has started (or TAU reports unmuted), clear it so
+        // retries, `LateBoseReroute`, or post-ACC wake never override an explicit user mute.
+        if !muted || !matches!(self.tau_gate.phase(), super::TauRoutePhase::AwaitingReady) {
+            self.tau_gate.clear_cached_ent_muted();
+        }
         if !muted && self.volumes.media == 0 && self.volumes.remembered_media > 0 {
             self.volumes.media = self.volumes.remembered_media;
         } else if self.volumes.media > 0 {

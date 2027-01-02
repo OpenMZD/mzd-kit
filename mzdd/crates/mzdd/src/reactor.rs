@@ -179,7 +179,9 @@ impl ReactorCtx {
         if (rev_now && !self.cam_demand.is_synced(true))
             || self.boot_prompt.is_running()
             || self.staged_update_worker.is_running()
-            || (!self.p3_rw_ready && self.server.has_deferred_hw_prefs())
+            || (!self.p3_rw_ready
+                && !self.power_teardown.is_p3_quiesced_ro()
+                && self.server.has_deferred_hw_prefs())
         {
             // Wake promptly for late-boot `camera.shm`, hosted `mzd-boot usb-prompt` exit codes,
             // or flushing deferred `hw-prefs.cfg` as soon as `/run/mzd-init/p4-rw-ready` lands.
@@ -487,10 +489,12 @@ impl ReactorCtx {
 
     fn shutdown(mut self) {
         self.cancel_staged_update_for_shutdown();
-        if self.server.has_deferred_hw_prefs() && is_p3_persist_rw_ready() {
-            self.server.set_defer_hw_prefs(false);
+        if !self.power_teardown.is_p3_quiesced_ro() {
+            if self.server.has_deferred_hw_prefs() && is_p3_persist_rw_ready() {
+                self.server.set_defer_hw_prefs(false);
+            }
+            self.server.flush_hw_prefs_blocking();
         }
-        self.server.flush_hw_prefs_blocking();
         self.stop_workers.store(true, Ordering::Release);
         self.workers.shutdown();
         let _ = self.cam_demand.sync(false);

@@ -14,7 +14,7 @@ use mzd_protocol::{
 };
 use std::collections::BTreeMap;
 
-/// Hardware audio target update pushed to the coalescing ALSA worker (non-Bose) or bus (Bose).
+/// Hardware audio target update pushed to the coalescing TLV320 ALSA worker (Line switch + unity PCM).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AudioHwTarget {
     pub step: u8,
