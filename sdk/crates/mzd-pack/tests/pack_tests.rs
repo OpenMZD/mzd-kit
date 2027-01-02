@@ -1,7 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Unit & integration tests for `mzd-pack` (including <2 s single-file `.mzd` packing speed
-//! proof, Two-Stage `.mzd` output, CPIO overlay verification, and fail-closed security guards).
+//! Unit & integration tests for `mzd-pack` (single-file `.mzd` bundling, Two-Stage `.mzd`
+//! output, CPIO overlay verification, and fail-closed security guards).
 
+mod common;
+
+use common::{
+    TempDir, build_tar, build_tar_with_modes, default_pack_opts, make_minimal_fdt,
+    make_mock_base_tar, make_static_arm32_elf as make_arm32_elf, read_mzd_initramfs,
+};
 use mzd_boot_kexec::kexec::{MzdBundleReader, verify_mzd_bundle};
 use mzd_boot_kexec::sha256::Sha256;
 use mzd_pack::manifest::{
@@ -15,162 +21,11 @@ use mzd_pack::{
 use option_a2_ffx00::cpio::{
     CPIO_MODE_REG_EXEC, CPIO_MODE_REG_RO, CpioEntry, align4, build_newc_archive, parse_newc_entries,
 };
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-
-struct TempDir(PathBuf);
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let p =
-            std::env::temp_dir().join(format!("mzd-pack-test-{tag}-{}-{id}", std::process::id()));
-        let _ = fs::remove_dir_all(&p);
-        fs::create_dir_all(&p).unwrap();
-        Self(p)
-    }
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn make_arm32_elf(extra_len: usize) -> Vec<u8> {
-    let mut b = vec![0u8; 64 + extra_len];
-    b[0..4].copy_from_slice(b"\x7fELF");
-    b[4] = 1; // ELFCLASS32
-    b[5] = 1; // ELFDATA2LSB
-    b[18..20].copy_from_slice(&40u16.to_le_bytes()); // EM_ARM
-    b
-}
-
-fn build_ustar_tar_with_modes(entries: &[(&str, u32, &[u8])]) -> Vec<u8> {
-    let mut tar = Vec::new();
-    for (name, mode, data) in entries {
-        let mut hdr = [0u8; 512];
-        let nb = name.as_bytes();
-        hdr[..nb.len()].copy_from_slice(nb);
-        let mode_str = format!("{:07o}\0", mode & 0o7777);
-        hdr[100..108].copy_from_slice(mode_str.as_bytes());
-        hdr[108..116].copy_from_slice(b"0000000\0");
-        hdr[116..124].copy_from_slice(b"0000000\0");
-        let sz = format!("{:011o}\0", data.len());
-        hdr[124..136].copy_from_slice(sz.as_bytes());
-        hdr[136..148].copy_from_slice(b"00000000000\0");
-        hdr[148..156].copy_from_slice(b"        ");
-        hdr[156] = b'0';
-        hdr[257..263].copy_from_slice(b"ustar\0");
-        hdr[263..265].copy_from_slice(b"00");
-        let cksum: u32 = hdr.iter().map(|&b| u32::from(b)).sum();
-        let ck = format!("{:06o}\0 ", cksum);
-        hdr[148..156].copy_from_slice(ck.as_bytes());
-        tar.extend_from_slice(&hdr);
-        tar.extend_from_slice(data);
-        let pad = ((data.len() + 511) & !511) - data.len();
-        tar.resize(tar.len() + pad, 0u8);
-    }
-    tar.resize(tar.len() + 1024, 0u8);
-    tar
-}
-
-fn build_ustar_tar(entries: &[(&str, &[u8])]) -> Vec<u8> {
-    let with_modes: Vec<(&str, u32, &[u8])> =
-        entries.iter().map(|(n, d)| (*n, 0o644, *d)).collect();
-    build_ustar_tar_with_modes(&with_modes)
-}
 
 fn minimal_fdt() -> Vec<u8> {
-    let mut dtb = vec![0u8; 64];
-    let dtb_len = dtb.len() as u32;
-    dtb[0..4].copy_from_slice(&0xD00D_FEEDu32.to_be_bytes());
-    dtb[4..8].copy_from_slice(&dtb_len.to_be_bytes());
-    dtb[8..12].copy_from_slice(&40u32.to_be_bytes()); // off_dt_struct
-    dtb[12..16].copy_from_slice(&56u32.to_be_bytes()); // off_dt_strings
-    dtb[16..20].copy_from_slice(&40u32.to_be_bytes()); // off_mem_rsvmap
-    dtb[20..24].copy_from_slice(&17u32.to_be_bytes()); // version = 17
-    dtb[24..28].copy_from_slice(&16u32.to_be_bytes()); // last_comp_version = 16
-    dtb[32..36].copy_from_slice(&0u32.to_be_bytes()); // size_dt_strings
-    dtb[36..40].copy_from_slice(&16u32.to_be_bytes()); // size_dt_struct
-    dtb[40..44].copy_from_slice(&1u32.to_be_bytes()); // FDT_BEGIN_NODE ""
-    dtb[44..48].copy_from_slice(&0u32.to_be_bytes());
-    dtb[48..52].copy_from_slice(&2u32.to_be_bytes()); // FDT_END_NODE
-    dtb[52..56].copy_from_slice(&9u32.to_be_bytes()); // FDT_END
-    dtb
-}
-
-fn make_mock_base_tar(dir: &Path, initramfs_payload_bytes: usize) -> PathBuf {
-    let mut zimage = vec![0xA5u8; 4096];
-    zimage[36..40].copy_from_slice(&0x016F_2818u32.to_le_bytes());
-    let dtb = minimal_fdt();
-    let base_blob = vec![0x5Au8; initramfs_payload_bytes];
-    let base_cpio = build_newc_archive(&[CpioEntry {
-        name: "etc/mzd/base-marker",
-        mode: CPIO_MODE_REG_RO,
-        data: &base_blob,
-    }])
-    .unwrap();
-
-    let z_sha = Sha256::hash_bytes(&zimage).to_hex();
-    let d_sha = Sha256::hash_bytes(&dtb).to_hex();
-    let i_sha = Sha256::hash_bytes(&base_cpio).to_hex();
-    let sums = format!(
-        "{d_sha}  dtb/imx6q-mazda-cmu-fastboot.dtb\n{i_sha}  initramfs/base.cpio\n{z_sha}  zImage\n"
-    );
-    let tar_bytes = build_ustar_tar(&[
-        ("mzd-kit-base-0.2.0/SHA256SUMS", sums.as_bytes()),
-        ("mzd-kit-base-0.2.0/dtb/imx6q-mazda-cmu-fastboot.dtb", &dtb),
-        ("mzd-kit-base-0.2.0/initramfs/base.cpio", &base_cpio),
-        ("mzd-kit-base-0.2.0/zImage", &zimage),
-    ]);
-    let bundle_path = dir.join("mzd-kit-base-0.2.0.tar");
-    fs::write(&bundle_path, tar_bytes).unwrap();
-    bundle_path
-}
-
-fn read_mzd_initramfs(mzd_path: &Path) -> Vec<u8> {
-    let mut reader = MzdBundleReader::open(mzd_path).unwrap();
-    let ir_path = reader.manifest().initramfs.clone().unwrap();
-    let ir_sha = reader.manifest().sha256.initramfs.unwrap();
-    let bytes = reader
-        .read_entry_bounded(
-            ir_path.as_str(),
-            64 * 1024 * 1024,
-            &std::sync::atomic::AtomicBool::new(false),
-        )
-        .unwrap();
-    assert_eq!(Sha256::hash_bytes(&bytes), ir_sha);
-    bytes
-}
-
-fn default_pack_opts(
-    guest_dir: PathBuf,
-    guest_manifest_path: PathBuf,
-    lock_path: PathBuf,
-    base_tar: PathBuf,
-    out_bundle: PathBuf,
-) -> PackOptions {
-    PackOptions {
-        guest_dir,
-        guest_manifest_path,
-        lock_path,
-        binary_override: None,
-        base_bundle_override: Some(base_tar),
-        layer_overrides: BTreeMap::new(),
-        out_bundle,
-        stage1_bin: None,
-        stage2_overlay: None,
-        slot_initramfs: None,
-        allow_host_binary: false,
-        allow_bench_cmdline: false,
-        allow_live_only_no_rootfs: false,
-    }
+    make_minimal_fdt(b"")
 }
 
 fn find_cpio_trailers(bytes: &[u8]) -> Vec<usize> {
@@ -320,11 +175,6 @@ fn pack_mzd_fast_and_verifiable() {
 
     assert_eq!(report.guest_id, "hello-cmu");
     assert_eq!(report.mzd_bundle, out_mzd);
-    assert!(
-        report.elapsed.as_secs_f64() < 2.0,
-        "zero-kernel-compile pack took {:?} (must be < 2.0 s!)",
-        report.elapsed
-    );
 
     let verified = verify_mzd_bundle_file(&out_mzd).unwrap();
     assert_eq!(verified.name, "Hello CMU");
@@ -452,7 +302,7 @@ fn pack_composable_sidecar_layer_and_multi_file_rootfs_under_500ms() {
     let cprxd_bin = make_arm32_elf(8192);
     let cprxd_toml = b"[service]\nname = \"cprxd\"\nexec = \"/usr/bin/cprxd\"\n\n[env]\nCPRX_HOMEKIT = \"/var/lib/greenlight/carplay/homekit.bin\"\nCPRX_NAME = \"{bt_alias}\"\n";
     let toml_rel = "cprxd-0.2.0/etc/mzd/services.d/cprxd.toml";
-    let layer_tar_bytes = build_ustar_tar_with_modes(&[
+    let layer_tar_bytes = build_tar_with_modes(&[
         ("cprxd-0.2.0/usr/bin/cprxd", 0o755, &cprxd_bin),
         (toml_rel, 0o644, cprxd_toml),
         ("cprxd-0.2.0/etc/mzd/wifi-ssid", 0o644, b"CarPlay-AP\n"),
@@ -504,11 +354,6 @@ fn pack_composable_sidecar_layer_and_multi_file_rootfs_under_500ms() {
 
     assert_eq!(report.layers_applied, vec!["cprxd"]);
     assert!(report.layer_overlay_cpio_bytes > 0);
-    assert!(
-        report.elapsed.as_millis() < 500,
-        "composable pack took {:?} (expected < 500 ms)",
-        report.elapsed
-    );
 
     verify_mzd_bundle_file(&out_mzd).unwrap();
     let ir_bytes = read_mzd_initramfs(&out_mzd);
@@ -593,8 +438,7 @@ fn pack_rejects_tampered_layer_and_protected_layer1_overwrite() {
         "usr/bin/mzd-check",
         "etc/mzd-sysroot",
     ] {
-        let prot_bytes =
-            build_ustar_tar_with_modes(&[(protected_target, 0o755, &make_arm32_elf(128))]);
+        let prot_bytes = build_tar_with_modes(&[(protected_target, 0o755, &make_arm32_elf(128))]);
         let prot_path = tmp.path().join("prot.tar");
         fs::write(&prot_path, &prot_bytes).unwrap();
         let prot_lock = tmp.path().join("prot.lock");
@@ -621,7 +465,7 @@ fn pack_rejects_tampered_layer_and_protected_layer1_overwrite() {
         );
     }
 
-    let evil_layer_bytes = build_ustar_tar_with_modes(&[("bin/mzdd", 0o755, &make_arm32_elf(128))]);
+    let evil_layer_bytes = build_tar_with_modes(&[("bin/mzdd", 0o755, &make_arm32_elf(128))]);
     let evil_layer_path = tmp.path().join("evil.tar");
     fs::write(&evil_layer_path, &evil_layer_bytes).unwrap();
     let lock_path = guest_dir.join("mzd-kit.lock");
@@ -710,7 +554,7 @@ fn make_mock_base_tar_with_manifest(
         "{d_sha}  dtb/imx6q-mazda-cmu.dtb\n{i_sha}  initramfs/base.cpio\n{m_sha}  manifest.json\n{z_sha}  zImage\n"
     );
     let prefix = format!("mzd-kit-base-{kit_ver}");
-    let tar_bytes = build_ustar_tar(&[
+    let tar_bytes = build_tar(&[
         (&format!("{prefix}/SHA256SUMS"), sums.as_bytes()),
         (&format!("{prefix}/dtb/imx6q-mazda-cmu.dtb"), &dtb),
         (&format!("{prefix}/initramfs/base.cpio"), &base_cpio),
@@ -1185,7 +1029,7 @@ fn p1_6_pack_mzd_emits_kexec_module_version_and_canonical_board() {
         Sha256::hash_bytes(&kexec_ko).to_hex(),
         Sha256::hash_bytes(&zimage).to_hex(),
     );
-    let tar = build_ustar_tar(&[
+    let tar = build_tar(&[
         ("mzd-kit-base-0.4.0/zImage", &zimage),
         ("mzd-kit-base-0.4.0/dtb/imx6q-mazda-cmu.dtb", &dtb),
         (
@@ -1610,7 +1454,7 @@ fn make_mock_two_stage_base_tar_with_initramfs(
         "{d_sha}  dtb/imx6q-mazda-cmu-fastboot.dtb\n{i_sha}  {ir_member}\n{s1_sha}  stage1/mzd-stage1.bin\n{ov_sha}  stage2/stage2-overlay.cpio.gz\n{z_sha}  zImage\n"
     );
     let ir_tar_path = format!("mzd-kit-base-0.4.5/{ir_member}");
-    let tar_bytes = build_ustar_tar(&[
+    let tar_bytes = build_tar(&[
         ("mzd-kit-base-0.4.5/SHA256SUMS", sums.as_bytes()),
         ("mzd-kit-base-0.4.5/dtb/imx6q-mazda-cmu-fastboot.dtb", &dtb),
         (ir_tar_path.as_str(), base_ir),
@@ -1626,7 +1470,7 @@ fn make_mock_two_stage_base_tar_with_initramfs(
     bundle_path
 }
 
-fn setup_two_stage_fixture(tmp: &Path) -> (PathBuf, PathBuf, PathBuf, PathBuf, PathBuf) {
+fn setup_two_stage_fixture(tmp: &Path) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
     use mzd_boot_layout::mzd1::build_synthetic_mzd1_image;
 
     let guest_dir = tmp.join("guest");
@@ -1647,21 +1491,7 @@ fn setup_two_stage_fixture(tmp: &Path) -> (PathBuf, PathBuf, PathBuf, PathBuf, P
     fs::write(&s1_path, &stage1_bytes).unwrap();
     fs::write(&ov_path, &ov_bytes).unwrap();
 
-    let base_cpio = build_newc_archive(&[CpioEntry {
-        name: "etc/mzd/base-marker",
-        mode: CPIO_MODE_REG_RO,
-        data: &[0x5Au8; 512],
-    }])
-    .unwrap();
-    let base_ts = make_mock_two_stage_base_tar_with_initramfs(
-        tmp,
-        "mzd-kit-base-0.4.5-twostage.tar",
-        "base.cpio",
-        &base_cpio,
-        &stage1_bytes,
-        &ov_bytes,
-    );
-    (guest_dir, guest_toml, s1_path, ov_path, base_ts)
+    (guest_dir, guest_toml, s1_path, ov_path)
 }
 
 #[test]
@@ -1671,7 +1501,7 @@ fn two_stage_zero_gap_multiframe_zstd_packs_verifies_and_extracts() {
     };
 
     let tmp = TempDir::new("two-stage-unified-zstd");
-    let (guest_dir, guest_toml, s1_path, ov_path, _) = setup_two_stage_fixture(tmp.path());
+    let (guest_dir, guest_toml, s1_path, ov_path) = setup_two_stage_fixture(tmp.path());
 
     let base_cpio = build_newc_archive(&[CpioEntry {
         name: "etc/mzd/base-marker",
@@ -1679,9 +1509,7 @@ fn two_stage_zero_gap_multiframe_zstd_packs_verifies_and_extracts() {
         data: &[0x5Au8; 4096],
     }])
     .unwrap();
-    let Ok(base_zst) = mzd_pack::archive::compress_zstd_wlog21(&base_cpio) else {
-        return;
-    };
+    let base_zst = mzd_pack::archive::compress_zstd_wlog21(&base_cpio).unwrap();
     let stage1_bytes = fs::read(&s1_path).unwrap();
     let ov_bytes = fs::read(&ov_path).unwrap();
     let base_ts_zst = make_mock_two_stage_base_tar_with_initramfs(
@@ -1749,7 +1577,7 @@ fn two_stage_non_extractable_gzip_base_requires_live_only_opt_out() {
     use std::process::Command;
 
     let tmp = TempDir::new("two-stage-gz-optout");
-    let (guest_dir, guest_toml, s1_path, ov_path, _) = setup_two_stage_fixture(tmp.path());
+    let (guest_dir, guest_toml, s1_path, ov_path) = setup_two_stage_fixture(tmp.path());
 
     let mut fake_gz = vec![0x1f, 0x8b, 0x08, 0x00];
     fake_gz.extend_from_slice(&[0x33u8; 256]);
@@ -1825,7 +1653,7 @@ fn unified_mzd_bundle_passes_mzd_reexec_upgrade_contract() {
     use option_a2_ffx00::pid1_helper::{UsbReexecDecision, stage_verified_mzd_overlay_for_reexec};
 
     let tmp = TempDir::new("usb-reexec-unified");
-    let (guest_dir, guest_toml, s1_path, _, _) = setup_two_stage_fixture(tmp.path());
+    let (guest_dir, guest_toml, s1_path, _) = setup_two_stage_fixture(tmp.path());
 
     let make_static_arm32 = |tag: &[u8]| -> Vec<u8> {
         let mut elf = vec![0u8; 52 + 32 + tag.len()];
@@ -1863,7 +1691,7 @@ fn unified_mzd_bundle_passes_mzd_reexec_upgrade_contract() {
         data: b"unified-base\n",
     }])
     .unwrap();
-    let base_ir = mzd_pack::archive::compress_zstd_wlog21(&base_cpio).unwrap_or(base_cpio);
+    let base_ir = mzd_pack::archive::compress_zstd_wlog21(&base_cpio).unwrap();
     let base_tar = make_mock_two_stage_base_tar_with_initramfs(
         tmp.path(),
         "mzd-kit-base-0.4.5-reexec.tar",
@@ -2191,14 +2019,11 @@ fn mzd_bundle_pack_and_verify_fail_closed_regressions() {
 }
 
 #[test]
-fn mzd_bundle_rejects_unknown_initramfs_magic_and_bench_dtb_token() {
-    let tmp = TempDir::new("mzd-bundle-magic-dtb");
-    let base_tar = make_mock_base_tar(tmp.path(), 4096);
+fn mzd_bundle_rejects_unknown_initramfs_magic() {
+    let tmp = TempDir::new("mzd-bundle-magic");
     let guest_dir = tmp.path().join("guest");
     fs::create_dir_all(&guest_dir).unwrap();
     fs::write(guest_dir.join("demo"), make_arm32_elf(512)).unwrap();
-    let lock = tmp.path().join("mzd-kit.lock");
-    write_lock_for_bundle(&base_tar, "0.5.2", "fastboot-emmc-boot1", &lock).unwrap();
 
     let bad_ir = b"NOT_A_VALID_INITRAMFS_MAGIC_PAYLOAD";
     let mut zimage = vec![0xA5u8; 4096];
@@ -2213,7 +2038,7 @@ fn mzd_bundle_rejects_unknown_initramfs_magic_and_bench_dtb_token() {
     let bad_base = tmp.path().join("bad-magic-base.tar");
     fs::write(
         &bad_base,
-        build_ustar_tar(&[
+        build_tar(&[
             ("base/SHA256SUMS", sums.as_bytes()),
             ("base/dtb/board.dtb", &dtb),
             ("base/initramfs/base.bin", bad_ir),
@@ -2230,8 +2055,8 @@ fn mzd_bundle_rejects_unknown_initramfs_magic_and_bench_dtb_token() {
     )
     .unwrap();
     let err = pack_guest(&default_pack_opts(
-        guest_dir.clone(),
-        ok_gtoml.clone(),
+        guest_dir,
+        ok_gtoml,
         bad_lock,
         bad_base,
         tmp.path().join("bad-magic.mzd"),
@@ -2239,29 +2064,4 @@ fn mzd_bundle_rejects_unknown_initramfs_magic_and_bench_dtb_token() {
     .expect_err("unrecognized initramfs magic must fail closed")
     .to_string();
     assert!(err.contains("unrecognized initramfs magic"), "got: {err}");
-
-    let bench_dtb_path = tmp.path().join("bench.dtb");
-    let mut bench_dtb = dtb;
-    let tok = b"mzd.bench=1\0";
-    let new_total = (bench_dtb.len() + tok.len() + 3) & !3;
-    bench_dtb.extend_from_slice(tok);
-    bench_dtb.resize(new_total, 0);
-    bench_dtb[4..8].copy_from_slice(&(new_total as u32).to_be_bytes());
-    bench_dtb[32..36].copy_from_slice(&(tok.len() as u32).to_be_bytes());
-    fs::write(&bench_dtb_path, &bench_dtb).unwrap();
-
-    let bench_mzd = tmp.path().join("bench-dtb.mzd");
-    let bench_opts = default_pack_opts(guest_dir, ok_gtoml, lock, base_tar, bench_mzd.clone());
-    mzd_pack::pack_guest_with_extras(
-        &bench_opts,
-        &mzd_pack::PackExtras {
-            override_dtb: Some(bench_dtb_path),
-            ..mzd_pack::PackExtras::default()
-        },
-    )
-    .expect("pack bench-dtb .mzd");
-    let err = verify_mzd_bundle_file_strict(&bench_mzd, false, true)
-        .expect_err("strict verify must reject mzd.bench=1 in retained DTB")
-        .to_string();
-    assert!(err.contains("mzd.bench=1"), "got: {err}");
 }

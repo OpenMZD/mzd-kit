@@ -29,13 +29,12 @@ pub use base::{
 pub use bsp::{
     ArtifactReport, BOOTSTRAP_BIN_TAR_PATH, BaseBundleOptions, OwnedCpioEntry,
     SlotInitramfsOptions, Stage1PackOptions, Stage1Report, decode_initramfs_stream,
-    is_usb_wifi_firmware, pack_base_bundle, pack_layer_tarball, pack_slot_initramfs,
-    pack_stage1_bin, pack_stage2_overlay, parse_all_newc_entries, verify_stage1_bin,
-    verify_static_arm32_elf,
+    is_usb_wifi_firmware, pack_base_bundle, pack_slot_initramfs, pack_stage1_bin,
+    pack_stage2_overlay, parse_all_newc_entries, verify_stage1_bin, verify_static_arm32_elf,
 };
 pub use overlay::{
-    append_compressed_overlay_to_initramfs, append_overlay_to_initramfs, build_guest_overlay_cpio,
-    build_guest_overlay_cpio_with_binary, build_layers_overlay_cpio, validate_overlay_target_path,
+    append_overlay_to_initramfs, build_guest_overlay_cpio, build_guest_overlay_cpio_with_binary,
+    build_layers_overlay_cpio, validate_overlay_target_path,
 };
 pub use pack::{PackExtras, pack_guest, pack_guest_with_extras};
 pub use verify::{
@@ -46,6 +45,8 @@ pub use verify::{
 use crate::archive::TarError;
 use crate::compat::CompatWarning;
 use crate::manifest::PackManifestError;
+use goblin::elf::Elf;
+use goblin::elf::header::{EI_CLASS, EI_DATA, ELFCLASS32, ELFDATA2LSB, EM_ARM};
 use mzd_boot_kexec::manifest::BootManifest;
 use mzd_boot_kexec::sha256::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -127,16 +128,14 @@ pub enum PackError {
     Safety(String),
 }
 
-/// Verify that `bytes` is a 32-bit little-endian ARM ELF (`ELFCLASS32`, `ELFDATA2LSB`, `EM_ARM = 40`).
+/// Verify via `goblin` that `bytes` is a 32-bit little-endian ARM ELF (`ELFCLASS32`,
+/// `ELFDATA2LSB`, `EM_ARM = 40`).
 pub fn is_valid_arm32_elf(bytes: &[u8]) -> bool {
-    if bytes.len() < 52 {
-        return false;
-    }
-    if &bytes[0..4] != b"\x7fELF" || bytes[4] != 1 || bytes[5] != 1 {
-        return false;
-    }
-    let e_machine = u16::from_le_bytes([bytes[18], bytes[19]]);
-    e_machine == 40
+    Elf::parse_header(bytes).is_ok_and(|hdr| {
+        hdr.e_ident[EI_CLASS] == ELFCLASS32
+            && hdr.e_ident[EI_DATA] == ELFDATA2LSB
+            && hdr.e_machine == EM_ARM
+    })
 }
 
 pub(crate) fn sha256_bytes(data: &[u8]) -> Digest {
@@ -161,20 +160,4 @@ pub(crate) fn read_regular_no_symlink(path: &Path, max_bytes: usize) -> Result<V
         )));
     }
     fs::read(path).map_err(|e| PackError::Io(format!("read {}: {e}", path.display())))
-}
-
-pub(crate) fn write_file_strict(path: &Path, bytes: &[u8]) -> Result<(), PackError> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| PackError::Io(format!("mkdir {}: {e}", parent.display())))?;
-    }
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && meta.file_type().is_symlink()
-    {
-        return Err(PackError::Safety(format!(
-            "refusing to overwrite symlink: {}",
-            path.display()
-        )));
-    }
-    fs::write(path, bytes).map_err(|e| PackError::Io(format!("write {}: {e}", path.display())))
 }

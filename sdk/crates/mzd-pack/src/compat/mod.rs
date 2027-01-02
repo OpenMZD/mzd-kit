@@ -224,53 +224,45 @@ fn check_cargo_sdk_versions(
                             .unwrap_or_else(|| format!(">= {MIN_PROTOCOL_V1_BASE}"))
                     ),
                 });
-            } else if let Some(kv) = effective_kit_ver {
-                if cv.major != kv.major {
-                    warnings.push(CompatWarning {
-                        code: "CRATE_MAJOR_MISMATCH",
-                        message: format!(
-                            "{crate_name} {cv} (from {src_label}) has a different major version than mzd-kit-base {kv}; \
-                             verify wire compatibility in docs/VERSIONING.md"
-                        ),
-                    });
-                } else {
-                    if tool.major == 0 && cv.major == 0 && cv.minor > tool.minor {
-                        warnings.push(CompatWarning {
-                            code: "CRATE_NEWER_THAN_TOOL",
-                            message: format!(
-                                "{crate_name} {cv} (from {src_label}) is newer than this mzd-kit toolchain ({tool}) \
-                                 paired with mzd-kit-base {kv}; verify compatibility in docs/VERSIONING.md or upgrade host tools"
-                            ),
-                        });
-                    }
-                    if crate_name == "mzd-protocol"
-                        && cv >= MIN_EXTENDED_TELEMETRY_RELEASE
-                        && kv < MIN_EXTENDED_TELEMETRY_RELEASE
-                    {
-                        warnings.push(CompatWarning {
-                            code: "CRATE_BASE_MINOR_DRIFT",
-                            message: format!(
-                                "mzd-protocol {cv} (from {src_label}) targets 0.4.0+ features (extended telemetry, \
-                                 maintenance, 31 vehicle settings) while mzd-kit-base is {kv} (< 0.4.0); \
-                                 older base bundles safely ignore/reject unknown additive opcodes, or upgrade mzd-kit-base to >= 0.4.0 (see docs/VERSIONING.md)"
-                            ),
-                        });
-                    }
-                }
-            } else if (tool.major == 0 && cv.major >= 1) || cv.major > tool.major {
+                continue;
+            }
+            let major_mismatch = match effective_kit_ver {
+                Some(kv) => cv.major != kv.major,
+                None => (tool.major == 0 && cv.major >= 1) || cv.major > tool.major,
+            };
+            if major_mismatch {
+                let target_desc = effective_kit_ver
+                    .map(|kv| format!("mzd-kit-base {kv}"))
+                    .unwrap_or_else(|| format!("this mzd-kit toolchain ({tool})"));
                 warnings.push(CompatWarning {
                     code: "CRATE_MAJOR_MISMATCH",
                     message: format!(
-                        "{crate_name} {cv} (from {src_label}) has a newer major version than this mzd-kit toolchain ({tool}); \
-                         upgrade host tools and verify docs/VERSIONING.md"
+                        "{crate_name} {cv} (from {src_label}) has a different major version than {target_desc}; \
+                         verify wire compatibility in docs/VERSIONING.md"
                     ),
                 });
-            } else if tool.major == 0 && cv.major == 0 && cv.minor > tool.minor {
+                continue;
+            }
+            if tool.major == 0 && cv.major == 0 && cv.minor > tool.minor {
                 warnings.push(CompatWarning {
                     code: "CRATE_NEWER_THAN_TOOL",
                     message: format!(
                         "{crate_name} {cv} (from {src_label}) is newer than this mzd-kit toolchain ({tool}); \
                          verify compatibility in docs/VERSIONING.md or upgrade host tools"
+                    ),
+                });
+            }
+            if let Some(kv) = effective_kit_ver
+                && crate_name == "mzd-protocol"
+                && cv >= MIN_EXTENDED_TELEMETRY_RELEASE
+                && kv < MIN_EXTENDED_TELEMETRY_RELEASE
+            {
+                warnings.push(CompatWarning {
+                    code: "CRATE_BASE_MINOR_DRIFT",
+                    message: format!(
+                        "mzd-protocol {cv} (from {src_label}) targets 0.4.0+ features (extended telemetry, \
+                         maintenance, 31 vehicle settings) while mzd-kit-base is {kv} (< 0.4.0); \
+                         older base bundles safely ignore/reject unknown additive opcodes, or upgrade mzd-kit-base to >= 0.4.0 (see docs/VERSIONING.md)"
                     ),
                 });
             }

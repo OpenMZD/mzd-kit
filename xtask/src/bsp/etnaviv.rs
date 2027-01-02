@@ -41,11 +41,13 @@ pub struct BuildEtnavivArgs {
     pub in_container: bool,
 }
 
-fn strip_armhf_elf(path: &Path) {
-    let _ = Command::new("arm-linux-gnueabihf-strip")
-        .args(["--strip-unneeded"])
-        .arg(path)
-        .status();
+fn strip_armhf_elf(path: &Path) -> Result<(), String> {
+    run_status(
+        Command::new("arm-linux-gnueabihf-strip")
+            .args(["--strip-unneeded"])
+            .arg(path),
+        &format!("strip {}", path.display()),
+    )
 }
 
 fn stage_etnaviv_libs(
@@ -78,7 +80,7 @@ fn stage_etnaviv_libs(
             .ok_or_else(|| format!("missing system armhf lib {sys_so}"))?;
         let dst = out_lib.join(sys_so);
         copy_file_mode(&found, &dst, 0o755)?;
-        strip_armhf_elf(&dst);
+        strip_armhf_elf(&dst)?;
     }
 
     let inst_lib = mesa_install.join("usr/lib/arm-linux-gnueabihf");
@@ -90,12 +92,12 @@ fn stage_etnaviv_libs(
     ] {
         let dst = out_lib.join(so);
         copy_file_mode(&inst_lib.join(so), &dst, 0o755)?;
-        strip_armhf_elf(&dst);
+        strip_armhf_elf(&dst)?;
     }
 
     let dri_dst = out_dri.join("etnaviv_dri.so");
     copy_file_mode(&inst_lib.join("dri/etnaviv_dri.so"), &dri_dst, 0o755)?;
-    strip_armhf_elf(&dri_dst);
+    strip_armhf_elf(&dri_dst)?;
     let imx_dri = out_dri.join("imx-drm_dri.so");
     let _ = fs::remove_file(&imx_dri);
     fs::hard_link(&dri_dst, &imx_dri).map_err(|e| format!("hard_link imx-drm_dri.so: {e}"))?;

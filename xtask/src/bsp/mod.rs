@@ -153,13 +153,9 @@ pub fn kernel_builder_default_tag(repo: &Path) -> Result<String, String> {
 fn resolve_kernel_builder_tag(
     repo: &Path,
     image_override: Option<&str>,
-    greenlight_env: Option<&str>,
     mzd_env: Option<&str>,
 ) -> Result<String, String> {
-    for cand in [image_override, greenlight_env, mzd_env]
-        .into_iter()
-        .flatten()
-    {
+    for cand in [image_override, mzd_env].into_iter().flatten() {
         if !cand.is_empty() {
             return Ok(cand.to_string());
         }
@@ -169,17 +165,15 @@ fn resolve_kernel_builder_tag(
 
 /// Resolve and ensure the ARMv7 kernel/BSP Docker builder image exists locally.
 ///
-/// Precedence: explicit CLI override > `GREENLIGHT_KERNEL_IMAGE` > `MZD_KERNEL_IMAGE` >
+/// Precedence: explicit CLI override > `MZD_KERNEL_IMAGE` >
 /// content-hashed `mzd-kernel-builder:<sha12>` from `bsp/docker/Dockerfile.kernel-builder`.
 /// Builds the image automatically if the resolved tag is absent locally.
 pub fn ensure_kernel_builder_image(
     repo: &Path,
     image_override: Option<&str>,
 ) -> Result<String, String> {
-    let env_gl = std::env::var("GREENLIGHT_KERNEL_IMAGE").ok();
     let env_mzd = std::env::var("MZD_KERNEL_IMAGE").ok();
-    let tag =
-        resolve_kernel_builder_tag(repo, image_override, env_gl.as_deref(), env_mzd.as_deref())?;
+    let tag = resolve_kernel_builder_tag(repo, image_override, env_mzd.as_deref())?;
     let dockerfile = repo.join("bsp/docker/Dockerfile.kernel-builder");
     ensure_docker_image(&tag, &dockerfile, &repo.join("bsp/docker"))?;
     Ok(tag)
@@ -276,7 +270,6 @@ pub fn verify_elf_dt_needed_closure(
     root: &Path,
     lib_dirs: &[PathBuf],
     entry_elfs: &[PathBuf],
-    allowed_external: &BTreeSet<&str>,
 ) -> Result<usize, String> {
     let root_canon =
         fs::canonicalize(root).map_err(|e| format!("canonicalize {}: {e}", root.display()))?;
@@ -289,7 +282,7 @@ pub fn verify_elf_dt_needed_closure(
             continue;
         }
         for lib in elf_needed_libs(&canon)? {
-            if lib.starts_with("ld-linux") || allowed_external.contains(lib.as_str()) {
+            if lib.starts_with("ld-linux") {
                 continue;
             }
             let found = lib_dirs.iter().find_map(|d| {
@@ -314,6 +307,94 @@ pub fn verify_elf_dt_needed_closure(
     Ok(visited.len())
 }
 
+/// Resolved image tag and Cargo cache volumes for `bsp/docker/Dockerfile.rust-armhf`.
+pub struct RustArmhfDockerEnv {
+    pub image_tag: String,
+    pub reg_vol: String,
+    pub git_vol: String,
+    pub target_vol: String,
+}
+
+/// Resolve and ensure the Bookworm ARMv7 Rust cross-builder Docker image and Cargo cache volumes.
+pub fn ensure_rust_armhf_docker_env(
+    repo: &Path,
+    image_override: Option<&str>,
+) -> Result<RustArmhfDockerEnv, String> {
+    let dockerfile = repo.join("bsp/docker/Dockerfile.rust-armhf");
+    let df_hash = sha256_file(&dockerfile)?;
+    let image_tag = image_override
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| {
+            std::env::var("MZD_ARMHF_IMAGE")
+                .ok()
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| format!("mzd-kit-armhf:{}", &df_hash[..12]));
+    ensure_docker_image(&image_tag, &dockerfile, &repo.join("bsp/docker"))?;
+
+    let reg_vol = std::env::var("GREENLIGHT_CARGO_REG_VOL")
+        .unwrap_or_else(|_| "mzd-cargo-registry".to_string());
+    let git_vol =
+        std::env::var("GREENLIGHT_CARGO_GIT_VOL").unwrap_or_else(|_| "mzd-cargo-git".to_string());
+    let target_vol = std::env::var("MZD_CARGO_TARGET_DIR")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "mzd-kit-cargo-target-armhf".to_string());
+
+    Ok(RustArmhfDockerEnv {
+        image_tag,
+        reg_vol,
+        git_vol,
+        target_vol,
+    })
+}
+
+/// Run a command inside a `Dockerfile.rust-armhf` container with repo mounted `/src:ro` and
+/// Cargo cache volumes attached, copy `container_src` out to `host_dst`, and always remove the
+/// container.
+pub fn run_rust_armhf_docker_and_cp(
+    repo: &Path,
+    env: &RustArmhfDockerEnv,
+    inner_cmd: &[&str],
+    container_src: &str,
+    host_dst: &Path,
+    label: &str,
+) -> Result<(), String> {
+    let cid = run_capture(
+        Command::new("docker")
+            .args(["create", "-v"])
+            .arg(format!("{}:/src:ro", repo.display()))
+            .args(["-v", &format!("{}:/usr/local/cargo/registry", env.reg_vol)])
+            .args(["-v", &format!("{}:/usr/local/cargo/git", env.git_vol)])
+            .args(["-v", &format!("{}:/cargo-target", env.target_vol)])
+            .args([
+                "-e",
+                "CARGO_TARGET_DIR=/cargo-target",
+                "-w",
+                "/src",
+                &env.image_tag,
+            ])
+            .args(inner_cmd),
+        &format!("docker create ({label})"),
+    )?;
+
+    let res = (|| -> Result<(), String> {
+        run_status(
+            Command::new("docker").args(["start", "-a", &cid]),
+            &format!("docker start ({label})"),
+        )?;
+        run_status(
+            Command::new("docker")
+                .args(["cp", &format!("{cid}:{container_src}")])
+                .arg(host_dst),
+            &format!("docker cp ({label})"),
+        )
+    })();
+    let _ = Command::new("docker").args(["rm", "-f", &cid]).status();
+    res
+}
+
 /// Ensure a Linux Bookworm native-arch `xtask` binary exists for `--in-container` execution
 /// inside the kernel-builder container. Honors `MZD_CONTAINER_XTASK` when prebuilt; otherwise
 /// compiles `xtask` inside the Bookworm `rust:1.100.1` builder image and caches it atomically.
@@ -335,32 +416,7 @@ pub fn ensure_container_xtask(
         }
     }
 
-    let dockerfile = repo.join("bsp/docker/Dockerfile.rust-armhf");
-    let df_hash = sha256_file(&dockerfile)?;
-    let image_tag = rust_image_override
-        .map(String::from)
-        .or_else(|| {
-            std::env::var("GREENLIGHT_RUST_IMAGE")
-                .ok()
-                .filter(|s| !s.is_empty())
-        })
-        .or_else(|| {
-            std::env::var("MZD_ARMHF_IMAGE")
-                .ok()
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or_else(|| format!("mzd-kit-armhf:{}", &df_hash[..12]));
-    ensure_docker_image(&image_tag, &dockerfile, &repo.join("bsp/docker"))?;
-
-    let reg_vol = std::env::var("GREENLIGHT_CARGO_REG_VOL")
-        .unwrap_or_else(|_| "mzd-cargo-registry".to_string());
-    let git_vol =
-        std::env::var("GREENLIGHT_CARGO_GIT_VOL").unwrap_or_else(|_| "mzd-cargo-git".to_string());
-    let target_vol = std::env::var("MZD_CARGO_TARGET_DIR")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "mzd-kit-cargo-target-armhf".to_string());
-
+    let docker_env = ensure_rust_armhf_docker_env(repo, rust_image_override)?;
     let out_dir = repo.join("target/xtask-container");
     fs::create_dir_all(&out_dir).map_err(|e| format!("mkdir {}: {e}", out_dir.display()))?;
     let dest = out_dir.join("xtask");
@@ -373,41 +429,20 @@ pub fn ensure_container_xtask(
     }
     inner.extend(["-p", "xtask", "--bin", "xtask"]);
 
-    let cid = run_capture(
-        Command::new("docker")
-            .args(["create", "-v"])
-            .arg(format!("{}:/src:ro", repo.display()))
-            .args(["-v", &format!("{reg_vol}:/usr/local/cargo/registry")])
-            .args(["-v", &format!("{git_vol}:/usr/local/cargo/git")])
-            .args(["-v", &format!("{target_vol}:/cargo-target")])
-            .args([
-                "-e",
-                "CARGO_TARGET_DIR=/cargo-target",
-                "-w",
-                "/src",
-                &image_tag,
-            ])
-            .args(&inner),
-        "docker create xtask-container",
-    )?;
-
     let res = (|| -> Result<PathBuf, String> {
-        run_status(
-            Command::new("docker").args(["start", "-a", &cid]),
-            "build container xtask binary",
-        )?;
-        run_status(
-            Command::new("docker")
-                .args(["cp", &format!("{cid}:/cargo-target/debug/xtask")])
-                .arg(&tmp),
-            "docker cp xtask binary",
+        run_rust_armhf_docker_and_cp(
+            repo,
+            &docker_env,
+            &inner,
+            "/cargo-target/debug/xtask",
+            &tmp,
+            "xtask-container",
         )?;
         fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))
             .map_err(|e| format!("chmod xtask: {e}"))?;
         fs::rename(&tmp, &dest).map_err(|e| format!("rename xtask: {e}"))?;
         fs::canonicalize(&dest).map_err(|e| format!("canonicalize {}: {e}", dest.display()))
     })();
-    let _ = Command::new("docker").args(["rm", "-f", &cid]).status();
     if res.is_err() {
         let _ = fs::remove_file(&tmp);
     }
@@ -624,24 +659,19 @@ mod tests {
         let default_tag = kernel_builder_default_tag(repo).expect("default tag");
         assert_eq!(default_tag, expected_tag);
         assert_eq!(
-            resolve_kernel_builder_tag(repo, None, None, None).unwrap(),
+            resolve_kernel_builder_tag(repo, None, None).unwrap(),
             expected_tag
         );
         assert_eq!(
-            resolve_kernel_builder_tag(repo, Some(""), Some(""), Some("")).unwrap(),
+            resolve_kernel_builder_tag(repo, Some(""), Some("")).unwrap(),
             expected_tag
         );
         assert_eq!(
-            resolve_kernel_builder_tag(repo, None, None, Some("mzd:env")).unwrap(),
+            resolve_kernel_builder_tag(repo, None, Some("mzd:env")).unwrap(),
             "mzd:env"
         );
         assert_eq!(
-            resolve_kernel_builder_tag(repo, None, Some("gl:env"), Some("mzd:env")).unwrap(),
-            "gl:env"
-        );
-        assert_eq!(
-            resolve_kernel_builder_tag(repo, Some("cli:tag"), Some("gl:env"), Some("mzd:env"))
-                .unwrap(),
+            resolve_kernel_builder_tag(repo, Some("cli:tag"), Some("mzd:env")).unwrap(),
             "cli:tag"
         );
     }

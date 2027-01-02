@@ -1,20 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Reproducible BSP & sidecar artifact packers (`stage1`, `stage2-overlay`, `slot-initramfs`,
-//! `base-bundle`, and `layer`) powered by standard crates (`goblin`, `crc32fast`, `sha2`, `tar`,
-//! `zstd`, `flate2`, `lz4_flex`, `serde_json`, `walkdir`) and Stage 2 Rust crates.
+//! Reproducible BSP artifact packers (`stage1`, `stage2-overlay`, `slot-initramfs`, and
+//! `base-bundle`) plus shared CPIO stream parsing and firmware auditing helpers.
 
 #![forbid(unsafe_code)]
 
 use crate::archive::{
     MAX_BASE_TAR_BYTES, build_deterministic_tar, compress_gzip_deterministic, compress_lz4_legacy,
-    compress_zstd, compress_zstd_wlog21, decompress_gzip_bounded, decompress_lz4_legacy_bounded,
-    decompress_zstd_bounded,
+    compress_zstd, compress_zstd_wlog21, decompress_lz4_legacy_bounded, write_file_atomic,
 };
-use crate::manifest::validate_guest_id;
-use crate::overlay::validate_overlay_target_path;
 use crate::{
     MAX_SLOT_INITRAMFS_BYTES, MAX_STAGE2_OVERLAY_BYTES, PackError, read_regular_no_symlink,
-    write_file_strict,
+    sha256_bytes,
 };
 use goblin::elf::Elf;
 use goblin::elf::header::{EM_ARM, ET_DYN, ET_EXEC};
@@ -29,54 +25,131 @@ use option_a2_ffx00::cpio::{
     append_newc_entry,
 };
 use serde::Serialize;
-use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
-use tar::{Archive, EntryType};
 use walkdir::WalkDir;
 
 const MAX_SLOT_RAW_BYTES: usize = 16 * 1024 * 1024;
 const CPIO_MODE_SYMLINK: u32 = 0o120_777;
-const DEFAULT_BB_APPLETS: &[&str] = &[
-    "[",
-    "ash",
-    "cat",
-    "chmod",
-    "cp",
-    "dd",
-    "dmesg",
-    "echo",
-    "head",
-    "ln",
-    "ls",
-    "mkdir",
-    "mknod",
-    "mount",
-    "mv",
-    "printf",
-    "reboot",
-    "rm",
-    "rmdir",
-    "sh",
-    "sleep",
-    "switch_root",
-    "sync",
-    "test",
-    "tr",
-    "umount",
-    "usleep",
+
+pub(crate) const WL128X_NVS: &str = "lib/firmware/ti-connectivity/wl128x-nvs.bin";
+pub(crate) const WL128X_NVS_BYTES: usize = 1113;
+pub(crate) const SLOT_INITRAMFS_REQUIRED_FW: &[&str] = &[
+    WL128X_NVS,
+    "lib/firmware/ti-connectivity/TIInit_10.6.15.bts",
+    "lib/firmware/v4l-coda960-imx6q.bin",
+    "lib/firmware/regulatory.db",
 ];
 
-fn sha256_hex(data: &[u8]) -> String {
-    let digest = Sha256::digest(data);
-    let mut out = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{b:02x}");
+pub(crate) fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+pub(crate) fn norm_rel_posix(raw: &str) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in raw.trim_start_matches('/').split('/') {
+        match seg {
+            "" | "." => continue,
+            ".." => {
+                parts.pop()?;
+            }
+            other => parts.push(other),
+        }
     }
-    out
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+pub(crate) type CpioFileMap = BTreeMap<String, Vec<u8>>;
+pub(crate) type CpioLinkMap = BTreeMap<String, String>;
+
+pub(crate) fn index_cpio_entries(
+    entries: Vec<OwnedCpioEntry>,
+) -> Result<(CpioFileMap, CpioLinkMap), PackError> {
+    let mut files = BTreeMap::new();
+    let mut symlinks = BTreeMap::new();
+    for e in entries {
+        let Some(rel) = norm_rel_posix(&e.name) else {
+            continue;
+        };
+        let ftype = e.mode & 0o170_000;
+        if ftype == 0o100_000 {
+            files.insert(rel.clone(), e.data);
+            symlinks.remove(&rel);
+        } else if ftype == 0o120_000 {
+            let tgt = std::str::from_utf8(&e.data)
+                .map_err(|_| PackError::Integrity(format!("non-UTF-8 CPIO symlink `{rel}`")))?
+                .to_string();
+            symlinks.insert(rel.clone(), tgt);
+            files.remove(&rel);
+        }
+    }
+    Ok((files, symlinks))
+}
+
+pub(crate) fn resolve_confined_link<'a, V: AsRef<[u8]>>(
+    start: &str,
+    prefix: &str,
+    files: &'a BTreeMap<String, V>,
+    symlinks: &BTreeMap<String, String>,
+) -> Result<(String, &'a [u8]), String> {
+    let mut cur = start.to_string();
+    let mut seen = BTreeSet::new();
+    for _ in 0..8 {
+        if !prefix.is_empty() && !cur.starts_with(prefix) {
+            return Err(format!("/{start} escapes /{prefix}"));
+        }
+        if let Some(blob) = files.get(&cur) {
+            return Ok((cur, blob.as_ref()));
+        }
+        let Some(tgt) = symlinks.get(&cur) else {
+            return if symlinks.contains_key(start) {
+                Err(format!("/{start} is a dangling symlink"))
+            } else {
+                Err(format!("/{start} missing"))
+            };
+        };
+        if !seen.insert(cur.clone()) {
+            return Err(format!("/{start} symlink cycle"));
+        }
+        let joined = if tgt.starts_with('/') {
+            tgt.clone()
+        } else {
+            let dir = cur.rsplit_once('/').map_or("", |(d, _)| d);
+            format!("{dir}/{tgt}")
+        };
+        cur = norm_rel_posix(&joined).ok_or_else(|| format!("/{start} escapes root -> `{tgt}`"))?;
+    }
+    Err(format!("/{start} symlink chain > 8 hops"))
+}
+
+pub(crate) fn verify_required_firmware<V: AsRef<[u8]>>(
+    files: &BTreeMap<String, V>,
+    symlinks: &BTreeMap<String, String>,
+    required: &[&str],
+    label: &str,
+) -> Result<(), PackError> {
+    for &req in required {
+        let (tgt, blob) = resolve_confined_link(req, "lib/firmware/", files, symlinks)
+            .map_err(|e| PackError::Safety(format!("{label}: firmware check failed: {e}")))?;
+        if blob.is_empty() {
+            return Err(PackError::Safety(format!(
+                "{label}: firmware /{req} resolved to empty /{tgt}"
+            )));
+        }
+        if req == WL128X_NVS && blob.len() != WL128X_NVS_BYTES {
+            return Err(PackError::Safety(format!(
+                "{label}: /{req} resolved to /{tgt} ({} B, expected {WL128X_NVS_BYTES} B)",
+                blob.len()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Verify via `goblin` that `bytes` is a statically linked 32-bit LE ARM ELF executable/PIE
@@ -183,7 +256,7 @@ pub fn pack_stage1_bin(opts: &Stage1PackOptions<'_>) -> Result<Stage1Report, Pac
     image.extend_from_slice(&uboot);
 
     let payload_crc = crc32fast::hash(&image[MZD1_STUB_OFF..]);
-    let uboot_sha = Sha256::digest(&uboot);
+    let uboot_sha = sha256_bytes(&uboot).0;
 
     let mut hdr = [0u8; MZD1_HDR_LEN];
     hdr[0..4].copy_from_slice(&MZD1_MAGIC);
@@ -204,11 +277,11 @@ pub fn pack_stage1_bin(opts: &Stage1PackOptions<'_>) -> Result<Stage1Report, Pac
 
     let verified = parse_and_verify_mzd1_with_max(&image, opts.max_bytes)
         .map_err(|e| PackError::Integrity(format!("packed mzd-stage1.bin invalid: {e}")))?;
-    write_file_strict(opts.out_path, &image)?;
+    write_file_atomic(opts.out_path, &image, 0o644)?;
     Ok(Stage1Report {
         total_bytes: image.len(),
         header: verified,
-        sha256: sha256_hex(&image),
+        sha256: sha256_bytes(&image).to_hex(),
     })
 }
 
@@ -220,12 +293,8 @@ pub fn verify_stage1_bin(bin_path: &Path, max_bytes: usize) -> Result<Stage1Repo
     Ok(Stage1Report {
         total_bytes: bytes.len(),
         header: verified,
-        sha256: sha256_hex(&bytes),
+        sha256: sha256_bytes(&bytes).to_hex(),
     })
-}
-
-fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
-    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
 }
 
 /// Pack deterministic Pure-Stock-3.0.35 Stage 2 overlay (`stage2-overlay.cpio.gz` or `.cpio`).
@@ -284,12 +353,12 @@ pub fn pack_stage2_overlay(
             final_bytes.len()
         )));
     }
-    write_file_strict(out_path, &final_bytes)?;
+    write_file_atomic(out_path, &final_bytes, 0o644)?;
     Ok(ArtifactReport {
         out_path: out_path.to_path_buf(),
         bytes: final_bytes.len(),
         raw_bytes: Some(cpio.len()),
-        sha256: sha256_hex(&final_bytes),
+        sha256: sha256_bytes(&final_bytes).to_hex(),
     })
 }
 
@@ -297,34 +366,9 @@ pub fn pack_stage2_overlay(
 #[derive(Debug, Clone)]
 pub struct SlotInitramfsOptions {
     pub base_initramfs: Option<PathBuf>,
-    pub busybox_bin: Option<PathBuf>,
     pub firmware_dir: Option<PathBuf>,
     pub slot_init: PathBuf,
     pub out_path: PathBuf,
-}
-
-fn norm_rel_posix(raw: &str) -> Option<String> {
-    let mut parts: Vec<&str> = Vec::new();
-    for seg in raw.trim_start_matches('/').split('/') {
-        match seg {
-            "" | "." => continue,
-            ".." => {
-                parts.pop()?;
-            }
-            other => parts.push(other),
-        }
-    }
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join("/"))
-    }
-}
-
-fn want_slot_src_rel(rel: &str) -> bool {
-    rel == "bin/busybox"
-        || (rel.starts_with("bin/") && !rel[4..].contains('/'))
-        || rel.starts_with("lib/firmware/")
 }
 
 /// USB Wi-Fi dongle firmware (~12 MiB) stays out of the Stage 1 `slot-initramfs`; dongle drivers load
@@ -533,136 +577,33 @@ pub fn decode_initramfs_stream(
     Ok(out)
 }
 
-fn collect_slot_entries_into_maps(
-    entries: Vec<OwnedCpioEntry>,
-    files: &mut BTreeMap<String, (u32, Vec<u8>)>,
-    symlinks: &mut BTreeMap<String, String>,
-) -> Result<(), PackError> {
-    for e in entries {
-        let Some(rel) = norm_rel_posix(&e.name) else {
-            continue;
-        };
-        if !want_slot_src_rel(&rel) {
-            continue;
-        }
-        let ftype = e.mode & 0o170_000;
-        if ftype == 0o100_000 && (rel == "bin/busybox" || rel.starts_with("lib/firmware/")) {
-            let perm = match e.mode & 0o777 {
-                0 => 0o644,
-                p => p,
-            };
-            files.insert(rel.clone(), (perm, e.data));
-            symlinks.remove(&rel);
-        } else if ftype == 0o120_000 {
-            let tgt = std::str::from_utf8(&e.data)
-                .map_err(|_| PackError::Integrity("non-UTF-8 CPIO symlink".to_string()))?
-                .to_string();
-            if (rel.starts_with("bin/") && tgt == "busybox") || rel.starts_with("lib/firmware/") {
-                symlinks.insert(rel.clone(), tgt);
-                files.remove(&rel);
-            }
-        }
-    }
-    Ok(())
-}
-
-fn load_slot_base_archive(
+fn load_slot_base_firmware(
     path: &Path,
-    files: &mut BTreeMap<String, (u32, Vec<u8>)>,
-    symlinks: &mut BTreeMap<String, String>,
+    files: &mut CpioFileMap,
+    symlinks: &mut CpioLinkMap,
 ) -> Result<(), PackError> {
     let raw = read_regular_no_symlink(path, MAX_BASE_TAR_BYTES)?;
-    let is_cpio_or_compressed = raw.starts_with(CPIO_NEWC_MAGIC)
-        || raw.starts_with(CPIO_CRC_MAGIC)
-        || raw.starts_with(&[0x28, 0xB5, 0x2F, 0xFD])
-        || raw.starts_with(&[0x1F, 0x8B])
-        || raw.starts_with(&crate::archive::LZ4_LEGACY_MAGIC);
-    if is_cpio_or_compressed
-        && let Ok(entries) = decode_initramfs_stream(&raw, MAX_BASE_TAR_BYTES, false)
-    {
-        return collect_slot_entries_into_maps(entries, files, symlinks);
-    }
-    let decompressed;
-    let payload: &[u8] = if raw.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]) {
-        decompressed = decompress_zstd_bounded(&raw, MAX_BASE_TAR_BYTES)?;
-        &decompressed
-    } else if raw.starts_with(&[0x1F, 0x8B]) {
-        decompressed = decompress_gzip_bounded(&raw, MAX_BASE_TAR_BYTES)?;
-        &decompressed
-    } else {
-        &raw
-    };
-    let mut archive = Archive::new(Cursor::new(payload));
-    for entry in archive
-        .entries()
-        .map_err(|e| PackError::Integrity(format!("slot base tar open failed: {e}")))?
-    {
-        let mut entry =
-            entry.map_err(|e| PackError::Integrity(format!("slot base tar entry: {e}")))?;
-        let raw_p = entry
-            .path()
-            .map_err(|e| PackError::Integrity(format!("slot base tar path: {e}")))?;
-        let Some(rel) = raw_p.to_str().and_then(norm_rel_posix) else {
-            continue;
-        };
-        if !want_slot_src_rel(&rel) {
-            continue;
+    let entries = decode_initramfs_stream(&raw, MAX_BASE_TAR_BYTES, false)?;
+    let (base_files, base_links) = index_cpio_entries(entries)?;
+    for (rel, data) in base_files {
+        if rel.starts_with("lib/firmware/") {
+            files.insert(rel.clone(), data);
+            symlinks.remove(&rel);
         }
-        match entry.header().entry_type() {
-            EntryType::Regular if rel == "bin/busybox" || rel.starts_with("lib/firmware/") => {
-                let perm = entry.header().mode().unwrap_or(0o644) & 0o777;
-                let mut buf = Vec::new();
-                entry
-                    .read_to_end(&mut buf)
-                    .map_err(|e| PackError::Io(format!("read tar `{rel}`: {e}")))?;
-                files.insert(rel.clone(), (if perm == 0 { 0o644 } else { perm }, buf));
-                symlinks.remove(&rel);
-            }
-            EntryType::Symlink => {
-                if let Ok(Some(link)) = entry.link_name()
-                    && let Some(tgt) = link.to_str()
-                    && ((rel.starts_with("bin/") && tgt == "busybox")
-                        || rel.starts_with("lib/firmware/"))
-                {
-                    symlinks.insert(rel.clone(), tgt.to_string());
-                    files.remove(&rel);
-                }
-            }
-            _ => {}
+    }
+    for (rel, tgt) in base_links {
+        if rel.starts_with("lib/firmware/") {
+            symlinks.insert(rel.clone(), tgt);
+            files.remove(&rel);
         }
     }
     Ok(())
-}
-
-fn resolve_slot_fw<'a>(
-    rel: &str,
-    files: &'a BTreeMap<String, (u32, Vec<u8>)>,
-    symlinks: &BTreeMap<String, String>,
-) -> Option<(String, &'a [u8])> {
-    let mut cur = rel.to_string();
-    for _ in 0..8 {
-        if !cur.starts_with("lib/firmware/") {
-            return None;
-        }
-        if let Some((_, blob)) = files.get(&cur) {
-            return Some((cur, blob.as_slice()));
-        }
-        let tgt = symlinks.get(&cur)?;
-        let joined = if tgt.starts_with('/') {
-            tgt.clone()
-        } else {
-            let dir = cur.rsplit_once('/').map_or("", |(d, _)| d);
-            format!("{dir}/{tgt}")
-        };
-        cur = norm_rel_posix(&joined)?;
-    }
-    None
 }
 
 fn stage_slot_firmware_dir(
     fw_dir: &Path,
-    files: &mut BTreeMap<String, (u32, Vec<u8>)>,
-    symlinks: &mut BTreeMap<String, String>,
+    files: &mut CpioFileMap,
+    symlinks: &mut CpioLinkMap,
 ) -> Result<(), PackError> {
     let meta = fs::symlink_metadata(fw_dir)
         .map_err(|e| PackError::Io(format!("stat {}: {e}", fw_dir.display())))?;
@@ -699,7 +640,7 @@ fn stage_slot_firmware_dir(
         } else if ent.file_type().is_file() {
             let data = fs::read(ent.path())
                 .map_err(|e| PackError::Io(format!("read {}: {e}", ent.path().display())))?;
-            files.insert(rel.clone(), (0o644, data));
+            files.insert(rel.clone(), data);
             symlinks.remove(&rel);
         }
     }
@@ -707,11 +648,10 @@ fn stage_slot_firmware_dir(
 }
 
 fn finalize_and_audit_slot_firmware(
-    init_is_elf: bool,
-    files: &BTreeMap<String, (u32, Vec<u8>)>,
-    symlinks: &mut BTreeMap<String, String>,
+    files: &CpioFileMap,
+    symlinks: &mut CpioLinkMap,
 ) -> Result<(), PackError> {
-    let has = |k: &str, s: &BTreeMap<String, String>| files.contains_key(k) || s.contains_key(k);
+    let has = |k: &str, s: &CpioLinkMap| files.contains_key(k) || s.contains_key(k);
     if has("lib/firmware/vpu_fw_imx6q.bin", symlinks)
         && !has("lib/firmware/v4l-coda960-imx6q.bin", symlinks)
     {
@@ -744,9 +684,6 @@ fn finalize_and_audit_slot_firmware(
         );
     }
     for (rel, tgt) in symlinks.iter() {
-        if !rel.starts_with("lib/firmware/") {
-            continue;
-        }
         let joined = if tgt.starts_with('/') {
             tgt.clone()
         } else {
@@ -764,40 +701,17 @@ fn finalize_and_audit_slot_firmware(
             )));
         }
     }
-    const WL128X_NVS: &str = "lib/firmware/ti-connectivity/wl128x-nvs.bin";
-    let mut req_fw = vec![
-        WL128X_NVS,
-        "lib/firmware/ti-connectivity/TIInit_10.6.15.bts",
-        "lib/firmware/v4l-coda960-imx6q.bin",
-        "lib/firmware/regulatory.db",
-    ];
-    if !init_is_elf {
-        req_fw.push("lib/firmware/ti-connectivity/wl128x-fw-5-sr.bin");
-    }
-    for req in req_fw {
-        let Some((tgt, blob)) = resolve_slot_fw(req, files, symlinks) else {
-            return Err(PackError::Safety(format!(
-                "slot-initramfs missing required early-probe firmware: {req}"
-            )));
-        };
-        if blob.is_empty() {
-            return Err(PackError::Safety(format!(
-                "slot-initramfs firmware `{req}` resolved to empty file `{tgt}`"
-            )));
-        }
-        if req == WL128X_NVS && blob.len() != 1113 {
-            return Err(PackError::Safety(format!(
-                "slot-initramfs {req} resolves to {tgt} ({} bytes, expected 1113)",
-                blob.len()
-            )));
-        }
-    }
-    Ok(())
+    verify_required_firmware(
+        files,
+        symlinks,
+        SLOT_INITRAMFS_REQUIRED_FW,
+        "slot-initramfs",
+    )
 }
 
 fn emit_slot_cpio_and_compress(
-    files: &BTreeMap<String, (u32, Vec<u8>)>,
-    symlinks: &BTreeMap<String, String>,
+    files: &CpioFileMap,
+    symlinks: &CpioLinkMap,
     out_path: &Path,
 ) -> Result<ArtifactReport, PackError> {
     let mut dirs: BTreeSet<String> = [
@@ -834,8 +748,13 @@ fn emit_slot_cpio_and_compress(
     }
     let all_paths: BTreeSet<&String> = files.keys().chain(symlinks.keys()).collect();
     for rel in all_paths {
-        if let Some((perm, blob)) = files.get(rel) {
-            append_newc_entry(&mut cpio, ino, 0o100_000 | (perm & 0o777), 1, rel, blob)
+        if let Some(blob) = files.get(rel) {
+            let mode = if rel == "init" {
+                CPIO_MODE_REG_EXEC
+            } else {
+                0o100_644
+            };
+            append_newc_entry(&mut cpio, ino, mode, 1, rel, blob)
                 .map_err(|e| PackError::Safety(format!("slot CPIO file `{rel}`: {e}")))?;
         } else if let Some(tgt) = symlinks.get(rel) {
             append_newc_entry(&mut cpio, ino, CPIO_MODE_SYMLINK, 1, rel, tgt.as_bytes())
@@ -867,12 +786,12 @@ fn emit_slot_cpio_and_compress(
             final_bytes.len()
         )));
     }
-    write_file_strict(out_path, &final_bytes)?;
+    write_file_atomic(out_path, &final_bytes, 0o644)?;
     Ok(ArtifactReport {
         out_path: out_path.to_path_buf(),
         bytes: final_bytes.len(),
         raw_bytes: Some(cpio.len()),
-        sha256: sha256_hex(&final_bytes),
+        sha256: sha256_bytes(&final_bytes).to_hex(),
     })
 }
 
@@ -882,71 +801,35 @@ pub fn pack_slot_initramfs(opts: &SlotInitramfsOptions) -> Result<ArtifactReport
     if init_bytes.is_empty() {
         return Err(PackError::Safety("slot-init is empty".to_string()));
     }
-    let init_is_elf = init_bytes.starts_with(b"\x7fELF");
-    if opts.base_initramfs.is_none() {
-        if init_is_elf && opts.firmware_dir.is_none() {
-            return Err(PackError::Safety(
-                "slot-initramfs with static ELF --slot-init requires --base-initramfs or --firmware-dir"
-                    .to_string(),
-            ));
-        }
-        if !init_is_elf && (opts.busybox_bin.is_none() || opts.firmware_dir.is_none()) {
-            return Err(PackError::Safety(
-                "slot-initramfs requires --base-initramfs or both --busybox-bin and --firmware-dir"
-                    .to_string(),
-            ));
-        }
+    verify_static_arm32_elf(&init_bytes, "init")?;
+    if opts.base_initramfs.is_none() && opts.firmware_dir.is_none() {
+        return Err(PackError::Safety(
+            "slot-initramfs requires --base-initramfs or --firmware-dir".to_string(),
+        ));
     }
 
-    let mut files: BTreeMap<String, (u32, Vec<u8>)> = BTreeMap::new();
-    let mut symlinks: BTreeMap<String, String> = BTreeMap::new();
+    let mut files = CpioFileMap::new();
+    let mut symlinks = CpioLinkMap::new();
     if let Some(ref base) = opts.base_initramfs {
-        load_slot_base_archive(base, &mut files, &mut symlinks)?;
-    }
-    if let Some(ref bb) = opts.busybox_bin {
-        let bb_bytes = read_regular_no_symlink(bb, MAX_SLOT_RAW_BYTES)?;
-        files.insert("bin/busybox".to_string(), (0o755, bb_bytes));
-        symlinks.remove("bin/busybox");
+        load_slot_base_firmware(base, &mut files, &mut symlinks)?;
     }
     if let Some(ref fw_dir) = opts.firmware_dir {
         stage_slot_firmware_dir(fw_dir, &mut files, &mut symlinks)?;
     }
-    let is_dongle_fw = |k: &str| {
-        k.strip_prefix("lib/firmware/")
+    let is_excluded_fw = |k: &str| {
+        matches!(
+            k,
+            "lib/firmware/ti-connectivity/wl128x-fw-5-sr.bin"
+                | "lib/firmware/ti-connectivity/wl128x-fw-5-mr.bin"
+        ) || k
+            .strip_prefix("lib/firmware/")
             .is_some_and(is_usb_wifi_firmware)
     };
-    files.retain(|k, _| !is_dongle_fw(k));
-    symlinks.retain(|k, _| !is_dongle_fw(k));
+    files.retain(|k, _| !is_excluded_fw(k));
+    symlinks.retain(|k, _| !is_excluded_fw(k));
+    files.insert("init".to_string(), init_bytes);
 
-    if init_is_elf {
-        verify_static_arm32_elf(&init_bytes, "init")?;
-        files.retain(|k, _| !k.starts_with("bin/"));
-        symlinks.retain(|k, _| !k.starts_with("bin/"));
-        for wl_fw in [
-            "lib/firmware/ti-connectivity/wl128x-fw-5-sr.bin",
-            "lib/firmware/ti-connectivity/wl128x-fw-5-mr.bin",
-        ] {
-            files.remove(wl_fw);
-            symlinks.remove(wl_fw);
-        }
-    } else {
-        let Some((_, bb_data)) = files.get("bin/busybox") else {
-            return Err(PackError::Safety(
-                "slot-initramfs missing static /bin/busybox".to_string(),
-            ));
-        };
-        verify_static_arm32_elf(bb_data, "bin/busybox")?;
-        if let Some((perm, _)) = files.get_mut("bin/busybox") {
-            *perm = 0o755;
-        }
-        for app in DEFAULT_BB_APPLETS {
-            symlinks
-                .entry(format!("bin/{app}"))
-                .or_insert_with(|| "busybox".to_string());
-        }
-    }
-    files.insert("init".to_string(), (0o755, init_bytes));
-    finalize_and_audit_slot_firmware(init_is_elf, &files, &mut symlinks)?;
+    finalize_and_audit_slot_firmware(&files, &mut symlinks)?;
     emit_slot_cpio_and_compress(&files, &symlinks, &opts.out_path)
 }
 
@@ -1021,13 +904,12 @@ fn add_base_component(
     } else if key == "bootstrap_bin" {
         verify_static_arm32_elf(&data, BOOTSTRAP_BIN_TAR_PATH)?;
     }
-    let digest = sha256_hex(&data);
     components.insert(
         key.to_string(),
         BaseComponentJson {
             bytes: data.len(),
             path: rel.clone(),
-            sha256: digest,
+            sha256: sha256_bytes(&data).to_hex(),
         },
     );
     raw_entries.insert(rel, data);
@@ -1058,7 +940,7 @@ fn write_base_bundle_archive(
 
     let mut sums = String::new();
     for (rel, data) in &raw_entries {
-        sums.push_str(&format!("{}  {rel}\n", sha256_hex(data)));
+        sums.push_str(&format!("{}  {rel}\n", sha256_bytes(data).to_hex()));
     }
     raw_entries.insert("SHA256SUMS".to_string(), sums.into_bytes());
 
@@ -1089,12 +971,12 @@ fn write_base_bundle_archive(
             opts.out_bundle.display()
         )));
     };
-    write_file_strict(&opts.out_bundle, &final_bytes)?;
+    write_file_atomic(&opts.out_bundle, &final_bytes, 0o644)?;
     Ok(ArtifactReport {
         out_path: opts.out_bundle.clone(),
         bytes: final_bytes.len(),
         raw_bytes: None,
-        sha256: sha256_hex(&final_bytes),
+        sha256: sha256_bytes(&final_bytes).to_hex(),
     })
 }
 
@@ -1205,104 +1087,4 @@ pub fn pack_base_bundle(opts: &BaseBundleOptions) -> Result<ArtifactReport, Pack
         )?;
     }
     write_base_bundle_archive(opts, components, raw_entries)
-}
-
-/// Pack a deterministic composable sidecar layer tarball (`.tar.zst` / `.tar.gz` / `.tar`).
-pub fn pack_layer_tarball(
-    src_dir: &Path,
-    layer_id: &str,
-    version: Option<&str>,
-    out_path: &Path,
-) -> Result<ArtifactReport, PackError> {
-    validate_guest_id(layer_id)?;
-    let meta = fs::symlink_metadata(src_dir)
-        .map_err(|e| PackError::Io(format!("stat {}: {e}", src_dir.display())))?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return Err(PackError::Safety(format!(
-            "layer --dir must be a non-symlink directory: {}",
-            src_dir.display()
-        )));
-    }
-
-    let prefix = match version {
-        Some(v) if !v.is_empty() => format!("{layer_id}-{v}"),
-        _ => layer_id.to_string(),
-    };
-    let mut staged: BTreeMap<String, (u32, Vec<u8>)> = BTreeMap::new();
-    for ent in WalkDir::new(src_dir)
-        .follow_links(false)
-        .sort_by_file_name()
-    {
-        let ent = ent.map_err(|e| PackError::Io(format!("walk {}: {e}", src_dir.display())))?;
-        if ent.path() == src_dir || ent.file_type().is_dir() {
-            continue;
-        }
-        if ent.file_type().is_symlink() || !ent.file_type().is_file() {
-            return Err(PackError::Safety(format!(
-                "layer dir must contain only regular files: {}",
-                ent.path().display()
-            )));
-        }
-        let rel = ent
-            .path()
-            .strip_prefix(src_dir)
-            .map_err(|e| PackError::Io(format!("strip_prefix: {e}")))?
-            .to_str()
-            .ok_or_else(|| PackError::Safety("non-UTF-8 layer file path".to_string()))?
-            .replace('\\', "/");
-        validate_overlay_target_path(&rel)?;
-        let data = fs::read(ent.path())
-            .map_err(|e| PackError::Io(format!("read {}: {e}", ent.path().display())))?;
-        #[cfg(unix)]
-        let host_exec = {
-            use std::os::unix::fs::PermissionsExt;
-            (ent.metadata()
-                .map_err(|e| PackError::Io(format!("stat: {e}")))?
-                .permissions()
-                .mode()
-                & 0o111)
-                != 0
-        };
-        #[cfg(not(unix))]
-        let host_exec = false;
-        let mode = if host_exec || rel.starts_with("usr/bin/") || rel.starts_with("bin/") {
-            0o755u32
-        } else {
-            0o644u32
-        };
-        staged.insert(rel, (mode, data));
-    }
-    if staged.is_empty() {
-        return Err(PackError::Safety(format!(
-            "layer dir {} contains zero regular files",
-            src_dir.display()
-        )));
-    }
-    let mut sums = String::new();
-    for (rel, (_, data)) in &staged {
-        sums.push_str(&format!("{}  {rel}\n", sha256_hex(data)));
-    }
-    staged.insert("SHA256SUMS".to_string(), (0o644, sums.into_bytes()));
-
-    let tar_inputs: Vec<(String, u32, &[u8])> = staged
-        .iter()
-        .map(|(rel, (mode, data))| (format!("{prefix}/{rel}"), *mode, data.as_slice()))
-        .collect();
-    let tar_bytes = build_deterministic_tar(&tar_inputs)?;
-
-    let out_str = out_path.to_string_lossy();
-    let final_bytes = if out_str.ends_with(".tar.zst") {
-        compress_zstd(&tar_bytes, 19, None)?
-    } else if out_str.ends_with(".tar.gz") {
-        compress_gzip_deterministic(&tar_bytes)?
-    } else {
-        tar_bytes
-    };
-    write_file_strict(out_path, &final_bytes)?;
-    Ok(ArtifactReport {
-        out_path: out_path.to_path_buf(),
-        bytes: final_bytes.len(),
-        raw_bytes: None,
-        sha256: sha256_hex(&final_bytes),
-    })
 }

@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! `cargo xtask build-armhf-bins`: reproducible ARMv7-A hard-float & static musl Layer-1 builder.
 
-use crate::bsp::{ensure_docker_image, ensure_safe_out_dir, run_capture, run_status, sha256_file};
+use crate::bsp::{
+    ensure_rust_armhf_docker_env, ensure_safe_out_dir, run_rust_armhf_docker_and_cp, run_status,
+    sha256_file,
+};
 use clap::Args;
 use mzd_check::{
     check_elf_file_abi_only, check_elf_file_with_options, check_static_arm32_elf_file,
@@ -12,19 +15,98 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub const ALL_TARGETS: &[&str] = &[
-    "mzdd",
-    "mzdctl",
-    "mzd-init",
-    "mzd-net",
-    "mzd-diag",
-    "mzd-check",
-    "mzd-boot",
-    "mzd-bootstrap",
-    "mzd-carrier",
-    "option-a2-ffx00",
-    "mzd-cam",
-    "mzd-vpu",
+const TRIPLE_GNUEABIHF: &str = "armv7-unknown-linux-gnueabihf";
+const TRIPLE_MUSLEABIHF: &str = "armv7-unknown-linux-musleabihf";
+
+#[derive(Clone, Copy)]
+enum AuditKind {
+    Layer1Dynamic,
+    Layer1Static,
+    AbiOnly,
+    Standard,
+}
+
+#[derive(Clone, Copy)]
+struct TargetSpec {
+    bin: &'static str,
+    pkg: &'static str,
+    triple: &'static str,
+    audit: AuditKind,
+}
+
+const TARGET_SPECS: &[TargetSpec] = &[
+    TargetSpec {
+        bin: "mzdd",
+        pkg: "mzdd",
+        triple: TRIPLE_GNUEABIHF,
+        audit: AuditKind::Layer1Dynamic,
+    },
+    TargetSpec {
+        bin: "mzdctl",
+        pkg: "mzdctl",
+        triple: TRIPLE_GNUEABIHF,
+        audit: AuditKind::Standard,
+    },
+    TargetSpec {
+        bin: "mzd-init",
+        pkg: "mzd-init",
+        triple: TRIPLE_GNUEABIHF,
+        audit: AuditKind::Layer1Dynamic,
+    },
+    TargetSpec {
+        bin: "mzd-net",
+        pkg: "mzd-net",
+        triple: TRIPLE_GNUEABIHF,
+        audit: AuditKind::Layer1Dynamic,
+    },
+    TargetSpec {
+        bin: "mzd-diag",
+        pkg: "mzd-diag",
+        triple: TRIPLE_GNUEABIHF,
+        audit: AuditKind::Layer1Dynamic,
+    },
+    TargetSpec {
+        bin: "mzd-check",
+        pkg: "mzd-check",
+        triple: TRIPLE_GNUEABIHF,
+        audit: AuditKind::AbiOnly,
+    },
+    TargetSpec {
+        bin: "mzd-boot",
+        pkg: "mzd-boot-cli",
+        triple: TRIPLE_MUSLEABIHF,
+        audit: AuditKind::Layer1Static,
+    },
+    TargetSpec {
+        bin: "mzd-bootstrap",
+        pkg: "mzd-bootstrap",
+        triple: TRIPLE_MUSLEABIHF,
+        audit: AuditKind::Layer1Static,
+    },
+    TargetSpec {
+        bin: "mzd-carrier",
+        pkg: "mzd-carrier",
+        triple: TRIPLE_MUSLEABIHF,
+        audit: AuditKind::Layer1Static,
+    },
+    TargetSpec {
+        bin: "option-a2-ffx00",
+        pkg: "mzd-option-a2-ffx00",
+        triple: TRIPLE_MUSLEABIHF,
+        audit: AuditKind::Layer1Static,
+    },
+    TargetSpec {
+        bin: "mzd-cam",
+        pkg: "mzd-cam",
+        triple: TRIPLE_GNUEABIHF,
+        audit: AuditKind::Layer1Dynamic,
+    },
+    TargetSpec {
+        bin: "mzd-vpu",
+        pkg: "mzd-vpu",
+        triple: TRIPLE_GNUEABIHF,
+        audit: AuditKind::Layer1Dynamic,
+    },
 ];
 
 #[derive(Args, Clone)]
@@ -64,67 +146,50 @@ pub struct BuildArmhfArgs {
     pub mode: ArmhfModeFlags,
 }
 
-fn parse_targets(raw: &str) -> Result<Vec<String>, String> {
-    let list = if raw == "all" {
-        ALL_TARGETS
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect::<Vec<_>>()
-    } else {
-        raw.split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(String::from)
-            .collect()
-    };
-    if list.is_empty() {
+fn find_target_spec(name: &str) -> Option<&'static TargetSpec> {
+    TARGET_SPECS.iter().find(|s| s.bin == name)
+}
+
+fn parse_targets(raw: &str) -> Result<Vec<&'static TargetSpec>, String> {
+    if raw == "all" {
+        return Ok(TARGET_SPECS.iter().collect());
+    }
+    let names: Vec<&str> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if names.is_empty() {
         return Err("empty --targets list".to_string());
     }
-    for t in &list {
-        if !ALL_TARGETS.contains(&t.as_str()) {
-            return Err(format!(
-                "unsupported target `{t}` (supported: {})",
-                ALL_TARGETS.join(",")
-            ));
-        }
-    }
-    Ok(list)
-}
-
-fn parse_glibc(raw: &str) -> Result<GlibcVersion, String> {
-    let parts: Vec<&str> = raw.split('.').collect();
-    if parts.len() < 2 || parts.len() > 3 {
-        return Err(format!("invalid --max-glibc `{raw}`"));
-    }
-    let maj = parts[0]
-        .parse::<u32>()
-        .map_err(|_| format!("invalid --max-glibc `{raw}`"))?;
-    let min = parts[1]
-        .parse::<u32>()
-        .map_err(|_| format!("invalid --max-glibc `{raw}`"))?;
-    let pat = parts
-        .get(2)
-        .map(|p| {
-            p.parse::<u32>()
-                .map_err(|_| format!("invalid --max-glibc `{raw}`"))
+    let supported = TARGET_SPECS
+        .iter()
+        .map(|s| s.bin)
+        .collect::<Vec<_>>()
+        .join(",");
+    names
+        .into_iter()
+        .map(|name| {
+            find_target_spec(name)
+                .ok_or_else(|| format!("unsupported target `{name}` (supported: {supported})"))
         })
-        .transpose()?
-        .unwrap_or(0);
-    Ok(GlibcVersion(maj, min, pat))
+        .collect()
 }
 
-fn audit_built_target(out_bin: &Path, target: &str, max_glibc: GlibcVersion) -> Result<(), String> {
-    let rep = match target {
-        "mzdd" | "mzd-init" | "mzd-net" | "mzd-diag" | "mzd-cam" | "mzd-vpu" => {
-            check_elf_file_with_options(
-                out_bin,
-                ElfCheckOptions {
-                    max_glibc,
-                    layer1_daemon: true,
-                },
-            )?
-        }
-        "mzd-boot" | "mzd-bootstrap" | "mzd-carrier" | "option-a2-ffx00" => {
+fn audit_built_target(
+    out_bin: &Path,
+    spec: &TargetSpec,
+    max_glibc: GlibcVersion,
+) -> Result<(), String> {
+    let rep = match spec.audit {
+        AuditKind::Layer1Dynamic => check_elf_file_with_options(
+            out_bin,
+            ElfCheckOptions {
+                max_glibc,
+                layer1_daemon: true,
+            },
+        )?,
+        AuditKind::Layer1Static => {
             let l1 = check_elf_file_with_options(
                 out_bin,
                 ElfCheckOptions {
@@ -134,14 +199,14 @@ fn audit_built_target(out_bin: &Path, target: &str, max_glibc: GlibcVersion) -> 
             )?;
             if !l1.is_ok() {
                 return Err(format!(
-                    "{target} Layer-1 ELF check failed: {:?}",
-                    l1.violations
+                    "{} Layer-1 ELF check failed: {:?}",
+                    spec.bin, l1.violations
                 ));
             }
             check_static_arm32_elf_file(out_bin, false, None)?
         }
-        "mzd-check" => check_elf_file_abi_only(out_bin, max_glibc)?,
-        _ => check_elf_file_with_options(
+        AuditKind::AbiOnly => check_elf_file_abi_only(out_bin, max_glibc)?,
+        AuditKind::Standard => check_elf_file_with_options(
             out_bin,
             ElfCheckOptions {
                 max_glibc,
@@ -150,7 +215,10 @@ fn audit_built_target(out_bin: &Path, target: &str, max_glibc: GlibcVersion) -> 
         )?,
     };
     if !rep.is_ok() {
-        return Err(format!("{target} ABI check failed: {:?}", rep.violations));
+        return Err(format!(
+            "{} ABI check failed: {:?}",
+            spec.bin, rep.violations
+        ));
     }
     println!(
         "MZD_CHECK_ELF_OK: {} cpu={:?} max_glibc={:?} needed={}",
@@ -162,14 +230,13 @@ fn audit_built_target(out_bin: &Path, target: &str, max_glibc: GlibcVersion) -> 
     Ok(())
 }
 
-fn build_cargo_armhf_bin(
+fn build_one_target_in_container(
     repo: &Path,
     out_root: &Path,
     target_dir: &Path,
-    triple: &str,
-    pkg: &str,
-    bin: &str,
+    spec: &TargetSpec,
     offline: bool,
+    max_glibc: GlibcVersion,
 ) -> Result<(), String> {
     let glibc_flags = format!(
         "-C target-cpu=cortex-a9 -C debuginfo=0 --remap-path-prefix={}={} --remap-path-prefix=/usr/local/cargo=/cargo --remap-path-prefix=/usr/local/rustup=/rustup",
@@ -209,99 +276,40 @@ fn build_cargo_armhf_bin(
             "--locked",
             "--release",
             "--target",
-            triple,
+            spec.triple,
             "-p",
-            pkg,
+            spec.pkg,
             "--bin",
-            bin,
+            spec.bin,
         ]);
     if offline {
         c.arg("--offline");
     }
-    run_status(&mut c, &format!("cargo build {bin}"))?;
-    let built = target_dir.join(triple).join("release").join(bin);
-    fs::copy(&built, out_root.join(bin)).map_err(|e| format!("copy {}: {e}", built.display()))?;
-    Ok(())
-}
+    run_status(&mut c, &format!("cargo build {}", spec.bin))?;
 
-fn build_one_target_in_container(
-    repo: &Path,
-    out_root: &Path,
-    target_dir: &Path,
-    target: &str,
-    offline: bool,
-    max_glibc: GlibcVersion,
-) -> Result<(), String> {
-    match target {
-        "mzdd" | "mzdctl" | "mzd-init" | "mzd-net" | "mzd-diag" | "mzd-cam" | "mzd-vpu"
-        | "mzd-check" => build_cargo_armhf_bin(
-            repo,
-            out_root,
-            target_dir,
-            "armv7-unknown-linux-gnueabihf",
-            target,
-            target,
-            offline,
-        )?,
-        "mzd-boot" => build_cargo_armhf_bin(
-            repo,
-            out_root,
-            target_dir,
-            "armv7-unknown-linux-musleabihf",
-            "mzd-boot-cli",
-            "mzd-boot",
-            offline,
-        )?,
-        "mzd-bootstrap" => build_cargo_armhf_bin(
-            repo,
-            out_root,
-            target_dir,
-            "armv7-unknown-linux-musleabihf",
-            "mzd-bootstrap",
-            "mzd-bootstrap",
-            offline,
-        )?,
-        "mzd-carrier" => build_cargo_armhf_bin(
-            repo,
-            out_root,
-            target_dir,
-            "armv7-unknown-linux-musleabihf",
-            "mzd-carrier",
-            "mzd-carrier",
-            offline,
-        )?,
-        "option-a2-ffx00" => build_cargo_armhf_bin(
-            repo,
-            out_root,
-            target_dir,
-            "armv7-unknown-linux-musleabihf",
-            "mzd-option-a2-ffx00",
-            "option-a2-ffx00",
-            offline,
-        )?,
-        other => return Err(format!("unknown target `{other}`")),
-    }
-
-    let out_bin = out_root.join(target);
+    let built = target_dir.join(spec.triple).join("release").join(spec.bin);
+    let out_bin = out_root.join(spec.bin);
+    fs::copy(&built, &out_bin).map_err(|e| format!("copy {}: {e}", built.display()))?;
     run_status(
         Command::new("arm-linux-gnueabihf-strip")
             .arg("--strip-all")
             .arg(&out_bin),
-        &format!("strip {target}"),
+        &format!("strip {}", spec.bin),
     )?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        let _ = fs::set_permissions(&out_bin, fs::Permissions::from_mode(0o755));
+        fs::set_permissions(&out_bin, fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("chmod {}: {e}", out_bin.display()))?;
     }
-    audit_built_target(&out_bin, target, max_glibc)
+    audit_built_target(&out_bin, spec, max_glibc)
 }
 
 fn run_in_container_pass(
     repo: &Path,
     out_root: &Path,
     target_dir: &Path,
-    targets: &[String],
+    targets: &[&TargetSpec],
     offline: bool,
     clippy: bool,
     max_glibc: GlibcVersion,
@@ -319,7 +327,7 @@ fn run_in_container_pass(
                 "--workspace",
                 "--all-targets",
                 "--target",
-                "armv7-unknown-linux-gnueabihf",
+                TRIPLE_GNUEABIHF,
                 "--",
                 "-D",
                 "warnings",
@@ -330,14 +338,14 @@ fn run_in_container_pass(
         run_status(&mut c, "cargo clippy armv7")?;
     }
 
-    for t in targets {
-        build_one_target_in_container(repo, out_root, target_dir, t, offline, max_glibc)?;
+    for &spec in targets {
+        build_one_target_in_container(repo, out_root, target_dir, spec, offline, max_glibc)?;
     }
-    let sorted: BTreeSet<&String> = targets.iter().collect();
+    let sorted: BTreeSet<&str> = targets.iter().map(|s| s.bin).collect();
     let mut sums = String::new();
-    for t in sorted {
-        let sha = sha256_file(&out_root.join(t))?;
-        sums.push_str(&format!("{sha}  {t}\n"));
+    for bin in sorted {
+        let sha = sha256_file(&out_root.join(bin))?;
+        sums.push_str(&format!("{sha}  {bin}\n"));
     }
     fs::write(out_root.join("SHA256SUMS"), sums).map_err(|e| format!("write SHA256SUMS: {e}"))?;
     Ok(())
@@ -346,7 +354,7 @@ fn run_in_container_pass(
 fn run_repro_in_container(
     repo: &Path,
     out_dir: &Path,
-    targets: &[String],
+    targets: &[&TargetSpec],
     args: &BuildArmhfArgs,
     max_glibc: GlibcVersion,
 ) -> Result<(), String> {
@@ -377,17 +385,26 @@ fn run_repro_in_container(
             false,
             max_glibc,
         )?;
-        for t in targets {
-            if fs::read(p1_out.join(t)).ok() != fs::read(p2_out.join(t)).ok() {
-                return Err(format!("reproducibility mismatch on `{t}`"));
+        for &spec in targets {
+            let b1 = fs::read(p1_out.join(spec.bin))
+                .map_err(|e| format!("read pass1 {}: {e}", spec.bin))?;
+            let b2 = fs::read(p2_out.join(spec.bin))
+                .map_err(|e| format!("read pass2 {}: {e}", spec.bin))?;
+            if b1 != b2 {
+                return Err(format!("reproducibility mismatch on `{}`", spec.bin));
             }
         }
-        if fs::read(p1_out.join("SHA256SUMS")).ok() != fs::read(p2_out.join("SHA256SUMS")).ok() {
+        let s1 = fs::read(p1_out.join("SHA256SUMS"))
+            .map_err(|e| format!("read pass1 SHA256SUMS: {e}"))?;
+        let s2 = fs::read(p2_out.join("SHA256SUMS"))
+            .map_err(|e| format!("read pass2 SHA256SUMS: {e}"))?;
+        if s1 != s2 {
             return Err("reproducibility mismatch on SHA256SUMS".to_string());
         }
         fs::create_dir_all(out_dir).map_err(|e| format!("mkdir {}: {e}", out_dir.display()))?;
-        for t in targets {
-            fs::copy(p1_out.join(t), out_dir.join(t)).map_err(|e| format!("copy {t}: {e}"))?;
+        for &spec in targets {
+            fs::copy(p1_out.join(spec.bin), out_dir.join(spec.bin))
+                .map_err(|e| format!("copy {}: {e}", spec.bin))?;
         }
         fs::copy(p1_out.join("SHA256SUMS"), out_dir.join("SHA256SUMS"))
             .map_err(|e| format!("copy SHA256SUMS: {e}"))?;
@@ -426,7 +443,10 @@ fn clean_active_cargo_target(target_vol: &str) -> Result<(), String> {
 
 pub fn run(repo: &Path, args: &BuildArmhfArgs) -> Result<(), String> {
     let targets = parse_targets(&args.targets)?;
-    let max_glibc = parse_glibc(&args.max_glibc)?;
+    let max_glibc: GlibcVersion = args
+        .max_glibc
+        .parse()
+        .map_err(|_| format!("invalid --max-glibc `{}`", args.max_glibc))?;
     let out_dir = args
         .out_dir
         .clone()
@@ -454,96 +474,53 @@ pub fn run(repo: &Path, args: &BuildArmhfArgs) -> Result<(), String> {
     }
 
     let out_canon = ensure_safe_out_dir(&out_dir, "--out-dir", true)?;
-    let dockerfile = repo.join("bsp/docker/Dockerfile.rust-armhf");
-    let df_hash = sha256_file(&dockerfile)?;
-    let image_tag = args
-        .image
-        .clone()
-        .or_else(|| {
-            std::env::var("MZD_ARMHF_IMAGE")
-                .ok()
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or_else(|| format!("mzd-kit-armhf:{}", &df_hash[..12]));
-    ensure_docker_image(&image_tag, &dockerfile, &repo.join("bsp/docker"))?;
-
-    let reg_vol = std::env::var("GREENLIGHT_CARGO_REG_VOL")
-        .unwrap_or_else(|_| "mzd-cargo-registry".to_string());
-    let git_vol =
-        std::env::var("GREENLIGHT_CARGO_GIT_VOL").unwrap_or_else(|_| "mzd-cargo-git".to_string());
-    let target_vol = std::env::var("MZD_CARGO_TARGET_DIR")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "mzd-kit-cargo-target-armhf".to_string());
+    let docker_env = ensure_rust_armhf_docker_env(repo, args.image.as_deref())?;
 
     if args.mode.clean && !args.mode.repro {
-        clean_active_cargo_target(&target_vol)?;
+        clean_active_cargo_target(&docker_env.target_vol)?;
     }
 
-    let mut inner: Vec<String> = vec!["cargo".into(), "run".into(), "--locked".into()];
+    let target_csv = targets.iter().map(|s| s.bin).collect::<Vec<_>>().join(",");
+    let mut inner: Vec<&str> = vec!["cargo", "run", "--locked"];
     if args.offline {
-        inner.push("--offline".into());
+        inner.push("--offline");
     }
     inner.extend([
-        "-p".into(),
-        "xtask".into(),
-        "--".into(),
-        "build-armhf-bins".into(),
-        "--in-container".into(),
-        "--targets".into(),
-        targets.join(","),
-        "--out-dir".into(),
-        "/tmp/mzd-out".into(),
-        "--max-glibc".into(),
-        args.max_glibc.clone(),
+        "-p",
+        "xtask",
+        "--",
+        "build-armhf-bins",
+        "--in-container",
+        "--targets",
+        &target_csv,
+        "--out-dir",
+        "/tmp/mzd-out",
+        "--max-glibc",
+        &args.max_glibc,
     ]);
     if args.mode.repro {
-        inner.push("--repro".into());
+        inner.push("--repro");
     }
     if args.mode.clippy {
-        inner.push("--clippy".into());
+        inner.push("--clippy");
     }
     if args.offline {
-        inner.push("--offline".into());
+        inner.push("--offline");
     }
 
-    let cid = run_capture(
-        Command::new("docker")
-            .args(["create", "-v"])
-            .arg(format!("{}:/src:ro", repo.display()))
-            .args(["-v", &format!("{reg_vol}:/usr/local/cargo/registry")])
-            .args(["-v", &format!("{git_vol}:/usr/local/cargo/git")])
-            .args(["-v", &format!("{target_vol}:/cargo-target")])
-            .args([
-                "-e",
-                "CARGO_TARGET_DIR=/cargo-target",
-                "-w",
-                "/src",
-                &image_tag,
-            ])
-            .args(&inner),
-        "docker create",
+    run_rust_armhf_docker_and_cp(
+        repo,
+        &docker_env,
+        &inner,
+        "/tmp/mzd-out/.",
+        &out_canon,
+        "build-armhf-bins",
     )?;
-
-    let res = (|| -> Result<(), String> {
-        run_status(
-            Command::new("docker").args(["start", "-a", &cid]),
-            "docker start",
-        )?;
-        run_status(
-            Command::new("docker")
-                .args(["cp", &format!("{cid}:/tmp/mzd-out/.")])
-                .arg(&out_canon),
-            "docker cp",
-        )?;
-        for t in &targets {
-            let f = out_canon.join(t);
-            if !f.is_file() || fs::metadata(&f).map_or(0, |m| m.len()) == 0 {
-                return Err(format!("missing output binary: {}", f.display()));
-            }
+    for &spec in &targets {
+        let f = out_canon.join(spec.bin);
+        if !f.is_file() || fs::metadata(&f).map_or(0, |m| m.len()) == 0 {
+            return Err(format!("missing output binary: {}", f.display()));
         }
-        Ok(())
-    })();
-    let _ = Command::new("docker").args(["rm", "-f", &cid]).status();
-    res
+    }
+    Ok(())
 }

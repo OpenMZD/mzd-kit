@@ -8,7 +8,6 @@ use crate::verify_strict::{
 };
 use mzd_boot_kexec::kexec::MzdBundleReader;
 use mzd_boot_kexec::manifest::BootManifest;
-use option_a2_ffx00::sha256::Digest as A2Digest;
 use option_a2_ffx00::tar_stream::verify_cpio_zst_bytes;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -114,7 +113,7 @@ pub fn verify_mzd_bundle_file_with_required_files(
         )?;
     }
 
-    if let (Some(ir_rel), Some(ir_expected)) = (&manifest.initramfs, manifest.sha256.initramfs) {
+    if let (Some(ir_rel), Some(_ir_expected)) = (&manifest.initramfs, manifest.sha256.initramfs) {
         if need_initramfs {
             let ir_bytes = retained.initramfs.ok_or_else(|| {
                 PackError::Integrity("verified .mzd bundle missing retained initramfs".to_string())
@@ -127,7 +126,9 @@ pub fn verify_mzd_bundle_file_with_required_files(
                 )?;
             }
             if require_unified_rootfs {
-                verify_cpio_zst_bytes(&ir_bytes, Some(A2Digest(ir_expected.0))).map_err(|e| {
+                // SHA-256 was already verified by `verify_and_retain`; validate Stage-2 `ruzstd`
+                // / newc rootfs extractability without re-hashing the stream.
+                verify_cpio_zst_bytes(&ir_bytes, None).map_err(|e| {
                     PackError::Integrity(format!(
                         "bundle initramfs {ir_rel} failed rootfs extraction validation ({e}); pass --allow-no-rootfs for live-only bundles"
                     ))

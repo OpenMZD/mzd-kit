@@ -225,12 +225,7 @@ fn stage_ovl_userspace(root_canon: &Path, ovl: &Path) -> Result<(), String> {
         "usr/bin/amixer",
         "usr/bin/aplay",
         "usr/bin/media-ctl",
-        "usr/bin/v4l2-ctl",
-        "usr/bin/dbus-daemon",
         "usr/bin/iw",
-        "usr/sbin/hostapd",
-        "usr/sbin/wpa_supplicant",
-        "usr/libexec/bluetooth/bluetoothd",
     ] {
         let src = resolve_jailed_file(root_canon, Path::new(rel))
             .ok_or_else(|| format!("missing jailed Bookworm binary: {rel}"))?;
@@ -995,7 +990,7 @@ fn build_base_inner(image_tag: &str, fastboot: bool, allow_no_fw: bool) -> Resul
     stage_mesa_config_firmware_and_init(stage, allow_no_fw)?;
 
     let bench_mode = std::env::var("GREENLIGHT_BENCH_MODE").ok().as_deref() == Some("1");
-    populate_and_verify_initramfs_elfs(stage, ovl, &root_canon, true, bench_mode)?;
+    populate_and_verify_initramfs_elfs(stage, ovl, &root_canon, bench_mode)?;
 
     let cpio_bytes = write_reproducible_newc_cpio(
         stage,
@@ -1085,7 +1080,6 @@ fn finalize_base_artifacts(
         let slot_out = out_dir.join("slot-initramfs.cpio.lz4");
         pack_slot_initramfs(&SlotInitramfsOptions {
             base_initramfs: Some(initramfs.clone()),
-            busybox_bin: None,
             firmware_dir: None,
             slot_init: slot_elf,
             out_path: slot_out.clone(),
@@ -1242,11 +1236,7 @@ pub fn run(repo: &Path, args: &BuildBaseArgs) -> Result<(), String> {
         }
     }
 
-    let rust_image = args.rust_image.clone().or_else(|| {
-        std::env::var("GREENLIGHT_RUST_IMAGE")
-            .ok()
-            .filter(|s| !s.is_empty())
-    });
+    let rust_image = args.rust_image.clone();
     let offline =
         args.flags.offline || std::env::var("MZD_CARGO_OFFLINE").ok().as_deref() == Some("1");
     armhf::run(
