@@ -203,6 +203,12 @@ impl ReactorCtx {
         });
 
         let now_ms = self.server.monotonic_ms();
+        if agg
+            .bus_tx
+            .contains(&mzdd_core::bus::HwBusCommand::PowerdownReady)
+        {
+            self.server.engine.power.mark_powerdown_signaled_at(now_ms);
+        }
         if let Some(outcome) = self.boot_prompt.poll_exit() {
             merge_step(
                 &mut agg,

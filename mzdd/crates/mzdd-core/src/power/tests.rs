@@ -1315,6 +1315,8 @@ fn mark_powerdown_signaled_at_reanchors_100ms_wire_gap_after_storage_barrier() {
     // Simulate a 1,000 ms synchronous storage barrier before `0x0051='1'` flushes to SPI.
     let t_flushed = q0 + 1_020;
     p.mark_powerdown_signaled_at(t_flushed);
+    // Older timestamp must never move the deadline backward (strictly monotonic).
+    p.mark_powerdown_signaled_at(q0 + 50);
     assert_eq!(
         p.quiesce_deadline_ms(),
         Some(t_flushed + POWERDOWN_HOLD_RELEASE_DELAY_MS)

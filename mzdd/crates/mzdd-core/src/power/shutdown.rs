@@ -279,7 +279,7 @@ impl PowerSupervisor {
             ..
         } = self.lifecycle
         {
-            *t_sig = now_ms;
+            *t_sig = (*t_sig).max(now_ms);
         }
     }
 
