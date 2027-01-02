@@ -26,7 +26,7 @@ Single entry point for humans and AI coding agents building a personalized, grou
 | **Display & 60 fps GPU** | Use [`mzd-display`](../sdk/crates/mzd-display/README.md) (`Display::open()` for pure 2D CPU framebuffers; `GlDisplay::open()` for 60 fps GLES 2.0 + non-blocking VSync `begin_flip()`/`poll_flip()`), or open `$MZD_DRM_DEVICE` directly (`800×480 @ 60 Hz`) in any language | Auto-detects `$MZD_SIM_DISPLAY_SHM` in `mzd-vm` vs `$MZD_DRM_DEVICE` on real hardware (never hardcode `/dev/dri/card0`). Send `CmdGuestReady(caps)` (`0x0161`) after Frame 0 so `mzdd` writes `/run/mzd/healthy`. |
 | **Input & State (`< 50 ns`)** | `mmap(RO)` `/run/mzd/state.shm` (`MZDS` seqlock) + connect to `/run/mzd/input.sock` (16 B binary) | Layer 1 consumes hardware volume/mute controls (`RotaryId::Volume`, `SwcVol*`, `SwcMute`) below the API and never emits them on `input.sock`; read volume/mute from `state.shm` + `EvtVolumeUi`. |
 | **Backup Camera (FMVSS 111)** | **Default (`CAP_REVERSE_RENDER = 0`):** Zero camera code needed; on Gear-R, `mzdd` sends `EvtYieldDrmMaster` (`0x0012`); drop DRM master and reply `CmdDrmYielded` (`0x0117`) within `150 ms` so `mzdd` renders `/run/mzd/camera.shm` directly and hands control back on exit. | **Opt-out (`CAP_REVERSE_RENDER = 1`):** Render `/run/mzd/camera.sock` `RG16` DMABUFs via [`mzd-dmabuf-egl`](../sdk/crates/mzd-dmabuf-egl/README.md) ([`PROTOCOL_V1 §7`](PROTOCOL_V1.md#7-zero-copy-media-endpoints-camerasock-camerashm-videosock-vpu-streamsock)). Opting out gives **actual full control with zero interference from `mzd-kit`, even if your app crashes**. |
-| **Parked USB Prompt & Restore Factory** | **Default (`GUEST_CAP_BOOT_UI = 0`):** Zero update UI code needed; inserting a verified USB stick while parked (`speed == 0`, `ACC_ON`, non-Reverse) sends a **non-lethal** `EvtYieldDrmMaster(BootPrompt, 500 ms)` (never kills Guests that ignore it) and shows the 1-screen Commander-only `<Name> on USB` (`Cancel` · `Try` · `Install`) popup, preempted in `<= 15 ms` by Reverse, motion, `ACC_OFF`, or unplug. Choosing **`Install`** (or **`Restore Factory`** in Settings) reboots cleanly (`~2 s`) into standalone `mzd-boot`'s confirm screen (`Cancel` returns straight back to your default system). | **Opt-out (`GUEST_CAP_BOOT_UI = 1`):** Pass `MZD_GUEST_CAP_BOOT_UI` (`1 << 1`) in `CmdGuestReady` to receive verified `EvtUsbBundleReady` (`0x0015`) metadata (`name`, `version`, `can_install`) with zero DRM interference, and invoke `CmdUsbUpdate` (`0x0167`) / `CmdUninstall` (`0x0166`) directly ([`PROTOCOL_V1 §6.9`](PROTOCOL_V1.md#69-usb-os-bundle-prompt--boot-ui)). |
+| **Parked USB Prompt & Restore Factory** | **Default (`GUEST_CAP_BOOT_UI = 0`):** Zero update UI code needed; inserting a verified USB stick while parked (`speed == 0`, `ACC_ON`, non-Reverse) sends a **non-lethal** `EvtYieldDrmMaster(BootPrompt, 500 ms)` (never kills Guests that ignore it) and shows the 1-screen Commander-only `<Name> on USB` (`Cancel` · `Try Once` · `Install`) popup, preempted in `<= 15 ms` by Reverse, motion, `ACC_OFF`, or unplug. Choosing **`Install`** (or **`Restore Factory`** in Settings) reboots cleanly (`~2 s`) into standalone `mzd-boot`'s confirm screen (`Cancel` returns straight back to your default system). | **Opt-out (`GUEST_CAP_BOOT_UI = 1`):** Pass `MZD_GUEST_CAP_BOOT_UI` (`1 << 1`) in `CmdGuestReady` to receive verified `EvtUsbBundleReady` (`0x0015`) metadata (`name`, `version`, `can_install`) with zero DRM interference, and invoke `CmdUsbUpdate` (`0x0167`) / `CmdUninstall` (`0x0166`) directly ([`PROTOCOL_V1 §6.9`](PROTOCOL_V1.md#69-usb-os-bundle-prompt--boot-ui)). |
 | **FM/AM Radio & Bose Audio** | [`PROTOCOL_V1 §6.5`](PROTOCOL_V1.md#65-fmam-radio-units-band-bounds-and-commands) (kHz units, NA/EU/JP bounds, seek, Guest presets) & [`§6.6`](PROTOCOL_V1.md#66-audio-bose-eq-evtvolumeui-and-night-trim-ranges) (volume `0..=63`, canonical EQ bounds, `CmdSetNightTrim` `-5..=+5`) | Music-only Mute never breaks an active Nav/Call latch. `EvtVolumeUi` (`0x0011`) sets `user_initiated == 1` for genuine user input vs `0` for silent amp boot bursts/echoes. Gate EQ controls via `HalHello::is_eq_live()` (or `verified_eq_mask` + `audio_eq`). |
 | **Vehicle Settings, Telemetry, Eco & Maintenance** | [`PROTOCOL_V1 §6.7`](PROTOCOL_V1.md#67-vehicle-settings-schema-and-maintenance-reminders) (`VehicleSettingKey` `0..=39` + `HalHello::is_setting_live()`), [`§6.12`](PROTOCOL_V1.md#612-extended-energy-economy--maintenance-telemetry-0x001e-0x0021-0x0142), [`§6.13`](PROTOCOL_V1.md#613-extended-keyless-body-lighting--safetyadas-telemetry-0x00190x001b), & [`§6.14`](PROTOCOL_V1.md#614-extended-vehicle-capabilities-parking-sensors--dynamics-0x0018-0x001c-0x001d) (opt-in `GUEST_CAP_EXTENDED_TELEMETRY`: `EvtVehicleCapabilities`, `EvtKeylessAndDriver`, `EvtBodyLightingWipers`, `EvtSafetyAndAdas`, `EvtParkingSensors`, `EvtVehicleDynamics`, `EvtEnergyEconomy`, `EvtMaintenance`, `EvtVehicleClock`, plus `MaintenanceAction` typed constructors), and plain atomic files (`tmp -> fsync -> rename`) in `$MZD_GUEST_DIR` (`/var/lib/mzd/guest/<id>/`) | Render only BCM settings where `HalHello::is_setting_live()` is `true` (`Verified` + `live_tx`; required for `key_id 32..=39` where `verified_bcm_mask` bit is `0`). Use `MaintenanceAction` typed constructors (`clear_scheduled_maint()`=`0` vs `set_scheduled_maint_due()`=`1` vs `reset_avg_fuel()`=`1`, `set_scheduled_period_days()` never emits invalid `31`). On `EvtShutdownRequested` (`0x0008`), flush `$MZD_GUEST_DIR` and send `CmdPowerdownReady` (`0x0162`) within **`250 ms`** (`410 ms` ACC-OFF power cut). |
 | **Time Sources & System Clock** | [`PROTOCOL_V1 §6.8`](PROTOCOL_V1.md#68-time-sources--plain-linux-system-clock) (`EvtTimeObservation` `0x0014` per-source UTC/monotonic observations, opt-in `EvtVehicleClock` `0x0025` continuous `GlobalRealTime` decisecond counter, + optional `mzd_protocol::time_helper::{TimePolicyTracker, GlobalRealTimeAnchor}`) | Your OS runs with full Linux root freedom (no `[permissions]` wall or capability stripping) and can call `clock_settime(CLOCK_REALTIME)` / `/dev/rtc0` directly. Keep all safety/UI timers on `CLOCK_MONOTONIC`; persist a `GlobalRealTimeAnchor` in `$MZD_GUEST_DIR` to survive `1970-01-01` cold boots with no RTC/GNSS/phone. |
@@ -39,18 +39,17 @@ Single entry point for humans and AI coding agents building a personalized, grou
 Target hardware is **32-bit ARMv7-A hard-float** (`i.MX6Q` Cortex-A9 / VFPv3-D16 / NEON) running **glibc `<= 2.34`**.
 
 - **Prerequisites:**
-  - **Rust toolchain:** Guest SDK crates (`mzd-protocol`, `mzd-display`, `mzd-dmabuf-egl`) target **MSRV 1.75**; the host CLI tools (`mzd-vm`, `mzd-check`, `mzd-pack`) require **Rust >= 1.88** on your dev machine.
-  - **`zstd` CLI on your host** (invoked by `mzd-pack` when unpacking `mzd-kit-base-*.tar.zst` and compressing overlays): `brew install zstd` (macOS) or `sudo apt install zstd` (Debian/Ubuntu).
+  - **Rust toolchain:** Guest SDK crates (`mzd-protocol`, `mzd-display`, `mzd-dmabuf-egl`) target **MSRV 1.75**; the host CLI tools (`mzd-vm`, `mzd-check`, `mzd-pack`, `mzd-bootstrap`) require **Rust >= 1.88** on your dev machine. (`mzd-pack` compresses and unpacks `.tar.zst` archives via its built-in `zstd` crate — no host `zstd` CLI required.)
   - **Docker** (on macOS or Linux distros newer than Debian 11) for zero-QEMU `rust:1-bullseye` ARMv7 cross-compilation (Debian 11 ships glibc `2.31 <= 2.34`; Ubuntu 22.04+ / Debian 12+ ship glibc `2.35+`, which fails `mzd-check elf --max-glibc 2.34`).
 
 ### 3.1 Install Host Tools & Wire a Standalone Guest `Cargo.toml`
 
-Install the three host CLI tools straight from crates.io (zero repo clone required):
+Install the four host CLI tools straight from crates.io (zero repo clone required):
 
 ```bash
-# Install the three host CLI tools from crates.io:
+# Install the four host CLI tools from crates.io:
 # (Pass --no-default-features to mzd-vm for fast headless CI/SSH builds with zero GUI deps!)
-cargo install mzd-vm mzd-check mzd-pack
+cargo install mzd-vm mzd-check mzd-pack mzd-bootstrap
 ```
 
 Example standalone `my-car-os/Cargo.toml` (pick `mzd-display` `default-features = false` for pure 2D CPU rendering, or keep default `gl` + Linux-gated `mzd-dmabuf-egl` for 60 fps GLES2):
@@ -70,7 +69,7 @@ mzd-display = "0.5" # add default-features = false for pure 2D
 mzd-dmabuf-egl = "0.5" # optional: zero-copy video.sock / camera.sock
 ```
 
-> **Tip (testing unreleased `mzd-kit` changes or working inside a checkout):** Clone `mzd-kit` beside your Guest repo, install via `for c in mzd-vm mzd-check mzd-pack; do cargo install --path "mzd-kit/sdk/crates/$c"; done` (or `cargo run --release --bin mzd-vm --`), and swap the crates.io versions above for `path = "../mzd-kit/sdk/crates/..."`. For exact Rust API signatures and cookbook patterns (`CooperativeDrmYield`, `TimePolicyTracker`, `#ifdef GL_ES`, `EnergyEconomyEvent` / `MaintenanceEvent` helpers), see [`docs/RUST_SDK.md`](RUST_SDK.md).
+> **Tip (testing unreleased `mzd-kit` changes or working inside a checkout):** Clone `mzd-kit` beside your Guest repo, install via `for p in sdk/crates/mzd-vm sdk/crates/mzd-check sdk/crates/mzd-pack boot/crates/mzd-bootstrap; do cargo install --path "mzd-kit/$p"; done` (or `cargo run --release --bin mzd-vm --`), and swap the crates.io versions above for `path = "../mzd-kit/sdk/crates/..."`. For exact Rust API signatures and cookbook patterns (`CooperativeDrmYield`, `TimePolicyTracker`, `#ifdef GL_ES`, `EnergyEconomyEvent` / `MaintenanceEvent` helpers), see [`docs/RUST_SDK.md`](RUST_SDK.md).
 
 ### 3.2 Cross-Compile, Verify with `mzd-check`, and Simulate in `mzd-vm`
 
@@ -215,7 +214,7 @@ If the binary is missing, both tools fail closed, list every exact path tried, a
 
 ---
 
-## 4. Packaging Loop (Live-USB & Dual-Boot)
+## 4. Packaging Loop (Single-File `.mzd` & Universal `-usb.zip`)
 
 Zero Linux kernel compiles required: download the latest prebuilt `mzd-kit-base-*.tar.zst` from [GitHub Releases](https://github.com/OpenMZD/mzd-kit/releases/latest) (and optional `cprxd-layer-*.tar.zst` from [`OpenMZD/cprxd` Releases](https://github.com/OpenMZD/cprxd/releases/latest)) and pack in under a second.
 
@@ -233,7 +232,7 @@ mzd-pack lock \
 # mzd-pack lock --base mzd-kit-base-0.5.2.tar.zst --kit-version 0.5.2 \
 #   --layer cprxd=cprxd-layer-0.4.9.tar.zst --out mzd-kit.lock
 
-# 2. Pack your ARMv7 Guest binary into a single-file `.mzd` OS bundle (< 1 s; requires host `zstd`)
+# 2. Pack your ARMv7 Guest binary into a single-file `.mzd` OS bundle (< 1 s; built-in `zstd` crate)
 #    Omit --binary if `[guest] binary = "..."` is already set in mzd-guest.toml.
 #    Add `--layer cprxd=cprxd-layer-0.4.9.tar.zst` when `mzd-guest.toml` declares `[[layers]] id = "cprxd"`.
 mzd-pack pack \
@@ -241,8 +240,14 @@ mzd-pack pack \
   --binary target/armv7-unknown-linux-gnueabihf/release/<your-guest> \
   --out dist/<your-guest>.mzd
 
-# 3. Verify the packed `.mzd` OS bundle (or package a universal `-usb.zip` via `mzd-bootstrap stage-usb --bundle`)
+# 3. Verify the packed `.mzd` OS bundle
 mzd-pack verify --bundle dist/<your-guest>.mzd
+
+# 4. (Optional) Package a universal extract-to-FAT32-USB-root `-usb.zip` (works on Stock Mazda Connect & upgrades)
+#    dist/mzd-bootstrap is the extracted static ARMv7 car binary passed via --bin (not executed on your host);
+#    the host `mzd-bootstrap` CLI installed in §3.1 runs `stage-usb` to assemble `-usb.zip`.
+mzd-pack extract-bootstrap --base mzd-kit-base-0.5.2.tar.zst --out dist/mzd-bootstrap
+mzd-bootstrap stage-usb --bin dist/mzd-bootstrap --bundle dist/<your-guest>.mzd --out dist/<your-guest>-usb.zip
 ```
 
 > **Sidecar manifests (`etc/mzd/services.d/<sidecar>.toml`):** Head-unit-agnostic sidecar layers such as `cprxd-layer-*.tar.zst` ship only the daemon binary (zero board-specific init hooks). Guests own their declarative `etc/mzd/services.d/<sidecar>.toml` service manifests via `[guest] rootfs` (see [`bsp/mazda-gen1/layers/cprxd/etc/mzd/services.d/cprxd.toml`](../bsp/mazda-gen1/layers/cprxd/etc/mzd/services.d/cprxd.toml) for the Mazda Gen-1 `cprxd` reference), and `mzd-pack verify --strict-consumer` fails closed if a `cprxd` binary is packed without a valid `etc/mzd/services.d/cprxd.toml`.
@@ -281,7 +286,7 @@ Generated directly from `mzd_pack::manifest::GUEST_TOML_SCHEMA` and drift-checke
 | `[[layers]]` | `optional` | `bool` | No | If `true`, packing succeeds when the layer is absent from `mzd-kit.lock` (default `false`). |
 <!-- generated:mzd-guest-toml-schema:end -->
 
-- **Try from USB:** Copy `dist/live-usb/` onto a FAT32 thumb drive and plug into your Mazda; 0 bytes changed on Mazda's permanent factory bootloader chip, factory **Mazda Connect**, or internal eMMC; unplug anytime to return to **Mazda Connect** (see [`docs/ONBOARDING.md`](ONBOARDING.md) for the one-time reversible bootstrap hook and `--uninstall-mode` 0-byte-diff removal).
+- **Try from USB:** Unzip `dist/<your-guest>-usb.zip` directly to the root of a FAT32 thumb drive (`>= 256 MiB` free) and plug into your Mazda; **0 bytes changed** on Mazda's permanent factory bootloader chip, factory **Mazda Connect** (including `/jci/scripts/`), or internal eMMC; unplug anytime to return to **Mazda Connect** (see [`docs/ONBOARDING.md`](ONBOARDING.md)).
 - **Install (`~3.15 s` Two-Stage daily driver):** Tiny bare-metal Stage 1 `mzd-boot` (`~77 KiB`, `MZB1 v2`, `mzb_w = 0` steady-state) lives alone in unused `/dev/ffx00` tail flash, kernel-RO Stage 2 + your car's Stock backups live in `16 MiB` `mmcblk0p3`, and your single installed OS lives in `p4:/mzd-boot/os/` (mounted `ro` at runtime with Mesa `24.0.9` tmpfs shader cache; **`0` eMMC shader writes on Boot #2+**). First-time install passes all 4 upfront read-only Storage Guards (`>= 11.0 V`) + a read-only `relrs` dry-run check, shrinks `p1` in place via CoW (`relrs`) off a read-only USB stick, and creates `p3`/`p4` once in **`~1 min`** across NA/4A/EU; subsequent updates take **`~10–25 s`** via atomic `os.next → os` swap with `0` Mazda `p1` / NAND writes, 3-strike trial fallback to Stage 2 / Stock, **Hold `Back`** Commander-only recovery, physical `★` default toggle, `3 s` auto-restart on `Install Complete`, and Zero-USB **`~40 s`** 0-byte-diff **Restore Factory** ([`docs/MZD_BOOT_GUIDE.md`](MZD_BOOT_GUIDE.md), [`docs/ONBOARDING.md`](ONBOARDING.md#story-4-switch-or-sell-the-car-0-byte-diff-restore-factory)).
 
 ### Regional `mmcblk0p4` Space Budget (Design for `<= 192 MiB`)
@@ -290,9 +295,9 @@ Installed OSes share the internal `3.75 GiB` eMMC with regional Mazda Connect vo
 
 | Region | `mmcblk0p3` (Stage 2 RO) | `mmcblk0p4` Total | Max OS Size *(keeps `os/` + `os.next/` headroom)* | `persist/` Quota | Stock `p1` Free Kept |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| **NA** *(North America)* | `16 MiB` | `1,968 MiB` | `792 MiB` | `256 MiB` | `+317 MiB` |
+| **NA** *(North America)* | `16 MiB` | `1,968 MiB` | `792 MiB` | `256 MiB` | `+318 MiB` |
 | **4A ADR** *(Australia / RoW)* | `16 MiB` | `812 MiB` | `302 MiB` | `151 MiB` | `+373 MiB` |
-| **EU** *(Europe)* | `16 MiB` | `512 MiB` | **`192 MiB`** | `89 MiB` | `+214 MiB` |
+| **EU** *(Europe)* | `16 MiB` | `512 MiB` | **`192 MiB`** | `89 MiB` | `+238 MiB` |
 
 - **Stay `<= 192 MiB`** so your OS installs and atomically updates cleanly on EU, 4A ADR, and NA cars alike.
 - **Keep logs, offline maps, media caches, and databases on a removable SD card or USB drive**: `p4:/mzd-boot/os/rootfs` mounts **`ro` during driving** and `p1`/`p2`/`p3` are kernel-locked RO forever (see [`docs/HARDWARE_GUIDANCE.md §1`](HARDWARE_GUIDANCE.md#1-protect-the-soldered-internal-emmc-use-ram--removable-sdusb)).
@@ -301,21 +306,21 @@ Installed OSes share the internal `3.75 GiB` eMMC with regional Mazda Connect vo
 
 ## 5. Flight Recorder & Debugging on Real Hardware
 
-Drop an empty `MZD_DRIVE_DIAG` file on your FAT32 Live-USB / `CMUBOOT` thumb drive to arm the zero-secret USB Flight Recorder (`drive-diag.sh`):
+Drop an empty `MZD_DRIVE_DIAG` file on your FAT32 USB drive or writable dash SD card to arm the zero-secret Flight Recorder (`mzd-diag`). All collected files are written flat under `mzd-drive-logs/latest/` and `mzd-drive-logs/boot-<NNN>/` (with prior-boot shutdown tails under `prev-shutdown/`):
 
-- **Automatic Guest stdout/stderr:** Your Guest's stdout/stderr is supervised and saved as `logs/mzd-guest.log` (alongside `mzdd.log`, `cprxd.log`, `v4l2_cam.log`, `vpu-daemon.log`, and `dmesg.txt`).
-- **Custom structured Guest logs:** Write `.log`, `.jsonl`, or `.txt` files into `$MZD_GUEST_LOG_DIR` (`/tmp/mzd-guest-logs`, up to 16 regular non-symlink files, 4 MiB each); `drive-diag.sh` sweeps them into `logs/guest/`.
-- **Hardware / Reverse / VIP trace:** `mzdd`'s 64 KiB flight recorder is dumped via `mzdctl diag` into `logs/mzdd-flight-recorder.txt` on every flush (startup, Reverse edge, crash, periodic, and shutdown).
+- **Automatic Guest & allowlisted system logs:** Your Guest's supervised stdout/stderr is flushed as `mzd-guest.log` alongside allowlisted daemon and kernel captures (`mzdd.log`, `v4l2_cam.log`, `vpu-daemon.log`, `init.log`, `mzd-net.log`, `dmesg.txt`, `telemetry.jsonl`, `wifi-1hz.jsonl`, and any `/tmp/crash-*.txt`).
+- **Declarative sidecar logs:** Any `/tmp/<name>` path declared via `[service] log_file` in `/etc/mzd/services.d/*.toml` (such as `cprxd.log`) is discovered and flushed flat alongside the allowlisted logs (`mzd-diag` does not sweep `$MZD_GUEST_LOG_DIR`).
+- **Hardware / Reverse / VIP trace:** Heavy diagnostic snapshots capture `mzdctl diag` into `drive-diag-mzdctl.txt` (alongside sanitized `drive-diag-hw-prefs.cfg` and `drive-diag-heavy-*.txt`), and `mzd-diag` mirrors `/tmp/mzdd-flight-recorder.txt` as `mzdd-flight-recorder.txt`.
 - **Pull-USB-and-debug:** Unplug the thumb drive after any drive and hand `mzd-drive-logs/latest/` (or `mzd-drive-logs/boot-<NNN>/`) straight to an AI coding agent, with zero SSH or serial cable required.
 
 ### Distinguishing a monitor request from shifting into Reverse
 
 Pass `mzd.cam_diag=1` on the kernel cmdline (or set `MZD_CAMERA_DIAGNOSTICS=1` directly in the launch environment of both `mzdd` and `mzd-cam`; default is `0` / disabled) for a diagnostic session. The USB `MZD_DRIVE_DIAG` marker controls log collection separately. Neither observer changes camera demand, the power rail, Reverse fusion or any vehicle setting.
 
-- `logs/mzdd.log` records `CAMERA_HW` changes after output dispatch, at most ten per second. Match `t_ms` to the flight recorder and to the Guest's state snapshot clock, and `utc_ms` (present once the wall clock is synced post-2020) to Guest `UI_SCREEN` logs and external screen recordings. `gpio43`, `vip_latched` and `takeover` are the two hardware inputs and their effective latch; `cam_power_en` tracks `CameraPowerPolicy` (`0x004B` rail state) and `cam_demand` tracks `/run/mzd/camera.shm` demand. `vip_raw_pg` contains raw VIP Reverse and camera power-good. `gear` comes from the shifter block of `0x011A`. `lamp` is the independent, transient `0x0118` reverse-lamp bit (`Some(false)` for `0`, `Some(true)` for `1`, `None` for non-binary/SNA bytes such as `0xFF`).
+- `mzdd.log` records `CAMERA_HW` changes after output dispatch, at most ten per second. Match `t_ms` to the flight recorder and to the Guest's state snapshot clock, and `utc_ms` (present once the wall clock is synced post-2020) to Guest `UI_SCREEN` logs and external screen recordings. `gpio43`, `vip_latched` and `takeover` are the two hardware inputs and their effective latch; `cam_power_en` tracks `CameraPowerPolicy` (`0x004B` rail state) and `cam_demand` tracks `/run/mzd/camera.shm` demand. `vip_raw_pg` contains raw VIP Reverse and camera power-good. `gear` comes from the shifter block of `0x011A`. `lamp` is the independent, transient `0x0118` reverse-lamp bit (`Some(false)` for `0`, `Some(true)` for `1`, `None` for non-binary/SNA bytes such as `0xFF`).
 - `reverse_corroborated` requires takeover, R and the lamp on. `reverse_gear` lacks independent lamp confirmation. `gear_without_takeover` records a shifter report without an active latch. `view_candidate` requires a recent change in the two observed view bytes, fresh non-R gear and the lamp off. Automatic activation, dismissal and layout changes can give the same result. A dash press cannot be identified from this label alone. Check `non_reverse_gear`, `conflict` and `unknown` against the individual readings.
 - Ages are in milliseconds since receipt by the reactor. The comparison window is 1,500 ms. A queue overflow invalidates prior samples. `vip_drops` counts all lost VIP messages, and `coalesced` counts additional changes combined into a report. A first observation or a gap cannot establish a view change. `view_sys_cam` holds `p[7]`/`p[9]` of `0x0102` alongside the full hex `raw_0102` payload so non-`p[7]/p[9]` 360°/front VIEW bytes are captured. `sonar_flags`, `sonar_var` (`sys_variation`), `sonar_zones` (`[FL, FC, FR, RL, RC, RR]`) and `sonar_age_ms` preserve the full decoded `0x0114` parking-sensor state. `settings_0148` preserves an observed five-byte response, including its mask. No control values are inferred.
-- `logs/v4l2_cam.log` records `V4L2_CAM_DETAIL` on locked, demanded 800 × 480 RGB565 capture, starting at least 500 ms after stream start and at most once per second. Each line pairs capture format metadata — capture buffer dimensions `buf`, active output dimensions `out` (`800x480` over DMABUF or `720x480` over SHM), `bpl`, measured `fps_x10` and configured `target_fps_x10` — with a 500-point interior spatial sample. Divide `dx_x100`, `dy_x100` and `dy2_x100` by 100 for mean absolute luma differences across one column, one line and two lines. `alternating` counts three-line patterns whose outer values differ by at most 8 and whose center differs from both by at least 24. Compare matched static scenes and lighting. Texture, noise, fine stripes and movement all affect these measures. No images are saved.
+- `v4l2_cam.log` records `V4L2_CAM_DETAIL` on locked, demanded 800 × 480 RGB565 capture, starting at least 500 ms after stream start and at most once per second. Each line pairs capture format metadata — capture buffer dimensions `buf`, active output dimensions `out` (`800x480` over DMABUF or `720x480` over SHM), `bpl`, measured `fps_x10` and configured `target_fps_x10` — with a 500-point interior spatial sample. Divide `dx_x100`, `dy_x100` and `dy2_x100` by 100 for mean absolute luma differences across one column, one line and two lines. `alternating` counts three-line patterns whose outer values differ by at most 8 and whose center differs from both by at least 24. Compare matched static scenes and lighting. Texture, noise, fine stripes and movement all affect these measures. No images are saved.
 
 ---
 

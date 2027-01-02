@@ -5,8 +5,8 @@
 `mzd-boot` enforces a strict **two-mode** user experience so Mazda Connect Gen-1 owners never juggle fragile boot menus, SD-slot quirks, or raw flash commands:
 
 ```text
-Mode A: Live-USB Try (Removable FAT32 USB)
-  └── Zero internal flash writes (optional reversible mzd-bootstrap hook on /jci/scripts/stage_1.sh only).
+Mode A: USB Try Once (Removable FAT32 USB)
+  └── Zero internal flash or Stock rootfs writes (zero-mutation mzd-bootstrap + 6-line tweaks.sh trampoline on USB only).
       Unplug USB -> instant 100% Stock Mazda Connect.
 
 Mode B: Two-Stage Daily-Driver Install (4-Partition eMMC + Bare-Metal Stage 1)
@@ -15,7 +15,7 @@ Mode B: Two-Stage Daily-Driver Install (4-Partition eMMC + Bare-Metal Stage 1)
   ├── /dev/mmcblk0boot1: dual-sector atomic MZB1 v2 (sectors 1 & 5) + write-once MZF1 factory anchor (2..3/6..7)
   │     └── Zero-write steady-state boots (mzb_w = 0); PARTITION_ACCESS=0 restored on Stock handoff
   ├── /dev/mmcblk0p2 (data_persist, 572.24 MiB): 100% BIT-IDENTICAL UNTOUCHED FOREVER (kernel hard-RO)
-  ├── /dev/mmcblk0p1 (resources, RelFS): dynamically shrunk from live usage, SHA-256 verified (kernel hard-RO)
+  ├── /dev/mmcblk0p1 (resources, RelFS): dynamically shrunk in place via relrs CoW; strict 1:1 verified (kernel hard-RO)
   ├── /dev/mmcblk0p3 (16 MiB ext4, 4 MiB-aligned): Pure-Stock-3.0.35 Stage 2 + car's own factory backups (kernel hard-RO forever)
   └── /dev/mmcblk0p4 (512–1,968 MiB ext4, 4 MiB-aligned): ONLY writable user-area partition (Patch 0010 MAZDA_P4_PARTNO=4)
         ├── /mzd-boot/os/{boot,rootfs,meta.toml}  (Single installed OS; power-cut-safe atomic os.next -> os swap)
@@ -34,7 +34,7 @@ Mode B: Two-Stage Daily-Driver Install (4-Partition eMMC + Bare-Metal Stage 1)
 | Storage Device | Capacity | Factory Purpose | `mzd-boot` Policy |
 | --- | --- | --- | --- |
 | SPI-NOR (`mtd0..mtd8`) | `8 MiB` | IBS (`mtd0`), boot-select (`mtd1`), IBC1/IBC2 (`mtd2`/`mtd3`), config, fail-safe (`mtd7`) | **PERMANENTLY READ-ONLY** (SHA-256 preflight allowlist on `mtd0`/`mtd2`/`mtd3` only) |
-| Raw NAND `/dev/ffx00` | Dynamically probed via `BLKGETSIZE64` (`22,908,928 B` = `44,744` sectors on `74.00.324A`) | Stock `TOOB` table (Sector 0) + Stock `zImage`/`cmdline`/`initrd` (`1..=7,788`, `3.99 MiB`) + `~17.8 MiB` unused tail | Tiny `~77 KiB` bare-metal Stage 1 SPL (`MZD1 abi_ver=2`, `1.85–2.06 s` flash) in dynamic unused tail; Stock payload sectors preserved intact; `BLKFLSBUF` SHA-256 readback before atomic Sector-0 flip |
+| Raw NAND `/dev/ffx00` | Dynamically probed via `BLKGETSIZE64` (`22,908,928 B` = `44,744` sectors on `74.00.324A`) | Stock `TOOB` table (Sector 0) + dynamically probed Stock `zImage`/`cmdline`/`initrd` (`1..=7,788` on NA/EU `74.00.324A`, `1..=7,790` on 4A ADR `74.00.333A`, `~4.0 MiB`) + `~17.8 MiB` unused tail | Tiny `~77 KiB` bare-metal Stage 1 SPL (`MZD1 abi_ver=2`, `1.85–2.06 s` flash) in dynamic unused tail; Stock payload sectors preserved intact; `BLKFLSBUF` SHA-256 readback before atomic Sector-0 flip |
 | Raw NAND `/dev/ffx01p1` | RelFS | Stock Linux `3.0.35` rootfs (`/jci`, `/sbin/mkfs.ext4`, `/lib/modules/3.0.35/...`) | Read-only reference during Stage 2 (`spidev.ko`, `mkfs.ext4`, `/jci/version.ini`; never formatted or wiped by `mzd-boot`) |
 | eMMC `mmcblk0` (`usdhc3`) | `7,684,096` sectors (`3,934,257,152 B` = `3,752 MiB`, `MMC04G`) | Out-of-order MBR: `mmcblk0p2` (`data_persist`, sectors `16..=1,171,967` = `572.24 MiB`, **FIRST on disk**) + `mmcblk0p1` (`resources`, sectors `1,171,968..=7,684,095` = `3,179.75 MiB`, **AT TAIL**, RelFS mounted RO by Stock) | **Dynamic end-sector shrink of `mmcblk0p1` only**; **`mmcblk0p2` (`16..=1,171,967`) & `mmcblk0p1` start (`1,171,968`) 100% untouched**; **`p3` (`16 MiB` RO Stage 2) + `p4` (`512–1,968 MiB` RW OS sandbox) carved cleanly at the tail (`4 MiB`-aligned)** |
 | eMMC `boot1` (`hwpart 2`) | `1–4 MiB` (`>= 512 KiB`) | Unused by Stock (clean `0x00`/`0xFF` canvas verified upfront by Guard #1) | Atomic dual-sector **`MZB1 v2`** (`sectors 1 & 5`) + write-once mirrored **`MZF1`** factory Sector-0 anchor (`sectors 2..3 & 6..7`); scrubbed back to exact recorded factory fill on Restore Factory (`PARTITION_ACCESS=0`) |
@@ -96,9 +96,9 @@ Factory `mmcblk0p1` (`/tmp/mnt/resources`) holds Nuance voice recognition/TTS pa
 
 | Region | Measured `p1` Used | Shrunk `p1` (Free Kept) | `p2` (`data_persist`) | `p3` (Stage 2 RO) | `p4` Total (Single OS + `os.next/` Staging + `persist/`) |
 | --- | ---: | ---: | ---: | ---: | --- |
-| **NA** (`74.00.324A`) | `~878 MiB` | `1,195 MiB` (`+317 MiB`) | `572 MiB` *(0 B)* | `16 MiB` *(RO)* | **`1,968 MiB`** (up to `792 MiB` OS + staging + `256 MiB` persist) |
-| **4A ADR** (`74.00.333A`) | `1,978.6 MiB` | `2,351 MiB` (`+373 MiB`) | `572 MiB` *(0 B)* | `16 MiB` *(RO)* | **`812 MiB`** (up to `302 MiB` OS + staging + `151 MiB` persist) |
-| **EU** (`74.00.324A`) | `~2,437 MiB` | `2,651 MiB` (`+214 MiB`) | `572 MiB` *(0 B)* | `16 MiB` *(RO)* | **`512 MiB`** (up to **`192 MiB`** OS + staging + `89 MiB` persist) |
+| **NA** (`74.00.324A`) | `877 MiB` | `1,195 MiB` (`+318 MiB`) | `572 MiB` *(0 B)* | `16 MiB` *(RO)* | **`1,968 MiB`** (up to `792 MiB` OS + staging + `256 MiB` persist) |
+| **4A ADR** (`74.00.333A`) | `1,979 MiB` | `2,351 MiB` (`+373 MiB`) | `572 MiB` *(0 B)* | `16 MiB` *(RO)* | **`812 MiB`** (up to `302 MiB` OS + staging + `151 MiB` persist) |
+| **EU** (`74.00.324A`) | `2,413 MiB` | `2,651 MiB` (`+238 MiB`) | `572 MiB` *(0 B)* | `16 MiB` *(RO)* | **`512 MiB`** (up to **`192 MiB`** OS + staging + `89 MiB` persist) |
 
 `mzd-boot-layout::two_stage_mbr::plan_two_stage_install()` aligns `p3` (`16 MiB` = `32,768` sectors) and `p4` to `4 MiB` (`8,192`-sector) boundaries strictly inside the tail reclaimed from `p1`, leaving `p2` (`16..=1,171,967`) and `p1`'s start sector (`1,171,968`) bit-for-bit untouched.
 
@@ -142,4 +142,4 @@ mmcblk0p4 (512–1,968 MiB ext4, ONLY writable user-area partition under Patch 0
    - Restore `/dev/ffx00` Sector 0 **ONLY first** (`< 5 ms`, no-op if already `FactoryStock`) so IBC immediately boots native Stock Mazda Connect independent of `p3`/`p4`.
    - Restore exact `512 B` factory 2-part MBR (`p1` expanded, `p3`/`p4` removed, `p2` untouched) + `BLKPG` sync.
    - Run `relrs::resize::grow_volume_with_progress("/dev/mmcblk0p1", factory_p1_bytes, no_truncate: true)` and strictly verify `Volume::open` `1:1` `backing_size_bytes == master.volume_bytes()`.
-   - Scrub `/dev/ffx00` tail past live `stock_protected_end_excl` to `0xFE` and scrub `boot1` back to exact recorded factory fill (`PARTITION_ACCESS=0`). (`Factory Restored` auto-restarts in `3 s` when Zero-USB, or gates removal only if a USB stick is attached.)
+   - Scrub `/dev/ffx00` tail past live `stock_protected_end_excl` to `0xFE` and scrub `boot1` back to exact recorded factory fill (`PARTITION_ACCESS=0`). (`Restore Complete` auto-restarts in `3 s` when Zero-USB, or prompts USB removal first if an installer USB stick is attached.)

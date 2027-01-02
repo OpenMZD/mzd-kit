@@ -19,7 +19,7 @@ All contributors and automated tools working in `mzd-kit` **must** obey every ru
 - **7 Design Principles ([`docs/NORTH_STAR.md`](docs/NORTH_STAR.md)):** Absorb Mazda quirks below `/run/mzd/*`; report observations and leave policy to Guests; safe by default with true zero-interference opt-outs; unbrickable at boot/USB with full Linux root freedom above it (no Guest sandbox, `[permissions]` wall, or capability stripping); keep `mzd-vm` dumb (passes `/run/mzd/*` conformance with no hardware-normalization logic); mark what is proven; document footguns. Convenience policies belong in optional SDK helpers, never `mzdd`.
 - **License headers:** Every `.rs` file and on-CMU target `.sh` file in `boot/`, `bsp/`, `mzdd/`, `sdk/`, and `xtask/` must carry `SPDX-License-Identifier: GPL-3.0-or-later` in lines 1-3.
 - **Minimal-dependency crate locks:**
-  - `boot/crates/mzd-boot-layout` and `boot/crates/mzd-boot-cli` must remain `#![forbid(unsafe_code)]` with zero external crate dependencies.
+  - `boot/crates/mzd-boot-layout` and `boot/crates/mzd-boot-cli` must remain `#![forbid(unsafe_code)]` using only minimal pure-Rust standard crates (zero Layer-1/Layer-2 dependencies or framework bloat).
   - Layer-1 ARMv7 crates (`mzd-protocol`, `mzdd-core`, `mzd-hal-mazda-gen1`, `mzdd`, `mzdctl`) remain strictly `libc`-only with zero `serde`/`serde_json` or framework bloat.
 - **Fail-loud Layer-1 checklist:** Honest `CmdAck` (never `AckStatus::Ok` on failed dispatch), loud fallible bus opens/ioctls/termios (`spidev`, `ttymxc`, `i2c`, BlueZ D-Bus, ALSA, DRM, GPIO), `CLOCK_MONOTONIC` only for safety timers, and zero silent hardware drops.
 

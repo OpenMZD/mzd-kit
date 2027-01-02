@@ -71,14 +71,9 @@ cargo run --release --bin mzd-vm -- run -- /bin/sh -c \
 - See [`docs/BUILD_AN_OS.md`](BUILD_AN_OS.md) for ARMv7 cross-compiling, regional `mmcblk0p4` size budgets, optional `install_tips`, and `mzd-display` (plain Linux DRM/KMS + GBM/EGL/GLES2 works directly; `mzd-display` is a tiny optional helper).
 
 ### Boot in Your Car from a Regular FAT32 USB Stick
-Zero writes to Mazda's permanent factory bootloader chip, factory **Mazda Connect**, or internal eMMC:
+Zero writes to Mazda's permanent factory bootloader chip, factory **Mazda Connect** (including `/jci/scripts/`), or internal eMMC:
 
-1. **First time only on bone-stock Mazda Connect:** Prepare the tiny reversible USB bootstrapper stick on your laptop:
-   ```bash
-   ./boot/usb-bootstrapper/build-usb-bootstrapper.sh --out-dir /path/to/FAT32_BOOTSTRAP_USB
-   ```
-   Plug it into your Mazda while **Mazda Connect** is running, wait for confirmation, and unplug. *(Skip this step if you already have `mzd-boot` installed: plugged-in USB drives are detected automatically when parked!)*
-2. **Copy or pack onto a FAT32 USB stick (`< 1 s`, zero kernel compile)** using the matching `mzd-kit-base-<VERSION>.tar.zst` from GitHub Releases (see [`docs/VERSIONING.md`](VERSIONING.md)):
+1. **Pack a single-file `.mzd` bundle and universal `-usb.zip` (`< 1 s`, zero kernel compile)** using the matching `mzd-kit-base-<VERSION>.tar.zst` from GitHub Releases (see [`docs/VERSIONING.md`](VERSIONING.md)):
    ```bash
    cargo run --release --bin mzd-pack -- lock \
      --base mzd-kit-base-<VERSION>.tar.zst --kit-version <VERSION> \
@@ -90,12 +85,19 @@ Zero writes to Mazda's permanent factory bootloader chip, factory **Mazda Connec
 
    cargo run --release --bin mzd-pack -- verify --bundle dist/my-os.mzd
    cargo run --release --bin mzd-boot -- verify-bundle --bundle dist/my-os.mzd
+
+   # Stage a universal FAT32 USB stick (works on bone-stock Mazda Connect AND installed cars):
+   cargo run --release --bin mzd-pack -- extract-bootstrap \
+     --base mzd-kit-base-<VERSION>.tar.zst --out dist/mzd-bootstrap
+   cargo run --release --bin mzd-bootstrap -- stage-usb \
+     --bin dist/mzd-bootstrap --bundle dist/my-os.mzd --out dist/my-os-usb.zip
    ```
-3. **Plug into your Mazda and drive:**
-   - **On a bone-stock car with the USB bootstrap hook:** Boots straight from the USB stick into RAM in `~12 s` with zero internal writes.
-   - **If you already have a system installed:** Plugging in a verified USB drive while parked opens a calm 1-screen Commander-only popup (**`<Name> on USB`** → `Cancel` · **`Try`** · `Install`). Pick **`Try`** to test live without touching your installed slot. *(Reverse gear, starting to drive, turning off the car, or unplugging the USB drive dismisses the popup in `<= 15 ms`.)*
+2. **Unzip `dist/my-os-usb.zip` directly to the top level of a FAT32 USB drive (`>= 256 MiB` free):** Keep the small trigger files intact and do **not** unzip the `.mzd` file inside. *(Cars that already have `mzd-boot` installed can also copy just `my-os.mzd` onto any FAT32 USB stick.)*
+3. **Plug into your Mazda while parked and drive:**
+   - **On a bone-stock car (`74.00.324A` / `74.00.333A` / `70.00.367A`):** A native Mazda prompt opens (`Cancel` · **`Try Once`** · `Install`) with **0 Stock rootfs writes**. Pick **`Try Once`** to boot straight from USB into RAM in `~12 s` with zero internal writes.
+   - **If you already have a system installed:** Plugging in a verified USB drive while parked opens a calm 1-screen Commander-only popup (**`<Name> on USB`** → `Cancel` · **`Try Once`** · `Install`). Pick **`Try Once`** to test live without touching your installed slot. *(Reverse gear, starting to drive, turning off the car, or unplugging the USB drive dismisses the popup in `<= 15 ms`.)*
    - **Want drive logs?** Drop an empty 0-byte `MZD_DRIVE_DIAG` file on the USB stick to save zero-secret logs under `mzd-drive-logs/latest/`.
-   - **Done trying?** Unplug the USB stick and restart: you're right back to **Mazda Connect** (or your installed system).
+   - **Done trying?** Unplug the USB stick and restart: you're right back to 100% unmodified **Mazda Connect** (or your installed system) with **0 bytes ever changed**.
 
 ---
 
@@ -106,10 +108,10 @@ Zero writes to Mazda's permanent factory bootloader chip, factory **Mazda Connec
 ### How to Install (Zero Serial Cables)
 1. **Put a verified `.mzd` OS bundle on a single FAT32 USB stick** (downloaded from a release or packed with `mzd-pack`, or unzipped from a universal `-usb.zip` built with `mzd-bootstrap stage-usb --bundle`). Your USB stick stays **read-only** throughout install — zero temporary backup or extra scratch space is required. In `manifest.toml`, `name` and short `version` (`<= 24` ASCII chars) are both optional (`mzd-boot` formats `<Name> <Version>`, or falls back cleanly to `<unnamed>`).
 2. **Plug the USB stick into your Mazda while parked (`>= 11.0 V`):**
-   - **From Mazda Connect or a running custom system (safe default `GUEST_CAP_BOOT_UI = 0`):** A calm 1-screen popup appears (**`<Name> on USB`** → `Cancel` · `Try` · **`Install`**). Choosing **`Install`** reboots cleanly straight into standalone Stage 2 `mzd-boot`'s confirmation screen (OS title + optional muted `Current → New` line + **`Exit`/`Cancel`** · **`Install`**; pressing **`Exit`** triggers an instant `WDOG1` reset straight back to your default system).
+   - **From Mazda Connect or a running custom system (safe default `GUEST_CAP_BOOT_UI = 0`):** A calm 1-screen popup appears (**`<Name> on USB`** → `Cancel` · `Try Once` · **`Install`**). Choosing **`Install`** reboots cleanly straight into standalone Stage 2 `mzd-boot`'s confirmation screen (OS title + optional muted `Current → New` line + **`Exit`/`Cancel`** · **`Install`**; pressing **`Exit`** triggers an instant `WDOG1` reset straight back to your default system).
    - **Or directly from the `Hold Back` `mzd-boot` menu:** Plug the USB stick in live, choose **`Install <Name>`**, and confirm **`Install`**.
 3. **Wait for the calm progress screen to complete:**
-   - **First-time Install** runs all upfront read-only Storage Guards (`>= 11.0 V`), the `mtd0..mtd3` allowlist preflight, and a read-only `relrs` dry-run shrink check before writing a single byte, then shrinks `p1` in place via Copy-on-Write (`relrs`) and creates `p3` + `p4` once alongside Mazda Connect in **`~1 min`** across NA, 4A, and EU (with live `%`, smooth ETA, and optional OS-sourced `install_tips`). Just leave the car on and keep the USB stick plugged in until `Install Complete`.
+   - **First-time Install** runs all upfront read-only Storage Guards (`>= 11.0 V`), the `mtd0..mtd3` allowlist preflight, and a read-only `relrs` dry-run shrink check before writing a single byte, then shrinks `p1` in place via Copy-on-Write (`relrs`) and creates `p3` + `p4` once alongside Mazda Connect in **`~1 min`** (measured **`53.4 s`** on HW11 NA `74.00.324A`; projected `~1 min` on 4A/EU, with live `%` progress and optional OS-sourced `install_tips`). Just leave the car on and keep the USB stick plugged in until `Install Complete`.
    - **All future updates & switches** take only **`~10–25 seconds`** via power-cut-safe atomic `os.next → os` swap on `mmcblk0p4` with **0 Mazda `p1` / NAND writes** (plus only **`~2 s`** when updating Stage 1 itself via the 3-step Stock-first overwrite)!
    - Installing or updating automatically sets the **`★` default** to your newly installed system. When **`Install Complete`** appears, it restarts automatically after `3 s` (or immediately on Commander **`OK`**) straight into your new system!
 
@@ -140,7 +142,7 @@ That opens standalone, minimalist monochrome **`mzd-boot`** (full guide: [`docs/
 
 ### Updating or Switching: `~10–25 s`
 You do **not** need to run **Restore Factory** first:
-1. Put the new release on a FAT32 USB stick and plug it in while parked (choosing **`Install`** on the 1-screen popup reboots cleanly in `~2 s` straight to `mzd-boot`'s confirm screen) or live inside the **`Hold Back`** `mzd-boot` menu.
+1. Put the new `.mzd` release on a FAT32 USB stick and plug it in while parked (choosing **`Install`** on the 1-screen popup reboots cleanly in `~2 s` straight to `mzd-boot`'s confirm screen) or live inside the **`Hold Back`** `mzd-boot` menu. *(Upgrading an existing `v0.5.2` / `rc11` car to single-file `.mzd`? **Hold `Back` → `Boot Mazda Connect`** (~10 s), plug in a standard `-usb.zip` stick, and tap **`Install`** (~20 s) — updates Stage 1, `p3` Stage 2, and `p4` OS while preserving `p1`, `p2`, and `persist/` with zero uninstall!)*
 2. Confirm **`Install`** on the confirmation screen (showing **`Current → New`**, **`Cancel`** focused by default).
 3. It stages cleanly into `p4:/mzd-boot/os.next/`, SHA-256 verifies, performs a power-cut-safe 2-rename atomic swap (`os → os.prev`, `os.next → os`) in **`~10–25 seconds`** with **0 Mazda `p1` / NAND writes** (`/dev/ffx00` skipped whenever Stage 1's hash already matches, or `~2 s` via the 3-step Stock-first overwrite when updating Stage 1; `★` default updates automatically), then restarts automatically after `3 s` (or immediately on **`OK`**).
 
@@ -157,17 +159,10 @@ You do **not** need to run **Restore Factory** first:
    3. Restores the exact `512 B` factory `mmcblk0` MBR (`p1` expanded back to factory sector count, `p3`/`p4` removed, `p2` untouched) and syncs the kernel partition table.
    4. Grows `mmcblk0p1` in place via Copy-on-Write (`relrs`) back to its exact factory size and verifies strict `1:1` volume-to-partition integrity.
    5. Refills `/dev/ffx00` tail past the live Stock window to `0xFE`, and scrubs `mmcblk0boot1` back to its exact recorded factory fill (`0x00`/`0xFF`, `PARTITION_ACCESS = 0`).
-6. **`Factory Restored`** appears and restarts straight into **100% bone-stock Mazda Connect (0 bytes different across every chip and partition).**
+6. **`Restore Complete`** appears and restarts automatically after `3 s` straight into **100% bone-stock Mazda Connect (0 bytes different across every chip and partition).**
 
-#### If You Only Ever Used "Try from USB" (USB Bootstrap Hook Only)
-1. Unplug your USB stick: **Mazda Connect** already boots natively.
-2. To remove the tiny reversible bootstrap hook too (0 bytes different), create an uninstall USB stick on your laptop:
-   ```bash
-   ./boot/usb-bootstrapper/build-usb-bootstrapper.sh \
-     --out-dir /path/to/FAT32_USB --uninstall-mode
-   ```
-   *(Writes the 0-byte `UNINSTALL_MZD_BOOTSTRAP` trigger; also cleanly removes any legacy bootstrap hooks.)*
-3. Plug it into your Mazda while **Mazda Connect** is running. It restores `/jci/scripts/stage_1.sh` byte-for-byte from `.mzd-boot-orig`, deletes the hook and backup files, and leaves **0 bytes different** everywhere.
+#### If You Only Ever Used "Try Once" from USB
+Unplug your USB stick and restart: `mzd-bootstrap` never modifies `/jci/scripts/stage_1.sh`, `/dev/ffx00`, or internal eMMC, so **0 bytes** were ever changed and there is nothing to uninstall.
 
 ---
 
@@ -186,12 +181,12 @@ Every storage chip and partition on a Gen-1 Mazda Connect CMU, compared side by 
 | **Stage 2 rescue & factory store** *(`mmcblk0p3`, `ext4`)* | `16 MiB` *(fixed)* | **Not created** | **Pure-Stock-`3.0.35` Stage 2 + car's own Stock backups** *(unconditionally kernel-locked RO forever)* | Removed completely (`p1` expanded back) |
 | **Dedicated Custom OS partition** *(`mmcblk0p4`, `ext4`)* | `512–1,968 MiB` *(by region)* | **Not created** | **Single OS slot (`os/`) + atomic `os.next/` headroom + `persist/`** *(rootfs mounted `ro`; Patch `0010` LBA fence)* | Removed completely (`p1` expanded back) |
 | **Unused eMMC auxiliary slot** *(`mmcblk0boot1`: untouched by Stock)* | `1–4 MiB` | **0 bytes changed** | **Atomic `MZB1 v2` (`mzb_w = 0` steady-state) + mirrored `MZF1` factory anchor** | Scrubbed to exact recorded factory fill (`0x00`/`0xFF`), `PARTITION_ACCESS = 0` |
-| **Factory Mazda Connect kernel & initrd** *(NAND `/dev/ffx00` Stock `TOOB` window)* | `3.99 MiB` | **0 bytes changed** | **0 bytes changed** *(dynamically probed & SHA-256 verified before & after)* | Never touched |
+| **Factory Mazda Connect kernel & initrd** *(NAND `/dev/ffx00` Stock `TOOB` window)* | `~4.0 MiB` | **0 bytes changed** | **0 bytes changed** *(dynamically probed & SHA-256 verified before & after)* | Never touched |
 | **Boot pointer & empty flash tail** *(NAND `/dev/ffx00` Sector 0 + dynamic tail)* | `512 B` + `~17.8 MiB` | **0 bytes changed** | **Tiny `~77 KiB` Stage 1 `mzd-boot` ONLY (`1.85–2.06 s` flash; 3-step Stock-first updates)** | Sector 0 restored **first** (`< 5 ms`, or live newer Stock Sector 0 preserved); tail wiped back to exact `0xFE` fill after `p1` grow |
-| **Mazda Connect startup script** *(`/dev/ffx01p1` `/jci/scripts/`)* | RelFS | **1 isolated block in `stage_1.sh` + hook + `.mzd-boot-orig` backup** | **0 bytes changed** | Byte-exact `.mzd-boot-orig` restored; hook & backup deleted |
+| **Mazda Connect startup script** *(`/dev/ffx01p1` `/jci/scripts/`)* | RelFS | **0 bytes changed** *(zero-mutation USB bootstrapper)* | **0 bytes changed** | Never touched |
 
 ### Automated Offline & Real-Silicon Proof
-Both Try-hook removal and Two-Stage `relrs` in-place CoW Install, power-cut idempotency, and Zero-USB `Restore Factory` are verified on every commit against real loopback RelFS v2.7.1 images by the `mzd-boot-layout`, `mzd-carrier`, and `mzd-option-a2-ffx00` Rust test suites (`cargo test --workspace`). The Two-Stage `~3.15 s` cold boot, `0010` kernel RO fence, `1.85 s` Stage 1 NAND flash, and 0-byte-diff bone-stock flash restoration are proven on real **2016 Mazda3 (`74.00.324A` NA)** silicon. See [`docs/SAFETY_AND_RELIABILITY.md`](SAFETY_AND_RELIABILITY.md).
+Two-Stage `relrs` in-place CoW Install, power-cut idempotency, and Zero-USB `Restore Factory` are verified on every commit against real loopback RelFS v2.7.1 images by the `mzd-boot-layout`, `mzd-carrier`, and `mzd-option-a2-ffx00` Rust test suites (`cargo test --workspace`). Full end-to-end Stage 2 `relrs` Install (`53.4 s` / `0.336 s` shrink), Zero-USB `Restore Factory` (`37.1 s` / `0.287 s` grow, 0-byte-diff across 9/9 `mtd0..mtd8`, full `21.85 MiB` `/dev/ffx00`, MBR, `boot0`, `boot1`, Stock `fsck.relfs -V:3` PASS, 1,184/1,184 files 0 diffs), `~3.15 s` cold boot, `0010` kernel RO fence, and `1.85 s` Stage 1 NAND flash are proven on real **2016 Mazda3 (`74.00.324A` NA, `HW11`)** silicon. See [`docs/SAFETY_AND_RELIABILITY.md`](SAFETY_AND_RELIABILITY.md).
 
 ---
 

@@ -25,9 +25,9 @@ Under Two-Stage `mzd-boot`, tiny bare-metal Stage 1 (`~77 KiB`, `MZB1 v2`) lives
 
 | Region | `mmcblk0p3` (Stage 2 RO) | `mmcblk0p4` Total | Max OS Size *(keeps `os/` + `os.next/` atomic swap headroom)* | `persist/` Quota | Stock `p1` Free Kept |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| **NA** *(North America)* | `16 MiB` | **`1,968 MiB`** | `792 MiB` | `256 MiB` | `+317 MiB` |
+| **NA** *(North America)* | `16 MiB` | **`1,968 MiB`** | `792 MiB` | `256 MiB` | `+318 MiB` |
 | **4A ADR** *(Australia / RoW)* | `16 MiB` | **`812 MiB`** | `302 MiB` | `151 MiB` | `+373 MiB` |
-| **EU** *(Europe)* | `16 MiB` | **`512 MiB`** | **`192 MiB`** | `89 MiB` | `+214 MiB` |
+| **EU** *(Europe)* | `16 MiB` | **`512 MiB`** | **`192 MiB`** | `89 MiB` | `+238 MiB` |
 
 - **Target `<= 192 MiB` for your installed OS for worldwide compatibility:** European Gen-1 Mazdas ship much larger multi-language voice packs on `p1`, leaving `512 MiB` for `p4`, which reserves **`192 MiB`** for `os/` + `192 MiB` staging headroom for `os.next/` during power-cut-safe atomic updates (`os → os.prev`, `os.next → os`) + `89 MiB` `persist/`. Keeping your OS `<= 192 MiB` guarantees clean installs and atomic updates on NA, 4A ADR, and EU cars alike.
 - **Zero-write steady-state boots (`mzb_w = 0`) & tmpfs shader cache:** Once settled in `MZB1 v2`, daily boots perform **0 `mmcblk0boot1` writes** and stage persisted Mesa `24.0.9` shaders RO → RW `/tmp/mesa-shader-cache` tmpfs (`~35 ms`, `0` eMMC shader writes on Boot #2+, keeping `p4` `-EBUSY`-free for ACC-OFF RO quiesce). Keep logs, offline maps, media caches, and SQLite databases on a removable **SD card or USB drive**.
@@ -83,7 +83,7 @@ Per **"Safe by default, overridable on purpose"**, a blank OS gets automatic Rev
   - `mzd-kit` (`mzdd`) steps completely out of the way for Reverse display presentation: it will not claim DRM master, evict your app, or seize the screen back into failover **even if your app crashes or disconnects** (while continuing to deliver `REVERSE_ACTIVE`, `EvtReverse`, `0x004b` camera keep-warm, and `/run/mzd/camera.sock` DMABUFs).
   - **You own 100% of FMVSS 111 compliance and crash recovery:** Preempt every UI, projection, and screen-off state at `0 ms` when `MZD_FLAG_REVERSE_ACTIVE` is set, display real live `/run/mzd/camera.sock` DMABUF frames within the `2.0 s` federal ceiling, clear to black immediately on `no_signal` (never show stale frozen video or demo/synthetic imagery on a real car), never let unrelated inputs overwrite steering-angle guides, and supervise/recover your own Reverse pipeline if your UI crashes.
 - **Opting out of the parked USB OS prompt (`GUEST_CAP_BOOT_UI = 1`):**
-  - By default (`GUEST_CAP_BOOT_UI = 0`), plugging a verified OS USB stick while parked requests a **non-lethal** cooperative display yield (`500 ms`; never kills an app that ignores it) and hosts the Commander-only `<Name> on USB` (`Cancel` / `Try` / `Install`) popup, preempted in `<= 15 ms` by Reverse, motion, `ACC_OFF`, or USB unplug.
+  - By default (`GUEST_CAP_BOOT_UI = 0`), plugging a verified OS USB stick while parked requests a **non-lethal** cooperative display yield (`500 ms`; never kills an app that ignores it) and hosts the Commander-only `<Name> on USB` (`Cancel` / `Try Once` / `Install`) popup, preempted in `<= 15 ms` by Reverse, motion, `ACC_OFF`, or USB unplug.
   - Passing `MZD_GUEST_CAP_BOOT_UI` (`1 << 1`) in `CmdGuestReady` opts out with zero DRM interference while continuing to deliver `EvtUsbBundleReady` (`0x0015`) metadata; your OS owns rendering its own Try/Install/Restore Factory UX (invoking `CmdUsbUpdate` `0x0167` / `CmdUninstall` `0x0166`, which remain hardware-interlock guarded by `mzdd` and reboot cleanly into standalone `mzd-boot`'s confirm screen).
 - **Disabling `mzdd` completely (direct hardware via `libmzd`):**
   - `mzdd` is an optional default system daemon. Power users can disable `mzdd` and drive Mazda hardware directly through the clean `libmzd` boundary (`mzd-hal-mazda-gen1` / `mzdd-core`) with full Linux root freedom (boot/USB Stock recovery remains unbrickable).

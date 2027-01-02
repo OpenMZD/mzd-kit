@@ -17,6 +17,7 @@
 
 <p align="center">
   <a href="https://openmzd.github.io/mzd-kit/"><strong>Docs &amp; Showcase</strong></a> ·
+  <a href="https://openmzd.github.io/docs/getting-started/"><strong>Getting Started</strong></a> ·
   <a href="https://crates.io/crates/mzd-protocol"><code>mzd-protocol</code></a> ·
   <a href="https://crates.io/crates/mzd-dmabuf-egl"><code>mzd-dmabuf-egl</code></a>
 </p>
@@ -45,7 +46,7 @@
 
 Paste into **Claude Code**, **Codex**, or **Antigravity**:
 
-> "Clone `OpenMZD/mzd-kit` and read `docs/BUILD_AN_OS.md`. Build me a minimalist dark-amber car OS in Rust for my Gen-1 Mazda with a large clock, Commander-knob volume & FM tuner, and automatic backup camera safety. Test it locally in `mzd-vm`, verify it passes `mzd-check`, and pack a Live-USB folder I can copy onto a FAT32 thumb drive."
+> "Clone `OpenMZD/mzd-kit` and read `docs/BUILD_AN_OS.md`. Build me a minimalist dark-amber car OS in Rust for my Gen-1 Mazda with a large clock, Commander-knob volume & FM tuner, and automatic backup camera safety. Test it locally in `mzd-vm`, verify it passes `mzd-check`, and pack a single-file `.mzd` bundle and universal `-usb.zip` I can unzip onto a FAT32 thumb drive."
 
 *Supported Gen-1 Mazda models (2014–2023), **Try** from USB vs. `~3.15 s` Two-Stage `p3`/`p4` daily-driver **Install**, [`mzd-boot` User Guide](docs/MZD_BOOT_GUIDE.md), and manual CLI commands live on **[openmzd.github.io/mzd-kit](https://openmzd.github.io/mzd-kit/)**.*
 
@@ -53,6 +54,7 @@ Paste into **Claude Code**, **Codex**, or **Antigravity**:
 
 | Guide | What's Inside |
 | --- | --- |
+| **[Getting Started (OpenMZD Docs)](https://openmzd.github.io/docs/getting-started/)** | Plain-English car-owner onboarding: supported Stock firmware (`74.00.324A` / `74.00.333A` / `70.00.367A`), `-usb.zip` vs `.mzd`, `~1 min` `relrs` install, `30 s` upgrades, Zero-USB `~40 s` Restore Factory, and drive logs |
 | **[Live Docs & Showcase](https://openmzd.github.io/mzd-kit/)** | Interactive overview, supported cars, Car OS showcase, human capability catalog, and browsable API reference |
 | **[`docs/ONBOARDING.md`](docs/ONBOARDING.md)** | **Start here (4 Human Stories):** plain-English zero-brick guide, **Try** from USB vs. `~3.15 s` Two-Stage `p3`/`p4` **Install**, **Hold `Back`** recovery, and 0-byte-diff **Restore Factory** |
 | **[`docs/MZD_BOOT_GUIDE.md`](docs/MZD_BOOT_GUIDE.md)** | Standalone system-agnostic `mzd-boot` guide (`Hold Back`, `★` default, live USB hotplug, `~1 min` `relrs` CoW install, `~10–25 s` atomic OS swaps & Zero-USB `~40 s` `Restore Factory`) |

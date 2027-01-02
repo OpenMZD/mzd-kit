@@ -2,14 +2,15 @@
 
 Zero-kernel-compile, sub-second Guest & composable sidecar overlay packer for **Gen-1 Mazda Connect** ([`OpenMZD/mzd-kit`](https://github.com/OpenMZD/mzd-kit)).
 
-Combines a cryptographically pinned `mzd-kit-base-<ver>.tar.zst` (verified against `mzd-kit.lock`) with a compiled ARMv7 Guest binary, optional `[[layers]]` sidecars (such as [`OpenMZD/cprxd`](https://github.com/OpenMZD/cprxd)), and assets declared in `mzd-guest.toml`, producing verified FAT32 **Live-USB** / **Two-Stage `p3`/`p4`** dual-boot bundles in under a second (requires host `zstd`: `brew install zstd` or `sudo apt install zstd`).
+Combines a cryptographically pinned `mzd-kit-base-<ver>.tar.zst` (verified against `mzd-kit.lock`) with a compiled ARMv7 Guest binary, optional `[[layers]]` sidecars (such as [`OpenMZD/cprxd`](https://github.com/OpenMZD/cprxd)), and assets declared in `mzd-guest.toml`, producing verified single-file `.mzd` OS bundles (compatible with USB Try Once, Two-Stage `p3`/`p4` Install, and OTA updates) in under a second via its built-in `zstd` crate (no host `zstd` CLI required).
 
 ## Install
 
 ```bash
-cargo install mzd-pack
+cargo install mzd-pack mzd-bootstrap
 # Or install directly from a local mzd-kit checkout:
 cargo install --path sdk/crates/mzd-pack
+cargo install --path boot/crates/mzd-bootstrap
 ```
 
 ## Quickstart
@@ -30,13 +31,19 @@ mzd-pack pack --guest mzd-guest.toml --lock mzd-kit.lock \
   --binary target/armv7-unknown-linux-gnueabihf/release/<your-guest> \
   --out dist/<your-guest>.mzd
 
-# 3. Verify the `.mzd` bundle (or wrap into a universal `-usb.zip` with `mzd-bootstrap stage-usb --bundle`)
+# 3. Verify the `.mzd` bundle
 mzd-pack verify --bundle dist/<your-guest>.mzd
+
+# 4. (Optional) Build a universal FAT32 `-usb.zip` (first-time Stock install, Try Once, and upgrades)
+#    dist/mzd-bootstrap is the extracted static ARMv7 car binary passed via --bin (not executed on your host);
+#    the host `mzd-bootstrap` CLI installed above runs `stage-usb` to assemble `-usb.zip`.
+mzd-pack extract-bootstrap --base mzd-kit-base-0.5.2.tar.zst --out dist/mzd-bootstrap
+mzd-bootstrap stage-usb --bin dist/mzd-bootstrap --bundle dist/<your-guest>.mzd --out dist/<your-guest>-usb.zip
 ```
 
 ## Safety & Versioning
 
-- `#![forbid(unsafe_code)]`, zero external crate bloat beyond `mzd-boot-kexec` & `mzd-option-a2-ffx00`.
+- `#![forbid(unsafe_code)]`, built on maintained standard crates (`clap`, `serde`, `serde_json`, `toml`, `tar`, `zip`, `flate2`, `zstd`, `lz4_flex`, `goblin`, `sha2`, `crc32fast`, `walkdir`, `thiserror`) alongside `mzd-boot-layout`, `mzd-boot-kexec`, and `mzd-option-a2-ffx00`.
 - Rejects symlinks, path traversal, non-ARM32 ELFs, protected Layer-1 overwrites, and `p4` / IBC size-ceiling overflows fail-closed.
 - Emits `MZD_COMPAT_WARN` diagnostics when `mzd-kit.lock`, `mzd-kit-base` `manifest.json`, and Guest Cargo SDK crates drift out of the [`PROTOCOL_V1` compatibility matrix](../../../docs/VERSIONING.md).
 
