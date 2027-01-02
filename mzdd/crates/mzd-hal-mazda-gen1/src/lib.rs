@@ -27,6 +27,12 @@
 //!   angle/torque/power, `0x011a` AT gear, `0x011b` fuel level, `0x0123` GCC odometer/ambient/CAN
 //!   voltage, `0x015b` PCM speed/RPM/pedal, Bose TAU `0x0187`/`0x0189`/`0x01b4`/`0x0240`/`0x0242`,
 //!   FM `VBS_RADIO` `0x0192`/`0x01a1`, SW1..SW4 18 hardkeys)
+//! - [`disc`]: built-in CD drive on the VIP link (`0x01a2`/`0x018e`/`0x01a8` out, `0x01a4`/`0x01bf` in;
+//!   from analysis of the stock firmware only)
+//! - [`hd_radio`]: HD Radio on the VIP link (`0x0183`/`0x019f`/`0x01bd` out, `0x0199`/`0x019a`/
+//!   `0x01a0`/`0x01be` in; from analysis of the stock firmware only)
+//! - [`radio_search`]: the tuner's scan and station list on the VIP link (`0x0182`/`0x0192`/`0x0193` out,
+//!   `0x0194`/`0x0198` in; from analysis of the stock firmware only)
 //! - [`vip_capture`]: bounded, zero-`serde` JSONL VIP frame capture with targeted/full unthrottled bypass
 //! - [`vip_catalog`]: sorted machine-readable catalog of Mazda Connect Gen-1 VIP SPI MsgIDs
 //! - [`lvds_uart`]: `/dev/ttymxc0` 230400 8E1 Display MCU codec & 100 Hz RT touch/PWM driver
@@ -42,10 +48,14 @@
 pub use mzd_protocol as protocol;
 pub use mzdd_core as core;
 
+pub mod disc;
+pub mod hd_radio;
 #[cfg(target_os = "linux")]
 pub mod linux_hw;
 pub mod lvds_uart;
+pub mod radio_search;
 pub mod sdlp;
+mod text;
 pub mod vip;
 pub mod vip_capture;
 pub mod vip_catalog;

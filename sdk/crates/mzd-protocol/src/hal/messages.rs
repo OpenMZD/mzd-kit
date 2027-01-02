@@ -161,6 +161,11 @@ pub enum HalEvent {
     Maintenance(MaintenanceEvent),
     VehicleWarnings(VehicleWarningsEvent),
     VehicleClock(VehicleClockEvent),
+    Disc(DiscState),
+    DiscNames(DiscNames),
+    DiscList(DiscList),
+    HdRadio(HdRadioState),
+    RadioSearch(RadioSearchState),
 }
 
 impl HalEvent {
@@ -191,7 +196,13 @@ impl HalEvent {
     /// Required `CmdGuestReady { caps }` bitmask for delivering this event (`0` for base events).
     #[inline]
     pub const fn required_guest_cap(&self) -> u32 {
-        if self.requires_extended_telemetry() {
+        if matches!(self, Self::Disc(_) | Self::DiscList(_) | Self::DiscNames(_)) {
+            GUEST_CAP_DISC
+        } else if matches!(self, Self::HdRadio(_)) {
+            GUEST_CAP_HD_RADIO
+        } else if matches!(self, Self::RadioSearch(_)) {
+            GUEST_CAP_RADIO_SEARCH
+        } else if self.requires_extended_telemetry() {
             GUEST_CAP_EXTENDED_TELEMETRY
         } else if matches!(
             self,
@@ -274,6 +285,13 @@ pub enum SimInject {
     AudioOutputReady {
         ready: bool,
     },
+    Disc(SimDisc),
+    /// The tuner reports this; its setting (`on`) stays as it is.
+    HdRadio(HdRadioState),
+    /// Something is plugged into the AUX jack, or nothing any more.
+    Aux {
+        connected: bool,
+    },
 }
 
 /// Low-rate commands sent by Guest UI / `mzdctl` to `mzdd` on `/run/mzd/hal.sock`.
@@ -300,6 +318,13 @@ pub enum HalCommand {
     SetEq {
         param: AudioEqParam,
         value: i8,
+    },
+    /// Choose what the amplifier plays: the Guest's own media, the FM/AM tuner or the CD drive.
+    ///
+    /// Calls, voice and navigation still play on top and hand back to the chosen source. Reset to
+    /// [`MediaSource::Guest`] when the Guest that chose it disconnects.
+    SetMediaSource {
+        source: MediaSource,
     },
     SetBrightness {
         percent: u8,
@@ -338,6 +363,10 @@ pub enum HalCommand {
     SeekRadio {
         up: bool,
     },
+    /// Switch HD Radio on or off, or tune one of a station's HD channels.
+    HdRadio(HdRadioCommand),
+    /// Let the tuner scan, or list the strongest stations.
+    RadioSearch(RadioSearchCommand),
     SetHudNav {
         source: HudGuidanceSource,
         maneuver: String,
@@ -403,6 +432,8 @@ pub enum HalCommand {
     CameraTestPattern {
         enabled: bool,
     },
+    /// Control the car's CD drive.
+    Disc(DiscCommand),
     /// Simulator-only signal injection (`0x0F00`); real `mzdd` ALWAYS replies `Unsupported`.
     SimInject(SimInject),
 }

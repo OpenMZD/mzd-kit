@@ -24,6 +24,7 @@ fn hw_prefs_roundtrip_atomic_save() {
         camera_ever_detected: true,
         hud_equipped: Some(true),
         ieloop_equipped: Some(true),
+        hd_radio: false,
         hud_active: Some(true),
         hud_auto_brightness: Some(false),
         hud_brightness: Some(-10),
@@ -59,6 +60,7 @@ fn hw_prefs_decodes_legacy_and_sanitizes_corrupt_values() {
     assert!(!legacy.camera_ever_detected);
     assert_eq!(legacy.hud_equipped, None);
     assert_eq!(legacy.ieloop_equipped, None);
+    assert!(legacy.hd_radio);
     assert!(legacy.hud_settings_prefs().is_empty());
     assert_eq!(legacy.day_pct, 70);
 

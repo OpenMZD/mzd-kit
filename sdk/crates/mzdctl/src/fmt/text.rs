@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Human-readable text formatters for `mzdctl` frames, ACKs, and input events.
 
+use super::json::{hd_channels, snake_name};
 use super::text_telemetry::{
     format_body_lighting_text, format_energy_economy_text, format_gnss_fix_text,
     format_hud_status_text, format_keyless_driver_text, format_maintenance_text,
@@ -109,7 +110,7 @@ pub fn format_hal_frame_text(frame: &HalFrame) -> String {
 
 fn format_hello_text(h: &HalHello) -> String {
     format!(
-        "[hal]   hello board={} region={} display={}x{} max_vol={} bose={} hud={} cam={} carplay={} tuner={} boot1={}B eq_mask=0x{:X} bcm_mask=0x{:X} storage={}:{} ({}B)",
+        "[hal]   hello board={} region={} display={}x{} max_vol={} bose={} hud={} cam={} carplay={} tuner={} aux={} boot1={}B eq_mask=0x{:X} bcm_mask=0x{:X} storage={}:{} ({}B)",
         h.board_id,
         region_name(h.region),
         h.display[0],
@@ -120,6 +121,7 @@ fn format_hello_text(h: &HalHello) -> String {
         h.has_backup_camera,
         h.has_carplay,
         h.has_tuner,
+        h.has_aux,
         h.boot1_bytes,
         h.verified_eq_mask,
         h.verified_bcm_mask,
@@ -249,6 +251,7 @@ fn format_media_bt_event_text(ev: &HalEvent) -> String {
             gear_name(*gear as u8),
             f32::from(*steering_deg_x10) * 0.1,
         ),
+        HalEvent::Disc(_) | HalEvent::DiscNames(_) | HalEvent::DiscList(_) | HalEvent::RadioSearch(_) | HalEvent::HdRadio(_) => format_entertainment_text(ev),
         HalEvent::Tuner {
             band,
             freq_khz,
@@ -366,6 +369,11 @@ fn format_hal_event_text(ev: &HalEvent) -> String {
             format!("tuner state={state:?} freq_khz={freq_khz}")
         }
         HalEvent::Vehicle { .. }
+        | HalEvent::Disc(_)
+        | HalEvent::DiscList(_)
+        | HalEvent::DiscNames(_)
+        | HalEvent::RadioSearch(_)
+        | HalEvent::HdRadio(_)
         | HalEvent::Tuner { .. }
         | HalEvent::Bluetooth { .. }
         | HalEvent::BtSspRequest { .. }
@@ -393,4 +401,65 @@ fn format_hal_event_text(ev: &HalEvent) -> String {
         HalEvent::HudStatus(h) => format_hud_status_text(h),
         HalEvent::VehicleWarnings(w) => format_vehicle_warnings_text(w),
     }
+}
+
+fn format_entertainment_text(ev: &HalEvent) -> String {
+    match ev {
+        HalEvent::Disc(d) => format!(
+            "[hal]   disc drive={} fault={} kind={} playback={} track={}/{} folder={} elapsed={}s repeat={} shuffle={}",
+            snake_name(d.drive),
+            snake_name(d.fault),
+            snake_name(d.kind),
+            snake_name(d.playback),
+            d.track,
+            d.tracks,
+            d.folder
+                .map_or_else(|| "-".to_string(), |v| v.to_string()),
+            d.elapsed_s,
+            snake_name(d.repeat),
+            snake_name(d.shuffle),
+        ),
+        HalEvent::DiscNames(n) => format!(
+            "[hal]   disc_names disc={} folder={} track={} artist={}",
+            n.disc.as_deref().unwrap_or("-"),
+            n.folder.as_deref().unwrap_or("-"),
+            n.track.as_deref().unwrap_or("-"),
+            n.artist.as_deref().unwrap_or("-"),
+        ),
+        HalEvent::DiscList(l) => format!(
+            "[hal]   disc_list id={} root={} folder={} folders={} tracks={} entry={}",
+            l.id,
+            l.is_root,
+            l.folder,
+            l.folders,
+            l.tracks,
+            l.entry.as_ref().map_or_else(
+                || "-".to_string(),
+                |e| format!("{}#{} {}", snake_name(e.kind), e.index, e.name)
+            ),
+        ),
+        HalEvent::RadioSearch(r) => {
+            let stations = r.stations.iter().map(|s| {
+                let name = s.name.as_deref().unwrap_or("-");
+                format!("{}kHz={name}", s.freq_khz)
+            });
+            format!(
+                "[hal]   radio_search activity={} band={} stations=[{}]",
+                snake_name(r.activity),
+                snake_name(r.band),
+                stations.collect::<Vec<_>>().join(", "),
+            )
+        }
+        HalEvent::HdRadio(h) => format!(
+            "[hal]   hd_radio status={} on={} channel={} channels={} station={} title={} artist={} album={}",
+            snake_name(h.status),
+            h.on,
+            h.channel,
+            hd_channels(h),
+            h.station.as_deref().unwrap_or("-"),
+            h.title.as_deref().unwrap_or("-"),
+            h.artist.as_deref().unwrap_or("-"),
+            h.album.as_deref().unwrap_or("-"),
+        ),
+_=>unreachable!("non-media event"),}
 }

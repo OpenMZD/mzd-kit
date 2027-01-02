@@ -14,6 +14,8 @@ mod runner;
 #[cfg(test)]
 mod tests;
 
+use mzd_protocol::{DiscFault, DiscKind, HD_CHANNELS, HdRadioState, HdRadioStatus, SimDisc};
+
 pub use runner::{
     ScriptRunSummary, format_vm_ok_line, run_actions, run_actions_cancelable,
     run_actions_cancelable_summary, send_action, wait_for_guest_ready, wait_for_guest_ready_until,
@@ -112,6 +114,21 @@ pub const SCRIPT_COMMANDS: &[ScriptCommandDoc] = &[
         command: "tuner",
         syntax: "tuner <fm|am> <freq_khz> [station]",
         summary: "Inject FM/AM tuner frequency and optional RDS PS station name",
+    },
+    ScriptCommandDoc {
+        command: "hd-radio",
+        syntax: "hd-radio <unknown|off|analog|acquiring|digital|weak> [channel] [number_of_channels] [title...]",
+        summary: "Let the tuner report this about HD Radio until the next station is tuned",
+    },
+    ScriptCommandDoc {
+        command: "disc",
+        syntax: "disc <insert <audio|data>|eject|error <unreadable|unsupported|too-hot|other>>",
+        summary: "Put a disc with invented names into the CD drive, push it out, or let the drive fail",
+    },
+    ScriptCommandDoc {
+        command: "aux",
+        syntax: "aux <in|out>",
+        summary: "Plug something into the AUX jack, or pull it out",
     },
     ScriptCommandDoc {
         command: "time",
@@ -244,6 +261,63 @@ pub fn parse_command(tokens: &[&str]) -> Result<SimAction, String> {
         "bose" => core::parse_bose(args),
         "audio-output-ready" | "audio_output_ready" | "tau-ready" | "tau_ready" => {
             core::parse_audio_output_ready(args)
+        }
+        "hd-radio" => {
+            let usage = || {
+                "usage: hd-radio <unknown|off|analog|acquiring|digital|weak> [channel] [number_of_channels] [title...]"
+                    .to_string()
+            };
+            let number = |at: usize| match tokens.get(at) {
+                Some(raw) => raw.parse().map_err(|_| usage()),
+                None => Ok(1u8),
+            };
+            let (channel, count) = (number(2)?, number(3)?);
+            if !HD_CHANNELS.contains(&channel) || !HD_CHANNELS.contains(&count) {
+                return Err(usage());
+            }
+            let title = tokens.get(4..).unwrap_or_default().join(" ");
+            Ok(SimAction::Inject(SimInject::HdRadio(HdRadioState {
+                status: match tokens.get(1).copied() {
+                    Some("unknown") => HdRadioStatus::Unknown,
+                    Some("off") => HdRadioStatus::Off,
+                    Some("analog") => HdRadioStatus::Analog,
+                    Some("acquiring") => HdRadioStatus::Acquiring,
+                    Some("digital") => HdRadioStatus::Digital,
+                    Some("weak") => HdRadioStatus::Weak,
+                    _ => return Err(usage()),
+                },
+                on: true,
+                channel,
+                channels: u8::MAX >> (8 - count),
+                title: (!title.is_empty()).then_some(title),
+                ..HdRadioState::default()
+            })))
+        }
+        "disc" => {
+            let sim = match tokens[1..] {
+                ["insert", "audio"] => SimDisc::Insert(DiscKind::Audio),
+                ["insert", "data"] => SimDisc::Insert(DiscKind::Data),
+                ["eject"] => SimDisc::Eject,
+                ["error", "unreadable"] => SimDisc::Fault(DiscFault::Unreadable),
+                ["error", "unsupported"] => SimDisc::Fault(DiscFault::Unsupported),
+                ["error", "too-hot"] => SimDisc::Fault(DiscFault::TooHot),
+                ["error", "other"] => SimDisc::Fault(DiscFault::Other),
+                _ => {
+                    return Err(
+                        "usage: disc <insert <audio|data>|eject|error <unreadable|unsupported|too-hot|other>>"
+                            .to_string(),
+                    );
+                }
+            };
+            Ok(SimAction::Inject(SimInject::Disc(sim)))
+        }
+        "aux" => {
+            let connected = match tokens[1..] {
+                ["in"] => true,
+                ["out"] => false,
+                _ => return Err("usage: aux <in|out>".to_string()),
+            };
+            Ok(SimAction::Inject(SimInject::Aux { connected }))
         }
         "camera" => core::parse_camera(args),
         "tuner" => core::parse_tuner(args),

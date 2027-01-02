@@ -342,6 +342,13 @@ fn roundtrip_hal_commands_audio_display_and_oem() {
                 value: -4,
             },
         ),
+        cmd_frame(
+            6,
+            true,
+            HalCommand::SetMediaSource {
+                source: MediaSource::Tuner,
+            },
+        ),
         cmd_frame(7, true, HalCommand::SetBrightness { percent: 80 }),
         cmd_frame(8, true, HalCommand::SetBrightnessStep { step: -3 }),
         cmd_frame(

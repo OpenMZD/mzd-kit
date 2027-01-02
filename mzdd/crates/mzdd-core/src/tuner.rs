@@ -2,6 +2,7 @@
 //! Board-agnostic FM/AM Tuner State, RDS Metadata Application, and Fail-Closed OEM HUD/BCM Policy.
 
 use crate::bus::HwBusCommand;
+use crate::radio_search::channel_freq_khz;
 use crate::rds::{RdsGroupDecoder, RdsMetadataUpdate, RdsRawGroup};
 use crate::settings::{SettingWriteContext, VehicleSettingsController, VehicleSettingsStep};
 use mzd_protocol::{
@@ -23,6 +24,7 @@ pub const fn is_valid_frequency(band: RadioBand, freq_khz: u32) -> bool {
 
 #[derive(Debug, Clone)]
 pub struct TunerController {
+    pub bus_tx_enabled: bool,
     pub region: VehicleRegion,
     pub band: RadioBand,
     pub freq_khz: u32,
@@ -31,8 +33,20 @@ pub struct TunerController {
     pub pty: Option<String>,
     pub stereo: bool,
     pub signal: u8,
+    /// Channel whose digital sound is playing, `1` = HD1.
     pub hd_subchannel: Option<u8>,
-    pub bus_tx_enabled: bool,
+    /// HD Radio channel that was chosen with the station, `1` = HD1.
+    pub hd_channel: u8,
+    /// `false` after a hardware seek until the tuner says where it stopped (`0x0198`).
+    pub freq_known: bool,
+    /// Where the last seek began.
+    seek_from_khz: u32,
+    /// Frequency and HD Radio channel of the station that played before the last seek.
+    left_station: (u32, u8),
+    /// The tuner decides on the station, from a hardware seek to the next [`tune`](Self::tune).
+    follows_tuner: bool,
+    /// The name that the tuner reported last, for this station.
+    reported_name: Option<String>,
     rds_decoder: RdsGroupDecoder,
 }
 
@@ -49,6 +63,7 @@ impl TunerController {
             _ => 89_900,
         };
         Self {
+            bus_tx_enabled: false,
             region,
             band: RadioBand::Fm,
             freq_khz,
@@ -58,51 +73,109 @@ impl TunerController {
             stereo: true,
             signal: 75,
             hd_subchannel: None,
-            bus_tx_enabled: false,
+            hd_channel: 1,
+            freq_known: true,
+            seek_from_khz: freq_khz,
+            left_station: (freq_khz, 1),
+            follows_tuner: false,
+            reported_name: None,
             rds_decoder: RdsGroupDecoder::new(region),
         }
     }
 
-    #[must_use = "forward outbound radio tune command to VIP bus"]
+    /// Store the station. [`TauRouteGate::tune`](crate::audio::TauRouteGate::tune) sends it.
     pub fn tune(
         &mut self,
         band: RadioBand,
         freq_khz: u32,
-    ) -> Result<Option<HwBusCommand>, AckStatus> {
+        hd_channel: u8,
+    ) -> Result<(), AckStatus> {
         if !band.is_valid_frequency(self.region, freq_khz) {
             return Err(AckStatus::InvalidValue);
         }
-        if self.bus_tx_enabled {
-            if self.region != VehicleRegion::NorthAmerica || band != RadioBand::Fm {
-                return Err(AckStatus::Unsupported);
-            }
-            return Ok(Some(HwBusCommand::RadioDirectTune { band, freq_khz }));
+        // The analog texts go on if only the channel changes.
+        let is_same = (self.freq_known, self.band, self.freq_khz) == (true, band, freq_khz);
+        if !(is_same && hd_channel != self.hd_channel) {
+            self.forget_texts();
         }
         self.band = band;
         self.freq_khz = freq_khz;
-        self.reset_metadata();
-        Ok(None)
+        self.hd_channel = hd_channel;
+        self.freq_known = true;
+        self.follows_tuner = false;
+        Ok(())
     }
 
-    #[must_use = "forward outbound radio seek command to VIP bus"]
-    pub fn seek(&mut self, up: bool) -> Option<HwBusCommand> {
-        if self.bus_tx_enabled {
-            return Some(HwBusCommand::RadioSeek { up });
-        }
+    /// Step one channel. [`TauRouteGate::seek`](crate::audio::TauRouteGate::seek) sends the seek.
+    pub fn seek(&mut self, up: bool) {
+        self.left_station = self.last_station();
+        self.seek_from_khz = self.freq_khz;
         self.freq_khz = self.band.step_frequency(self.region, self.freq_khz, up);
-        self.reset_metadata();
-        None
+        self.hd_channel = 1;
+        self.forget_texts();
+    }
+
+    /// Frequency and HD Radio channel of the station that is playing, or that was before the tuner set
+    /// off for another one.
+    pub fn last_station(&self) -> (u32, u8) {
+        if self.freq_known {
+            (self.freq_khz, self.hd_channel)
+        } else {
+            self.left_station
+        }
+    }
+
+    /// Whether the last [`seek`](Self::seek) went to the tuner, which stops by itself.
+    pub fn set_hardware_seek(&mut self, by_tuner: bool) {
+        self.freq_known = !by_tuner;
+        self.follows_tuner = by_tuner;
+    }
+
+    /// The tuner says where it is. This counts after a hardware seek only: following a direct tune, a
+    /// late report could bring back the station before. Returns `true` if the frequency changed.
+    pub fn on_channel(&mut self, band: RadioBand, channel: u16, settled: bool) -> bool {
+        let Some(freq_khz) = channel_freq_khz(band, self.region, channel) else {
+            return false;
+        };
+        if !self.follows_tuner || band != self.band {
+            return false;
+        }
+        self.freq_known = settled;
+        // A seek begins where it was: going back there for a moment would only look like an error.
+        if freq_khz == self.freq_khz || (!settled && freq_khz == self.seek_from_khz) {
+            return false;
+        }
+        self.freq_khz = freq_khz;
+        self.hd_channel = 1;
+        self.forget_texts();
+        true
+    }
+
+    /// What the station on this channel calls itself, or that it says nothing. Returns `true` if that
+    /// is new. The tuner repeats it often; a name from [`push_rds_group`](Self::push_rds_group) stays.
+    pub fn on_name(&mut self, band: RadioBand, channel: u16, name: &Option<String>) -> bool {
+        let here = band == self.band
+            && channel_freq_khz(band, self.region, channel) == Some(self.freq_khz);
+        if !here || *name == self.reported_name {
+            return false;
+        }
+        self.reported_name.clone_from(name);
+        let is_new = self.station != *name;
+        self.station.clone_from(name);
+        is_new
     }
 
     pub(crate) fn clear_hardware_station(&mut self) {
         self.freq_khz = 0;
         self.signal = 0;
         self.stereo = false;
-        self.reset_metadata();
+        self.freq_known = false;
+        self.forget_texts();
     }
 
-    fn reset_metadata(&mut self) {
+    fn forget_texts(&mut self) {
         self.station = None;
+        self.reported_name = None;
         self.radio_text = None;
         self.pty = None;
         self.hd_subchannel = None;
@@ -335,10 +408,11 @@ mod tests {
     #[test]
     fn tuner_frequency_bounds_and_fail_closed_oem_controls() {
         let mut t = TunerController::default();
-        assert!(t.tune(RadioBand::Fm, 89_900).is_ok());
-        assert_eq!(t.tune(RadioBand::Fm, 89_800), Err(AckStatus::InvalidValue));
-        assert!(t.tune(RadioBand::Am, 1_000).is_ok());
-        assert_eq!(t.tune(RadioBand::Am, 1_005), Err(AckStatus::InvalidValue));
+        let invalid = Err(AckStatus::InvalidValue);
+        assert!(t.tune(RadioBand::Fm, 89_900, 1).is_ok());
+        assert_eq!(t.tune(RadioBand::Fm, 89_800, 1), invalid);
+        assert!(t.tune(RadioBand::Am, 1_000, 1).is_ok());
+        assert_eq!(t.tune(RadioBand::Am, 1_005, 1), invalid);
 
         let mut oem = OemControls::default();
         assert_eq!(
@@ -380,13 +454,20 @@ mod tests {
         assert!(t.push_rds_group(mk_ps(0x54A1, 5, 3, b'M', b' ')));
         assert_eq!(t.station.as_deref(), Some("KEXP FM"));
 
+        // The texts of the analog sound stay when only the HD channel of the station changes.
+        let freq_khz = t.freq_khz;
+        t.tune(RadioBand::Fm, freq_khz, 2).unwrap();
+        assert_eq!(t.station.as_deref(), Some("KEXP FM"));
+        t.tune(RadioBand::Fm, freq_khz, 1).unwrap();
+        assert_eq!(t.station.as_deref(), Some("KEXP FM"));
+
         // PI change without explicit tune/seek clears stale station name immediately.
         assert!(t.push_rds_group(mk_ps(0x6100, 14, 0, b'K', b'N')));
         assert_eq!(t.station, None);
         assert_eq!(t.pty.as_deref(), Some("Jazz"));
 
         // Direct tune resets in-flight PS segments so subsequent segments cannot splice old data.
-        t.tune(RadioBand::Fm, 90_300).unwrap();
+        t.tune(RadioBand::Fm, 90_300, 1).unwrap();
         assert_eq!(t.station, None);
         assert_eq!(t.pty, None);
         assert!(t.push_rds_group(mk_ps(0x6100, 14, 1, b'K', b'X')));

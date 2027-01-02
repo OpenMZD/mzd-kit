@@ -64,6 +64,15 @@ fn decode_audio_display_cmd(op: HalOpcode, payload: &[u8]) -> Result<HalCommand,
                 value: payload[1] as i8,
             })
         }
+        HalOpcode::CmdSetMediaSource => {
+            if payload.len() < 4 {
+                return Err(ProtocolError::Truncated);
+            }
+            Ok(HalCommand::SetMediaSource {
+                source: MediaSource::try_from(payload[0])
+                    .map_err(|_| ProtocolError::InvalidField("media_source"))?,
+            })
+        }
         HalOpcode::CmdSetBrightness => {
             require_len(payload, 4)?;
             Ok(HalCommand::SetBrightness {
@@ -212,6 +221,7 @@ fn decode_vehicle_bt_cmd(op: HalOpcode, payload: &[u8]) -> Result<HalCommand, Pr
 pub(super) fn decode_command(op: HalOpcode, payload: &[u8]) -> Result<HalCommand, ProtocolError> {
     match op {
         HalOpcode::CmdSetVolume
+        | HalOpcode::CmdSetMediaSource
         | HalOpcode::CmdAdjustVolume
         | HalOpcode::CmdSetMute
         | HalOpcode::CmdSetAudioFocus
@@ -288,6 +298,13 @@ pub(super) fn decode_command(op: HalOpcode, payload: &[u8]) -> Result<HalCommand
                 enabled: payload[0] != 0,
             })
         }
+        HalOpcode::CmdDisc => Ok(HalCommand::Disc(disc::decode_disc_command(payload)?)),
+        HalOpcode::CmdHdRadio => Ok(HalCommand::HdRadio(hd_radio::decode_hd_radio_command(
+            payload,
+        )?)),
+        HalOpcode::CmdRadioSearch => Ok(HalCommand::RadioSearch(
+            radio_search::decode_radio_search_command(payload)?,
+        )),
         HalOpcode::CmdSimInject => Ok(HalCommand::SimInject(decode_sim_inject(payload)?)),
         other => Err(ProtocolError::UnknownOpcode(other as u16)),
     }

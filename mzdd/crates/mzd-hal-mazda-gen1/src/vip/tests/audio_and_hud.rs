@@ -10,6 +10,7 @@ use mzdd_core::bus::{
 };
 use mzdd_core::engine::{EngineConfig, MzdCoreEngine};
 use mzdd_core::power::{PowerConfig, PowerPhase, ACC_OFF_DEBOUNCE_MS, PREWAKE_DEFAULT_HOLD_MS};
+use mzdd_core::radio_search::TunerMode;
 use mzdd_core::reverse::DualSourceReverse;
 use std::sync::Arc;
 
@@ -559,30 +560,35 @@ fn assert_navi_eq_and_radio_wire_parity() {
         let mut report = [0; 13];
         report[..4].copy_from_slice(&[0x07, mode, band, 2]);
         let events = link.handle_rx(VipMessage::new(MSG_RADIO_CHANNEL, &report), 1_000);
-        assert!(
-            matches!(events.as_slice(), [HwBusEvent::FmChannel(FmChannelSnapshot { status, .. })] if *status == expected)
-        );
+        assert!(events.iter().any(|event| matches!(
+            event, HwBusEvent::FmChannel(FmChannelSnapshot { status, .. }) if *status == expected
+        )), "{events:?}");
     }
 
     let fm_lo = encode_hw_command(HwBusCommand::RadioDirectTune {
         band: RadioBand::Fm,
         freq_khz: 87_700,
+        hd_channel: 1,
     });
     assert_eq!(fm_lo.msg_id, MSG_RADIO_DIRECT_CONTROL);
     assert_eq!(fm_lo.payload_slice(), &[0xa0, 0x09, 1, 0, 0, 0, 0, 0x00]);
+    // HD3 of the last station.
     let fm_hi = encode_hw_command(HwBusCommand::RadioDirectTune {
         band: RadioBand::Fm,
         freq_khz: 107_900,
+        hd_channel: 3,
     });
-    assert_eq!(fm_hi.payload_slice(), &[0xa0, 0x09, 102, 0, 0, 0, 0, 0x00]);
+    assert_eq!(fm_hi.payload_slice(), &[0xa0, 0x09, 102, 0, 0, 0, 2, 0x00]);
     let am_lo = encode_hw_command(HwBusCommand::RadioDirectTune {
         band: RadioBand::Am,
         freq_khz: 530,
+        hd_channel: 1,
     });
     assert_eq!(am_lo.payload_slice(), &[0xa0, 0x09, 1, 0, 0, 0, 0, 0x00]);
     let am_hi = encode_hw_command(HwBusCommand::RadioDirectTune {
         band: RadioBand::Am,
         freq_khz: 1_710,
+        hd_channel: 1,
     });
     assert_eq!(am_hi.payload_slice(), &[0xa0, 0x09, 119, 0, 0, 0, 0, 0x00]);
     let seek_up = encode_hw_command(HwBusCommand::RadioSeek { up: true });
@@ -880,14 +886,15 @@ fn stock_74_00_324a_vip_parity_navi_duck_eq_radio_can_status_ignition_and_amp2()
         .bus_tx
         .contains(&HwBusCommand::RadioDirectTune {
             band: RadioBand::Fm,
-            freq_khz: 87_900
+            freq_khz: 87_900,
+            hd_channel: 1,
         }));
     assert!(trial
         .on_bus_events(&channel, 1_321)
         .hal_events
         .contains(&HalEvent::TunerState {
             state: mzd_protocol::TunerState::Tuned,
-            freq_khz: 87_900
+            freq_khz: 87_900,
         }));
     let focus = |stream, active| HalCommand::SetAudioFocus { stream, active };
     assert!(!trial
@@ -1490,6 +1497,73 @@ fn wave24a_gcc_c000_global_real_time_ds_deciseconds_and_sna_filter() {
         .all(|e| !matches!(e, HwBusEvent::GlobalRealTimeDs(_))));
     let _ = eng.on_bus_events(&evs_sna, 98_425);
     assert_eq!(eng.last_global_real_time_ds(), Some((ds2, 97_422)));
+}
+
+/// With `0x01` and `0x02`, "up" stopped the tuner of a 2016 CX-5 and "down" went up.
+#[test]
+fn a_seek_up_is_2_and_a_seek_down_is_3() {
+    for (up, value) in [(true, 0x02), (false, 0x03)] {
+        let seek = encode_hw_command(HwBusCommand::RadioSeek { up });
+        assert_eq!(seek.msg_id, MSG_RADIO_TUNE_SEEK);
+        assert_eq!(seek.payload_slice(), &[VBS_CMD_PREFIX, 0x03, value]);
+    }
+}
+
+#[test]
+fn tuner_status_0198_has_the_mode_before_the_band() {
+    let decode = |payload: &[u8]| {
+        let raw = VipMessage::new(MSG_TUNER_STATUS, payload).encode();
+        let VipFrame::Data(msg) = VipFrame::decode(&raw) else {
+            panic!("not a data frame");
+        };
+        let mut events = VipLinkState::new().handle_rx(msg, 0);
+        events.retain(|e| !matches!(e, HwBusEvent::TunerRaw(_)));
+        events
+    };
+    let status = |mode, band, channel: u16| {
+        let [lo, hi] = channel.to_le_bytes();
+        let mut payload = *b"\x07\0\0\0\0STATION ";
+        payload[1..5].copy_from_slice(&[mode, band, lo, hi]);
+        payload
+    };
+    let at = |band, channel, mode| {
+        vec![HwBusEvent::TunerChannel {
+            band,
+            channel,
+            mode,
+            name: Some("STATION".into()),
+        }]
+    };
+    for (number, mode) in [
+        (1, TunerMode::Settled),
+        (6, TunerMode::Seeking),
+        (7, TunerMode::Seeking),
+        (8, TunerMode::Other),
+        (10, TunerMode::Listing),
+        (0, TunerMode::Other),
+    ] {
+        let fm = decode(&status(number, 0x00, 68));
+        assert_eq!(fm[1..], at(RadioBand::Fm, 68, mode));
+        let am = decode(&status(number, 0x10, 49));
+        assert_eq!(am[1..], at(RadioBand::Am, 49, mode));
+    }
+    // Long wave, bands Stock does not know here either, and messages without all parts.
+    for band in [0x11, 0x21, 0x80, 0x90, 0xff] {
+        assert_eq!(decode(&status(1, band, 68)).len(), 1);
+    }
+    for invalid in [&[0x03, 1, 0x00, 68, 0][..], &[0x07, 1, 0x00, 68], &[]] {
+        assert!(!decode(invalid)
+            .iter()
+            .any(|event| matches!(event, HwBusEvent::TunerChannel { .. })));
+    }
+
+    // The channel is the one a direct tune asks for.
+    let tune = encode_hw_command(HwBusCommand::RadioDirectTune {
+        band: RadioBand::Fm,
+        freq_khz: 101_100,
+        hd_channel: 1,
+    });
+    assert_eq!(tune.payload_slice()[2..4], status(1, 0x00, 68)[3..5]);
 }
 
 #[test]

@@ -123,6 +123,7 @@ fn drive_fm_tune_to_tuned(eng: &mut MzdCoreEngine, freq_khz: u32, t0: u64) -> u6
     assert!(dispatch.bus_tx.contains(&HwBusCommand::RadioDirectTune {
         band: RadioBand::Fm,
         freq_khz,
+        hd_channel: 1,
     }));
     let confirm = eng.on_bus_events(&[fm_channel(freq_khz)], t0 + 121);
     assert!(confirm.hal_events.contains(&HalEvent::TunerState {
@@ -264,6 +265,7 @@ fn fm_acquisition_timeout_emits_lost_without_stale_station() {
         .bus_tx
         .contains(&HwBusCommand::RadioDirectTune {
             band: RadioBand::Fm,
+            hd_channel: 1,
             freq_khz: 91_500,
         }));
 
@@ -336,7 +338,7 @@ fn standard_amp_demotion_clears_station_flips_has_tuner_and_rejects_tune() {
     );
     assert!(demote_out.broadcast_hello);
     assert!(!eng.build_hello().has_tuner);
-    assert_eq!(eng.audio.tau_gate.media_input(), MediaInput::Cmu);
+    assert_eq!(eng.audio.tau_gate.native_fm_input(), MediaInput::Cmu);
     assert_eq!(eng.tuner.freq_khz, 0);
     assert!(demote_out
         .hal_events
@@ -413,7 +415,7 @@ fn cancelled_media_route_switching_restores_previous_route_cleanly() {
             mute_type: MUTE_TYPE_EVENT,
         }]
     );
-    assert_eq!(eng.audio.tau_gate.media_input(), MediaInput::Cmu);
+    assert_eq!(eng.audio.tau_gate.native_fm_input(), MediaInput::Cmu);
     assert!(eng.audio.tau_gate.is_route_confirmed());
     assert!(eng.tick(2_500).bus_tx.is_empty());
 
@@ -445,7 +447,7 @@ fn cancelled_media_route_switching_restores_previous_route_cleanly() {
             mute_type: MUTE_TYPE_EVENT,
         }]
     );
-    assert_eq!(eng.audio.tau_gate.media_input(), MediaInput::Fm);
+    assert_eq!(eng.audio.tau_gate.native_fm_input(), MediaInput::Fm);
     assert!(eng.audio.tau_gate.is_route_confirmed());
 }
 
@@ -536,6 +538,7 @@ fn same_frequency_resume_and_active_retune_skip_redundant_direct_tune() {
         .bus_tx
         .contains(&HwBusCommand::RadioDirectTune {
             band: RadioBand::Fm,
+            hd_channel: 1,
             freq_khz: 91_500,
         }));
 }
@@ -565,7 +568,7 @@ fn standard_amp_demotion_cancels_queued_fm_select_and_stops_fm_retries() {
         2_020,
     );
     assert!(demote.broadcast_hello);
-    assert_eq!(eng.audio.tau_gate.media_input(), MediaInput::Cmu);
+    assert_eq!(eng.audio.tau_gate.native_fm_input(), MediaInput::Cmu);
     assert!(demote.hal_events.contains(&HalEvent::TunerState {
         state: TunerState::Unavailable,
         freq_khz: 0,
@@ -614,7 +617,7 @@ fn standard_amp_demotion_cancels_queued_fm_select_and_stops_fm_retries() {
         2_150,
     );
     assert!(demote2.broadcast_hello);
-    assert_eq!(eng2.audio.tau_gate.media_input(), MediaInput::Cmu);
+    assert_eq!(eng2.audio.tau_gate.native_fm_input(), MediaInput::Cmu);
     for t in [2_600u64, 2_700, 3_400, 4_600, 6_200] {
         let tx = eng2.tick(t).bus_tx;
         assert!(

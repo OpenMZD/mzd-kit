@@ -4,6 +4,9 @@
 
 use super::controller::{AmpStatus2Outcome, AudioController};
 use super::{
+    TauMediaInput, TauStreamSources, AUDIO_SRC_BTHF, AUDIO_SRC_CMUMEDIA, AUDIO_SRC_RINGTONE_PROMPT,
+};
+use super::{
     AMP_BOOT_SETTLE_MS, AMP_MAX_VOLUME, FOCUS_SWITCH_AMP_GRACE_MS, MUTE_TYPE_SOFT, STICKY_LATCH_MS,
 };
 use crate::bus::{AmpStatus1Snapshot, AmpStatus2Snapshot, HwBusCommand};
@@ -138,22 +141,69 @@ impl AudioController {
         now_ms: u64,
         force_resync: bool,
     ) -> Vec<HwBusCommand> {
-        if force_resync {
+        // A prompt that ended meanwhile is not on `Media` yet: its interrupt has to be cleared.
+        let prompt_ended = self.tau_router.matches_stream(AudioStream::Nav)
+            && !matches!(
+                self.tau_router_stream(),
+                AudioStream::Nav | AudioStream::Chime
+            );
+        if force_resync && !prompt_ended {
             self.tau_router.reset_to_media();
         }
         self.sync_tau_router_and_flush_mute(now_ms)
     }
 
+    /// Choose the entertainment source. A call or voice session in progress holds the change back.
+    pub fn set_media_input(&mut self, input: TauMediaInput) {
+        self.tau_gate.set_media_input(input);
+        self.update_input_hold();
+    }
+
+    fn update_input_hold(&mut self) {
+        let in_session = matches!(
+            self.tau_router_stream(),
+            AudioStream::Voice | AudioStream::Call
+        );
+        self.tau_gate
+            .set_input_held(in_session || self.tau_router.holds_input());
+    }
+
+    /// Stream the amplifier has to be switched for. Standard cars mix every Guest stream into
+    /// `CMUMEDIA`, so there it only matters while something else than the Guest is the media source,
+    /// and until a call or voice session that interrupted it is over.
+    fn tau_router_stream(&self) -> AudioStream {
+        let active = self.active_stream();
+        let in_session = matches!(active, AudioStream::Voice | AudioStream::Call);
+        if self.bose_amp
+            || !self.tau_gate.media_input().is_guest()
+            || (in_session && self.tau_router.holds_input())
+        {
+            active
+        } else {
+            AudioStream::Media
+        }
+    }
+
     pub(super) fn sync_tau_router_and_flush_mute(&mut self, now_ms: u64) -> Vec<HwBusCommand> {
-        if !self.bose_amp || self.volumes.stealth_muted || self.tau_gate.changing_input() {
+        if self.volumes.stealth_muted || self.tau_gate.changing_input() {
             return Vec::new();
         }
-        self.tau_router.media_input = self.tau_gate.media_input();
+        let (voice, call) = if self.bose_amp {
+            (AUDIO_SRC_RINGTONE_PROMPT, AUDIO_SRC_BTHF)
+        } else {
+            (AUDIO_SRC_CMUMEDIA, AUDIO_SRC_CMUMEDIA)
+        };
         let mut tx = self.tau_router.sync(
-            self.tau_gate.is_routed(),
-            self.active_stream(),
+            self.tau_gate.is_routed() && !self.tau_gate.is_switching_source(),
+            TauStreamSources {
+                media: self.tau_gate.route_source(),
+                voice,
+                call,
+            },
+            self.tau_router_stream(),
             self.focus.volume_hud_hold,
         );
+        self.update_input_hold();
         if !tx.is_empty() {
             self.tau_gate.track_prompt_switch(&tx, now_ms);
             self.focus.last_focus_switch_ms = Some(now_ms);

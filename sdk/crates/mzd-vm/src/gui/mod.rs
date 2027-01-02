@@ -33,6 +33,7 @@ use iced::mouse::ScrollDelta;
 use iced::theme::Mode;
 use iced::widget::image;
 use iced::{Element, Size, Subscription, Task, Theme, window};
+use mzd_protocol::SimDisc;
 use mzd_protocol::{
     CarKey, DISPLAY_SHM_FILE, DisplayShmHost, IgnitionState, MzdFlags, MzdInputEvent, MzdStateShm,
     RotaryId, STATE_SHM_FILE, SimInject, StateShmReader, VehicleGear, endpoint_path,
@@ -68,6 +69,8 @@ enum Message {
     VolumeRotary(i16),
     ButtonTap(CarKey, &'static str),
     MuteTap,
+    Disc(SimDisc, &'static str),
+    ToggleAux,
     SetReverse(bool),
     ToggleReverse,
     SetNight(bool),
@@ -366,7 +369,7 @@ impl MzdVmGui {
             Message::FrameDrawn => {}
             Message::SystemTheme(mode) => self.theme_state.on_system_mode(mode),
             Message::KeyEvent(ev) => {
-                if let Some(mapped) = map_keyboard_shortcut(&ev) {
+                if let Some(mapped) = map_keyboard_shortcut(&ev, self.camera_selector.is_some()) {
                     return self.update(mapped);
                 }
             }
@@ -388,6 +391,11 @@ impl MzdVmGui {
                 self.tap_button(CarKey::SwcMute);
                 self.set_toast("Toggled audio mute", ToastTone::Info);
             }
+            Message::Disc(sim, label) => {
+                self.send_inject(SimInject::Disc(sim));
+                self.set_toast(label, ToastTone::Info);
+            }
+            Message::ToggleAux => self.toggle_aux(),
             Message::SetReverse(engaged) => self.apply_reverse(engaged),
             Message::ToggleReverse => self.apply_reverse(!self.snap.is_reverse()),
             Message::SetNight(night) => self.apply_night(night),

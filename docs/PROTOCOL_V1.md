@@ -129,7 +129,7 @@ Open `O_RDONLY`, `mmap(64, PROT_READ, MAP_SHARED)` (`struct mzd_state_shm`, `#[r
 
 <!-- generated:protocol-state-shm-flags:start -->
 **`flags` (`12..16`):**
-`0` `REVERSE_GPIO` · `1` `REVERSE_VIP` · `2` `REVERSE_ACTIVE` (fused FMVSS 111) · `3` `ACC_ON` · `4` `STEALTH_DARK` · `5` `NIGHT_MODE` · `6` `SCREEN_OFF` · `7` `MUTED` · `8` `BOSE_AMP` · `9` `DRM_FAILOVER` · `10` `PREWAKE_ACTIVE` · `11` `QUIESCING` · `12` `HAL_READY` · `13` `PARKING_BRAKE` · `14` `DUCKED` · `15` `CAMERA_LOCKED` · `16` `GUEST_READY` · `17` `BT_PAIRING_ACTIVE` · `18` `CRASH_RECOVERY` · `19` `POWER_HOLD_ACTIVE` · `20` `BATTERY_FRESH` · `21` `LIVE_USB` (Live-USB Try mode) · `22` `HAS_DISPLAY_POWER_MODE` (byte 40 display_power_mode valid) · `23` `HAS_AUDIO_OUTPUT_READY` (bit 24 audio_output_ready valid) · `24` `AUDIO_OUTPUT_READY` (external TAU/speakers online).
+`0` `REVERSE_GPIO` · `1` `REVERSE_VIP` · `2` `REVERSE_ACTIVE` (fused FMVSS 111) · `3` `ACC_ON` · `4` `STEALTH_DARK` · `5` `NIGHT_MODE` · `6` `SCREEN_OFF` · `7` `MUTED` · `8` `BOSE_AMP` · `9` `DRM_FAILOVER` · `10` `PREWAKE_ACTIVE` · `11` `QUIESCING` · `12` `HAL_READY` · `13` `PARKING_BRAKE` · `14` `DUCKED` · `15` `CAMERA_LOCKED` · `16` `GUEST_READY` · `17` `BT_PAIRING_ACTIVE` · `18` `CRASH_RECOVERY` · `19` `POWER_HOLD_ACTIVE` · `20` `BATTERY_FRESH` · `21` `LIVE_USB` (Live-USB Try mode) · `22` `HAS_DISPLAY_POWER_MODE` (byte 40 display_power_mode valid) · `23` `HAS_AUDIO_OUTPUT_READY` (bit 24 audio_output_ready valid) · `24` `AUDIO_OUTPUT_READY` (external TAU/speakers online) · `25` `AUX_CONNECTED` (Something is plugged into the AUX jack) · `26` `MEDIA_SOURCE_TUNER` (`CmdSetMediaSource` chose the FM/AM tuner) · `27` `MEDIA_SOURCE_DISC` (`CmdSetMediaSource` chose the CD drive) · `28` `MEDIA_SOURCE_AUX` (`CmdSetMediaSource` chose the AUX jack).
 <!-- generated:protocol-state-shm-flags:end -->
 
 **UB-free seqlock reader (`< 50 ns`):** Loop: `s1 = seq.load(Acquire)`; if `s1 & 1 != 0` retry; copy 16 × `u32` words via relaxed atomic loads (`[AtomicU32; 16]`); `fence(Acquire)`; `s2 = seq.load(Relaxed)`; accept when `s1 == s2`. In Rust, [`StateShmReader::read()`](RUST_SDK.md#2-mzd-protocol-api-reference) provides this lock-free read plus typed flag accessors (`is_reverse()`, `is_muted()`, `is_bose_amp()`, `is_night_mode()`, `is_drm_failover()`, `display_power_mode()`, `is_display_awake()`, etc.).
@@ -190,7 +190,7 @@ Strictly low-rate (`~0–5 msgs/s`): **never carries 100 Hz input or pixel data*
 <!-- generated:protocol-hal-events:start -->
 | Opcode | Name | Fixed Size | Fixed Fields + Optional TLVs |
 |---|---|---:|---|
-| `0x0001` | `EvtHello` | `40 B` | `display[2]`, `caps_flags` (+`bit 5` `HUD`), `hud_support`, `max_volume`, `storage_backing`, `region` (`0`=unk,`1`=NA,`2`=EU,`3`=JP), `verified_eq_mask:u32`, `quota_bytes:u64`, `boot1_bytes:u64`, `verified_bcm_mask:u32` + TLVs: `BOARD_ID`, `GUEST_STORAGE_PATH`, `AUDIO_EQ_DESC`*, `VEH_SETTING_DESC`* (`8 B` hdr w/ typed `key_id:u16`, `flags` `HAS_BOUNDS`, signed `min_val`/`max_val`) |
+| `0x0001` | `EvtHello` | `40 B` | `display[2]`, `caps_flags` (+`bit 5` `HUD`, `bit 6` `AUX`), `hud_support`, `max_volume`, `storage_backing`, `region` (`0`=unk,`1`=NA,`2`=EU,`3`=JP), `verified_eq_mask:u32`, `quota_bytes:u64`, `boot1_bytes:u64`, `verified_bcm_mask:u32` + TLVs: `BOARD_ID`, `GUEST_STORAGE_PATH`, `AUDIO_EQ_DESC`*, `VEH_SETTING_DESC`* (`8 B` hdr w/ typed `key_id:u16`, `flags` `HAS_BOUNDS`, signed `min_val`/`max_val`) |
 | `0x0002` | `EvtReverse` | `4 B` | `engaged:u8`, `source:u8` (`0`=gpio, `1`=vip, `2`=sim); mirrored `< 50 ns` in `state.shm` |
 | `0x0003` | `EvtCamera` | `4 B` | `signal:u8`, `standard:u8` (`0`=unk, `1`=ntsc, `2`=pal), `power_good:u8` (`0x004b` keep-warm owned by `mzdd`) |
 | `0x0004` | `EvtAudio` | `12 B` | `active_stream`, `latched_stream`, `volume`, `media/nav/call_volume`, `max_volume`, `flags` (`muted/ducked/mic/bose/has_output_ready/output_ready`) + `EQ_ENTRY`* (`[param, val, 0, 0]`) |
@@ -200,7 +200,7 @@ Strictly low-rate (`~0–5 msgs/s`): **never carries 100 Hz input or pixel data*
 | `0x0008` | `EvtShutdownRequested` | `8 B` | `reason:u8` (`0`=acc_off, `1`=low_v, `2`=thermal, `3`=user), `deadline_ms:u32` (`250 ms`) |
 | `0x0009` | `EvtWatchdogHeartbeat` | `16 B` | `seq:u32`, `uptime_ms:u64` (offset 8) |
 | `0x000A` | `EvtVehicle` | `12 B` | `speed_kph_x10:u16`, `steering_deg_x10:i16`, `gear`, `dimmer_level`, `flags` (`parking_brake/night_mode`) |
-| `0x000B` | `EvtTuner` | `12 B` | `freq_khz:u32`, `band`, `signal:0..=100`, `hd_subchannel` (`0xFF`=none), `flags` (`stereo`) + opt `STATION_NAME`, `RADIO_TEXT`, `PTY_TEXT` |
+| `0x000B` | `EvtTuner` | `12 B` | `freq_khz:u32`, `band`, `signal:0..=100`, `hd_subchannel` (`1`=HD1 while HD Radio plays digitally, `0xFF`=none), `flags` (`stereo`) + opt `STATION_NAME`, `RADIO_TEXT`, `PTY_TEXT` |
 | `0x000C` | `EvtBluetooth` | `8 B` | `remaining_s:u16`, `flags` (`discoverable/pairable/bt_ready`) + `BT_ADAPTER_NAME`, `BT_DEVICE`*, opt `BT_FAULT` |
 | `0x000D` | `EvtBtSspRequest` | `4 B` | `passkey:u32` (`0..=999999`) + `BT_ADDRESS`, `BT_NAME` |
 | `0x000E` | `EvtBtSspCleared` | `0 B` | Dismiss SSP confirmation |
@@ -227,6 +227,11 @@ Strictly low-rate (`~0–5 msgs/s`): **never carries 100 Hz input or pixel data*
 | `0x0024` | `EvtBtPairingEnded` | `4 B` | Opt-in (`GUEST_CAP_BT_PAIRING_EVENTS`): `reason:u8` (`0`=bonded, `1`=cancelled, `2`=timed_out, `3`=fault); authoritative edge event when a Layer-1 pairing window closes |
 | `0x0025` | `EvtVehicleClock` | `16 B` | Opt-in (`GUEST_CAP_EXTENDED_TELEMETRY`): `observed_mono_ms:u64`, `global_real_time_ds:u32` (`0x0123 0xC000`, `0.1 s/LSB`, `u32::MAX` SNA), `ig_on_timer_s:u16` (`0x0123 0xBF00`, `1 s/LSB`, `u16::MAX` SNA), `flags:u8` (`MZD_VEHICLE_CLOCK_FLAG_*`), `power_mode_raw:u8` (`0x0123 0xC000 p[6]` `pwMdeExtern_D_Actl`); emitted immediately on first observation, power-mode change, or discontinuity, and rate-limited (`>= 10 s`) during steady monotonic ticking |
 | `0x0026` | `EvtTunerState` | `8 B` | Opt-in (`GUEST_CAP_TUNER_STATE`) `freq_khz:u32` (nonzero only when tuned), `state:u8` (0 unavailable, 1 released, 2 tuning, 3 tuned, 4 releasing, 5 lost), 3 reserved bytes |
+| `0x0030` | `EvtDisc` | `16 B` | Opt-in (`GUEST_CAP_DISC`): `drive:u8` (`0`=no answer, `1`=empty, `2`=loading, `3`=ready, `4`=ejecting, `5`=fault), `fault:u8` (`1`=unreadable, `2`=unsupported, `3`=too hot, `4`=other), `kind:u8` (`1`=audio, `2`=data), `playback:u8` (`0`=stopped, `1`=playing, `2`=paused, `3`=fast forward, `4`=rewind), `repeat:u8` (`1`=track, `2`=folder), `shuffle:u8` (`1`=folder, `2`=disc), `track:u16`, `tracks:u16`, `folder:u16` (`0xFFFF`=unknown), `elapsed_s:u32` |
+| `0x0031` | `EvtDiscNames` | TLVs | Opt-in (`GUEST_CAP_DISC`): opt `DISC_TITLE`, `DISC_FOLDER`, `DISC_TRACK`, `DISC_ARTIST`; every event replaces all four |
+| `0x0032` | `EvtDiscList` | `12 B` | Opt-in (`GUEST_CAP_DISC`): `id:u8` (`0`=the drive did not answer), `entry:u8` (`0`=none, `1`=folder, `2`=track), `flags:u8` (bit 0=top folder), `folder:u16`, `folders:u16`, `tracks:u16`, `index:u16` + `DISC_ENTRY` TLV; one event without an entry, then one per folder and file |
+| `0x0033` | `EvtHdRadio` | `4 B` | Opt-in (`GUEST_CAP_HD_RADIO`): `status:u8` (`0`=unknown, `1`=off, `2`=analog station, `3`=acquiring, `4`=digital, `5`=too weak), `channel:u8` (`1`=HD1 .. `8`=HD8, `0`=unknown), `channels:u8` (bit 0=HD1 exists .. bit 7=HD8), `flags:u8` (bit 0=switched on) + opt `STATION_NAME`, `HD_TITLE`, `HD_ARTIST`, `HD_ALBUM`; every event replaces everything |
+| `0x0034` | `EvtRadioSearch` | `4 B` | Opt-in (`GUEST_CAP_RADIO_SEARCH`): `activity:u8` (`0`=idle, `1`=seeking, `2`=scanning, `3`=making the station list), `band:u8` of the list + up to ten `RADIO_STATION` TLVs (`freq_khz:u32`, then the station's name, if it is known); every event replaces everything |
 | `0x00FF` | `Ack` | `0 B` | Header carries `status`, `id`, and `PERSISTED` flag + opt `DETAIL_TEXT` TLV |
 <!-- generated:protocol-hal-events:end -->
 
@@ -241,6 +246,7 @@ Strictly low-rate (`~0–5 msgs/s`): **never carries 100 Hz input or pixel data*
 | `0x0103` | `CmdSetAudioFocus` | `4 B`: `[stream:u8, active:u8]` | Priority `call > voice > nav\|chime > media`; `voice`/`call` auto-enables `MSG_MIC_PWR_EN` |
 | `0x0104` | `CmdSetVolumeHudHold` | `4 B`: `[active:u8]` | Keeps `nav`/`voice`/`call` latched during ~3 s Volume HUD hold |
 | `0x0105` | `CmdSetEq` | `4 B`: `[param:u8, value:i8]` | `0`=bass/`1`=treble (`-6..=6`), `2`=fade/`3`=bal (`-8..=8`), `4`=speed_vol (`0..=7`), `5`=centerpoint/`6`=audiopilot (`0..=1`, Bose); blocked in Reverse |
+| `0x0106` | `CmdSetMediaSource` | `4 B`: `[source:u8]` | `0`=guest media, `1`=FM/AM tuner, `2`=CD drive (needs a playable disc), `3`=AUX jack (needs `caps_flags` `AUX`); ignition on only; resets to `0` when the Guest that chose it disconnects |
 | `0x0110` | `CmdSetBrightness` | `4 B`: `[percent:u8]` | `0..=100`, mapped through Stock `74.00.324A` Day / Night / Reverse-floor curves |
 | `0x0111` | `CmdSetBrightnessStep` | `4 B`: `[step:i8]` | Direct Stock 11-step Day trim index (`-5..=5`) |
 | `0x0112` | `CmdSetNightMode` | `4 B`: `[mode:u8]` | `0`=auto, `1`=day, `2`=night |
@@ -253,6 +259,8 @@ Strictly low-rate (`~0–5 msgs/s`): **never carries 100 Hz input or pixel data*
 | `0x0120` | `CmdTuneRadio` | `8 B`: `[freq_khz:u32, band:u8]` | NA FM `87700..=107900` (200 kHz), AM `530..=1710` (10 kHz) |
 | `0x0121` | `CmdSeekRadio` | `4 B`: `[up:u8]` | Hardware TAU seek up/down |
 | `0x0122` | `CmdReleaseTuner` | `0 B` | Return native FM to CMU media. Await `EvtTunerState` with state `Released` before handing over playback. |
+| `0x0123` | `CmdRadioSearch` | `4 B`: `[op:u8, _, _, _]` | `1`=scan (play each station for `5 s` until something ends it), `2`=list the strongest stations, `3`=stop; `1` and `2` only while the radio is playing |
+| `0x0124` | `CmdHdRadio` | `8 B`: `[op:u8, value:u8, _, _, freq_khz:u32]` | `1`=switch HD Radio on (`value` `1`) or off (`0`), kept across power-off; `2`=tune FM `freq_khz` on HD channel `value` (`1`=HD1 .. `8`=HD8); North America only |
 | `0x0130` | `CmdSetHudNav` | `8 B` + TLVs | `[dist_m:u32, speed_lim:u16, src:u8]` + `HUD_MANEUVER`, opt `HUD_ROAD`; enforces TBT exclusivity & verified-HUD gate |
 | `0x0131` | `CmdSetHudBrightness` | `4 B`: `[percent:u8]` | Fails closed (`Unsupported`/`DisabledByPolicy`) if ADD HUD absent |
 | `0x0132` | `CmdClearHud` | `4 B`: `[source:u8]` | Clears active ADD HUD owned by `source` |
@@ -279,6 +287,7 @@ Strictly low-rate (`~0–5 msgs/s`): **never carries 100 Hz input or pixel data*
 | `0x0169` | `CmdEnterBootMenu` | `0 B` | Interlock-guarded reboot/handover into standalone `mzd-boot` menu (stationary `0 km/h`, `ACC ON`, not Reverse) |
 | `0x016A` | `CmdPing` | `0 B` | Zero-side-effect utility ping; identifies read-only CLI peers (`mzdctl bt info`, `mzdctl watch`) so disconnect never increments Guest crash-loop failover |
 | `0x0170` | `CmdCameraTestPattern` | `4 B`: `[enabled:u8]` | Bench diagnostic only; rejected while moving or in Reverse |
+| `0x0180` | `CmdDisc` | `4 B`: `[op:u8, arg:u8, value:u16]` | `1`=play, `2`=pause, `3`=next, `4`=previous, `5`=fast forward, `6`=rewind, `7`=eject, `8`=repeat `arg`, `9`=shuffle `arg`, `10`=play track `value` of listing `arg`, `11`=list playing folder, `12`=list top folder, `13`=list parent of listing `arg`, `14`=list folder `value` of listing `arg`; ignition on only |
 | `0x0F00` | `CmdSimInject` | `4 B` `[sim_kind:u8]` + body | **Simulator only (`mzd-vm`)**; real `mzdd` ALWAYS fails closed with `Unsupported` |
 <!-- generated:protocol-hal-commands:end -->
 
@@ -287,7 +296,7 @@ Strictly low-rate (`~0–5 msgs/s`): **never carries 100 Hz input or pixel data*
 
 ### 6.4 TLV Tag Registry (`u16`)
 
-`0x0001` `DETAIL_TEXT` · `0x0002` `BOARD_ID` · `0x0003` `GUEST_STORAGE_PATH` · `0x0004` `AUDIO_EQ_DESC` (`8 B`) · `0x0005` `VEH_SETTING_DESC` (`8 B` hdr + opt key) · `0x0006` `LAST_WAKE` · `0x0007` `STATION_NAME` · `0x0008` `RADIO_TEXT` · `0x0009` `PTY_TEXT` · `0x000A` `BT_ADAPTER_NAME` · `0x000B` `BT_DEVICE` (`4 B + addr + name`) · `0x000C` `BT_FAULT` · `0x000D` `BT_ADDRESS` · `0x000E` `BT_NAME` · `0x000F` `SETTING_KEY` · `0x0010` `HUD_MANEUVER` · `0x0011` `HUD_ROAD` · `0x0012` `EQ_ENTRY` (`4 B`) · `0x0013` `FLIGHT_LOG` · `0x0014` `BUNDLE_NAME` · `0x0015` `BUNDLE_BOARD` · `0x0016` `BUNDLE_SHA256` · `0x0017` `BUNDLE_PATH` · `0x0018` `BUNDLE_VERSION` · `0x0019` `NMEA_SENTENCE`.
+`0x0001` `DETAIL_TEXT` · `0x0002` `BOARD_ID` · `0x0003` `GUEST_STORAGE_PATH` · `0x0004` `AUDIO_EQ_DESC` (`8 B`) · `0x0005` `VEH_SETTING_DESC` (`8 B` hdr with `choices` in byte `3` + opt key) · `0x0006` `LAST_WAKE` · `0x0007` `STATION_NAME` · `0x0008` `RADIO_TEXT` · `0x0009` `PTY_TEXT` · `0x000A` `BT_ADAPTER_NAME` · `0x000B` `BT_DEVICE` (`4 B + addr + name`) · `0x000C` `BT_FAULT` · `0x000D` `BT_ADDRESS` · `0x000E` `BT_NAME` · `0x000F` `SETTING_KEY` · `0x0010` `HUD_MANEUVER` · `0x0011` `HUD_ROAD` · `0x0012` `EQ_ENTRY` (`4 B`) · `0x0013` `FLIGHT_LOG` · `0x0014` `BUNDLE_NAME` · `0x0015` `BUNDLE_BOARD` · `0x0016` `BUNDLE_SHA256` · `0x0017` `BUNDLE_PATH` · `0x0018` `BUNDLE_VERSION` · `0x0019` `NMEA_SENTENCE` · `0x001A` `DISC_TITLE` · `0x001B` `DISC_FOLDER` · `0x001C` `DISC_TRACK` · `0x001D` `DISC_ARTIST` · `0x001E` `DISC_ENTRY`.
 
 ### 6.5 FM/AM Radio Units, Band Bounds, and Commands
 
@@ -355,7 +364,7 @@ Strictly low-rate (`~0–5 msgs/s`): **never carries 100 Hz input or pixel data*
 | `5` | `InteriorLightTimeoutSec` (`interior_light_timeout_sec`) | `1` (`Int`) | `7\|15\|30\|60` s (`7`=7.5 s): RBCM `0x013A p[2]` / `0x0129 [DD 13]` door-closed fade timeout (LUT `1↔15,2↔7,3↔30,4↔60`) |
 | `6` | `AutoRelockTimeSec` (`auto_relock_time_sec`, alias `auto_relock_s`) | `1` (`Int`) | `30\|60\|90` s: SSU `0x013B p[2]` / `0x0135 [DD 85]` auto-relock delay if no door opens |
 | `7` | `RainSensingWipers` (`rain_sensing_wipers`) | `0` (`Bool`) | `0`=off, `1`=on: RBCM `0x013A p[6]` / `0x0129 [DD 17]` automatic rain-sensing wipers |
-| `8` | `DoorLockMode` (`door_lock_mode`) | `1` (`Int`) | `0..=5` (AT6 `DA 24` `5↔0x0A`), `0..=4` (AT5 `DD 12`), or `0..=2` (MT `DD 1A`): RBCM `0x013A` auto door-lock mode |
+| `8` | `DoorLockMode` (`door_lock_mode`) | `1` (`Int`) | `0`=off, `1`=lock when driving, `2`=and unlock with IGN off, `3`=lock when leaving P, `4`=and unlock in P, `5`=lock when driving, unlock in P — RBCM `0x013A`: `0..=5` (AT6 `DA 24` `5↔0x0A`), `0..=4` (AT5 `DD 12`), or `0..=2` (MT `DD 1A`); `choices` tells which |
 | `9` | `HudBrightness` (`hud_brightness`) | `1` (`Int`) | `-20..=+20`: ADD HUD `0x0161` / `0x0133 [DD 60]` (`wire = b + 20`) manual brightness offset |
 | `10` | `HudTilt` (`hud_tilt`) | `1` (`Int`) | `-3..=+3`: WHUD/J78 (`hud_type == 2`) `0x0124 b12` / `0x0133 [D9 1C]` (`wire = r + 3`) horizon tilt |
 | `11` | `InteriorLightDoorOpenMin` (`interior_light_door_open_min`) | `1` (`Int`) | `10\|30\|60` min: RBCM `0x013A p[3]` / `0x0129 [DD 14]` door-open interior light timeout (LUT `1↔30,2↔60,3↔10`) |
@@ -520,6 +529,123 @@ Additive, strictly read-only fixed-size C-ABI telemetry events gated behind `MZD
     - **`0x0102` (`MZD_WARN_SRC_0102`, 5 bits):** `MZD_WARN_EPB_RED` (`bit 22`, `p[1]==2`), `MZD_WARN_EPB_MALFUNCTION` (`bit 23`, `p[2]==1`, raw `epb_disp_raw = p[2]`), `MZD_WARN_ACTIVE_BONNET` (`bit 24`, `p[3]==3`), `MZD_WARN_EVP_MALFUNCTION` (`bit 25`, `p[4]==1 || p[5]==1`), `MZD_WARN_RUNFLAT` (`bit 26`, `p[6]==1`).
     - **`0x0158` (`MZD_WARN_SRC_0158`, 2 bits):** `MZD_WARN_OIL_LEVEL_PT` (`bit 27`, `p[1]==1`), `MZD_WARN_OVER_REV` (`bit 28`, `p[3]==1`). Strictly ignores `p[4]` (coolant quality factor, `0x03` on healthy vehicles).
   - Rust helpers: `VehicleWarningsEvent::{is_empty, has_source, active_warning_bits, has_warning, any_warning_active, active_warning_count, is_coolant_cold, is_coolant_overheat, merge_from}`. Simulator injection uses `CmdSimInject` kind `27` (`MZD_SIM_INJECT_VEHICLE_WARNINGS`; `valid_mask == 0` resets).
+
+### 6.16 Built-In CD Drive (`0x0030`, `0x0031`, `0x0032`, `0x0180`)
+
+The slot in the dashboard plays audio CDs and CDs with MP3, WMA, or AAC files. The drive decodes them itself and feeds the amplifier directly: a Guest sends commands and shows what the drive reports. DVDs are not supported.
+
+> **From analysis; in a car we have only played one audio CD** (2016 CX-5, 2026-12-28, no names shown). Everything `mzdd` exchanges with the drive is known only from the code of Stock `74.00.324A`; [`VIP_SPI_MAP.md` §11.3](VIP_SPI_MAP.md#113-built-in-cd-drive-0x01810x01c3) lists the messages and what is still open. The simulator's drive is built on the same reading, so it tests a Guest, not the car.
+
+- **Opt-in (`MZD_GUEST_CAP_DISC = 1 << 6`):** Only clients that declare it in `CmdGuestReady` get the three events, and one `EvtDisc` and one `EvtDiscNames` right before the `Ack`. `CmdDisc` needs no opt-in.
+- **Hearing it:** `CmdSetMediaSource` `2` and `CmdDisc` `PLAY`; the drive does not know which source is chosen and plays on unheard under another one. `2` needs `drive` `READY` (`BlockedByInterlock` otherwise) and goes back to `0` when the disc is ejected or cannot be read any more. Everything else is as for the tuner in §6.5.
+- **`EvtDisc` (`0x0030`, fixed `16 B` `struct mzd_evt_disc`):** Sent on every change, so once a second while a track plays.
+
+| Offset | Field | Meaning |
+|---:|---|---|
+| `0` | `drive:u8` | `0`=`NO_ANSWER` since the ignition came on (the car may have no drive) · `1`=`EMPTY` · `2`=`LOADING` · `3`=`READY` · `4`=`EJECTING` · `5`=`FAULT` |
+| `1` | `fault:u8` | Set with `FAULT`: `1`=unreadable, `2`=unsupported (a DVD, for example), `3`=too hot, `4`=other |
+| `2` | `kind:u8` | `0`=unknown, `1`=audio CD, `2`=files in folders |
+| `3` | `playback:u8` | `0`=stopped, `1`=playing, `2`=paused, `3`=fast forward, `4`=rewind |
+| `4` | `repeat:u8` | `0`=off, `1`=track, `2`=folder |
+| `5` | `shuffle:u8` | `0`=off, `1`=folder, `2`=disc |
+| `6` | `track:u16` | From `1`, counted inside the playing folder; `0`=not known |
+| `8` | `tracks:u16` | On the audio CD or in the playing folder; `0`=not known (yet) |
+| `10` | `folder:u16` | The drive's number of the playing folder; `0xFFFF`=not known, or an audio CD |
+| `12` | `elapsed_s:u32` | Since the start of the track |
+
+- **`EvtDiscNames` (`0x0031`, TLVs only):** `DISC_TITLE`, `DISC_FOLDER`, `DISC_TRACK`, and `DISC_ARTIST`, each only if the drive delivered it. Every event replaces all four. A new track starts without names, and many discs have none. Whoever made the disc wrote them: `mzdd` removes control characters and those that turn or hide other text, and the drive sends at most `64 B` each. Show them as plain text. There are no cover pictures: the drive has no message for them.
+- **`EvtDiscList` (`0x0032`, fixed `12 B` `struct mzd_evt_disc_list` + opt `DISC_ENTRY`):** The answer to a list request is a series: first the folder itself (`entry` `0`) with the number of `folders` and `tracks` in it, then every folder (`entry` `1`), then every file (`entry` `2`), each with its `index` from `1` and its name, which is empty if it cannot be read.
+  - `id` names the listing in later commands. Only the latest one counts, and only until the drive goes on to another folder by itself. `id` `0` means that the drive did not answer.
+  - `folder` equals `EvtDisc.folder` for the playing folder, and flag `MZD_DISC_LIST_FLAG_ROOT` marks the top one, which has no parent.
+- **`CmdDisc` (`0x0180`, `4 B`: `[op:u8, arg:u8, value:u16]`):**
+
+| `op` | Name | Meaning |
+|---:|---|---|
+| `1` / `2` | `PLAY` / `PAUSE` | `PLAY` starts, resumes, and ends fast forward and rewind |
+| `3` / `4` | `NEXT` / `PREVIOUS` | `PREVIOUS` goes back to the start of the track, or to the track before if it has only just begun |
+| `5` / `6` | `FAST_FORWARD` / `REWIND` | Runs until `PLAY` |
+| `7` | `EJECT` | Also while a disc is being read or cannot be played |
+| `8` / `9` | `SET_REPEAT` / `SET_SHUFFLE` | `arg` = value as in `EvtDisc`; the ones for folders need a disc with files |
+| `10` | `PLAY_TRACK` | `value` = track from `1` in listing `arg`, or on an audio CD with `arg` `0` |
+| `11` / `12` | `LIST_PLAYING` / `LIST_ROOT` | List the playing or the top folder of a disc with files |
+| `13` / `14` | `LIST_PARENT` / `LIST_FOLDER` | List the folder above listing `arg`, or the one with `index` `value` in it |
+
+- **`Ack`:** `Ok` means that the command is on its way; what became of it shows in `EvtDisc`. `BlockedByInterlock` says that it cannot be done now (ignition off, nothing to play, a search is running, eight commands are waiting already), `InvalidValue` that there is no such track, folder, or listing. `DiscCommand::check` in `mzd-protocol` is the same test for a Guest's buttons.
+- **What `mzdd` asks by itself:** The state of the drive, once a second after the ignition came on, until it answers or `10` times; after that the drive has to report something first. While a disc plays, also the number of tracks and the names: those that the drive has announced, or all of them if it has not announced anything, which happens with a disc that was in the slot before `mzdd` started. If none arrives, that stops after three times per disc. Requests leave one at a time, at least `50 ms` apart, behind everything else in the loop, and never with the ignition off, so neither a busy nor a missing drive holds up Reverse, the watchdog, or the power-off.
+- **Left out:** Scan, album and genre, the length of a track, and the number of folders on the whole disc.
+- **Simulator:** `mzdctl inject disc …` or the script command `disc <insert <audio|data>|eject|error <kind>>` (`CmdSimInject` kind `31`, `MZD_SIM_INJECT_DISC`).
+
+### 6.17 HD Radio (`0x0033`, `0x0124`)
+
+In North America many FM stations send digital channels next to their analog sound: HD1 has the same program, HD2 to HD8 have others. The tuner receives them by itself and feeds the amplifier directly: a Guest chooses the channel and shows what the tuner reports.
+
+> **From analysis, not tried in a car yet.** Everything `mzdd` exchanges with the tuner about HD Radio is known only from the code of Stock `74.00.324A`; [`VIP_SPI_MAP.md` §11.2](VIP_SPI_MAP.md#112-tau-radio-rds-radiotext-hd-radio-siriusxm-dab--0x01af) lists the messages. The simulator's tuner is built on the same reading, so it tests a Guest, not the car.
+
+- **Opt-in (`MZD_GUEST_CAP_HD_RADIO = 1 << 7`):** Only clients that declare it in `CmdGuestReady` get the event, and one right before the `Ack`. `CmdHdRadio` needs no opt-in.
+- **Hearing it:** `CmdSetMediaSource` `1`, like every station (§6.5). While something else plays, the tuner reports nothing new: `EvtHdRadio` loses the song and otherwise stays as it was.
+- **`EvtHdRadio` (`0x0033`, fixed `4 B` + TLVs):** Sent on every change. Each event replaces everything, including the texts.
+
+| Offset | Field | Meaning |
+|---:|---|---|
+| `0` | `status:u8` | `0`=the tuner has said nothing about HD Radio since the ignition came on (the car may not have it) · `1`=switched off · `2`=the station is not in HD · `3`=waiting for the digital sound, which takes some seconds · `4`=the digital sound is playing · `5`=still waiting after `10 s`: the reception is too weak, or the station does not have this channel |
+| `1` | `channel:u8` | The chosen channel, `1`=HD1 to `8`=HD8; `0`=not known |
+| `2` | `channels:u8` | Channels that the station has, from bit `0`=HD1 to bit `7`=HD8. Show a button for each |
+| `3` | `flags:u8` | Bit `0`=the setting of `CmdHdRadio`. It is on unless somebody switched it off, and `mzdd` keeps it |
+
+- **Sound:** In `3` and `5`, HD1 plays the analog sound and the other channels are silent; the tuner changes over by itself.
+- **Texts:** `STATION_NAME` (at most `12` characters), `HD_TITLE`, `HD_ARTIST`, and `HD_ALBUM` (at most `128` each), each only if the tuner delivered it. They belong to the chosen channel, and title, artist, and album of a new song arrive together. The station wrote them: `mzdd` removes control characters and those that turn or hide other text. Show them as plain text. `RADIO_TEXT` in `EvtTuner` belongs to the analog sound, so do not show it with HD2 to HD8.
+- **`CmdHdRadio` (`0x0124`, `8 B`: `[op:u8, value:u8, 0, 0, freq_khz:u32]`):**
+
+| `op` | Name | Meaning |
+|---:|---|---|
+| `1` | `SET_ON` | `value` `1` uses HD Radio on all stations, `0` on none. Switching it off on HD2 to HD8 leads to HD1 |
+| `2` | `TUNE` | Tune the FM station `freq_khz` with channel `value`. For another channel of the station that is playing, repeat its frequency |
+
+- **Everything else about the station** stays with `CmdTuneRadio`, `CmdSeekRadio`, and `EvtTuner` (§6.5). The two commands lead to HD1, and `EvtTuner.hd_subchannel` has the channel while its digital sound is playing.
+- **`Ack`:** `Ok` means that the command is on its way; what became of it shows in `EvtHdRadio`. `Unsupported` outside North America, `InvalidValue` for a frequency or a channel that cannot exist, `BlockedByInterlock` for HD2 to HD8 while HD Radio is switched off. A channel that the station does not have is no error: it ends in status `5`. `HdRadioCommand::check` in `mzd-protocol` is the same test for a Guest's buttons.
+- **What `mzdd` asks by itself:** Whenever the tuner starts to play it gets the setting, because it does not keep it. While it plays a station in HD, `mzdd` asks for the four texts when the digital sound begins, when the tuner announces new ones, and after a change of channel: one at a time, each at most twice with `6 s` in between, and a new round every `3 s` at the earliest. Requests come behind everything else in the loop and never with the ignition off, so a tuner that does not answer holds up neither Reverse nor the watchdog nor the power-off. The flight recorder has what came back (`[hd]`), without the texts themselves.
+- **Left out:** Genre, the error rate, pictures from the station (they come over UART5, see [`UART5_SDLP_RDS.md`](UART5_SDLP_RDS.md)), and HD Radio on AM as a setting of its own.
+- **Simulator:** `89.9` has HD1 to HD3, `94.7` has HD1 and HD3, and `101.1` is in HD but always too weak; all other stations are analog. `mzdctl inject hd-radio …` or the script command `hd-radio <status> [channel] [number_of_channels] [title...]` make the tuner report anything else (`CmdSimInject` kind `29`, `MZD_SIM_INJECT_HD_RADIO`).
+
+### 6.18 AUX Jack
+
+A phone or a player on a headphone cable. Its sound goes from the jack straight to the amplifier, so nothing here knows what it plays.
+
+> **From analysis, not tried in a car yet.** The amplifier's input and the report about the plug are known only from the code of Stock `74.00.324A` ([`VIP_SPI_MAP.md` §11.2](VIP_SPI_MAP.md#112-tau-radio-rds-radiotext-hd-radio-siriusxm-dab--0x01af)). The one frame from a car was recorded with nothing plugged in.
+
+- **Can it be chosen:** Bit `6` of `caps_flags` in `EvtHello` (`MZD_HELLO_CAP_AUX`, `HalHello::has_aux`). An `mzdd` without it closes the connection on source `3`, so do not send that. The bit does not say that the car has a jack.
+- **Hearing it:** `CmdSetMediaSource` `3`, and `state.shm` flag `MEDIA_SOURCE_AUX` shows the choice. It also works while no plug is reported, because a car might not report every plug. Everything else is as for the tuner in §6.5.
+- **Is something plugged in:** `state.shm` flag `AUX_CONNECTED`, whatever the source is. No event announces it. Plugging something in does not change the source: that is up to the Guest.
+- **Pulled out:** `5 s` after `AUX_CONNECTED` went out, `mzdd` returns to Guest media if AUX was the source. A plug that loses contact for a moment changes nothing.
+- **Simulator:** `mzdctl inject aux <in|out>`, the script command `aux <in|out>`, or the key `X` in the window (`CmdSimInject` kind `30`, `MZD_SIM_INJECT_AUX`).
+
+### 6.19 Radio Scan and Station List (`0x0034`, `0x0123`)
+
+The tuner finds stations by itself: the next one (`CmdSeekRadio`, §6.5), or the ten strongest. `mzdd` makes a scan of seeks and lets each station play for some seconds. A Guest says what it wants and shows what `mzdd` reports.
+
+> **The scan has not been tried in a car yet.** In a 2016 CX-5 (`74.00.324A`) the seek in both directions and the list of the strongest stations work. The tuner has a scan of its own, but there it only went to the next station, so `mzdd` does not use it. [`VIP_SPI_MAP.md` §11.2](VIP_SPI_MAP.md#112-tau-radio-rds-radiotext-hd-radio-siriusxm-dab--0x01af) lists the messages.
+
+- **Opt-in (`MZD_GUEST_CAP_RADIO_SEARCH = 1 << 8`):** Only clients that declare it in `CmdGuestReady` get the event, and one right before the `Ack`. `CmdRadioSearch` needs no opt-in; an older `mzdd` answers it with `UnknownOpcode`.
+- **`EvtRadioSearch` (`0x0034`, fixed `4 B` + TLVs):** Sent on every change. Each event replaces everything.
+
+| Offset | Field | Meaning |
+|---:|---|---|
+| `0` | `activity:u8` | `0`=the tuner stays on its station · `1`=on its way to the next one · `2`=scanning: each station plays for `5 s` · `3`=looking for the strongest stations; expect silence meanwhile |
+| `1` | `band:u8` | Band of the stations below, `0`=FM, `1`=AM |
+
+- **Stations:** Up to ten `RADIO_STATION` TLVs (`0x0022`: `freq_khz:u32`, then the name if the station sent one, at most `8` characters), by frequency. They come from the last `LIST` and stay until the next one; before the first there are none, also after each start.
+- **`CmdRadioSearch` (`0x0123`, `4 B`: `[op:u8, 0, 0, 0]`):**
+
+| `op` | Name | Meaning |
+|---:|---|---|
+| `1` | `SCAN` | Play the next station of the band for `5 s`, then the one after it, until something ends it. `EvtTuner` has the one that is playing |
+| `2` | `LIST` | Look for the strongest stations of the band. The station from before plays again afterwards, and `EvtTuner` keeps showing it |
+| `3` | `STOP` | End what the tuner is doing. A scan stays on the station that is playing; between two stations, it goes back to the one that played last |
+
+- **What else ends it:** A station that is tuned or a new seek; another source, a call, or a voice session; the ignition. A seek and a list end by themselves when the tuner is done. `mzdd` gives up when the tuner does not begin with a list within `3 s`, or needs more than `15 s` for a seek or `90 s` for the list; the stations stay as they were then. A scan has no end of its own: if the tuner does not say within `15 s` that it has found a station, `mzdd` sends it on.
+- **`Ack`:** `Ok` means that the request is on its way; what became of it shows in the event. `SCAN` and `LIST` are `BlockedByInterlock` unless one hears the radio, which begins about half a second after it was chosen. `STOP` is always `Ok`.
+- **Names:** The one of the station that is playing is `STATION_NAME` in `EvtTuner`. The station wrote both, and some change them all the time to show the song: treat them as plain text.
+- **Simulator:** Ten FM stations from `88.5` to `107.5` and four on AM, some without a name. A scan goes round and round until something ends it, and the list takes `5 s`. `mzdctl radio-search <scan|list|stop>` sends the command.
 
 ### 6.16 Opt-In Bluetooth Pairing Edge Events (`0x0023`, `0x0024`)
 

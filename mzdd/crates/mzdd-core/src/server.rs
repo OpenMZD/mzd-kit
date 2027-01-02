@@ -335,6 +335,7 @@ impl MzdRuntimeServer {
         // `EvtDisplay` / `EvtReverse` / `EvtPower` immediately observes the linearizable snapshot.
         // (`broadcast_frame` -> `evict_clients` re-publishes if a peer disconnects during send.)
         self.publish_shm_at(now_ms);
+        out.state_changed = false;
         for ev in out.input_events.drain(..) {
             self.broadcast_input(&ev);
         }
@@ -501,6 +502,7 @@ impl Drop for MzdRuntimeServer {
 }
 
 pub fn merge_step(dst: &mut EngineStepOutput, mut src: EngineStepOutput) {
+    dst.state_changed |= src.state_changed;
     dst.broadcast_hello |= src.broadcast_hello;
     dst.hal_events.append(&mut src.hal_events);
     dst.unicast_events.append(&mut src.unicast_events);

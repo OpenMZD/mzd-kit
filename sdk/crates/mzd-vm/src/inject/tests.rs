@@ -47,6 +47,17 @@ fn parse_usb_bundle_insert_and_remove_commands() {
 }
 
 #[test]
+fn parse_aux_plug_command() {
+    for (word, connected) in [("in", true), ("out", false)] {
+        let action = parse_command(&["aux", word]).unwrap();
+        assert_eq!(action, SimAction::Inject(SimInject::Aux { connected }));
+    }
+    for bad in [&["aux"][..], &["aux", "maybe"], &["aux", "in", "out"]] {
+        assert!(parse_command(bad).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
 fn parse_energy_economy_command() {
     let act = parse_command(&[
         "energy-economy",

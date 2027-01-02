@@ -14,12 +14,16 @@ use super::types::{
 use super::vip_diag::VipPowerDiagTracker;
 use super::warnings::WarningController;
 use crate::audio::AudioController;
+use crate::aux_jack::AuxJack;
 use crate::backlight::BacklightController;
+use crate::disc::DiscController;
 use crate::eco::EcoMaintenanceState;
 use crate::flight::FlightRecorder;
+use crate::hd_radio::HdRadioController;
 use crate::hud::HudTxController;
 use crate::power::{CameraPowerPolicy, EarlyBootBackTrigger, PowerSupervisor};
 use crate::prefs::HwPrefs;
+use crate::radio_search::RadioSearchController;
 use crate::reverse::{DualSourceReverse, VipReverseDebouncer};
 use crate::settings::PersistedHudPrefs;
 use crate::time::TimeSourceRegistry;
@@ -39,6 +43,12 @@ pub struct MzdCoreEngine {
     pub vip_debouncer: VipReverseDebouncer,
     pub backlight: BacklightController,
     pub audio: AudioController,
+    pub(super) media_source_owner_id: Option<u64>,
+    pub(super) disc: DiscController,
+    pub(super) aux_jack: AuxJack,
+    pub(super) hd_radio: HdRadioController,
+    pub(super) radio_search: RadioSearchController,
+    pub(super) virtual_media: Option<Box<super::virtual_media::VirtualMedia>>,
     pub tuner: TunerController,
     pub(super) fm_phase: super::radio::FmPhase,
     pub(super) fm_observed: Option<super::radio::FmObserved>,
@@ -71,7 +81,7 @@ impl MzdCoreEngine {
         let mut audio = AudioController::new(cfg.bose_amp, stealth_boot);
         let mut flight = FlightRecorder::default();
 
-        let (cam, hud_equipped, ieloop_equipped, hud_prefs) =
+        let (cam, hud_equipped, ieloop_equipped, hud_prefs, hd_radio_on) =
             Self::hydrate_prefs(&cfg, &mut backlight, &mut audio, &mut flight);
         if init_rev {
             backlight.set_reverse(true, 0);
@@ -100,10 +110,7 @@ impl MzdCoreEngine {
             );
         }
         let power = PowerSupervisor::new(cfg.power);
-        let mut tuner = TunerController::with_region(cfg.region);
-        if !cfg.allow_sim_inject {
-            tuner.clear_hardware_station();
-        }
+        let tuner = TunerController::with_region(cfg.region);
         let early_boot_back = EarlyBootBackTrigger::new(cfg.boot.boot_menu_already_ran);
         let bt = BluetoothController::new(&cfg.bt_adapter_name, cfg.allow_sim_inject);
         let warnings = WarningController::new(power.acc_on(), ieloop_equipped);
@@ -116,6 +123,12 @@ impl MzdCoreEngine {
             vip_debouncer: VipReverseDebouncer::new(),
             backlight,
             audio,
+            media_source_owner_id: None,
+            disc: DiscController::new(),
+            aux_jack: AuxJack::default(),
+            hd_radio: HdRadioController::new(hd_radio_on),
+            radio_search: RadioSearchController::default(),
+            virtual_media: None,
             tuner,
             fm_phase: super::radio::FmPhase::Released,
             fm_observed: None,
@@ -150,6 +163,7 @@ impl MzdCoreEngine {
         Option<bool>,
         Option<bool>,
         PersistedHudPrefs,
+        bool,
     ) {
         if let Some(ref prefs_path) = cfg.hw_prefs_path {
             if let Ok(prefs) = HwPrefs::load_file(prefs_path, audio.max_volume()) {
@@ -161,6 +175,7 @@ impl MzdCoreEngine {
                     prefs.hud_equipped,
                     prefs.ieloop_equipped,
                     prefs.hud_settings_prefs(),
+                    prefs.hd_radio,
                 );
             }
         }
@@ -169,6 +184,7 @@ impl MzdCoreEngine {
             None,
             None,
             PersistedHudPrefs::default(),
+            HwPrefs::default().hd_radio,
         )
     }
 

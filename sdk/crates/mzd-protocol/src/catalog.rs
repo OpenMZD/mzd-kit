@@ -263,7 +263,12 @@ pub enum CapabilityId {
     AudioBoseEq,
     // 4. FM/AM Radio
     RadioTuneAndSeek,
+    RadioMediaSource,
     RadioTunerAndRdsStatus,
+    HdRadio,
+    RadioStationSearch,
+    DiscPlayer,
+    AuxJack,
     // 5. Backup Camera
     CameraReverseInterlock,
     CameraLiveVideoStreams,
@@ -347,7 +352,12 @@ pub const ALL_CAPABILITIES: &[CapabilityId] = &[
     CapabilityId::AudioBoseEq,
     // FM/AM Radio
     CapabilityId::RadioTuneAndSeek,
+    CapabilityId::RadioMediaSource,
     CapabilityId::RadioTunerAndRdsStatus,
+    CapabilityId::HdRadio,
+    CapabilityId::RadioStationSearch,
+    CapabilityId::DiscPlayer,
+    CapabilityId::AuxJack,
     // Backup Camera
     CapabilityId::CameraReverseInterlock,
     CapabilityId::CameraLiveVideoStreams,
@@ -704,8 +714,8 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
             title: "FM & AM radio tuning",
             direction: CapabilityDirection::OsToCarWrite,
             status: VerificationStatus::VerifiedOnBench,
-            notes: "The simulator supports regional FM and AM grids. Experimental hardware tuning requires a confirmed Bose amplifier and an opt-in North American FM Live USB Try session. In-car station reception still needs verification.",
-            tech_note: "VIP `0x01A1`/`0x0192` codecs are bench-verified. Check `EvtHello.has_tuner` and the opt-in `EvtTunerState` replay before requesting a station. Use `CmdReleaseTuner` to return to CMU. Hardware confirmation requires both source and channel feedback. See PROTOCOL_V1 §6.5.",
+            notes: "Tune the car's built-in FM and AM tuner directly to any station frequency or seek to the next strong station, with automatic North America, Europe, and Japan channel spacing.",
+            tech_note: "VIP `0x01A1`/`0x0192` (`CmdTuneRadio`/`CmdSeekRadio`) using `RadioBand::region_grid` keyed by `EvtHello.region`; live bus TX only while `CmdSetMediaSource` has chosen the tuner (before that, the station is stored and sent when it is chosen).",
             wire_ref: WireRef::Protocol {
                 label: "PROTOCOL_V1 §6.5",
                 protocol_anchor: "65-fmam-radio-units-band-bounds-and-commands",
@@ -713,6 +723,22 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
             },
             evidence: Some(EV_VIP_CODEC_MAP),
             conformance_scenario: Some("fn scenario_tuner_na_bounds_and_seek"),
+        },
+        CapabilityId::RadioMediaSource => CapabilityEntry {
+            id,
+            domain: CapabilityDomain::AudioAndRadio,
+            title: "FM & AM radio sound",
+            direction: CapabilityDirection::OsToCarWrite,
+            status: VerificationStatus::SimulatorOnly,
+            notes: "Switch the car's speakers between your app's own music and the built-in FM/AM radio. Calls, voice assistants, and navigation prompts still play and hand back to the radio afterwards. The radio has played in a 2016 CX-5; the rest works in the simulator.",
+            tech_note: "`CmdSetMediaSource` (`0x0106`) moves the TAU input between `CMUMEDIA` `0x10` and `FM` `0x03` / `AM` `0x02` with the mute-bracketed, `0x019D`-confirmed `0x01B4` route sequence; `state.shm` `MEDIA_SOURCE_TUNER` shows the choice. Source indices and order come from static analysis of Stock 74.00.324A.",
+            wire_ref: WireRef::Protocol {
+                label: "PROTOCOL_V1 §6.3 (0x0106) & §6.5",
+                protocol_anchor: "65-fmam-radio-units-band-bounds-and-commands",
+                site_anchor: "hal-sock",
+            },
+            evidence: None,
+            conformance_scenario: Some("fn scenario_media_source_tuner_and_guest"),
         },
         CapabilityId::RadioTunerAndRdsStatus => CapabilityEntry {
             id,
@@ -729,6 +755,70 @@ pub const fn capability_entry(id: CapabilityId) -> CapabilityEntry {
             },
             evidence: None,
             conformance_scenario: None,
+        },
+        CapabilityId::HdRadio => CapabilityEntry {
+            id,
+            domain: CapabilityDomain::AudioAndRadio,
+            title: "HD Radio",
+            direction: CapabilityDirection::Bidirectional,
+            status: VerificationStatus::SimulatorOnly,
+            notes: "Hear the digital sound of HD Radio stations, choose their extra channels (HD2, HD3, and so on), and show the station's name and the song's title, artist, and album. North America only. Works in the simulator; not tried in a car yet.",
+            tech_note: "`CmdHdRadio` (`0x0124`) with `EvtHdRadio` (`0x0033`, opt-in `GUEST_CAP_HD_RADIO`). The TAU tuner decodes it: on/off `0x0183`, HD channel in `0x01A1`, reception `0x0199`, texts `0x019A`, `0x019F`/`0x01A0`, `0x01BD`/`0x01BE`. The layouts come from static analysis of Stock 74.00.324A.",
+            wire_ref: WireRef::Protocol {
+                label: "PROTOCOL_V1 §6.17",
+                protocol_anchor: "617-hd-radio-0x0033-0x0124",
+                site_anchor: "hal-sock",
+            },
+            evidence: None,
+            conformance_scenario: Some("fn scenario_hd_radio_opt_in_tune_and_switch"),
+        },
+        CapabilityId::RadioStationSearch => CapabilityEntry {
+            id,
+            domain: CapabilityDomain::AudioAndRadio,
+            title: "Radio scan & station list",
+            direction: CapabilityDirection::Bidirectional,
+            status: VerificationStatus::SimulatorOnly,
+            notes: "Play each station for five seconds, one after the other, or list the ten strongest stations with their names. The list has worked in a 2016 CX-5; the scan works in the simulator and has not been tried in a car yet.",
+            tech_note: "`CmdRadioSearch` (`0x0123`) with `EvtRadioSearch` (`0x0034`, opt-in `GUEST_CAP_RADIO_SEARCH`). A scan is made of seeks (`0x0192`). The TAU tuner looks for the strongest stations by itself (`0x0182`) and tells them one by one (`0x0193`/`0x0194`); its progress is in `0x0198`. The layouts come from static analysis of Stock 74.00.324A.",
+            wire_ref: WireRef::Protocol {
+                label: "PROTOCOL_V1 §6.19",
+                protocol_anchor: "619-radio-scan-and-station-list-0x0034-0x0123",
+                site_anchor: "hal-sock",
+            },
+            evidence: None,
+            conformance_scenario: Some("fn scenario_radio_scan_and_station_list"),
+        },
+        CapabilityId::DiscPlayer => CapabilityEntry {
+            id,
+            domain: CapabilityDomain::AudioAndRadio,
+            title: "Built-in CD player",
+            direction: CapabilityDirection::Bidirectional,
+            status: VerificationStatus::SimulatorOnly,
+            notes: "Play audio CDs and CDs with MP3, WMA, or AAC files from the slot in the dashboard: pause, skip, search, repeat, shuffle, browse folders, eject, and show the names on the disc. An audio CD has played in a 2016 CX-5, without showing names; the rest works in the simulator.",
+            tech_note: "`CmdDisc` (`0x0180`) with `EvtDisc`/`EvtDiscNames`/`EvtDiscList` (`0x0030`..`0x0032`, opt-in `GUEST_CAP_DISC`); `CmdSetMediaSource` `2` moves the TAU input to `CD` `0x0E`. The VIP layouts come from static analysis of Stock 74.00.324A. With them an audio CD has played in a 2016 CX-5, but nobody has looked at the messages themselves. DVDs are not supported.",
+            wire_ref: WireRef::Protocol {
+                label: "PROTOCOL_V1 §6.16",
+                protocol_anchor: "616-built-in-cd-drive-0x0030-0x0031-0x0032-0x0180",
+                site_anchor: "hal-sock",
+            },
+            evidence: None,
+            conformance_scenario: Some("fn scenario_disc_opt_in_play_and_eject"),
+        },
+        CapabilityId::AuxJack => CapabilityEntry {
+            id,
+            domain: CapabilityDomain::AudioAndRadio,
+            title: "AUX jack",
+            direction: CapabilityDirection::Bidirectional,
+            status: VerificationStatus::SimulatorOnly,
+            notes: "Hear a phone or a player on a headphone cable, and know whether something is plugged in. Works in the simulator; not tried in a car yet.",
+            tech_note: "`CmdSetMediaSource` `3` moves the TAU input to `AUX` `0x0F`; `state.shm` `AUX_CONNECTED` follows `AUX_CONNECT` in `0x0195`. From static analysis of Stock 74.00.324A.",
+            wire_ref: WireRef::Protocol {
+                label: "PROTOCOL_V1 §6.18",
+                protocol_anchor: "618-aux-jack",
+                site_anchor: "hal-sock",
+            },
+            evidence: None,
+            conformance_scenario: Some("fn scenario_aux_choose_and_unplug"),
         },
 
         // 01. Screen & Camera (Backup Camera items)
@@ -1619,6 +1709,10 @@ pub enum StateShmFlag {
     HasDisplayPowerMode,
     HasAudioOutputReady,
     AudioOutputReady,
+    MediaSourceDisc,
+    MediaSourceAux,
+    AuxConnected,
+    MediaSourceTuner,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1656,6 +1750,10 @@ pub const ALL_STATE_SHM_FLAGS: &[StateShmFlag] = &[
     StateShmFlag::HasDisplayPowerMode,
     StateShmFlag::HasAudioOutputReady,
     StateShmFlag::AudioOutputReady,
+    StateShmFlag::AuxConnected,
+    StateShmFlag::MediaSourceTuner,
+    StateShmFlag::MediaSourceDisc,
+    StateShmFlag::MediaSourceAux,
 ];
 
 #[allow(clippy::too_many_lines)]
@@ -1815,6 +1913,34 @@ pub const fn state_shm_flag_meta(flag: StateShmFlag) -> StateShmFlagMeta {
             note: Some("Live-USB Try mode"),
             capability: CapabilityId::LifecycleStockRevertAndUpdate,
         },
+        StateShmFlag::MediaSourceTuner => StateShmFlagMeta {
+            flag,
+            bit: 26,
+            name: "MEDIA_SOURCE_TUNER",
+            note: Some("`CmdSetMediaSource` chose the FM/AM tuner"),
+            capability: CapabilityId::RadioMediaSource,
+        },
+        StateShmFlag::MediaSourceDisc => StateShmFlagMeta {
+            flag,
+            bit: 27,
+            name: "MEDIA_SOURCE_DISC",
+            note: Some("`CmdSetMediaSource` chose the CD drive"),
+            capability: CapabilityId::DiscPlayer,
+        },
+        StateShmFlag::MediaSourceAux => StateShmFlagMeta {
+            flag,
+            bit: 28,
+            name: "MEDIA_SOURCE_AUX",
+            note: Some("`CmdSetMediaSource` chose the AUX jack"),
+            capability: CapabilityId::AuxJack,
+        },
+        StateShmFlag::AuxConnected => StateShmFlagMeta {
+            flag,
+            bit: 25,
+            name: "AUX_CONNECTED",
+            note: Some("Something is plugged into the AUX jack"),
+            capability: CapabilityId::AuxJack,
+        },
         StateShmFlag::HasDisplayPowerMode => StateShmFlagMeta {
             flag,
             bit: 22,
@@ -1881,6 +2007,21 @@ const _: () = {
         (1u32 << state_shm_flag_meta(StateShmFlag::BatteryFresh).bit) == MzdFlags::BATTERY_FRESH
     );
     assert!((1u32 << state_shm_flag_meta(StateShmFlag::LiveUsb).bit) == MzdFlags::LIVE_USB);
+    assert!(
+        (1u32 << state_shm_flag_meta(StateShmFlag::MediaSourceTuner).bit)
+            == MzdFlags::MEDIA_SOURCE_TUNER
+    );
+    assert!(
+        (1u32 << state_shm_flag_meta(StateShmFlag::MediaSourceDisc).bit)
+            == MzdFlags::MEDIA_SOURCE_DISC
+    );
+    assert!(
+        (1u32 << state_shm_flag_meta(StateShmFlag::MediaSourceAux).bit)
+            == MzdFlags::MEDIA_SOURCE_AUX
+    );
+    assert!(
+        (1u32 << state_shm_flag_meta(StateShmFlag::AuxConnected).bit) == MzdFlags::AUX_CONNECTED
+    );
     assert!(
         (1u32 << state_shm_flag_meta(StateShmFlag::HasDisplayPowerMode).bit)
             == MzdFlags::HAS_DISPLAY_POWER_MODE
@@ -1976,6 +2117,11 @@ pub const fn hal_event_opcode(ev: &HalEvent) -> HalOpcode {
         HalEvent::BtDeviceBonded { .. } => HalOpcode::EvtBtDeviceBonded,
         HalEvent::BtPairingEnded { .. } => HalOpcode::EvtBtPairingEnded,
         HalEvent::VehicleClock(_) => HalOpcode::EvtVehicleClock,
+        HalEvent::Disc(_) => HalOpcode::EvtDisc,
+        HalEvent::DiscNames(_) => HalOpcode::EvtDiscNames,
+        HalEvent::DiscList(_) => HalOpcode::EvtDiscList,
+        HalEvent::HdRadio(_) => HalOpcode::EvtHdRadio,
+        HalEvent::RadioSearch(_) => HalOpcode::EvtRadioSearch,
     }
 }
 
@@ -1988,6 +2134,7 @@ pub const fn hal_command_opcode(cmd: &HalCommand) -> HalOpcode {
         HalCommand::SetAudioFocus { .. } => HalOpcode::CmdSetAudioFocus,
         HalCommand::SetVolumeHudHold { .. } => HalOpcode::CmdSetVolumeHudHold,
         HalCommand::SetEq { .. } => HalOpcode::CmdSetEq,
+        HalCommand::SetMediaSource { .. } => HalOpcode::CmdSetMediaSource,
         HalCommand::SetBrightness { .. } => HalOpcode::CmdSetBrightness,
         HalCommand::SetBrightnessStep { .. } => HalOpcode::CmdSetBrightnessStep,
         HalCommand::SetNightMode { .. } => HalOpcode::CmdSetNightMode,
@@ -2000,6 +2147,8 @@ pub const fn hal_command_opcode(cmd: &HalCommand) -> HalOpcode {
         HalCommand::TuneRadio { .. } => HalOpcode::CmdTuneRadio,
         HalCommand::ReleaseTuner => HalOpcode::CmdReleaseTuner,
         HalCommand::SeekRadio { .. } => HalOpcode::CmdSeekRadio,
+        HalCommand::HdRadio(_) => HalOpcode::CmdHdRadio,
+        HalCommand::RadioSearch(_) => HalOpcode::CmdRadioSearch,
         HalCommand::SetHudNav { .. } => HalOpcode::CmdSetHudNav,
         HalCommand::SetHudBrightness { .. } => HalOpcode::CmdSetHudBrightness,
         HalCommand::ClearHud { .. } => HalOpcode::CmdClearHud,
@@ -2026,6 +2175,7 @@ pub const fn hal_command_opcode(cmd: &HalCommand) -> HalOpcode {
         HalCommand::EnterBootMenu => HalOpcode::CmdEnterBootMenu,
         HalCommand::Ping => HalOpcode::CmdPing,
         HalCommand::CameraTestPattern { .. } => HalOpcode::CmdCameraTestPattern,
+        HalCommand::Disc(_) => HalOpcode::CmdDisc,
         HalCommand::SimInject(_) => HalOpcode::CmdSimInject,
     }
 }
@@ -2085,6 +2235,11 @@ pub const ALL_HAL_OPCODES: &[HalOpcode] = &[
     HalOpcode::EvtBtPairingEnded,
     HalOpcode::EvtVehicleClock,
     HalOpcode::EvtTunerState,
+    HalOpcode::EvtDisc,
+    HalOpcode::EvtDiscNames,
+    HalOpcode::EvtDiscList,
+    HalOpcode::EvtHdRadio,
+    HalOpcode::EvtRadioSearch,
     HalOpcode::Ack,
     // Commands (Guest -> `mzdd`)
     HalOpcode::CmdSetVolume,
@@ -2093,6 +2248,7 @@ pub const ALL_HAL_OPCODES: &[HalOpcode] = &[
     HalOpcode::CmdSetAudioFocus,
     HalOpcode::CmdSetVolumeHudHold,
     HalOpcode::CmdSetEq,
+    HalOpcode::CmdSetMediaSource,
     HalOpcode::CmdSetBrightness,
     HalOpcode::CmdSetBrightnessStep,
     HalOpcode::CmdSetNightMode,
@@ -2105,6 +2261,8 @@ pub const ALL_HAL_OPCODES: &[HalOpcode] = &[
     HalOpcode::CmdTuneRadio,
     HalOpcode::CmdSeekRadio,
     HalOpcode::CmdReleaseTuner,
+    HalOpcode::CmdRadioSearch,
+    HalOpcode::CmdHdRadio,
     HalOpcode::CmdSetHudNav,
     HalOpcode::CmdSetHudBrightness,
     HalOpcode::CmdClearHud,
@@ -2131,6 +2289,7 @@ pub const ALL_HAL_OPCODES: &[HalOpcode] = &[
     HalOpcode::CmdEnterBootMenu,
     HalOpcode::CmdPing,
     HalOpcode::CmdCameraTestPattern,
+    HalOpcode::CmdDisc,
     HalOpcode::CmdSimInject,
 ];
 
@@ -2144,7 +2303,7 @@ pub const fn hal_opcode_meta(op: HalOpcode) -> HalOpcodeMeta {
             wire_name: "EvtHello",
             is_command: false,
             payload_spec: "`40 B`",
-            wire_details: "`display[2]`, `caps_flags` (+`bit 5` `HUD`), `hud_support`, `max_volume`, `storage_backing`, `region` (`0`=unk,`1`=NA,`2`=EU,`3`=JP), `verified_eq_mask:u32`, `quota_bytes:u64`, `boot1_bytes:u64`, `verified_bcm_mask:u32` + TLVs: `BOARD_ID`, `GUEST_STORAGE_PATH`, `AUDIO_EQ_DESC`*, `VEH_SETTING_DESC`* (`8 B` hdr w/ typed `key_id:u16`, `flags` `HAS_BOUNDS`, signed `min_val`/`max_val`)",
+            wire_details: "`display[2]`, `caps_flags` (+`bit 5` `HUD`, `bit 6` `AUX`), `hud_support`, `max_volume`, `storage_backing`, `region` (`0`=unk,`1`=NA,`2`=EU,`3`=JP), `verified_eq_mask:u32`, `quota_bytes:u64`, `boot1_bytes:u64`, `verified_bcm_mask:u32` + TLVs: `BOARD_ID`, `GUEST_STORAGE_PATH`, `AUDIO_EQ_DESC`*, `VEH_SETTING_DESC`* (`8 B` hdr w/ typed `key_id:u16`, `flags` `HAS_BOUNDS`, signed `min_val`/`max_val`)",
             site_brief: "caps (+HUD), region, verified EQ/BCM masks, quota & TLVs",
             capability: CapabilityId::ProtocolHandshakeAndAcks,
         },
@@ -2243,7 +2402,7 @@ pub const fn hal_opcode_meta(op: HalOpcode) -> HalOpcodeMeta {
             wire_name: "EvtTuner",
             is_command: false,
             payload_spec: "`12 B`",
-            wire_details: "`freq_khz:u32`, `band`, `signal:0..=100`, `hd_subchannel` (`0xFF`=none), `flags` (`stereo`) + opt `STATION_NAME`, `RADIO_TEXT`, `PTY_TEXT`",
+            wire_details: "`freq_khz:u32`, `band`, `signal:0..=100`, `hd_subchannel` (`1`=HD1 while HD Radio plays digitally, `0xFF`=none), `flags` (`stereo`) + opt `STATION_NAME`, `RADIO_TEXT`, `PTY_TEXT`",
             site_brief: "FM/AM frequency, signal, stereo & RDS TLVs",
             capability: CapabilityId::RadioTunerAndRdsStatus,
         },
@@ -2472,6 +2631,51 @@ pub const fn hal_opcode_meta(op: HalOpcode) -> HalOpcodeMeta {
             site_brief: "opt-in BCM GlobalRealTime clock, IG-on timer & power mode",
             capability: CapabilityId::TelemetryWallClockAndGpsUtc,
         },
+        HalOpcode::EvtDisc => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "EvtDisc",
+            is_command: false,
+            payload_spec: "`16 B`",
+            wire_details: "Opt-in (`GUEST_CAP_DISC`): `drive:u8` (`0`=no answer, `1`=empty, `2`=loading, `3`=ready, `4`=ejecting, `5`=fault), `fault:u8` (`1`=unreadable, `2`=unsupported, `3`=too hot, `4`=other), `kind:u8` (`1`=audio, `2`=data), `playback:u8` (`0`=stopped, `1`=playing, `2`=paused, `3`=fast forward, `4`=rewind), `repeat:u8` (`1`=track, `2`=folder), `shuffle:u8` (`1`=folder, `2`=disc), `track:u16`, `tracks:u16`, `folder:u16` (`0xFFFF`=unknown), `elapsed_s:u32`",
+            site_brief: "opt-in CD drive state, track, time, repeat & shuffle",
+            capability: CapabilityId::DiscPlayer,
+        },
+        HalOpcode::EvtDiscNames => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "EvtDiscNames",
+            is_command: false,
+            payload_spec: "TLVs",
+            wire_details: "Opt-in (`GUEST_CAP_DISC`): opt `DISC_TITLE`, `DISC_FOLDER`, `DISC_TRACK`, `DISC_ARTIST`; every event replaces all four",
+            site_brief: "opt-in names of disc, folder, track & artist",
+            capability: CapabilityId::DiscPlayer,
+        },
+        HalOpcode::EvtDiscList => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "EvtDiscList",
+            is_command: false,
+            payload_spec: "`12 B`",
+            wire_details: "Opt-in (`GUEST_CAP_DISC`): `id:u8` (`0`=the drive did not answer), `entry:u8` (`0`=none, `1`=folder, `2`=track), `flags:u8` (bit 0=top folder), `folder:u16`, `folders:u16`, `tracks:u16`, `index:u16` + `DISC_ENTRY` TLV; one event without an entry, then one per folder and file",
+            site_brief: "opt-in folder listing of a data disc, one entry per event",
+            capability: CapabilityId::DiscPlayer,
+        },
+        HalOpcode::EvtHdRadio => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "EvtHdRadio",
+            is_command: false,
+            payload_spec: "`4 B`",
+            wire_details: "Opt-in (`GUEST_CAP_HD_RADIO`): `status:u8` (`0`=unknown, `1`=off, `2`=analog station, `3`=acquiring, `4`=digital, `5`=too weak), `channel:u8` (`1`=HD1 .. `8`=HD8, `0`=unknown), `channels:u8` (bit 0=HD1 exists .. bit 7=HD8), `flags:u8` (bit 0=switched on) + opt `STATION_NAME`, `HD_TITLE`, `HD_ARTIST`, `HD_ALBUM`; every event replaces everything",
+            site_brief: "opt-in HD Radio reception, channels, station & song",
+            capability: CapabilityId::HdRadio,
+        },
+        HalOpcode::EvtRadioSearch => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "EvtRadioSearch",
+            is_command: false,
+            payload_spec: "`4 B`",
+            wire_details: "Opt-in (`GUEST_CAP_RADIO_SEARCH`): `activity:u8` (`0`=idle, `1`=seeking, `2`=scanning, `3`=making the station list), `band:u8` of the list + up to ten `RADIO_STATION` TLVs (`freq_khz:u32`, then the station's name, if it is known); every event replaces everything",
+            site_brief: "opt-in: what the tuner looks for & the ten strongest stations",
+            capability: CapabilityId::RadioStationSearch,
+        },
         HalOpcode::Ack => HalOpcodeMeta {
             opcode: op,
             wire_name: "Ack",
@@ -2536,6 +2740,15 @@ pub const fn hal_opcode_meta(op: HalOpcode) -> HalOpcodeMeta {
             wire_details: "`0`=bass/`1`=treble (`-6..=6`), `2`=fade/`3`=bal (`-8..=8`), `4`=speed_vol (`0..=7`), `5`=centerpoint/`6`=audiopilot (`0..=1`, Bose); blocked in Reverse",
             site_brief: "set Bose/Std EQ param (0..=6)",
             capability: CapabilityId::AudioBoseEq,
+        },
+        HalOpcode::CmdSetMediaSource => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "CmdSetMediaSource",
+            is_command: true,
+            payload_spec: "`4 B`: `[source:u8]`",
+            wire_details: "`0`=guest media, `1`=FM/AM tuner, `2`=CD drive (needs a playable disc), `3`=AUX jack (needs `caps_flags` `AUX`); ignition on only; resets to `0` when the Guest that chose it disconnects",
+            site_brief: "play the Guest's media, the FM/AM tuner, the CD drive or the AUX jack",
+            capability: CapabilityId::RadioMediaSource,
         },
         HalOpcode::CmdSetBrightness => HalOpcodeMeta {
             opcode: op,
@@ -2644,6 +2857,24 @@ pub const fn hal_opcode_meta(op: HalOpcode) -> HalOpcodeMeta {
             wire_details: "Hardware TAU seek up/down",
             site_brief: "hardware TAU seek up or down",
             capability: CapabilityId::RadioTuneAndSeek,
+        },
+        HalOpcode::CmdHdRadio => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "CmdHdRadio",
+            is_command: true,
+            payload_spec: "`8 B`: `[op:u8, value:u8, _, _, freq_khz:u32]`",
+            wire_details: "`1`=switch HD Radio on (`value` `1`) or off (`0`), kept across power-off; `2`=tune FM `freq_khz` on HD channel `value` (`1`=HD1 .. `8`=HD8); North America only",
+            site_brief: "switch HD Radio on/off & tune an HD channel",
+            capability: CapabilityId::HdRadio,
+        },
+        HalOpcode::CmdRadioSearch => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "CmdRadioSearch",
+            is_command: true,
+            payload_spec: "`4 B`: `[op:u8, _, _, _]`",
+            wire_details: "`1`=scan (play each station for `5 s` until something ends it), `2`=list the strongest stations, `3`=stop; `1` and `2` only while the radio is playing",
+            site_brief: "scan, list the strongest stations, or stop",
+            capability: CapabilityId::RadioStationSearch,
         },
         HalOpcode::CmdSetHudNav => HalOpcodeMeta {
             opcode: op,
@@ -2879,6 +3110,15 @@ pub const fn hal_opcode_meta(op: HalOpcode) -> HalOpcodeMeta {
             site_brief: "bench diagnostic camera test pattern",
             capability: CapabilityId::CameraBenchTestPattern,
         },
+        HalOpcode::CmdDisc => HalOpcodeMeta {
+            opcode: op,
+            wire_name: "CmdDisc",
+            is_command: true,
+            payload_spec: "`4 B`: `[op:u8, arg:u8, value:u16]`",
+            wire_details: "`1`=play, `2`=pause, `3`=next, `4`=previous, `5`=fast forward, `6`=rewind, `7`=eject, `8`=repeat `arg`, `9`=shuffle `arg`, `10`=play track `value` of listing `arg`, `11`=list playing folder, `12`=list top folder, `13`=list parent of listing `arg`, `14`=list folder `value` of listing `arg`; ignition on only",
+            site_brief: "control the CD drive & list folders",
+            capability: CapabilityId::DiscPlayer,
+        },
         HalOpcode::CmdSimInject => HalOpcodeMeta {
             opcode: op,
             wire_name: "CmdSimInject",
@@ -3081,7 +3321,7 @@ pub const fn vehicle_setting_key_meta(key: VehicleSettingKey) -> VehicleSettingK
             key,
             enum_and_key: "`DoorLockMode` (`door_lock_mode`)",
             value_kind_str: "`1` (`Int`)",
-            meaning: "`0..=5` (AT6 `DA 24` `5↔0x0A`), `0..=4` (AT5 `DD 12`), or `0..=2` (MT `DD 1A`): RBCM `0x013A` auto door-lock mode",
+            meaning: "`0`=off, `1`=lock when driving, `2`=and unlock with IGN off, `3`=lock when leaving P, `4`=and unlock in P, `5`=lock when driving, unlock in P — RBCM `0x013A`: `0..=5` (AT6 `DA 24` `5↔0x0A`), `0..=4` (AT5 `DD 12`), or `0..=2` (MT `DD 1A`); `choices` tells which",
         },
         VehicleSettingKey::HudBrightness => VehicleSettingKeyMeta {
             key,

@@ -15,6 +15,7 @@ use super::{
     reverse_src_name, shutdown_reason_name, storage_name, stream_name, video_std_name,
     volume_origin_name, yield_reason_name,
 };
+use mzd_protocol::HdRadioState;
 use mzd_protocol::{
     AudioEqParam, BluetoothDevice, HalAck, HalEvent, HalFrame, InputKind, MzdInputEvent, RotaryId,
     VehicleSettingValue,
@@ -76,7 +77,7 @@ pub fn format_input_event_json(ev: &MzdInputEvent) -> String {
 pub fn format_hal_frame_json(frame: &HalFrame) -> String {
     match frame {
         HalFrame::Hello(h) => format!(
-            "{{\"source\":\"hal\",\"type\":\"hello\",\"board_id\":{},\"region\":{},\"display\":[{},{}],\"max_volume\":{},\"bose_amp\":{},\"has_hud\":{},\"has_backup_camera\":{},\"has_carplay\":{},\"has_tuner\":{},\"boot1_bytes\":{},\"verified_eq_mask\":{},\"verified_bcm_mask\":{},\"storage_backing\":{},\"storage_path\":{},\"storage_quota_bytes\":{}}}",
+            "{{\"source\":\"hal\",\"type\":\"hello\",\"board_id\":{},\"region\":{},\"display\":[{},{}],\"max_volume\":{},\"bose_amp\":{},\"has_hud\":{},\"has_backup_camera\":{},\"has_carplay\":{},\"has_tuner\":{},\"has_aux\":{},\"boot1_bytes\":{},\"verified_eq_mask\":{},\"verified_bcm_mask\":{},\"storage_backing\":{},\"storage_path\":{},\"storage_quota_bytes\":{}}}",
             json_escape(&h.board_id),
             json_escape(region_name(h.region)),
             h.display[0],
@@ -87,6 +88,7 @@ pub fn format_hal_frame_json(frame: &HalFrame) -> String {
             h.has_backup_camera,
             h.has_carplay,
             h.has_tuner,
+            h.has_aux,
             h.boot1_bytes,
             h.verified_eq_mask,
             h.verified_bcm_mask,
@@ -101,6 +103,24 @@ pub fn format_hal_frame_json(frame: &HalFrame) -> String {
         ),
         HalFrame::Event(ev) => format_hal_event_json(ev),
     }
+}
+
+/// `NoAnswer` -> `no_answer`.
+/// `[1,3]` for HD1 and HD3.
+pub(super) fn hd_channels(state: &HdRadioState) -> String {
+    let numbers: Vec<_> = state.channel_list().map(|c| c.to_string()).collect();
+    format!("[{}]", numbers.join(","))
+}
+
+pub(super) fn snake_name(value: impl std::fmt::Debug) -> String {
+    let mut out = String::new();
+    for ch in format!("{value:?}").chars() {
+        if ch.is_ascii_uppercase() && !out.is_empty() {
+            out.push('_');
+        }
+        out.push(ch.to_ascii_lowercase());
+    }
+    out
 }
 
 fn format_eq_json(eq: &BTreeMap<AudioEqParam, i8>) -> String {
@@ -233,6 +253,7 @@ fn format_media_bt_event_json(ev: &HalEvent) -> String {
             "{{\"source\":\"hal\",\"type\":\"vehicle\",\"speed_kph_x10\":{speed_kph_x10},\"gear\":{},\"parking_brake\":{parking_brake},\"steering_deg_x10\":{steering_deg_x10},\"night_mode\":{night_mode},\"dimmer_level\":{dimmer_level}}}",
             json_escape(gear_name(*gear as u8))
         ),
+        HalEvent::Disc(_) | HalEvent::DiscNames(_) | HalEvent::DiscList(_) | HalEvent::RadioSearch(_) | HalEvent::HdRadio(_) => format_entertainment_json(ev),
         HalEvent::Tuner {
             band,
             freq_khz,
@@ -355,6 +376,11 @@ fn format_hal_event_json(ev: &HalEvent) -> String {
             "{{\"source\":\"hal\",\"type\":\"tuner_state\",\"state\":\"{state:?}\",\"freq_khz\":{freq_khz}}}"
         ),
         HalEvent::Vehicle { .. }
+        | HalEvent::Disc(_)
+        | HalEvent::DiscList(_)
+        | HalEvent::DiscNames(_)
+        | HalEvent::RadioSearch(_)
+        | HalEvent::HdRadio(_)
         | HalEvent::Tuner { .. }
         | HalEvent::Bluetooth { .. }
         | HalEvent::BtSspRequest { .. }
@@ -382,4 +408,70 @@ fn format_hal_event_json(ev: &HalEvent) -> String {
         HalEvent::HudStatus(h) => format_hud_status_json(h),
         HalEvent::VehicleWarnings(w) => format_vehicle_warnings_json(w),
     }
+}
+
+fn format_entertainment_json(ev: &HalEvent) -> String {
+    match ev {
+        HalEvent::Disc(d) => format!(
+            "{{\"source\":\"hal\",\"type\":\"disc\",\"drive\":\"{}\",\"fault\":\"{}\",\"kind\":\"{}\",\"playback\":\"{}\",\"repeat\":\"{}\",\"shuffle\":\"{}\",\"track\":{},\"tracks\":{},\"folder\":{},\"elapsed_s\":{}}}",
+            snake_name(d.drive),
+            snake_name(d.fault),
+            snake_name(d.kind),
+            snake_name(d.playback),
+            snake_name(d.repeat),
+            snake_name(d.shuffle),
+            d.track,
+            d.tracks,
+            d.folder
+                .map_or_else(|| "null".to_string(), |v| v.to_string()),
+            d.elapsed_s,
+        ),
+        HalEvent::RadioSearch(r) => {
+            let stations = r.stations.iter().map(|s| {
+                let name = opt_json_str(&s.name);
+                format!("{{\"freq_khz\":{},\"name\":{name}}}", s.freq_khz)
+            });
+            format!(
+                "{{\"source\":\"hal\",\"type\":\"radio_search\",\"activity\":\"{}\",\"band\":\"{}\",\"stations\":[{}]}}",
+                snake_name(r.activity),
+                snake_name(r.band),
+                stations.collect::<Vec<_>>().join(","),
+            )
+        }
+        HalEvent::HdRadio(h) => format!(
+            "{{\"source\":\"hal\",\"type\":\"hd_radio\",\"status\":\"{}\",\"on\":{},\"channel\":{},\"channels\":{},\"station\":{},\"title\":{},\"artist\":{},\"album\":{}}}",
+            snake_name(h.status),
+            h.on,
+            h.channel,
+            hd_channels(h),
+            opt_json_str(&h.station),
+            opt_json_str(&h.title),
+            opt_json_str(&h.artist),
+            opt_json_str(&h.album),
+        ),
+        HalEvent::DiscNames(n) => format!(
+            "{{\"source\":\"hal\",\"type\":\"disc_names\",\"disc\":{},\"folder\":{},\"track\":{},\"artist\":{}}}",
+            opt_json_str(&n.disc),
+            opt_json_str(&n.folder),
+            opt_json_str(&n.track),
+            opt_json_str(&n.artist),
+        ),
+        HalEvent::DiscList(l) => format!(
+            "{{\"source\":\"hal\",\"type\":\"disc_list\",\"id\":{},\"is_root\":{},\"folder\":{},\"folders\":{},\"tracks\":{},\"entry\":{}}}",
+            l.id,
+            l.is_root,
+            l.folder,
+            l.folders,
+            l.tracks,
+            l.entry.as_ref().map_or_else(
+                || "null".to_string(),
+                |e| format!(
+                    "{{\"kind\":\"{}\",\"index\":{},\"name\":{}}}",
+                    snake_name(e.kind),
+                    e.index,
+                    json_escape(&e.name)
+                )
+            ),
+        ),
+_=>unreachable!("non-media event"),}
 }

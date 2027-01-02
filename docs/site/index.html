@@ -2549,7 +2549,7 @@ cargo run --release --bin mzd-pack -- pack \
         <div class="nav-label">Chapters</div>
         <a class="cap-nav-link active" href="#cap-screen-and-camera" data-cap-nav="screen-and-camera"><span class="cap-nav-num">01</span><span class="cap-nav-text">Screen &amp; Camera</span><span class="cap-nav-count" data-cap-nav-count="screen-and-camera">7</span></a>
         <a class="cap-nav-link" href="#cap-controls-and-touch" data-cap-nav="controls-and-touch"><span class="cap-nav-num">02</span><span class="cap-nav-text">Controls &amp; Touch</span><span class="cap-nav-count" data-cap-nav-count="controls-and-touch">4</span></a>
-        <a class="cap-nav-link" href="#cap-audio-and-radio" data-cap-nav="audio-and-radio"><span class="cap-nav-num">03</span><span class="cap-nav-text">Audio &amp; Radio</span><span class="cap-nav-count" data-cap-nav-count="audio-and-radio">5</span></a>
+        <a class="cap-nav-link" href="#cap-audio-and-radio" data-cap-nav="audio-and-radio"><span class="cap-nav-num">03</span><span class="cap-nav-text">Audio &amp; Radio</span><span class="cap-nav-count" data-cap-nav-count="audio-and-radio">10</span></a>
         <a class="cap-nav-link" href="#cap-car-data-and-settings" data-cap-nav="car-data-and-settings"><span class="cap-nav-num">04</span><span class="cap-nav-text">Car Data &amp; Settings</span><span class="cap-nav-count" data-cap-nav-count="car-data-and-settings">16</span></a>
         <a class="cap-nav-link" href="#cap-power-and-storage" data-cap-nav="power-and-storage"><span class="cap-nav-num">05</span><span class="cap-nav-text">Power &amp; Storage</span><span class="cap-nav-count" data-cap-nav-count="power-and-storage">9</span></a>
         <a class="cap-nav-link" href="#cap-wireless-and-carplay" data-cap-nav="wireless-and-carplay"><span class="cap-nav-num">06</span><span class="cap-nav-text">Wireless &amp; CarPlay</span><span class="cap-nav-count" data-cap-nav-count="wireless-and-carplay">4</span></a>
@@ -2580,10 +2580,10 @@ cargo run --release --bin mzd-pack -- pack \
 
       <div class="cap-toolbar" role="region" aria-label="Filter capabilities">
         <div class="cap-filters" role="group" aria-label="Filter by verification status">
-          <button class="cap-filter-btn active" type="button" data-cap-filter="all" aria-pressed="true">All <span class="cap-count">48</span></button>
+          <button class="cap-filter-btn active" type="button" data-cap-filter="all" aria-pressed="true">All <span class="cap-count">53</span></button>
           <button class="cap-filter-btn" type="button" data-cap-filter="car" aria-pressed="false"><span class="cap-dot dot-car" aria-hidden="true"></span>Verified on car <span class="cap-count">22</span></button>
           <button class="cap-filter-btn" type="button" data-cap-filter="bench" aria-pressed="false"><span class="cap-dot dot-bench" aria-hidden="true"></span>Verified on bench <span class="cap-count">6</span></button>
-          <button class="cap-filter-btn" type="button" data-cap-filter="sim" aria-pressed="false"><span class="cap-dot dot-sim" aria-hidden="true"></span>Simulator only <span class="cap-count">17</span></button>
+          <button class="cap-filter-btn" type="button" data-cap-filter="sim" aria-pressed="false"><span class="cap-dot dot-sim" aria-hidden="true"></span>Simulator only <span class="cap-count">22</span></button>
           <button class="cap-filter-btn" type="button" data-cap-filter="stock-gap" aria-pressed="false"><span class="cap-dot dot-gap" aria-hidden="true"></span>Still decoding <span class="cap-count">1</span></button>
           <button class="cap-filter-btn" type="button" data-cap-filter="not-possible" aria-pressed="false"><span class="cap-dot dot-no" aria-hidden="true"></span>Gen-1 limit <span class="cap-count">2</span></button>
         </div>
@@ -2790,7 +2790,7 @@ cargo run --release --bin mzd-pack -- pack \
           <span class="cap-chapter-num">Chapter 03</span>
           <div class="cap-chapter-title-row">
             <h2>Audio &amp; Radio</h2>
-            <span class="cap-domain-count">5</span>
+            <span class="cap-domain-count">10</span>
           </div>
           <p>Bose and standard speakers, independent volume streams, and the built-in FM/AM tuner.</p>
         </header>
@@ -2840,19 +2840,34 @@ cargo run --release --bin mzd-pack -- pack \
                 <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" data-from-cap="audio-and-radio" title="Open PROTOCOL_V1 §6.6 in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
-            <article class="cap-card" data-status="bench" data-search="audio &amp; radio fm &amp; am radio tuning verified on bench verified on bench the simulator supports regional fm and am grids. experimental hardware tuning requires a confirmed bose amplifier and an opt-in north american fm live usb try session. in-car station reception still needs verification. vip `0x01a1`/`0x0192` codecs are bench-verified. check `evthello.has_tuner` and the opt-in `evttunerstate` replay before requesting a station. use `cmdreleasetuner` to return to cmu. hardware confirmation requires both source and channel feedback. see protocol_v1 §6.5. os → car">
+            <article class="cap-card" data-status="bench" data-search="audio &amp; radio fm &amp; am radio tuning verified on bench verified on bench tune the car's built-in fm and am tuner directly to any station frequency or seek to the next strong station, with automatic north america, europe, and japan channel spacing. vip `0x01a1`/`0x0192` (`cmdtuneradio`/`cmdseekradio`) using `radioband::region_grid` keyed by `evthello.region`; live bus tx only while `cmdsetmediasource` has chosen the tuner (before that, the station is stored and sent when it is chosen). os → car">
               <div class="cap-card-meta">
                 <span class="cap-badge dot-bench" title="Verified on bench"><span class="cap-dot" aria-hidden="true"></span>Verified on bench</span>
                 <span class="cap-dir-chip" title="Control or output sent from your OS to the car">OS → Car</span>
               </div>
               <h3 class="cap-card-title">FM &amp; AM radio tuning</h3>
-              <p class="cap-card-desc">The simulator supports regional FM and AM grids. Experimental hardware tuning requires a confirmed Bose amplifier and an opt-in North American FM Live USB Try session. In-car station reception still needs verification.</p>
+              <p class="cap-card-desc">Tune the car's built-in FM and AM tuner directly to any station frequency or seek to the next strong station, with automatic North America, Europe, and Japan channel spacing.</p>
               <div class="cap-card-foot">
                 <details class="cap-tech">
                   <summary>Technical details</summary>
-                  <p class="cap-tech-body">VIP <code>0x01A1</code>/<code>0x0192</code> codecs are bench-verified. Check <code>EvtHello.has_tuner</code> and the opt-in <code>EvtTunerState</code> replay before requesting a station. Use <code>CmdReleaseTuner</code> to return to CMU. Hardware confirmation requires both source and channel feedback. See PROTOCOL_V1 §6.5.</p>
+                  <p class="cap-tech-body">VIP <code>0x01A1</code>/<code>0x0192</code> (<code>CmdTuneRadio</code>/<code>CmdSeekRadio</code>) using <code>RadioBand::region_grid</code> keyed by <code>EvtHello.region</code>; live bus TX only while <code>CmdSetMediaSource</code> has chosen the tuner (before that, the station is stored and sent when it is chosen).</p>
                 </details>
                 <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" data-from-cap="audio-and-radio" title="Open PROTOCOL_V1 §6.5 in API Reference">Wire spec &rarr;</a>
+              </div>
+            </article>
+            <article class="cap-card" data-status="sim" data-search="audio &amp; radio fm &amp; am radio sound simulator only simulator only switch the car's speakers between your app's own music and the built-in fm/am radio. calls, voice assistants, and navigation prompts still play and hand back to the radio afterwards. the radio has played in a 2016 cx-5; the rest works in the simulator. `cmdsetmediasource` (`0x0106`) moves the tau input between `cmumedia` `0x10` and `fm` `0x03` / `am` `0x02` with the mute-bracketed, `0x019d`-confirmed `0x01b4` route sequence; `state.shm` `media_source_tuner` shows the choice. source indices and order come from static analysis of stock 74.00.324a. os → car">
+              <div class="cap-card-meta">
+                <span class="cap-badge dot-sim" title="Simulator only"><span class="cap-dot" aria-hidden="true"></span>Simulator only</span>
+                <span class="cap-dir-chip" title="Control or output sent from your OS to the car">OS → Car</span>
+              </div>
+              <h3 class="cap-card-title">FM &amp; AM radio sound</h3>
+              <p class="cap-card-desc">Switch the car's speakers between your app's own music and the built-in FM/AM radio. Calls, voice assistants, and navigation prompts still play and hand back to the radio afterwards. The radio has played in a 2016 CX-5; the rest works in the simulator.</p>
+              <div class="cap-card-foot">
+                <details class="cap-tech">
+                  <summary>Technical details</summary>
+                  <p class="cap-tech-body"><code>CmdSetMediaSource</code> (<code>0x0106</code>) moves the TAU input between <code>CMUMEDIA</code> <code>0x10</code> and <code>FM</code> <code>0x03</code> / <code>AM</code> <code>0x02</code> with the mute-bracketed, <code>0x019D</code>-confirmed <code>0x01B4</code> route sequence; <code>state.shm</code> <code>MEDIA_SOURCE_TUNER</code> shows the choice. Source indices and order come from static analysis of Stock 74.00.324A.</p>
+                </details>
+                <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" data-from-cap="audio-and-radio" title="Open PROTOCOL_V1 §6.3 (0x0106) &amp; §6.5 in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
             <article class="cap-card" data-status="sim" data-search="audio &amp; radio station name &amp; song info simulator only simulator only read the current fm/am frequency, signal strength, stereo lock, and live radio station and song text. works in the simulator today with a clean-room decoder; awaiting live in-car verification against a real mazda tuner unit. `evttuner` (`0x000b`) reports band, khz, signal, stereo, and rds/hd metadata (`docs/uart5_sdlp_rds.md`, `docs/vip_spi_map.md` §11.2). clean-room `/dev/ttymxc4` uart5 sdlp (`0x7e`/`0x7d` literal escape, be crc-16/kermit) + iec 62106 4-block rds decoder implemented (carrying rds-tmc, group `4a` ct, hd lot/sis/aas, vics, &amp; dsqm). analog fm/am status travels over vip spi private can (`0x0195` tau config, `0x0196` stereo/antb, `0x0198` mode/band/step/8-char psn, `0x0197` 12-pid pty/pi/`rds_message`, `0x01bb`-&gt;`0x01bc` 64 b radiotext; siriusxm-hb uses usb cdc-acm `460800 8n1`, dab uses private can); stays simulator-only until live-car tau verification (`#26`). car → os">
@@ -2868,6 +2883,66 @@ cargo run --release --bin mzd-pack -- pack \
                   <p class="cap-tech-body"><code>EvtTuner</code> (<code>0x000B</code>) reports band, kHz, signal, stereo, and RDS/HD metadata (<code>docs/UART5_SDLP_RDS.md</code>, <code>docs/VIP_SPI_MAP.md</code> §11.2). Clean-room <code>/dev/ttymxc4</code> UART5 SDLP (<code>0x7E</code>/<code>0x7D</code> literal escape, BE CRC-16/KERMIT) + IEC 62106 4-block RDS decoder implemented (carrying RDS-TMC, Group <code>4A</code> CT, HD LOT/SIS/AAS, VICS, &amp; DSQM). Analog FM/AM status travels over VIP SPI Private CAN (<code>0x0195</code> TAU config, <code>0x0196</code> stereo/AntB, <code>0x0198</code> mode/band/step/8-char PSN, <code>0x0197</code> 12-PID PTY/PI/<code>RDS_MESSAGE</code>, <code>0x01BB</code>-&gt;<code>0x01BC</code> 64 B RadioText; SiriusXM-HB uses USB CDC-ACM <code>460800 8N1</code>, DAB uses Private CAN); stays simulator-only until live-car TAU verification (<code>#26</code>).</p>
                 </details>
                 <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" data-from-cap="audio-and-radio" title="Open PROTOCOL_V1 §6.2 (0x000B) &amp; §6.5 in API Reference">Wire spec &rarr;</a>
+              </div>
+            </article>
+            <article class="cap-card" data-status="sim" data-search="audio &amp; radio hd radio simulator only simulator only hear the digital sound of hd radio stations, choose their extra channels (hd2, hd3, and so on), and show the station's name and the song's title, artist, and album. north america only. works in the simulator; not tried in a car yet. `cmdhdradio` (`0x0124`) with `evthdradio` (`0x0033`, opt-in `guest_cap_hd_radio`). the tau tuner decodes it: on/off `0x0183`, hd channel in `0x01a1`, reception `0x0199`, texts `0x019a`, `0x019f`/`0x01a0`, `0x01bd`/`0x01be`. the layouts come from static analysis of stock 74.00.324a. car ↔ os">
+              <div class="cap-card-meta">
+                <span class="cap-badge dot-sim" title="Simulator only"><span class="cap-dot" aria-hidden="true"></span>Simulator only</span>
+                <span class="cap-dir-chip" title="Two-way: read state and send controls">Car ↔ OS</span>
+              </div>
+              <h3 class="cap-card-title">HD Radio</h3>
+              <p class="cap-card-desc">Hear the digital sound of HD Radio stations, choose their extra channels (HD2, HD3, and so on), and show the station's name and the song's title, artist, and album. North America only. Works in the simulator; not tried in a car yet.</p>
+              <div class="cap-card-foot">
+                <details class="cap-tech">
+                  <summary>Technical details</summary>
+                  <p class="cap-tech-body"><code>CmdHdRadio</code> (<code>0x0124</code>) with <code>EvtHdRadio</code> (<code>0x0033</code>, opt-in <code>GUEST_CAP_HD_RADIO</code>). The TAU tuner decodes it: on/off <code>0x0183</code>, HD channel in <code>0x01A1</code>, reception <code>0x0199</code>, texts <code>0x019A</code>, <code>0x019F</code>/<code>0x01A0</code>, <code>0x01BD</code>/<code>0x01BE</code>. The layouts come from static analysis of Stock 74.00.324A.</p>
+                </details>
+                <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" data-from-cap="audio-and-radio" title="Open PROTOCOL_V1 §6.17 in API Reference">Wire spec &rarr;</a>
+              </div>
+            </article>
+            <article class="cap-card" data-status="sim" data-search="audio &amp; radio radio scan &amp; station list simulator only simulator only play each station for five seconds, one after the other, or list the ten strongest stations with their names. the list has worked in a 2016 cx-5; the scan works in the simulator and has not been tried in a car yet. `cmdradiosearch` (`0x0123`) with `evtradiosearch` (`0x0034`, opt-in `guest_cap_radio_search`). a scan is made of seeks (`0x0192`). the tau tuner looks for the strongest stations by itself (`0x0182`) and tells them one by one (`0x0193`/`0x0194`); its progress is in `0x0198`. the layouts come from static analysis of stock 74.00.324a. car ↔ os">
+              <div class="cap-card-meta">
+                <span class="cap-badge dot-sim" title="Simulator only"><span class="cap-dot" aria-hidden="true"></span>Simulator only</span>
+                <span class="cap-dir-chip" title="Two-way: read state and send controls">Car ↔ OS</span>
+              </div>
+              <h3 class="cap-card-title">Radio scan &amp; station list</h3>
+              <p class="cap-card-desc">Play each station for five seconds, one after the other, or list the ten strongest stations with their names. The list has worked in a 2016 CX-5; the scan works in the simulator and has not been tried in a car yet.</p>
+              <div class="cap-card-foot">
+                <details class="cap-tech">
+                  <summary>Technical details</summary>
+                  <p class="cap-tech-body"><code>CmdRadioSearch</code> (<code>0x0123</code>) with <code>EvtRadioSearch</code> (<code>0x0034</code>, opt-in <code>GUEST_CAP_RADIO_SEARCH</code>). A scan is made of seeks (<code>0x0192</code>). The TAU tuner looks for the strongest stations by itself (<code>0x0182</code>) and tells them one by one (<code>0x0193</code>/<code>0x0194</code>); its progress is in <code>0x0198</code>. The layouts come from static analysis of Stock 74.00.324A.</p>
+                </details>
+                <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" data-from-cap="audio-and-radio" title="Open PROTOCOL_V1 §6.19 in API Reference">Wire spec &rarr;</a>
+              </div>
+            </article>
+            <article class="cap-card" data-status="sim" data-search="audio &amp; radio built-in cd player simulator only simulator only play audio cds and cds with mp3, wma, or aac files from the slot in the dashboard: pause, skip, search, repeat, shuffle, browse folders, eject, and show the names on the disc. an audio cd has played in a 2016 cx-5, without showing names; the rest works in the simulator. `cmddisc` (`0x0180`) with `evtdisc`/`evtdiscnames`/`evtdisclist` (`0x0030`..`0x0032`, opt-in `guest_cap_disc`); `cmdsetmediasource` `2` moves the tau input to `cd` `0x0e`. the vip layouts come from static analysis of stock 74.00.324a. with them an audio cd has played in a 2016 cx-5, but nobody has looked at the messages themselves. dvds are not supported. car ↔ os">
+              <div class="cap-card-meta">
+                <span class="cap-badge dot-sim" title="Simulator only"><span class="cap-dot" aria-hidden="true"></span>Simulator only</span>
+                <span class="cap-dir-chip" title="Two-way: read state and send controls">Car ↔ OS</span>
+              </div>
+              <h3 class="cap-card-title">Built-in CD player</h3>
+              <p class="cap-card-desc">Play audio CDs and CDs with MP3, WMA, or AAC files from the slot in the dashboard: pause, skip, search, repeat, shuffle, browse folders, eject, and show the names on the disc. An audio CD has played in a 2016 CX-5, without showing names; the rest works in the simulator.</p>
+              <div class="cap-card-foot">
+                <details class="cap-tech">
+                  <summary>Technical details</summary>
+                  <p class="cap-tech-body"><code>CmdDisc</code> (<code>0x0180</code>) with <code>EvtDisc</code>/<code>EvtDiscNames</code>/<code>EvtDiscList</code> (<code>0x0030</code>..<code>0x0032</code>, opt-in <code>GUEST_CAP_DISC</code>); <code>CmdSetMediaSource</code> <code>2</code> moves the TAU input to <code>CD</code> <code>0x0E</code>. The VIP layouts come from static analysis of Stock 74.00.324A. With them an audio CD has played in a 2016 CX-5, but nobody has looked at the messages themselves. DVDs are not supported.</p>
+                </details>
+                <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" data-from-cap="audio-and-radio" title="Open PROTOCOL_V1 §6.16 in API Reference">Wire spec &rarr;</a>
+              </div>
+            </article>
+            <article class="cap-card" data-status="sim" data-search="audio &amp; radio aux jack simulator only simulator only hear a phone or a player on a headphone cable, and know whether something is plugged in. works in the simulator; not tried in a car yet. `cmdsetmediasource` `3` moves the tau input to `aux` `0x0f`; `state.shm` `aux_connected` follows `aux_connect` in `0x0195`. from static analysis of stock 74.00.324a. car ↔ os">
+              <div class="cap-card-meta">
+                <span class="cap-badge dot-sim" title="Simulator only"><span class="cap-dot" aria-hidden="true"></span>Simulator only</span>
+                <span class="cap-dir-chip" title="Two-way: read state and send controls">Car ↔ OS</span>
+              </div>
+              <h3 class="cap-card-title">AUX jack</h3>
+              <p class="cap-card-desc">Hear a phone or a player on a headphone cable, and know whether something is plugged in. Works in the simulator; not tried in a car yet.</p>
+              <div class="cap-card-foot">
+                <details class="cap-tech">
+                  <summary>Technical details</summary>
+                  <p class="cap-tech-body"><code>CmdSetMediaSource</code> <code>3</code> moves the TAU input to <code>AUX</code> <code>0x0F</code>; <code>state.shm</code> <code>AUX_CONNECTED</code> follows <code>AUX_CONNECT</code> in <code>0x0195</code>. From static analysis of Stock 74.00.324A.</p>
+                </details>
+                <a class="cap-spec-link" href="#hal-sock" data-api-anchor="#hal-sock" data-from-cap="audio-and-radio" title="Open PROTOCOL_V1 §6.18 in API Reference">Wire spec &rarr;</a>
               </div>
             </article>
         </div>
@@ -4205,6 +4280,10 @@ cargo run --release --bin mzd-pack -- pack \
           <span class="pill"><b>22</b>HAS_DISPLAY_POWER_MODE</span>
           <span class="pill"><b>23</b>HAS_AUDIO_OUTPUT_READY</span>
           <span class="pill"><b>24</b>AUDIO_OUTPUT_READY</span>
+          <span class="pill"><b>25</b>AUX_CONNECTED</span>
+          <span class="pill"><b>26</b>MEDIA_SOURCE_TUNER</span>
+          <span class="pill"><b>27</b>MEDIA_SOURCE_DISC</span>
+          <span class="pill"><b>28</b>MEDIA_SOURCE_AUX</span>
           <!-- generated:site-state-shm-flags:end -->
         </div>
       </section>
@@ -4315,6 +4394,11 @@ cargo run --release --bin mzd-pack -- pack \
                 <tr><td class="num">0x0024</td><td><code>EvtBtPairingEnded</code> (<code>4 B</code>): opt-in authoritative Bluetooth pairing-window end reason</td></tr>
                 <tr><td class="num">0x0025</td><td><code>EvtVehicleClock</code> (<code>16 B</code>): opt-in BCM GlobalRealTime clock, IG-on timer &amp; power mode</td></tr>
                 <tr><td class="num">0x0026</td><td><code>EvtTunerState</code> (<code>8 B</code>): native FM ownership and confirmed station</td></tr>
+                <tr><td class="num">0x0030</td><td><code>EvtDisc</code> (<code>16 B</code>): opt-in CD drive state, track, time, repeat &amp; shuffle</td></tr>
+                <tr><td class="num">0x0031</td><td><code>EvtDiscNames</code> (TLVs): opt-in names of disc, folder, track &amp; artist</td></tr>
+                <tr><td class="num">0x0032</td><td><code>EvtDiscList</code> (<code>12 B</code>): opt-in folder listing of a data disc, one entry per event</td></tr>
+                <tr><td class="num">0x0033</td><td><code>EvtHdRadio</code> (<code>4 B</code>): opt-in HD Radio reception, channels, station &amp; song</td></tr>
+                <tr><td class="num">0x0034</td><td><code>EvtRadioSearch</code> (<code>4 B</code>): opt-in: what the tuner looks for &amp; the ten strongest stations</td></tr>
                 <tr><td class="num">0x00FF</td><td><code>Ack</code> (<code>0 B</code>): status, correlation id, PERSISTED &amp; opt DETAIL_TEXT</td></tr>
                 <!-- generated:site-hal-events:end -->
               </tbody>
@@ -4332,6 +4416,7 @@ cargo run --release --bin mzd-pack -- pack \
                 <tr><td class="num">0x0103</td><td><code>CmdSetAudioFocus</code>: claim/release stream focus (auto mic bias)</td></tr>
                 <tr><td class="num">0x0104</td><td><code>CmdSetVolumeHudHold</code>: hold active prompt stream latch for HUD</td></tr>
                 <tr><td class="num">0x0105</td><td><code>CmdSetEq</code>: set Bose/Std EQ param (0..=6)</td></tr>
+                <tr><td class="num">0x0106</td><td><code>CmdSetMediaSource</code>: play the Guest's media, the FM/AM tuner, the CD drive or the AUX jack</td></tr>
                 <tr><td class="num">0x0110</td><td><code>CmdSetBrightness</code>: set backlight 0..=100% (Stock PWM curves)</td></tr>
                 <tr><td class="num">0x0111</td><td><code>CmdSetBrightnessStep</code>: set Stock 11-step Day trim (-5..=+5)</td></tr>
                 <tr><td class="num">0x0112</td><td><code>CmdSetNightMode</code>: set day/night policy (auto/day/night)</td></tr>
@@ -4344,6 +4429,8 @@ cargo run --release --bin mzd-pack -- pack \
                 <tr><td class="num">0x0120</td><td><code>CmdTuneRadio</code>: direct tune FM/AM frequency in kHz</td></tr>
                 <tr><td class="num">0x0121</td><td><code>CmdSeekRadio</code>: hardware TAU seek up or down</td></tr>
                 <tr><td class="num">0x0122</td><td><code>CmdReleaseTuner</code>: release the native tuner and confirm CMU media</td></tr>
+                <tr><td class="num">0x0123</td><td><code>CmdRadioSearch</code>: scan, list the strongest stations, or stop</td></tr>
+                <tr><td class="num">0x0124</td><td><code>CmdHdRadio</code>: switch HD Radio on/off &amp; tune an HD channel</td></tr>
                 <tr><td class="num">0x0130</td><td><code>CmdSetHudNav</code>: ADD HUD turn-by-turn guidance (fail-closed)</td></tr>
                 <tr><td class="num">0x0131</td><td><code>CmdSetHudBrightness</code>: ADD HUD brightness 0..=100% (fail-closed)</td></tr>
                 <tr><td class="num">0x0132</td><td><code>CmdClearHud</code>: clear active ADD HUD guidance</td></tr>
@@ -4370,6 +4457,7 @@ cargo run --release --bin mzd-pack -- pack \
                 <tr><td class="num">0x0169</td><td><code>CmdEnterBootMenu</code>: interlock-guarded entry into standalone mzd-boot menu</td></tr>
                 <tr><td class="num">0x016A</td><td><code>CmdPing</code>: zero-side-effect read-only utility peer handshake</td></tr>
                 <tr><td class="num">0x0170</td><td><code>CmdCameraTestPattern</code>: bench diagnostic camera test pattern</td></tr>
+                <tr><td class="num">0x0180</td><td><code>CmdDisc</code>: control the CD drive &amp; list folders</td></tr>
                 <tr><td class="num">0x0F00</td><td><code>CmdSimInject</code>: simulator-only inject (real mzdd -&gt; Unsupported)</td></tr>
                 <!-- generated:site-hal-commands:end -->
               </tbody>

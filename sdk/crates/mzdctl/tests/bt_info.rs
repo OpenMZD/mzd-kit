@@ -212,6 +212,7 @@ fn serve_one_bt_info_client(hal_srv: &HalServer, legacy_unknown_opcode: bool) {
         has_backup_camera: true,
         has_carplay: true,
         has_tuner: true,
+        has_aux: false,
         has_hud: false,
         hud_support: CapabilitySupport::Unsupported,
         hud_live_tx_enabled: false,

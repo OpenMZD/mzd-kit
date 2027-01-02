@@ -3,6 +3,7 @@
 //! decoder dispatch (`O(log n)` binary search, zero allocations) with owning stateful sub-controllers
 //! ([`VipSwitchTracker`], [`Hud0134CapsTracker`]).
 
+use super::audio_tau::decode_tuner_status;
 use super::audio_tau::{
     rx_amp_status_1, rx_entertainment_mute, rx_last_mode, rx_radio_channel, rx_radio_status,
     rx_sound_select_status, rx_tau_status, rx_vol_mgr_status, AmpStatus2LayoutTracker,
@@ -38,6 +39,10 @@ use super::constants::{
     MSG_VOLUME_ROTARY_CW, MSG_WHEEL_SPEED, MSG_WIPER_LIGHTS_TURN_STATUS,
     MSG_YAW_RATE_BRAKE_CONTROL,
 };
+use super::constants::{
+    MSG_CD_FOLDER, MSG_CD_LIST_ENTRY, MSG_CD_STATUS, MSG_CD_TEXT, MSG_CD_TEXT_AVAILABLE,
+    MSG_CD_TIME, MSG_HD_NEWS, MSG_HD_SONG, MSG_HD_STATION, MSG_HD_STATUS, MSG_RADIO_LIST_ENTRY,
+};
 use super::eco::{
     rx_battery_soc, rx_dcdc_control, rx_idm_cyl_state, rx_ieloop_bars, rx_ieloop_flow,
     rx_ieloop_totals, rx_regen_control, rx_siss_group, rx_siss_status,
@@ -67,6 +72,11 @@ use super::warnings::{
     rx_powertrain_warnings, rx_tsr_control,
 };
 use super::wire::{startup_handshake_messages, AtodCalibration, VipMessage};
+use crate::{
+    disc::DiscDecoder,
+    hd_radio::HdRadioDecoder,
+    radio_search::{StationDecoder, TunerLog},
+};
 use mzd_protocol::RotaryId;
 use mzdd_core::bus::{HwBusEvent, VehicleSettingsBusDelta};
 use std::collections::VecDeque;
@@ -382,6 +392,10 @@ pub struct VipLinkState {
     atod_cal: AtodCalibration,
     last_dimmer_level: u8,
     hud_0134: Hud0134CapsTracker,
+    disc: DiscDecoder,
+    hd_radio: HdRadioDecoder,
+    stations: StationDecoder,
+    tuner_log: TunerLog,
     amp_status2: AmpStatus2LayoutTracker,
 }
 
@@ -399,6 +413,10 @@ impl VipLinkState {
             atod_cal: AtodCalibration::default(),
             last_dimmer_level: 0,
             hud_0134: Hud0134CapsTracker::default(),
+            disc: DiscDecoder::default(),
+            hd_radio: HdRadioDecoder::default(),
+            stations: StationDecoder::default(),
+            tuner_log: TunerLog::default(),
             amp_status2: AmpStatus2LayoutTracker::default(),
         }
     }
@@ -471,6 +489,7 @@ impl VipLinkState {
         if let Some(mv) = self.atod_cal.decode_mv(&msg) {
             out.push(HwBusEvent::BatteryMv(mv));
         }
+        out.extend(self.tuner_log.note(&msg));
 
         let p = msg.payload_slice();
         match msg.msg_id {
@@ -492,7 +511,22 @@ impl VipLinkState {
             MSG_GCC_TELEMETRY => push_gcc_events(p, now_ms, &mut out),
             MSG_HEC_DISP_STATUS => self.hud_0134.observe(p, &mut out),
             MSG_RADIO_STATUS => rx_radio_status(p, &mut out),
-            MSG_RADIO_CHANNEL => rx_radio_channel(p, &mut out),
+            MSG_RADIO_CHANNEL => {
+                rx_radio_channel(p, &mut out);
+                out.extend(decode_tuner_status(p));
+            }
+            MSG_RADIO_LIST_ENTRY => {
+                out.extend(self.stations.decode(p).map(HwBusEvent::ListedStation));
+            }
+            MSG_CD_TEXT
+            | MSG_CD_FOLDER
+            | MSG_CD_LIST_ENTRY
+            | MSG_CD_STATUS
+            | MSG_CD_TIME
+            | MSG_CD_TEXT_AVAILABLE => out.extend(self.disc.decode(&msg).map(HwBusEvent::Disc)),
+            MSG_HD_STATUS | MSG_HD_NEWS | MSG_HD_SONG | MSG_HD_STATION => {
+                out.extend(self.hd_radio.decode(&msg).map(HwBusEvent::HdRadio));
+            }
             MSG_AMP_STATUS_2 => self.amp_status2.observe(p, &mut out),
             MSG_VOLUME_ROTARY_CW => {
                 self.switches

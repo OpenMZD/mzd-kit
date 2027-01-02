@@ -11,6 +11,9 @@ pub use snapshots::{
     TAU_CONNECT_STANDBY,
 };
 
+use crate::disc::{DiscReport, DiscRequest};
+use crate::hd_radio::{HdRadioReport, HdRadioRequest};
+use crate::radio_search::{ListedStation, RadioSearchRequest, TunerMode};
 use mzd_protocol::{
     AudioEqParam, BodyLightingWipersEvent, CarKey, IgnitionState, KeylessDriverEvent,
     MaintenanceAction, MzdInputEvent, ParkingSensorsEvent, PowertrainTelemetry, RadioBand,
@@ -83,6 +86,18 @@ pub enum HwBusEvent {
     /// Only stable one-based steps can establish a station on the configured regional grid.
     FmChannel(FmChannelSnapshot),
     RadioStereo(bool),
+    /// Where the TAU's tuner is (`0x0198`): `channel` counts from `1` on the region's grid
+    /// ([`RadioBand::region_grid`]). `name` is what the station calls itself (RDS).
+    TunerChannel {
+        band: RadioBand,
+        channel: u16,
+        mode: TunerMode,
+        name: Option<String>,
+    },
+    /// Answer to [`RadioSearchRequest::Station`].
+    ListedStation(ListedStation),
+    /// A message of the tuner as it came, for the flight recorder.
+    TunerRaw(String),
     AmpTrim {
         bose_amp: bool,
     },
@@ -173,6 +188,10 @@ pub enum HwBusEvent {
     VehicleWarningsUpdate(VehicleWarningsEvent),
     /// Vehicle customization / cluster-unit / HUD setting status observed from RBCM/SSU/HEC/FSC2/HUD.
     VehicleSettingsRx(VehicleSettingsBusDelta),
+    /// The built-in CD drive (`EvtDisc`, `EvtDiscNames`, `EvtDiscList`).
+    Disc(DiscReport),
+    /// What the tuner says about HD Radio (`EvtHdRadio`).
+    HdRadio(HdRadioReport),
 }
 
 /// Board-neutral outbound hardware bus command translated by the board HAL into wire frames.
@@ -215,6 +234,8 @@ pub enum HwBusCommand {
     RadioDirectTune {
         band: RadioBand,
         freq_khz: u32,
+        /// HD Radio channel of the station, `1` = HD1. The analog sound belongs to it as well.
+        hd_channel: u8,
     },
     RadioSeek {
         up: bool,
@@ -251,4 +272,8 @@ pub enum HwBusCommand {
         len: u8,
         payload: [u8; 8],
     },
+    /// The built-in CD drive.
+    Disc(DiscRequest),
+    HdRadio(HdRadioRequest),
+    RadioSearch(RadioSearchRequest),
 }

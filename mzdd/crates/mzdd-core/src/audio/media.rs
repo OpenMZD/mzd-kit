@@ -78,7 +78,7 @@ impl TauRouteGate {
         self.media_route = MediaRoute::Boot;
     }
 
-    pub(crate) fn media_input(&self) -> MediaInput {
+    pub(crate) fn native_fm_input(&self) -> MediaInput {
         self.media_route.explicit_input().unwrap_or_default()
     }
 
@@ -94,7 +94,7 @@ impl TauRouteGate {
     }
 
     pub(crate) fn demote_fm_route(&mut self) {
-        if self.media_input() != MediaInput::Fm {
+        if self.native_fm_input() != MediaInput::Fm {
             return;
         }
         self.cancel_media_retry();
@@ -261,7 +261,7 @@ impl TauRouteGate {
         target: MediaInput,
     ) -> Option<TauRouteEmission> {
         if self.media_route.explicit_input().is_some()
-            && (!can_switch || target != self.media_input())
+            && (!can_switch || target != self.native_fm_input())
         {
             self.cancel_pending_select();
             // Always retain the closing mute release, including during Reverse.
@@ -275,7 +275,7 @@ impl TauRouteGate {
             && audio_allowed
             && self.is_routed()
             && !self.has_pending_tx()
-            && target != self.media_input()
+            && target != self.native_fm_input()
         {
             if self
                 .last_route_tx_ms

@@ -28,6 +28,7 @@ fn roundtrip_hello_with_descriptors_and_unknown_tlv_skip() {
         has_backup_camera: true,
         has_carplay: true,
         has_tuner: true,
+        has_aux: true,
         has_hud: true,
         hud_support: CapabilitySupport::OptInExperimental,
         hud_live_tx_enabled: false,
@@ -521,6 +522,41 @@ fn evt_bluetooth_bt_ready_flag_roundtrip_and_legacy_backcompat() {
 }
 
 #[test]
+fn cmd_set_media_source_wire_layout_and_unknown_source() {
+    for (source, byte) in [
+        (MediaSource::Guest, 0u8),
+        (MediaSource::Tuner, 1u8),
+        (MediaSource::Disc, 2u8),
+        (MediaSource::Aux, 3u8),
+    ] {
+        let cmd = HalCommand::SetMediaSource { source };
+        let raw = HalFrame::Command {
+            id: 9,
+            want_ack: true,
+            cmd,
+        }
+        .encode()
+        .unwrap();
+        assert_eq!(raw[2..4], 0x0106u16.to_le_bytes());
+        assert_eq!(raw[MZD_HAL_HDR_SIZE..], [byte, 0, 0, 0]);
+
+        // Reserved bytes are ignored; a source this build does not know is an error, never
+        // a silent fallback to another source.
+        let mut wire = raw.clone();
+        wire[MZD_HAL_HDR_SIZE + 1..].copy_from_slice(&[0xAA, 0xBB, 0xCC]);
+        assert_eq!(
+            HalFrame::decode(&wire).unwrap(),
+            HalFrame::decode(&raw).unwrap()
+        );
+        wire[MZD_HAL_HDR_SIZE] = 4;
+        assert!(matches!(
+            HalFrame::decode(&wire),
+            Err(ProtocolError::InvalidField("media_source"))
+        ));
+    }
+}
+
+#[test]
 fn cmd_set_backlight_scale_roundtrip_clamping_and_reserved_ignored() {
     // Out-of-range inputs clamp cleanly on encode; reserved byte is ignored on RX.
     let raw_over = HalFrame::Command {
@@ -607,6 +643,7 @@ fn hello_eq_and_setting_liveness_helpers_respect_descriptors_and_mask_fallback()
         has_backup_camera: true,
         has_carplay: true,
         has_tuner: true,
+        has_aux: true,
         has_hud: false,
         hud_support: CapabilitySupport::Unsupported,
         hud_live_tx_enabled: false,

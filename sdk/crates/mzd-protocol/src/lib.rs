@@ -10,11 +10,14 @@
 //! - [`tlv`]: Netlink-style 4-byte-aligned binary TLV helpers (`#![forbid(unsafe_code)]`).
 
 pub mod catalog;
+pub mod disc;
 pub mod display_shm;
 pub mod dmabuf;
 pub mod hal;
+pub mod hd_radio;
 pub mod input;
 pub mod layer1_ext;
+pub mod radio_search;
 pub mod shm;
 pub mod time_helper;
 pub mod tlv;
@@ -178,6 +181,10 @@ pub use catalog::{
     VerificationEvidence, VerificationStatus, WireRef, ALL_AUDIO_EQ_PARAMS, ALL_CAPABILITIES,
     ALL_HAL_OPCODES, ALL_STATE_SHM_FIELDS, ALL_STATE_SHM_FLAGS, ALL_VEHICLE_SETTING_KEYS,
 };
+pub use disc::{
+    DiscCommand, DiscDrive, DiscEntry, DiscEntryKind, DiscFault, DiscKind, DiscList, DiscNames,
+    DiscPlayback, DiscRepeat, DiscShuffle, DiscState, SimDisc,
+};
 pub use display_shm::{
     DisplayShmGuest, DisplayShmHeader, DisplayShmHost, DISPLAY_PIXFMT_RGBA8888,
     DISPLAY_PIXFMT_XRGB8888, DISPLAY_SHM_HEADER_SIZE, DISPLAY_SHM_HEIGHT, DISPLAY_SHM_MAGIC,
@@ -200,7 +207,7 @@ pub use hal::{
     GuestStorageInfo, HalAck, HalClient, HalCommand, HalConn, HalEvent, HalFlags, HalFrame,
     HalHello, HalOpcode, HalServer, HudGuidanceSource, HudStatusEvent, IgnitionState,
     InterlockBlock, KeylessDriverEvent, MaintenanceAction, MaintenanceActionKind, MaintenanceEvent,
-    MzdHalHdr, NightModePolicy, ParkingSensorsEvent, PowerPhase, PowertrainTelemetry,
+    MediaSource, MzdHalHdr, NightModePolicy, ParkingSensorsEvent, PowerPhase, PowertrainTelemetry,
     ProtocolError, RadioBand, ReverseSource, SafetyAdasEvent, ShutdownReason, SimInject,
     TimeObservation, TimeSource, UsbBundleInfo, UsbUpdateMode, VehicleCapabilitiesEvent,
     VehicleClockEvent, VehicleDynamicsEvent, VehicleGear, VehicleRegion, VehicleSettingDescriptor,
@@ -269,6 +276,8 @@ pub use hal::{
     WARN_SRC_0106, WARN_SRC_0143, WARN_SRC_0157, WARN_SRC_0158, WARN_TPMS,
 };
 pub use hal::{TunerState, GUEST_CAP_TUNER_STATE};
+pub use hal::{GUEST_CAP_DISC, GUEST_CAP_HD_RADIO, GUEST_CAP_RADIO_SEARCH};
+pub use hd_radio::{HdRadioCommand, HdRadioState, HdRadioStatus, HD_CHANNELS};
 pub use input::{
     CarKey, InputClient, InputKind, InputPhase, InputServer, MzdInputEvent, RotaryId,
     INPUT_FLAG_REPEAT, INPUT_FLAG_REVERSE_ACTIVE, INPUT_FLAG_SIM, INPUT_FLAG_STEALTH_DARK,
@@ -280,6 +289,9 @@ pub use layer1_ext::{
     AUDIO_FLAG_HAS_OUTPUT_READY, AUDIO_FLAG_OUTPUT_READY, BT_BOND_FLAG_CONNECTED,
     BT_BOND_FLAG_REPAIRED, HUD_BRIGHTNESS_STEP_MAX, HUD_BRIGHTNESS_STEP_MIN,
     HUD_BRIGHTNESS_WIRE_MAX, POWER_FLAG_HAS_DISPLAY_MODE, VEH_SETTING_DESC_FLAG_HAS_BOUNDS,
+};
+pub use radio_search::{
+    RadioSearch, RadioSearchCommand, RadioSearchState, RadioStation, MAX_RADIO_STATIONS,
 };
 pub use shm::{
     MzdFlags, MzdStateShm, StateShmReader, StateShmWriter, StateSnapshot, MZD_STATE_MAGIC,

@@ -58,6 +58,9 @@ fn encode_sim_bt_ssp(
 
 pub(super) fn encode_sim_inject(sim: &SimInject) -> Result<Vec<u8>, ProtocolError> {
     let out = match sim {
+        SimInject::Disc(sim) => sim_buf(31, &disc::encode_sim_disc(*sim)),
+        SimInject::HdRadio(state) => sim_buf(29, &hd_radio::encode_hd_radio_state(state)?),
+        SimInject::Aux { connected } => sim_buf(30, &[u8::from(*connected), 0, 0, 0]),
         SimInject::Reverse { engaged, source } => {
             sim_buf(1, &[u8::from(*engaged), *source as u8, 0, 0])
         }
@@ -314,6 +317,12 @@ pub(super) fn decode_sim_inject(payload: &[u8]) -> Result<SimInject, ProtocolErr
             Ok(SimInject::AudioOutputReady {
                 ready: body[0] != 0,
             })
+        }
+        31 => Ok(SimInject::Disc(disc::decode_sim_disc(body)?)),
+        29 => Ok(SimInject::HdRadio(hd_radio::decode_hd_radio_state(body)?)),
+        30 => {
+            let connected = *body.first().ok_or(ProtocolError::Truncated)? != 0;
+            Ok(SimInject::Aux { connected })
         }
         _ => Err(ProtocolError::InvalidField("sim.kind")),
     }

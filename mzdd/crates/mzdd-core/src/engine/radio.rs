@@ -114,6 +114,9 @@ impl MzdCoreEngine {
             && self.cfg.bose_amp
             && !self.cfg.allow_sim_inject
             && self.cfg.region == VehicleRegion::NorthAmerica;
+        if self.tuner.bus_tx_enabled {
+            self.tuner.clear_hardware_station();
+        }
         self.tuner.bus_tx_enabled
     }
 
@@ -184,7 +187,7 @@ impl MzdCoreEngine {
     }
 
     pub(super) fn fm_confirmed(&self) -> bool {
-        self.audio.tau_gate.media_input() == MediaInput::Fm
+        self.audio.tau_gate.native_fm_input() == MediaInput::Fm
             && self.audio.tau_gate.is_route_confirmed()
             && !self.audio.tau_gate.has_pending_tx()
     }
@@ -232,11 +235,29 @@ impl MzdCoreEngine {
             }
         }
         let cmd = match request {
-            Request::Tune { band, freq_khz } => match self.tuner.tune(band, freq_khz) {
-                Ok(cmd) => cmd,
-                Err(status) => return err_ack(status, "unsupported radio band or grid"),
-            },
-            Request::Seek { up } => self.tuner.seek(up),
+            Request::Tune { band, freq_khz } if self.tuner.bus_tx_enabled => {
+                if band != RadioBand::Fm {
+                    return err_ack(AckStatus::Unsupported, "live tuner supports FM only");
+                }
+                Some(HwBusCommand::RadioDirectTune {
+                    band,
+                    freq_khz,
+                    hd_channel: 1,
+                })
+            }
+            Request::Seek { up } if self.tuner.bus_tx_enabled => {
+                Some(HwBusCommand::RadioSeek { up })
+            }
+            Request::Tune { band, freq_khz } => {
+                if let Err(status) = self.tuner.tune(band, freq_khz, 1) {
+                    return err_ack(status, "unsupported radio band or grid");
+                }
+                None
+            }
+            Request::Seek { up } => {
+                self.tuner.seek(up);
+                None
+            }
         };
         if let Some(cmd) = cmd {
             // Coalesce a burst of dial detents into the latest target. Delayed

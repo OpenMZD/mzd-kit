@@ -1980,7 +1980,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "CdDvdTvMetadataStatus",
-        summary: "CD/DVD/DTV track metadata status",
+        summary: "10 B [mask, piece 0..9, last, ...] CD/DVD/DTV text of max 64 B in pieces; piece 0 has encoding & type",
     },
     VipMsgEntry {
         msg_id: 0x0182,
@@ -1990,7 +1990,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "RadioControl1Tx",
-        summary: "TAU tuner control: AutoStore (0xA011), RSSI query (0xA00D), test mode (0xA00E)",
+        summary: "3 B TAU tuner control: list the strongest stations (0xA011: 1 start, 3 cancel), RSSI query (0xA00D), test mode (0xA00E)",
     },
     VipMsgEntry {
         msg_id: 0x0183,
@@ -2000,7 +2000,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "RadioRdsHdConfigTx",
-        summary: "TAU feature toggles: PTY (0xA013), AF (0xA014), REG (0xA015), HD (0xA016), TA (0xA017)",
+        summary: "TAU feature toggles: PTY (0xA013), AF (0xA014), REG (0xA015), HD (0xA016: 1 off, 2 on), TA (0xA017)",
     },
     VipMsgEntry {
         msg_id: 0x0184,
@@ -2100,7 +2100,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "CdDvdFolderContents",
-        summary: "CD/DVD folder-listing response",
+        summary: "8 B [mask, place, folder u16, tracks u16, folders u16] CD/DVD folder opened last",
     },
     VipMsgEntry {
         msg_id: 0x018e,
@@ -2110,7 +2110,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "CdTrackFolderListReqTx",
-        summary: "10 B [0xA0, 0xA7, ...] CD/DVD track & folder list request",
+        summary: "10 B [0xA0, 0xA7, place, what, folder u16, from u16, to u16] CD/DVD track & folder list request",
     },
     VipMsgEntry {
         msg_id: 0x0191,
@@ -2133,14 +2133,24 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         summary: "3 B [0xA0, 0x02/0x03/0x05/0x06, value] TAU step tune, seek, quick-seek, and scan (bench TX verified). Seek (0x03) uses 0x01 to stop, 0x02 to seek up, and 0x03 to seek down. FM seek up/down verified on a 2016 CX-5 (North American tuner, 74.00.324A).",
     },
     VipMsgEntry {
+        msg_id: 0x0193,
+        dir: VipDirection::Tx,
+        domain: VipDomain::PrivateCan,
+        framing: VipFraming::ModeData,
+        provenance: VipProvenance::DecodedStaticUnverified,
+        car_observed: false,
+        name: "RadioStationListReqTx",
+        summary: "4 B [0xA0, 0x3F, band (1 AM, 2 FM), number (1..=10)] query for one of the strongest stations",
+    },
+    VipMsgEntry {
         msg_id: 0x0194,
         dir: VipDirection::Rx,
         domain: VipDomain::PrivateCan,
         framing: VipFraming::PidMask1B,
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
-        name: "PrivateModeData0194",
-        summary: "3/9 B (1 B mask 0x01 + chunk idx) Private CAN multi-chunk status frame (0xA043)",
+        name: "RadioStationListEntry",
+        summary: "9/9/3 B [mask 0x01, piece 0..2, ...] one of the strongest stations: band (p[2]), number (p[3]), u16 LE channel step (p[4..=5], 0 = none), u16 LE PI (p[6..=7]); then its 8-char name (0xA043)",
     },
     VipMsgEntry {
         msg_id: 0x0195,
@@ -2190,7 +2200,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::ObservedOnCarUnverified,
         car_observed: true,
         name: "HdRadioStatus1",
-        summary: "15 B (MS-CAN 0x417[0..=2]) HD Radio on/off, digital lock, 8 B SPS subchannel bitmap, & active program number",
+        summary: "15 B (mask=0x03, MS-CAN 0x417[0..=2]) HD Radio on/off (p[1]), digital sound (p[2]), station in HD (p[3]), SPS fault (p[4]), channel from 0 (p[5]), existing channels HD8..HD1 (p[6..=13]), & error (p[14])",
     },
     VipMsgEntry {
         msg_id: 0x019a,
@@ -2200,7 +2210,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::ObservedOnCarUnverified,
         car_observed: true,
         name: "HdRadioStatus2",
-        summary: "13 B (MS-CAN 0x417[2..=3]) HD Radio blend/BER/metadata status & u16 LE HD_RADIO_NUM_BLEND",
+        summary: "13 B (mask=0x03, MS-CAN 0x417[2..=3]) HD Radio flags for a new station name (p[2]), title (p[3]), artist (p[4]), & album (p[5]), then blend/BER & u16 LE HD_RADIO_NUM_BLEND (p[11..=12])",
     },
     VipMsgEntry {
         msg_id: 0x019b,
@@ -2250,7 +2260,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "HdPsdRequestTx",
-        summary: "3 B [0xA0, 0x53, val] HD Radio Program Service Data (title/artist) poll",
+        summary: "3 B [0xA0, 0x53, kind] HD Radio Program Service Data query (0 title, 1 artist, 2 album, 3 genre)",
     },
     VipMsgEntry {
         msg_id: 0x01a0,
@@ -2260,7 +2270,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "HdPsdResponse",
-        summary: "7/9/11 B (1 B mask 0x01 + chunk idx) HD Radio PSD (0xA054) text response",
+        summary: "7/9/11 B [mask 0x01, piece 0..18, ...] HD Radio PSD (0xA054) text of max 128 B in 19 pieces; piece 0 has kind (p[4]) & length (p[6])",
     },
     VipMsgEntry {
         msg_id: 0x01a1,
@@ -2270,7 +2280,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "RadioDirectControlTx",
-        summary: "8 B [0xA0, 0x09, step_lo, step_hi, 0, 0, 0, band] direct AM/FM frequency tune (bench TX verified; awaiting car TAU test)",
+        summary: "8 B [0xA0, 0x09, step_lo, step_hi, 0, 0, hd_channel, band] direct AM/FM frequency tune, HD Radio channel from 0 (bench TX verified; awaiting car TAU test)",
     },
     VipMsgEntry {
         msg_id: 0x01a2,
@@ -2280,7 +2290,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "CdDvdCommandTx",
-        summary: "3-4 B [0xA0, subcmd, ...] CD/DVD transport, repeat, random, and eject control",
+        summary: "3-4 B [0xA0, subcmd, ...] CD/DVD transport & eject (0x60), repeat (0x61), random (0x62), and track choice (0x63)",
     },
     VipMsgEntry {
         msg_id: 0x01a3,
@@ -2290,7 +2300,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "CdDvdTrackFolderListResp",
-        summary: "CD/DVD track/folder list response",
+        summary: "11 B [mask, piece 0..9, type, last, ...] one CD/DVD track/folder name of max 64 B in pieces",
     },
     VipMsgEntry {
         msg_id: 0x01a4,
@@ -2300,7 +2310,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::ObservedOnCarUnverified,
         car_observed: true,
         name: "CdDvdTvStatus",
-        summary: "16 B (2B cont mask 0x03FF) CD/DVD/DTV transport and disc-loaded status",
+        summary: "16 B (2B cont mask 0x03FF) CD/DVD/DTV status: p[2] operation, p[5] error, p[6] disc type, p[7] repeat, p[8] random, p[12] ready",
     },
     VipMsgEntry {
         msg_id: 0x01a5,
@@ -2330,7 +2340,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "CdMetadataReqTx",
-        summary: "3 B [0xA0, 0x4F, type] CD/DVD metadata query",
+        summary: "3 B [0xA0, 0x4F, type] CD/DVD metadata query (1 track, 2 album, 3 artist, 4 genre, 5 folder, 6 disc)",
     },
     VipMsgEntry {
         msg_id: 0x01a9,
@@ -2540,7 +2550,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "HdSisStatusReqTx",
-        summary: "3 B [0xA0, 0x4B, val] HD Radio Station Information Service poll",
+        summary: "3 B [0xA0, 0x4B, 0xFF] HD Radio Station Information Service query",
     },
     VipMsgEntry {
         msg_id: 0x01be,
@@ -2550,7 +2560,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::DecodedStaticUnverified,
         car_observed: false,
         name: "HdSisStatusResp",
-        summary: "HD Radio Station Information Service (SIS) response",
+        summary: "9/11 B [mask 0x01, piece 0..1, ...] HD Radio station name (SIS) of max 12 B in 2 pieces; piece 0 has the encoding (p[5])",
     },
     VipMsgEntry {
         msg_id: 0x01bf,
@@ -2560,7 +2570,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::ObservedOnCarUnverified,
         car_observed: true,
         name: "CdTrackPlayStatus1",
-        summary: "10 B CD/DVD active track and elapsed-time status",
+        summary: "10 B [mask, track u16, angle, total h/m/s, elapsed h/m/s] CD/DVD active track and time",
     },
     VipMsgEntry {
         msg_id: 0x01c0,
@@ -2590,7 +2600,7 @@ pub const VIP_MSG_CATALOG: &[VipMsgEntry] = &[
         provenance: VipProvenance::ObservedOnCarUnverified,
         car_observed: true,
         name: "CdDvdTvStatus2",
-        summary: "9 B CD/DVD/DTV secondary status block",
+        summary: "9 B CD/DVD/DTV secondary status block: p[3..=8] = 1 if there is a track, album, artist, genre, folder, disc text",
     },
     VipMsgEntry {
         msg_id: 0x01c4,

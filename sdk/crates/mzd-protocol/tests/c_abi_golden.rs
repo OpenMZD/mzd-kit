@@ -110,6 +110,14 @@ use mzd_protocol::{
     WARN_RUNFLAT, WARN_SEDIMENT, WARN_SRC_0102, WARN_SRC_0106, WARN_SRC_0143, WARN_SRC_0157,
     WARN_SRC_0158, WARN_TPMS, WDI_PERIOD_MS,
 };
+use mzd_protocol::{
+    DiscCommand, DiscDrive, DiscEntry, DiscEntryKind, DiscFault, DiscKind, DiscList, DiscNames,
+    DiscPlayback, DiscRepeat, DiscShuffle, DiscState, HdRadioCommand, HdRadioState, HdRadioStatus,
+    MediaSource, SimDisc, GUEST_CAP_DISC, GUEST_CAP_HD_RADIO,
+};
+use mzd_protocol::{
+    RadioSearch, RadioSearchCommand, RadioSearchState, RadioStation, GUEST_CAP_RADIO_SEARCH,
+};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
 use std::fs;
@@ -441,6 +449,51 @@ static void emit_constants_and_layouts(void) {
     ADD_U64("MZD_FLAG_POWER_HOLD_ACTIVE", MZD_FLAG_POWER_HOLD_ACTIVE);
     ADD_U64("MZD_FLAG_BATTERY_FRESH", MZD_FLAG_BATTERY_FRESH);
     ADD_U64("MZD_FLAG_LIVE_USB", MZD_FLAG_LIVE_USB);
+    ADD_U64("MZD_FLAG_MEDIA_SOURCE_TUNER", MZD_FLAG_MEDIA_SOURCE_TUNER);
+    ADD_U64("MZD_MEDIA_SOURCE_GUEST", MZD_MEDIA_SOURCE_GUEST);
+    ADD_U64("MZD_MEDIA_SOURCE_TUNER", MZD_MEDIA_SOURCE_TUNER);
+    ADD_U64("MZD_FLAG_MEDIA_SOURCE_DISC", MZD_FLAG_MEDIA_SOURCE_DISC);
+    ADD_U64("MZD_MEDIA_SOURCE_DISC", MZD_MEDIA_SOURCE_DISC);
+    ADD_U64("MZD_FLAG_MEDIA_SOURCE_AUX", MZD_FLAG_MEDIA_SOURCE_AUX);
+    ADD_U64("MZD_FLAG_AUX_CONNECTED", MZD_FLAG_AUX_CONNECTED);
+    ADD_U64("MZD_MEDIA_SOURCE_AUX", MZD_MEDIA_SOURCE_AUX);
+    ADD_U64("MZD_DISC_DRIVE_NO_ANSWER", MZD_DISC_DRIVE_NO_ANSWER);
+    ADD_U64("MZD_DISC_DRIVE_EMPTY", MZD_DISC_DRIVE_EMPTY);
+    ADD_U64("MZD_DISC_DRIVE_LOADING", MZD_DISC_DRIVE_LOADING);
+    ADD_U64("MZD_DISC_DRIVE_READY", MZD_DISC_DRIVE_READY);
+    ADD_U64("MZD_DISC_DRIVE_EJECTING", MZD_DISC_DRIVE_EJECTING);
+    ADD_U64("MZD_DISC_DRIVE_FAULT", MZD_DISC_DRIVE_FAULT);
+    ADD_U64("MZD_DISC_FAULT_NONE", MZD_DISC_FAULT_NONE);
+    ADD_U64("MZD_DISC_FAULT_UNREADABLE", MZD_DISC_FAULT_UNREADABLE);
+    ADD_U64("MZD_DISC_FAULT_UNSUPPORTED", MZD_DISC_FAULT_UNSUPPORTED);
+    ADD_U64("MZD_DISC_FAULT_TOO_HOT", MZD_DISC_FAULT_TOO_HOT);
+    ADD_U64("MZD_DISC_FAULT_OTHER", MZD_DISC_FAULT_OTHER);
+    ADD_U64("MZD_DISC_KIND_UNKNOWN", MZD_DISC_KIND_UNKNOWN);
+    ADD_U64("MZD_DISC_KIND_AUDIO", MZD_DISC_KIND_AUDIO);
+    ADD_U64("MZD_DISC_KIND_DATA", MZD_DISC_KIND_DATA);
+    ADD_U64("MZD_DISC_PLAYBACK_STOPPED", MZD_DISC_PLAYBACK_STOPPED);
+    ADD_U64("MZD_DISC_PLAYBACK_PLAYING", MZD_DISC_PLAYBACK_PLAYING);
+    ADD_U64("MZD_DISC_PLAYBACK_PAUSED", MZD_DISC_PLAYBACK_PAUSED);
+    ADD_U64("MZD_DISC_PLAYBACK_FAST_FORWARD", MZD_DISC_PLAYBACK_FAST_FORWARD);
+    ADD_U64("MZD_DISC_PLAYBACK_REWIND", MZD_DISC_PLAYBACK_REWIND);
+    ADD_U64("MZD_DISC_REPEAT_OFF", MZD_DISC_REPEAT_OFF);
+    ADD_U64("MZD_DISC_REPEAT_TRACK", MZD_DISC_REPEAT_TRACK);
+    ADD_U64("MZD_DISC_REPEAT_FOLDER", MZD_DISC_REPEAT_FOLDER);
+    ADD_U64("MZD_DISC_SHUFFLE_OFF", MZD_DISC_SHUFFLE_OFF);
+    ADD_U64("MZD_DISC_SHUFFLE_FOLDER", MZD_DISC_SHUFFLE_FOLDER);
+    ADD_U64("MZD_DISC_SHUFFLE_DISC", MZD_DISC_SHUFFLE_DISC);
+    ADD_U64("MZD_DISC_ENTRY_FOLDER", MZD_DISC_ENTRY_FOLDER);
+    ADD_U64("MZD_DISC_ENTRY_TRACK", MZD_DISC_ENTRY_TRACK);
+    ADD_U64("MZD_HD_RADIO_UNKNOWN", MZD_HD_RADIO_UNKNOWN);
+    ADD_U64("MZD_HD_RADIO_OFF", MZD_HD_RADIO_OFF);
+    ADD_U64("MZD_HD_RADIO_ANALOG", MZD_HD_RADIO_ANALOG);
+    ADD_U64("MZD_HD_RADIO_ACQUIRING", MZD_HD_RADIO_ACQUIRING);
+    ADD_U64("MZD_HD_RADIO_DIGITAL", MZD_HD_RADIO_DIGITAL);
+    ADD_U64("MZD_HD_RADIO_WEAK", MZD_HD_RADIO_WEAK);
+    ADD_U64("MZD_RADIO_SEARCH_IDLE", MZD_RADIO_SEARCH_IDLE);
+    ADD_U64("MZD_RADIO_SEARCH_SEEKING", MZD_RADIO_SEARCH_SEEKING);
+    ADD_U64("MZD_RADIO_SEARCH_SCANNING", MZD_RADIO_SEARCH_SCANNING);
+    ADD_U64("MZD_RADIO_SEARCH_LISTING", MZD_RADIO_SEARCH_LISTING);
     ADD_U64("MZD_FLAG_HAS_DISPLAY_POWER_MODE", MZD_FLAG_HAS_DISPLAY_POWER_MODE);
     ADD_U64("MZD_FLAG_HAS_AUDIO_OUTPUT_READY", MZD_FLAG_HAS_AUDIO_OUTPUT_READY);
     ADD_U64("MZD_FLAG_AUDIO_OUTPUT_READY", MZD_FLAG_AUDIO_OUTPUT_READY);
@@ -555,15 +608,21 @@ static void emit_constants_and_layouts(void) {
     ADD_U64("MZD_OP_EVT_BT_PAIRING_ENDED", MZD_OP_EVT_BT_PAIRING_ENDED);
     ADD_U64("MZD_OP_EVT_VEHICLE_CLOCK", MZD_OP_EVT_VEHICLE_CLOCK);
     ADD_U64("MZD_OP_EVT_TUNER_STATE", MZD_OP_EVT_TUNER_STATE);
+    ADD_U64("MZD_OP_EVT_DISC", MZD_OP_EVT_DISC);
+    ADD_U64("MZD_OP_EVT_DISC_NAMES", MZD_OP_EVT_DISC_NAMES);
+    ADD_U64("MZD_OP_EVT_DISC_LIST", MZD_OP_EVT_DISC_LIST);
+    ADD_U64("MZD_OP_EVT_HD_RADIO", MZD_OP_EVT_HD_RADIO);
+    ADD_U64("MZD_OP_EVT_RADIO_SEARCH", MZD_OP_EVT_RADIO_SEARCH);
     ADD_U64("MZD_OP_ACK", MZD_OP_ACK);
 
-    /* All 39 Command opcodes */
+    /* All Command opcodes */
     ADD_U64("MZD_OP_CMD_SET_VOLUME", MZD_OP_CMD_SET_VOLUME);
     ADD_U64("MZD_OP_CMD_ADJUST_VOLUME", MZD_OP_CMD_ADJUST_VOLUME);
     ADD_U64("MZD_OP_CMD_SET_MUTE", MZD_OP_CMD_SET_MUTE);
     ADD_U64("MZD_OP_CMD_SET_AUDIO_FOCUS", MZD_OP_CMD_SET_AUDIO_FOCUS);
     ADD_U64("MZD_OP_CMD_SET_VOLUME_HOLD", MZD_OP_CMD_SET_VOLUME_HOLD);
     ADD_U64("MZD_OP_CMD_SET_EQ", MZD_OP_CMD_SET_EQ);
+    ADD_U64("MZD_OP_CMD_SET_MEDIA_SOURCE", MZD_OP_CMD_SET_MEDIA_SOURCE);
     ADD_U64("MZD_OP_CMD_SET_BRIGHTNESS", MZD_OP_CMD_SET_BRIGHTNESS);
     ADD_U64("MZD_OP_CMD_SET_BRIGHT_STEP", MZD_OP_CMD_SET_BRIGHT_STEP);
     ADD_U64("MZD_OP_CMD_SET_NIGHT_MODE", MZD_OP_CMD_SET_NIGHT_MODE);
@@ -603,9 +662,12 @@ static void emit_constants_and_layouts(void) {
     ADD_U64("MZD_OP_CMD_ENTER_BOOT_MENU", MZD_OP_CMD_ENTER_BOOT_MENU);
     ADD_U64("MZD_OP_CMD_PING", MZD_OP_CMD_PING);
     ADD_U64("MZD_OP_CMD_CAM_TEST_PATTERN", MZD_OP_CMD_CAM_TEST_PATTERN);
+    ADD_U64("MZD_OP_CMD_DISC", MZD_OP_CMD_DISC);
+    ADD_U64("MZD_OP_CMD_HD_RADIO", MZD_OP_CMD_HD_RADIO);
+    ADD_U64("MZD_OP_CMD_RADIO_SEARCH", MZD_OP_CMD_RADIO_SEARCH);
     ADD_U64("MZD_OP_CMD_SIM_INJECT", MZD_OP_CMD_SIM_INJECT);
 
-    /* All 19 TLV tags */
+    /* All TLV tags */
     ADD_U64("MZD_TLV_DETAIL_TEXT", MZD_TLV_DETAIL_TEXT);
     ADD_U64("MZD_TLV_BOARD_ID", MZD_TLV_BOARD_ID);
     ADD_U64("MZD_TLV_GUEST_STORAGE_PATH", MZD_TLV_GUEST_STORAGE_PATH);
@@ -631,6 +693,15 @@ static void emit_constants_and_layouts(void) {
     ADD_U64("MZD_TLV_BUNDLE_PATH", MZD_TLV_BUNDLE_PATH);
     ADD_U64("MZD_TLV_BUNDLE_VERSION", MZD_TLV_BUNDLE_VERSION);
     ADD_U64("MZD_TLV_NMEA_SENTENCE", MZD_TLV_NMEA_SENTENCE);
+    ADD_U64("MZD_TLV_DISC_TITLE", MZD_TLV_DISC_TITLE);
+    ADD_U64("MZD_TLV_DISC_FOLDER", MZD_TLV_DISC_FOLDER);
+    ADD_U64("MZD_TLV_DISC_TRACK", MZD_TLV_DISC_TRACK);
+    ADD_U64("MZD_TLV_DISC_ARTIST", MZD_TLV_DISC_ARTIST);
+    ADD_U64("MZD_TLV_DISC_ENTRY", MZD_TLV_DISC_ENTRY);
+    ADD_U64("MZD_TLV_HD_TITLE", MZD_TLV_HD_TITLE);
+    ADD_U64("MZD_TLV_HD_ARTIST", MZD_TLV_HD_ARTIST);
+    ADD_U64("MZD_TLV_HD_ALBUM", MZD_TLV_HD_ALBUM);
+    ADD_U64("MZD_TLV_RADIO_STATION", MZD_TLV_RADIO_STATION);
 
     /* Enums, vehicle setting keys, regions, caps, origins, DRM yield reasons */
     ADD_U64("MZD_VEH_SETTING_CUSTOM", MZD_VEH_SETTING_CUSTOM);
@@ -690,6 +761,9 @@ static void emit_constants_and_layouts(void) {
     ADD_U64("MZD_TUNER_STATE_TUNED", MZD_TUNER_STATE_TUNED);
     ADD_U64("MZD_TUNER_STATE_RELEASING", MZD_TUNER_STATE_RELEASING);
     ADD_U64("MZD_TUNER_STATE_LOST", MZD_TUNER_STATE_LOST);
+    ADD_U64("MZD_GUEST_CAP_DISC", MZD_GUEST_CAP_DISC);
+    ADD_U64("MZD_GUEST_CAP_HD_RADIO", MZD_GUEST_CAP_HD_RADIO);
+    ADD_U64("MZD_GUEST_CAP_RADIO_SEARCH", MZD_GUEST_CAP_RADIO_SEARCH);
     ADD_U64("MZD_KEYLESS_VALID_STATUS", MZD_KEYLESS_VALID_STATUS);
     ADD_U64("MZD_KEYLESS_VALID_START_KEY", MZD_KEYLESS_VALID_START_KEY);
     ADD_U64("MZD_KEYLESS_VALID_DSM_MEMORY", MZD_KEYLESS_VALID_DSM_MEMORY);
@@ -753,6 +827,9 @@ static void emit_constants_and_layouts(void) {
     ADD_U64("MZD_SIM_INJECT_BODY_LIGHTING_WIPERS", MZD_SIM_INJECT_BODY_LIGHTING_WIPERS);
     ADD_U64("MZD_SIM_INJECT_SAFETY_AND_ADAS", MZD_SIM_INJECT_SAFETY_AND_ADAS);
     ADD_U64("MZD_SIM_INJECT_VEHICLE_CLOCK", MZD_SIM_INJECT_VEHICLE_CLOCK);
+    ADD_U64("MZD_SIM_INJECT_DISC", MZD_SIM_INJECT_DISC);
+    ADD_U64("MZD_SIM_INJECT_HD_RADIO", MZD_SIM_INJECT_HD_RADIO);
+    ADD_U64("MZD_SIM_INJECT_AUX", MZD_SIM_INJECT_AUX);
     ADD_U64("MZD_SIM_INJECT_VEHICLE_CAPABILITIES", MZD_SIM_INJECT_VEHICLE_CAPABILITIES);
     ADD_U64("MZD_SIM_INJECT_PARKING_SENSORS", MZD_SIM_INJECT_PARKING_SENSORS);
     ADD_U64("MZD_SIM_INJECT_VEHICLE_DYNAMICS", MZD_SIM_INJECT_VEHICLE_DYNAMICS);
@@ -967,6 +1044,7 @@ static void emit_constants_and_layouts(void) {
     ADD_U64("MZD_HELLO_CAP_HUD_LIVE_TX", MZD_HELLO_CAP_HUD_LIVE_TX);
     ADD_U64("MZD_HELLO_CAP_BOSE_AMP", MZD_HELLO_CAP_BOSE_AMP);
     ADD_U64("MZD_HELLO_CAP_HUD", MZD_HELLO_CAP_HUD);
+    ADD_U64("MZD_HELLO_CAP_AUX", MZD_HELLO_CAP_AUX);
 
     /* camera.shm & DMABUF constants */
     ADD_U64("MZD_CAM_SHM_MAGIC", MZD_CAM_SHM_MAGIC);
@@ -1297,7 +1375,7 @@ static void emit_hal_events(void) {
     hello.display_w = 800u;
     hello.display_h = 480u;
     hello.caps_flags = MZD_HELLO_CAP_BACKUP_CAMERA | MZD_HELLO_CAP_TUNER
-                     | MZD_HELLO_CAP_BOSE_AMP | MZD_HELLO_CAP_HUD;
+                     | MZD_HELLO_CAP_BOSE_AMP | MZD_HELLO_CAP_HUD | MZD_HELLO_CAP_AUX;
     hello.hud_support = MZD_CAP_OPT_IN_EXPERIMENTAL;
     hello.max_volume = 63u;
     hello.storage_backing = MZD_STORAGE_BOOT1;
@@ -1988,6 +2066,79 @@ static void emit_hal_events(void) {
     aor_tbl[8] = mzd_evt_audio_output_ready(&ea, true) ? 1u : 0u;
     aor_tbl[9] = mzd_evt_audio_output_ready(&ea, false) ? 1u : 0u;
     emit_record("audio_output_ready_helpers", aor_tbl, sizeof(aor_tbl));
+    /* 0x0030 EvtDisc (16 B) */
+    struct mzd_evt_disc dst;
+    memset(&dst, 0, sizeof(dst));
+    dst.drive = MZD_DISC_DRIVE_READY;
+    dst.kind = MZD_DISC_KIND_DATA;
+    dst.playback = MZD_DISC_PLAYBACK_PLAYING;
+    dst.repeat = MZD_DISC_REPEAT_FOLDER;
+    dst.shuffle = MZD_DISC_SHUFFLE_DISC;
+    dst.track = 7u;
+    dst.tracks = 300u;
+    dst.folder = 4u;
+    dst.elapsed_s = 3725u;
+    emit_hal_frame("evt_disc", MZD_OP_EVT_DISC, MZD_HAL_FLAG_EVENT, 0u, 0u,
+                   (const uint8_t *)&dst, sizeof(dst));
+    memset(&dst, 0, sizeof(dst));
+    dst.drive = MZD_DISC_DRIVE_FAULT;
+    dst.fault = MZD_DISC_FAULT_TOO_HOT;
+    dst.folder = MZD_DISC_FOLDER_UNKNOWN;
+    emit_hal_frame("evt_disc_fault", MZD_OP_EVT_DISC, MZD_HAL_FLAG_EVENT, 0u, 0u,
+                   (const uint8_t *)&dst, sizeof(dst));
+
+    /* 0x0031 EvtDiscNames (TLVs only) */
+    pos = 0u;
+    buf_push_tlv_str(p, sizeof(p), &pos, MZD_TLV_DISC_TITLE, "Road Songs");
+    buf_push_tlv_str(p, sizeof(p), &pos, MZD_TLV_DISC_FOLDER, "Morning");
+    buf_push_tlv_str(p, sizeof(p), &pos, MZD_TLV_DISC_TRACK, "First Light");
+    buf_push_tlv_str(p, sizeof(p), &pos, MZD_TLV_DISC_ARTIST, "The Examples");
+    emit_hal_frame("evt_disc_names", MZD_OP_EVT_DISC_NAMES, MZD_HAL_FLAG_EVENT, 0u, 0u, p, pos);
+
+    /* 0x0032 EvtDiscList (12 B + optional DISC_ENTRY) */
+    struct mzd_evt_disc_list dls;
+    memset(&dls, 0, sizeof(dls));
+    dls.id = 3u;
+    dls.flags = MZD_DISC_LIST_FLAG_ROOT;
+    dls.folder = 1u;
+    dls.folders = 2u;
+    dls.tracks = 260u;
+    emit_hal_frame("evt_disc_list_head", MZD_OP_EVT_DISC_LIST, MZD_HAL_FLAG_EVENT, 0u, 0u,
+                   (const uint8_t *)&dls, sizeof(dls));
+    pos = 0u;
+    dls.entry = MZD_DISC_ENTRY_TRACK;
+    dls.index = 259u;
+    buf_append(p, sizeof(p), &pos, &dls, sizeof(dls));
+    buf_push_tlv_str(p, sizeof(p), &pos, MZD_TLV_DISC_ENTRY, "Last Exit.mp3");
+    emit_hal_frame("evt_disc_list_track", MZD_OP_EVT_DISC_LIST, MZD_HAL_FLAG_EVENT, 0u, 0u, p, pos);
+
+    /* 0x0033 EvtHdRadio + STATION_NAME / HD_TITLE / HD_ARTIST / HD_ALBUM */
+    pos = 0u;
+    struct mzd_evt_hd_radio hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.status = MZD_HD_RADIO_DIGITAL;
+    hdr.channel = 2u;
+    hdr.channels = 7u;
+    hdr.flags = MZD_HD_RADIO_FLAG_ON;
+    buf_append(p, sizeof(p), &pos, &hdr, sizeof(hdr));
+    buf_push_tlv_str(p, sizeof(p), &pos, MZD_TLV_STATION_NAME, "WORT-HD2");
+    buf_push_tlv_str(p, sizeof(p), &pos, MZD_TLV_HD_TITLE, "First Light");
+    buf_push_tlv_str(p, sizeof(p), &pos, MZD_TLV_HD_ARTIST, "The Examples");
+    buf_push_tlv_str(p, sizeof(p), &pos, MZD_TLV_HD_ALBUM, "Road Songs");
+    emit_hal_frame("evt_hd_radio", MZD_OP_EVT_HD_RADIO, MZD_HAL_FLAG_EVENT, 0u, 0u, p, pos);
+
+    /* 0x0034 EvtRadioSearch + 2 x RADIO_STATION, the second one without a name */
+    pos = 0u;
+    struct mzd_evt_radio_search rse = { MZD_RADIO_SEARCH_LISTING, MZD_BAND_FM, { 0u, 0u } };
+    uint8_t rst[16];
+    size_t rst_len = 0u;
+    const uint32_t rst_khz[2] = { 89900u, 101100u };
+    buf_append(p, sizeof(p), &pos, &rse, sizeof(rse));
+    buf_append(rst, sizeof(rst), &rst_len, &rst_khz[0], sizeof(rst_khz[0]));
+    buf_append(rst, sizeof(rst), &rst_len, "WORT", 4u);
+    buf_push_tlv(p, sizeof(p), &pos, MZD_TLV_RADIO_STATION, rst, rst_len);
+    buf_push_tlv(p, sizeof(p), &pos, MZD_TLV_RADIO_STATION, &rst_khz[1], 4u);
+    emit_hal_frame("evt_radio_search", MZD_OP_EVT_RADIO_SEARCH, MZD_HAL_FLAG_EVENT, 0u, 0u, p, pos);
 
     /* 0x00FF Ack (PERSISTED + DETAIL_TEXT TLV) */
     pos = 0u;
@@ -2025,6 +2176,10 @@ static void emit_hal_commands(void) {
     /* 0x0105 CmdSetEq */
     uint8_t eq[4] = { MZD_EQ_TREBLE, (uint8_t)(int8_t)-4, 0u, 0u };
     emit_hal_frame("cmd_set_eq", MZD_OP_CMD_SET_EQ, cack, 0u, 6u, eq, 4u);
+
+    /* 0x0106 CmdSetMediaSource */
+    uint8_t ms[4] = { MZD_MEDIA_SOURCE_TUNER, 0u, 0u, 0u };
+    emit_hal_frame("cmd_set_media_source", MZD_OP_CMD_SET_MEDIA_SOURCE, cack, 0u, 6u, ms, 4u);
 
     /* 0x0110..0x0118 Display & DRM commands */
     uint8_t br[4] = { 75u, 0u, 0u, 0u };
@@ -2352,6 +2507,70 @@ static void emit_hal_commands(void) {
     buf_append(p, sizeof(p), &pos, &ssad, sizeof(ssad));
     emit_hal_frame("cmd_sim_inject_safety_adas", MZD_OP_CMD_SIM_INJECT, cack, 0u, 55u, p, pos);
 
+    /* 0x0180 CmdDisc, one frame per op */
+    static const struct { const char *name; struct mzd_cmd_disc cmd; } disc_cmds[] = {
+        { "cmd_disc_play", { MZD_DISC_OP_PLAY, 0u, 0u } },
+        { "cmd_disc_pause", { MZD_DISC_OP_PAUSE, 0u, 0u } },
+        { "cmd_disc_next", { MZD_DISC_OP_NEXT, 0u, 0u } },
+        { "cmd_disc_previous", { MZD_DISC_OP_PREVIOUS, 0u, 0u } },
+        { "cmd_disc_fast_forward", { MZD_DISC_OP_FAST_FORWARD, 0u, 0u } },
+        { "cmd_disc_rewind", { MZD_DISC_OP_REWIND, 0u, 0u } },
+        { "cmd_disc_eject", { MZD_DISC_OP_EJECT, 0u, 0u } },
+        { "cmd_disc_repeat", { MZD_DISC_OP_SET_REPEAT, MZD_DISC_REPEAT_FOLDER, 0u } },
+        { "cmd_disc_shuffle", { MZD_DISC_OP_SET_SHUFFLE, MZD_DISC_SHUFFLE_FOLDER, 0u } },
+        { "cmd_disc_play_track", { MZD_DISC_OP_PLAY_TRACK, 3u, 259u } },
+        { "cmd_disc_list_playing", { MZD_DISC_OP_LIST_PLAYING, 0u, 0u } },
+        { "cmd_disc_list_root", { MZD_DISC_OP_LIST_ROOT, 0u, 0u } },
+        { "cmd_disc_list_parent", { MZD_DISC_OP_LIST_PARENT, 3u, 0u } },
+        { "cmd_disc_list_folder", { MZD_DISC_OP_LIST_FOLDER, 3u, 2u } },
+    };
+    for (size_t i = 0u; i < sizeof(disc_cmds) / sizeof(disc_cmds[0]); i++) {
+        emit_hal_frame(disc_cmds[i].name, MZD_OP_CMD_DISC, cack, 0u, 62u,
+                       (const uint8_t *)&disc_cmds[i].cmd, sizeof(disc_cmds[i].cmd));
+    }
+
+    /* 0x0F00 CmdSimInject (Disc variant) */
+    pos = 0u;
+    struct mzd_sim_inject_hdr shdi = { MZD_SIM_INJECT_DISC, { 0u, 0u, 0u } };
+    struct mzd_sim_inject_disc sdi = { 1u, MZD_DISC_KIND_DATA, { 0u, 0u } };
+    buf_append(p, sizeof(p), &pos, &shdi, sizeof(shdi));
+    buf_append(p, sizeof(p), &pos, &sdi, sizeof(sdi));
+    emit_hal_frame("cmd_sim_inject_disc", MZD_OP_CMD_SIM_INJECT, cack, 0u, 63u, p, pos);
+
+    /* 0x0124 CmdHdRadio, one frame per op */
+    static const struct { const char *name; struct mzd_cmd_hd_radio cmd; } hd_cmds[] = {
+        { "cmd_hd_radio_off", { MZD_HD_RADIO_OP_SET_ON, 0u, { 0u, 0u }, 0u } },
+        { "cmd_hd_radio_on", { MZD_HD_RADIO_OP_SET_ON, 1u, { 0u, 0u }, 0u } },
+        { "cmd_hd_radio_tune", { MZD_HD_RADIO_OP_TUNE, 3u, { 0u, 0u }, 101500u } },
+    };
+    for (size_t i = 0u; i < sizeof(hd_cmds) / sizeof(hd_cmds[0]); i++) {
+        emit_hal_frame(hd_cmds[i].name, MZD_OP_CMD_HD_RADIO, cack, 0u, 64u,
+                       (const uint8_t *)&hd_cmds[i].cmd, sizeof(hd_cmds[i].cmd));
+    }
+
+    /* 0x0123 CmdRadioSearch, one frame per op */
+    static const struct { const char *name; struct mzd_cmd_radio_search cmd; } search_cmds[] = {
+        { "cmd_radio_search_scan", { MZD_RADIO_SEARCH_OP_SCAN, { 0u, 0u, 0u } } },
+        { "cmd_radio_search_list", { MZD_RADIO_SEARCH_OP_LIST, { 0u, 0u, 0u } } },
+        { "cmd_radio_search_stop", { MZD_RADIO_SEARCH_OP_STOP, { 0u, 0u, 0u } } },
+    };
+    for (size_t i = 0u; i < sizeof(search_cmds) / sizeof(search_cmds[0]); i++) {
+        emit_hal_frame(search_cmds[i].name, MZD_OP_CMD_RADIO_SEARCH, cack, 0u, 66u,
+                       (const uint8_t *)&search_cmds[i].cmd, sizeof(search_cmds[i].cmd));
+    }
+
+    /* 0x0F00 CmdSimInject (HdRadio variant) */
+    pos = 0u;
+    struct mzd_sim_inject_hdr shhd = { MZD_SIM_INJECT_HD_RADIO, { 0u, 0u, 0u } };
+    struct mzd_evt_hd_radio shd = { MZD_HD_RADIO_WEAK, 1u, 3u, 0u };
+    buf_append(p, sizeof(p), &pos, &shhd, sizeof(shhd));
+    buf_append(p, sizeof(p), &pos, &shd, sizeof(shd));
+    emit_hal_frame("cmd_sim_inject_hd_radio", MZD_OP_CMD_SIM_INJECT, cack, 0u, 65u, p, pos);
+
+    /* 0x0F00 CmdSimInject (Aux variant) */
+    uint8_t aux[8] = { MZD_SIM_INJECT_AUX, 0u, 0u, 0u, 1u, 0u, 0u, 0u };
+    emit_hal_frame("cmd_sim_inject_aux", MZD_OP_CMD_SIM_INJECT, cack, 0u, 66u, aux, sizeof(aux));
+
     /* 0x0F00 CmdSimInject (VehicleClock variant) */
     pos = 0u;
     struct mzd_sim_inject_hdr shvc = { MZD_SIM_INJECT_VEHICLE_CLOCK, { 0u, 0u, 0u } };
@@ -2504,6 +2723,9 @@ int main() {
     s.display_power_mode = MZD_DISPLAY_POWER_QUIESCING;
     mzd_evt_vehicle_clock vc{};
     mzd_evt_tuner_state ts{};
+    mzd_evt_disc di{};
+    mzd_evt_disc_list dl{};
+    mzd_cmd_disc dc{};
     mzd_cmd_maintenance_action ma{};
     mzd_cmd_usb_update cu{MZD_USB_UPDATE_TRY};
     mzd_cmd_guest_ready g{MZD_GUEST_CAP_REVERSE_RENDER | MZD_GUEST_CAP_BOOT_UI | MZD_GUEST_CAP_EXTENDED_TELEMETRY | MZD_GUEST_CAP_BT_PAIRING_EVENTS | MZD_GUEST_CAP_TUNER_STATE};
@@ -2514,6 +2736,7 @@ int main() {
             sizeof(kd) == 20 && sizeof(blw) == 24 && sizeof(sad) == 32 &&
             sizeof(ps) == 16 && sizeof(vd) == 24 && sizeof(eem) == 48 &&
             sizeof(hs) == 12 && sizeof(maint) == 24 && sizeof(vw) == 24 &&
+            sizeof(di) == 16 && sizeof(dl) == 12 && sizeof(dc) == 4 &&
             sizeof(btb) == 4 && sizeof(btpe) == 4 && sizeof(ep) == 8 &&
             sizeof(vc) == 16 && sizeof(ts) == 8 && sizeof(ma) == 8 && sizeof(cu) == 1 && cu.mode == 1u && g.caps == 31u &&
             mzd_hud_brightness_pct_to_step(50u) == 0 && mzd_hud_brightness_step_to_pct(0) == 50u &&
@@ -2870,6 +3093,63 @@ const EXPECTED_CONSTANTS: &[(&str, u64)] = &[
         "MZD_AUDIO_FLAG_OUTPUT_READY",
         AUDIO_FLAG_OUTPUT_READY as u64,
     ),
+    (
+        "MZD_FLAG_MEDIA_SOURCE_TUNER",
+        MzdFlags::MEDIA_SOURCE_TUNER as u64,
+    ),
+    ("MZD_MEDIA_SOURCE_GUEST", MediaSource::Guest as u64),
+    ("MZD_MEDIA_SOURCE_TUNER", MediaSource::Tuner as u64),
+    (
+        "MZD_FLAG_MEDIA_SOURCE_DISC",
+        MzdFlags::MEDIA_SOURCE_DISC as u64,
+    ),
+    ("MZD_MEDIA_SOURCE_DISC", MediaSource::Disc as u64),
+    (
+        "MZD_FLAG_MEDIA_SOURCE_AUX",
+        MzdFlags::MEDIA_SOURCE_AUX as u64,
+    ),
+    ("MZD_FLAG_AUX_CONNECTED", MzdFlags::AUX_CONNECTED as u64),
+    ("MZD_MEDIA_SOURCE_AUX", MediaSource::Aux as u64),
+    ("MZD_DISC_DRIVE_NO_ANSWER", DiscDrive::NoAnswer as u64),
+    ("MZD_DISC_DRIVE_EMPTY", DiscDrive::Empty as u64),
+    ("MZD_DISC_DRIVE_LOADING", DiscDrive::Loading as u64),
+    ("MZD_DISC_DRIVE_READY", DiscDrive::Ready as u64),
+    ("MZD_DISC_DRIVE_EJECTING", DiscDrive::Ejecting as u64),
+    ("MZD_DISC_DRIVE_FAULT", DiscDrive::Fault as u64),
+    ("MZD_DISC_FAULT_NONE", DiscFault::None as u64),
+    ("MZD_DISC_FAULT_UNREADABLE", DiscFault::Unreadable as u64),
+    ("MZD_DISC_FAULT_UNSUPPORTED", DiscFault::Unsupported as u64),
+    ("MZD_DISC_FAULT_TOO_HOT", DiscFault::TooHot as u64),
+    ("MZD_DISC_FAULT_OTHER", DiscFault::Other as u64),
+    ("MZD_DISC_KIND_UNKNOWN", DiscKind::Unknown as u64),
+    ("MZD_DISC_KIND_AUDIO", DiscKind::Audio as u64),
+    ("MZD_DISC_KIND_DATA", DiscKind::Data as u64),
+    ("MZD_DISC_PLAYBACK_STOPPED", DiscPlayback::Stopped as u64),
+    ("MZD_DISC_PLAYBACK_PLAYING", DiscPlayback::Playing as u64),
+    ("MZD_DISC_PLAYBACK_PAUSED", DiscPlayback::Paused as u64),
+    (
+        "MZD_DISC_PLAYBACK_FAST_FORWARD",
+        DiscPlayback::FastForward as u64,
+    ),
+    ("MZD_DISC_PLAYBACK_REWIND", DiscPlayback::Rewind as u64),
+    ("MZD_DISC_REPEAT_OFF", DiscRepeat::Off as u64),
+    ("MZD_DISC_REPEAT_TRACK", DiscRepeat::Track as u64),
+    ("MZD_DISC_REPEAT_FOLDER", DiscRepeat::Folder as u64),
+    ("MZD_DISC_SHUFFLE_OFF", DiscShuffle::Off as u64),
+    ("MZD_DISC_SHUFFLE_FOLDER", DiscShuffle::Folder as u64),
+    ("MZD_DISC_SHUFFLE_DISC", DiscShuffle::Disc as u64),
+    ("MZD_DISC_ENTRY_FOLDER", DiscEntryKind::Folder as u64),
+    ("MZD_DISC_ENTRY_TRACK", DiscEntryKind::Track as u64),
+    ("MZD_HD_RADIO_UNKNOWN", HdRadioStatus::Unknown as u64),
+    ("MZD_HD_RADIO_OFF", HdRadioStatus::Off as u64),
+    ("MZD_HD_RADIO_ANALOG", HdRadioStatus::Analog as u64),
+    ("MZD_HD_RADIO_ACQUIRING", HdRadioStatus::Acquiring as u64),
+    ("MZD_HD_RADIO_DIGITAL", HdRadioStatus::Digital as u64),
+    ("MZD_HD_RADIO_WEAK", HdRadioStatus::Weak as u64),
+    ("MZD_RADIO_SEARCH_IDLE", RadioSearch::Idle as u64),
+    ("MZD_RADIO_SEARCH_SEEKING", RadioSearch::Seeking as u64),
+    ("MZD_RADIO_SEARCH_SCANNING", RadioSearch::Scanning as u64),
+    ("MZD_RADIO_SEARCH_LISTING", RadioSearch::Listing as u64),
     ("MZD_POWER_PHASE_RUNNING", PowerPhase::Running as u64),
     ("MZD_POWER_PHASE_PREWAKE", PowerPhase::PreWake as u64),
     (
@@ -3111,6 +3391,14 @@ const EXPECTED_CONSTANTS: &[(&str, u64)] = &[
         HalOpcode::EvtVehicleClock as u64,
     ),
     ("MZD_OP_EVT_TUNER_STATE", HalOpcode::EvtTunerState as u64),
+    ("MZD_OP_EVT_DISC", HalOpcode::EvtDisc as u64),
+    ("MZD_OP_EVT_DISC_NAMES", HalOpcode::EvtDiscNames as u64),
+    ("MZD_OP_EVT_DISC_LIST", HalOpcode::EvtDiscList as u64),
+    ("MZD_OP_CMD_DISC", HalOpcode::CmdDisc as u64),
+    ("MZD_OP_EVT_HD_RADIO", HalOpcode::EvtHdRadio as u64),
+    ("MZD_OP_CMD_HD_RADIO", HalOpcode::CmdHdRadio as u64),
+    ("MZD_OP_EVT_RADIO_SEARCH", HalOpcode::EvtRadioSearch as u64),
+    ("MZD_OP_CMD_RADIO_SEARCH", HalOpcode::CmdRadioSearch as u64),
     ("MZD_OP_ACK", HalOpcode::Ack as u64),
     ("MZD_OP_CMD_SET_VOLUME", HalOpcode::CmdSetVolume as u64),
     (
@@ -3127,6 +3415,10 @@ const EXPECTED_CONSTANTS: &[(&str, u64)] = &[
         HalOpcode::CmdSetVolumeHudHold as u64,
     ),
     ("MZD_OP_CMD_SET_EQ", HalOpcode::CmdSetEq as u64),
+    (
+        "MZD_OP_CMD_SET_MEDIA_SOURCE",
+        HalOpcode::CmdSetMediaSource as u64,
+    ),
     (
         "MZD_OP_CMD_SET_BRIGHTNESS",
         HalOpcode::CmdSetBrightness as u64,
@@ -3273,6 +3565,15 @@ const EXPECTED_CONSTANTS: &[(&str, u64)] = &[
     ("MZD_TLV_BUNDLE_PATH", tlv_tags::BUNDLE_PATH as u64),
     ("MZD_TLV_BUNDLE_VERSION", tlv_tags::BUNDLE_VERSION as u64),
     ("MZD_TLV_NMEA_SENTENCE", tlv_tags::NMEA_SENTENCE as u64),
+    ("MZD_TLV_DISC_TITLE", tlv_tags::DISC_TITLE as u64),
+    ("MZD_TLV_DISC_FOLDER", tlv_tags::DISC_FOLDER as u64),
+    ("MZD_TLV_DISC_TRACK", tlv_tags::DISC_TRACK as u64),
+    ("MZD_TLV_DISC_ARTIST", tlv_tags::DISC_ARTIST as u64),
+    ("MZD_TLV_DISC_ENTRY", tlv_tags::DISC_ENTRY as u64),
+    ("MZD_TLV_HD_TITLE", tlv_tags::HD_TITLE as u64),
+    ("MZD_TLV_HD_ARTIST", tlv_tags::HD_ARTIST as u64),
+    ("MZD_TLV_HD_ALBUM", tlv_tags::HD_ALBUM as u64),
+    ("MZD_TLV_RADIO_STATION", tlv_tags::RADIO_STATION as u64),
     ("MZD_VEH_SETTING_CUSTOM", VehicleSettingKey::Custom as u64),
     (
         "MZD_VEH_SETTING_WALK_AWAY_LOCK",
@@ -3446,6 +3747,9 @@ const EXPECTED_CONSTANTS: &[(&str, u64)] = &[
         "MZD_GUEST_CAP_EXTENDED_TELEMETRY",
         GUEST_CAP_EXTENDED_TELEMETRY as u64,
     ),
+    ("MZD_GUEST_CAP_DISC", GUEST_CAP_DISC as u64),
+    ("MZD_GUEST_CAP_HD_RADIO", GUEST_CAP_HD_RADIO as u64),
+    ("MZD_GUEST_CAP_RADIO_SEARCH", GUEST_CAP_RADIO_SEARCH as u64),
     (
         "MZD_GUEST_CAP_BT_PAIRING_EVENTS",
         GUEST_CAP_BT_PAIRING_EVENTS as u64,
@@ -3571,6 +3875,9 @@ const EXPECTED_CONSTANTS: &[(&str, u64)] = &[
     ("MZD_SIM_INJECT_HUD_STATUS", 26),
     ("MZD_SIM_INJECT_VEHICLE_WARNINGS", 27),
     ("MZD_SIM_INJECT_AUDIO_OUTPUT_READY", 28),
+    ("MZD_SIM_INJECT_DISC", 31),
+    ("MZD_SIM_INJECT_HD_RADIO", 29),
+    ("MZD_SIM_INJECT_AUX", 30),
     ("MZD_HUD_VALID_EQUIPPED", HUD_VALID_EQUIPPED as u64),
     ("MZD_HUD_VALID_ACTIVE", HUD_VALID_ACTIVE as u64),
     ("MZD_HUD_VALID_TYPE", HUD_VALID_TYPE as u64),
@@ -3952,6 +4259,7 @@ const EXPECTED_CONSTANTS: &[(&str, u64)] = &[
     ("MZD_HELLO_CAP_HUD_LIVE_TX", 1 << 3),
     ("MZD_HELLO_CAP_BOSE_AMP", 1 << 4),
     ("MZD_HELLO_CAP_HUD", 1 << 5),
+    ("MZD_HELLO_CAP_AUX", 1 << 6),
     ("MZD_CAM_SHM_MAGIC", CAM_SHM_MAGIC as u64),
     ("MZD_CAM_SHM_HEADER_SIZE", CAM_SHM_HEADER_SIZE as u64),
     (
@@ -4445,6 +4753,7 @@ fn assert_hello_frame_parity(records: &mut HashMap<String, Vec<u8>>) {
             has_backup_camera: true,
             has_carplay: false,
             has_tuner: true,
+            has_aux: true,
             has_hud: true,
             hud_support: CapabilitySupport::OptInExperimental,
             hud_live_tx_enabled: false,
@@ -5049,6 +5358,7 @@ fn assert_event_frames_extended_d(records: &mut HashMap<String, Vec<u8>>) {
             power_mode_raw: 7,
         })),
     );
+    assert_media_events(records);
     assert_frame_parity(
         records,
         "evt_tuner_state_tuned",
@@ -5165,6 +5475,14 @@ fn assert_command_frames_part1(records: &mut HashMap<String, Vec<u8>>) {
             HalCommand::SetEq {
                 param: AudioEqParam::Treble,
                 value: -4,
+            },
+        ),
+        (
+            "cmd_set_media_source",
+            6,
+            true,
+            HalCommand::SetMediaSource {
+                source: MediaSource::Tuner,
             },
         ),
         (
@@ -5740,6 +6058,7 @@ fn assert_command_frames_part6(records: &mut HashMap<String, Vec<u8>>) {
 }
 
 fn assert_legacy_and_truncated_commands(records: &mut HashMap<String, Vec<u8>>) {
+    assert_media_commands(records);
     // 8b. Legacy 0-byte CmdUsbUpdate from C11 MUST decode cleanly as UsbUpdateMode::Install.
     let legacy_usb_update = records
         .remove("cmd_usb_update_legacy_0b")
@@ -5810,5 +6129,212 @@ fn assert_audio_output_ready_helpers(records: &mut HashMap<String, Vec<u8>>) {
         aor.as_slice(),
         &expected,
         "C11 <-> Rust audio_output_ready inline helper mismatch"
+    );
+}
+
+fn assert_media_events(records: &mut HashMap<String, Vec<u8>>) {
+    assert_frame_parity(
+        records,
+        "evt_disc",
+        HalFrame::Event(HalEvent::Disc(DiscState {
+            drive: DiscDrive::Ready,
+            fault: DiscFault::None,
+            kind: DiscKind::Data,
+            playback: DiscPlayback::Playing,
+            repeat: DiscRepeat::Folder,
+            shuffle: DiscShuffle::Disc,
+            track: 7,
+            tracks: 300,
+            folder: Some(4),
+            elapsed_s: 3_725,
+        })),
+    );
+    assert_frame_parity(
+        records,
+        "evt_disc_fault",
+        HalFrame::Event(HalEvent::Disc(DiscState {
+            drive: DiscDrive::Fault,
+            fault: DiscFault::TooHot,
+            ..DiscState::default()
+        })),
+    );
+    assert_frame_parity(
+        records,
+        "evt_disc_names",
+        HalFrame::Event(HalEvent::DiscNames(DiscNames {
+            disc: Some("Road Songs".to_owned()),
+            folder: Some("Morning".to_owned()),
+            track: Some("First Light".to_owned()),
+            artist: Some("The Examples".to_owned()),
+        })),
+    );
+    let disc_list = DiscList {
+        id: 3,
+        is_root: true,
+        folder: 1,
+        folders: 2,
+        tracks: 260,
+        entry: None,
+    };
+    assert_frame_parity(
+        records,
+        "evt_disc_list_head",
+        HalFrame::Event(HalEvent::DiscList(disc_list.clone())),
+    );
+    assert_frame_parity(
+        records,
+        "evt_disc_list_track",
+        HalFrame::Event(HalEvent::DiscList(DiscList {
+            entry: Some(DiscEntry {
+                kind: DiscEntryKind::Track,
+                index: 259,
+                name: "Last Exit.mp3".to_owned(),
+            }),
+            ..disc_list
+        })),
+    );
+    assert_frame_parity(
+        records,
+        "evt_hd_radio",
+        HalFrame::Event(HalEvent::HdRadio(HdRadioState {
+            status: HdRadioStatus::Digital,
+            on: true,
+            channel: 2,
+            channels: 7,
+            station: Some("WORT-HD2".to_owned()),
+            title: Some("First Light".to_owned()),
+            artist: Some("The Examples".to_owned()),
+            album: Some("Road Songs".to_owned()),
+        })),
+    );
+    assert_frame_parity(
+        records,
+        "evt_radio_search",
+        HalFrame::Event(HalEvent::RadioSearch(RadioSearchState {
+            activity: RadioSearch::Listing,
+            band: RadioBand::Fm,
+            stations: vec![
+                RadioStation {
+                    freq_khz: 89_900,
+                    name: Some("WORT".to_owned()),
+                },
+                RadioStation {
+                    freq_khz: 101_100,
+                    name: None,
+                },
+            ],
+        })),
+    );
+}
+
+fn assert_media_commands(records: &mut HashMap<String, Vec<u8>>) {
+    let disc_cases = [
+        ("cmd_disc_play", DiscCommand::Play),
+        ("cmd_disc_pause", DiscCommand::Pause),
+        ("cmd_disc_next", DiscCommand::Next),
+        ("cmd_disc_previous", DiscCommand::Previous),
+        ("cmd_disc_fast_forward", DiscCommand::FastForward),
+        ("cmd_disc_rewind", DiscCommand::Rewind),
+        ("cmd_disc_eject", DiscCommand::Eject),
+        (
+            "cmd_disc_repeat",
+            DiscCommand::SetRepeat(DiscRepeat::Folder),
+        ),
+        (
+            "cmd_disc_shuffle",
+            DiscCommand::SetShuffle(DiscShuffle::Folder),
+        ),
+        (
+            "cmd_disc_play_track",
+            DiscCommand::PlayTrack {
+                list: 3,
+                track: 259,
+            },
+        ),
+        ("cmd_disc_list_playing", DiscCommand::ListPlaying),
+        ("cmd_disc_list_root", DiscCommand::ListRoot),
+        ("cmd_disc_list_parent", DiscCommand::ListParent { list: 3 }),
+        (
+            "cmd_disc_list_folder",
+            DiscCommand::ListFolder { list: 3, folder: 2 },
+        ),
+    ];
+    for (name, cmd) in disc_cases {
+        let cmd = HalCommand::Disc(cmd);
+        assert_frame_parity(
+            records,
+            name,
+            HalFrame::Command {
+                id: 62,
+                want_ack: true,
+                cmd,
+            },
+        );
+    }
+    assert_frame_parity(
+        records,
+        "cmd_sim_inject_disc",
+        HalFrame::Command {
+            id: 63,
+            want_ack: true,
+            cmd: HalCommand::SimInject(SimInject::Disc(SimDisc::Insert(DiscKind::Data))),
+        },
+    );
+    let tune = HdRadioCommand::Tune {
+        freq_khz: 101_500,
+        channel: 3,
+    };
+    for (name, cmd) in [
+        ("cmd_hd_radio_off", HdRadioCommand::SetOn(false)),
+        ("cmd_hd_radio_on", HdRadioCommand::SetOn(true)),
+        ("cmd_hd_radio_tune", tune),
+    ] {
+        assert_frame_parity(
+            records,
+            name,
+            HalFrame::Command {
+                id: 64,
+                want_ack: true,
+                cmd: HalCommand::HdRadio(cmd),
+            },
+        );
+    }
+    for (name, cmd) in [
+        ("cmd_radio_search_scan", RadioSearchCommand::Scan),
+        ("cmd_radio_search_list", RadioSearchCommand::List),
+        ("cmd_radio_search_stop", RadioSearchCommand::Stop),
+    ] {
+        assert_frame_parity(
+            records,
+            name,
+            HalFrame::Command {
+                id: 66,
+                want_ack: true,
+                cmd: HalCommand::RadioSearch(cmd),
+            },
+        );
+    }
+    assert_frame_parity(
+        records,
+        "cmd_sim_inject_hd_radio",
+        HalFrame::Command {
+            id: 65,
+            want_ack: true,
+            cmd: HalCommand::SimInject(SimInject::HdRadio(HdRadioState {
+                status: HdRadioStatus::Weak,
+                channel: 1,
+                channels: 3,
+                ..HdRadioState::default()
+            })),
+        },
+    );
+    assert_frame_parity(
+        records,
+        "cmd_sim_inject_aux",
+        HalFrame::Command {
+            id: 66,
+            want_ack: true,
+            cmd: HalCommand::SimInject(SimInject::Aux { connected: true }),
+        },
     );
 }

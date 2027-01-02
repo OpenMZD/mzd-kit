@@ -55,6 +55,15 @@ impl MzdFlags {
     /// External vehicle audio output (TAU/speakers) is online and ready for playback
     /// (authoritative iff `HAS_AUDIO_OUTPUT_READY` is set).
     pub const AUDIO_OUTPUT_READY: u32 = 1 << 24;
+    /// `CmdSetMediaSource` chose the car's FM/AM tuner. Without any `MEDIA_SOURCE_*` bit it is the
+    /// Guest's own media.
+    pub const MEDIA_SOURCE_TUNER: u32 = 1 << 26;
+    /// `CmdSetMediaSource` chose the disc in the car's CD drive.
+    pub const MEDIA_SOURCE_DISC: u32 = 1 << 27;
+    /// `CmdSetMediaSource` chose the car's AUX jack.
+    pub const MEDIA_SOURCE_AUX: u32 = 1 << 28;
+    /// Something is plugged into the AUX jack.
+    pub const AUX_CONNECTED: u32 = 1 << 25;
 }
 
 /// Exact 64-byte shared-memory C-ABI layout (`struct mzd_state_shm`).
@@ -241,6 +250,26 @@ impl MzdStateShm {
     #[inline]
     pub fn is_display_awake(&self) -> bool {
         self.display_power_mode().is_awake()
+    }
+
+    #[inline]
+    pub fn is_media_source_tuner(&self) -> bool {
+        self.has_flag(MzdFlags::MEDIA_SOURCE_TUNER)
+    }
+
+    #[inline]
+    pub fn is_media_source_disc(&self) -> bool {
+        self.has_flag(MzdFlags::MEDIA_SOURCE_DISC)
+    }
+
+    #[inline]
+    pub fn is_media_source_aux(&self) -> bool {
+        self.has_flag(MzdFlags::MEDIA_SOURCE_AUX)
+    }
+
+    #[inline]
+    pub fn is_aux_connected(&self) -> bool {
+        self.has_flag(MzdFlags::AUX_CONNECTED)
     }
 
     /// Returns `true` when external vehicle audio output (TAU / speakers) is online and ready.

@@ -14,10 +14,10 @@ mod tests;
 
 pub use controller::{AmpStatus2Outcome, AudioController, AudioHwTarget};
 pub(crate) use media::MediaInput;
-pub use router::TauAudioStreamRouter;
+pub use router::{TauAudioStreamRouter, TauStreamSources};
 pub use tau_gate::TauRouteGate;
 pub use tau_types::{
-    AmpTrimDecision, CachedLastMode, TauRouteEmission, TauRoutePhase, TauRouteReason,
+    AmpTrimDecision, CachedLastMode, TauMediaInput, TauRouteEmission, TauRoutePhase, TauRouteReason,
 };
 
 use mzd_protocol::{
@@ -30,7 +30,10 @@ pub const MUTE_TYPE_SOFT: u8 = 0x01;
 pub const MUTE_TYPE_EVENT: u8 = 0x02;
 
 pub const AUDIO_SRC_NONE: u8 = 0x00;
+pub const AUDIO_SRC_AM: u8 = 0x02;
 pub const AUDIO_SRC_FM: u8 = 0x03;
+pub const AUDIO_SRC_CD: u8 = 0x0e;
+pub const AUDIO_SRC_AUX: u8 = 0x0f;
 pub const AUDIO_SRC_CMUMEDIA: u8 = 0x10;
 pub const AUDIO_SRC_BTHF: u8 = 0x13;
 pub const AUDIO_SRC_RINGTONE_PROMPT: u8 = 0x18;
@@ -41,6 +44,9 @@ pub const LAST_MODE_SRC_CARPLAY: u8 = 0x23;
 /// Renesas VIP's 10 ms CAN0 TX loop drains every frame onto Private CAN0 without `EventMute OFF`
 /// overwriting `RAM[0x1bde]`.
 pub const TAU_ROUTE_CMD_SPACING_MS: u64 = 60;
+/// Wait (`200 ms`) between selecting the tuner and tuning it. Stock lets the amplifier answer the
+/// select first (at most `200 ms` per try) and only then tunes, still under EventMute.
+pub const TAU_TUNE_AFTER_SELECT_MS: u64 = 200;
 /// Bounded closed-loop retry offsets (ms from Attempt #1 start) when neither `0x019D`
 /// (`SoundSelect_Status` `active_src == 0x10 CMUMEDIA`) nor a post-route non-zero `0x019B`
 /// volume ACK confirms TAU accepted `CMUMEDIA`. Cancelled immediately on confirmation.

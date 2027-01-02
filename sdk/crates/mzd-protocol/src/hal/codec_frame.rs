@@ -129,7 +129,12 @@ impl HalFrame {
             | HalOpcode::EvtVehicleWarnings
             | HalOpcode::EvtBtDeviceBonded
             | HalOpcode::EvtBtPairingEnded
-            | HalOpcode::EvtVehicleClock => Ok(Self::Event(decode_event(op, payload)?)),
+            | HalOpcode::EvtVehicleClock
+            | HalOpcode::EvtDisc
+            | HalOpcode::EvtDiscNames
+            | HalOpcode::EvtDiscList
+            | HalOpcode::EvtHdRadio
+            | HalOpcode::EvtRadioSearch => Ok(Self::Event(decode_event(op, payload)?)),
             _ => Ok(Self::Command {
                 id: hdr.id,
                 want_ack: (hdr.flags & HalFlags::WANT_ACK) != 0,
@@ -161,6 +166,9 @@ pub(super) fn encode_hello(h: &HalHello) -> Result<Vec<u8>, ProtocolError> {
     }
     if h.has_hud {
         caps |= 1 << 5;
+    }
+    if h.has_aux {
+        caps |= 1 << 6;
     }
     p.extend_from_slice(&caps.to_le_bytes());
     p.push(h.hud_support as u8);
@@ -253,6 +261,7 @@ pub(super) fn decode_hello(payload: &[u8]) -> Result<HalHello, ProtocolError> {
         has_backup_camera: (caps & (1 << 0)) != 0,
         has_carplay: (caps & (1 << 1)) != 0,
         has_tuner: (caps & (1 << 2)) != 0,
+        has_aux: (caps & (1 << 6)) != 0,
         has_hud: (caps & (1 << 5)) != 0,
         hud_support,
         hud_live_tx_enabled: (caps & (1 << 3)) != 0,

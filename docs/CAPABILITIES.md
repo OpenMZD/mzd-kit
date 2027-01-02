@@ -17,10 +17,10 @@ Every `Verified on car` and `Verified on bench` row is backed by a real trace re
 | --- | ---: | --- |
 | **Verified on car** | `22` | Proven on real Mazda Connect Gen-1 vehicle hardware with an in-repo trace or test receipt |
 | Verified on bench | `6` | Proven on real Gen-1 bench CMU silicon (no vehicle CAN/BCM) with an in-repo receipt |
-| Simulator only | `17` | Implemented in `mzd-vm`; not yet confirmed on car or bench hardware |
+| Simulator only | `22` | Implemented in `mzd-vm`; not yet confirmed on car or bench hardware |
 | **Known in stock, not yet decoded** | `1` | Known in Stock Mazda Connect firmware, not yet decoded or wired in `mzd-kit` |
 | Not possible on Gen-1 | `2` | Physically limited or permanently blocked by Gen-1 zero-brick safety invariants |
-| **Total cataloged capabilities** | **`48`** | Covers 100% of `PROTOCOL_V1` (83 HAL opcodes, 21 `state.shm` fields, 25 status flags) plus documented Gen-1 gaps |
+| **Total cataloged capabilities** | **`53`** | Covers 100% of `PROTOCOL_V1` (92 HAL opcodes, 21 `state.shm` fields, 29 status flags) plus documented Gen-1 gaps |
 <!-- generated:capabilities-summary:end -->
 
 > **Hardware stewardship, eMMC wear, `1970-01-01` cold-boot TLS traps, thermal/1 GiB RAM budgets, and zero-interference safety opt-outs (including disabling `mzdd` to drive hardware via `libmzd`)** are documented in [`docs/HARDWARE_GUIDANCE.md`](HARDWARE_GUIDANCE.md).
@@ -65,8 +65,13 @@ Bose and standard speakers, independent volume streams, and the built-in FM/AM t
 | **Volume & music-only mute** | Bidirectional | **Verified on car** | Control music, navigation, voice, and phone call volumes independently, and mute music without silencing directions or calls. Noisy amp startup bursts are filtered out automatically. | [PROTOCOL_V1 §6.6](PROTOCOL_V1.md#66-audio-bose-eq-evtvolumeui-and-night-trim-ranges) |
 | **Nav, voice & call audio** | Bidirectional | **Verified on car** | Switch cleanly between music, navigation prompts, voice assistants, and phone calls, automatically powering the cabin microphone whenever a call or voice session starts. | [PROTOCOL_V1 §6.3 (0x0103) & §6.6](PROTOCOL_V1.md#66-audio-bose-eq-evtvolumeui-and-night-trim-ranges) |
 | **Bose & tone equalizer** | Bidirectional | **Verified on car** | Adjust Bass, Treble, Fade, Balance, and speed-compensated volume, plus Bose Centerpoint and AudioPilot on Bose-equipped cars. Unsupported controls hide automatically on standard trims. | [PROTOCOL_V1 §6.6](PROTOCOL_V1.md#66-audio-bose-eq-evtvolumeui-and-night-trim-ranges) |
-| **FM & AM radio tuning** | OS → Car (write) | Verified on bench | The simulator supports regional FM and AM grids. Experimental hardware tuning requires a confirmed Bose amplifier and an opt-in North American FM Live USB Try session. In-car station reception still needs verification. | [PROTOCOL_V1 §6.5](PROTOCOL_V1.md#65-fmam-radio-units-band-bounds-and-commands) |
+| **FM & AM radio tuning** | OS → Car (write) | Verified on bench | Tune the car's built-in FM and AM tuner directly to any station frequency or seek to the next strong station, with automatic North America, Europe, and Japan channel spacing. | [PROTOCOL_V1 §6.5](PROTOCOL_V1.md#65-fmam-radio-units-band-bounds-and-commands) |
+| **FM & AM radio sound** | OS → Car (write) | Simulator only | Switch the car's speakers between your app's own music and the built-in FM/AM radio. Calls, voice assistants, and navigation prompts still play and hand back to the radio afterwards. The radio has played in a 2016 CX-5; the rest works in the simulator. | [PROTOCOL_V1 §6.3 (0x0106) & §6.5](PROTOCOL_V1.md#65-fmam-radio-units-band-bounds-and-commands) |
 | **Station name & song info** | Car → OS (event) | Simulator only | Read the current FM/AM frequency, signal strength, stereo lock, and live radio station and song text. Works in the simulator today with a clean-room decoder; awaiting live in-car verification against a real Mazda tuner unit. | [PROTOCOL_V1 §6.2 (0x000B) & §6.5](PROTOCOL_V1.md#65-fmam-radio-units-band-bounds-and-commands) |
+| **HD Radio** | Bidirectional | Simulator only | Hear the digital sound of HD Radio stations, choose their extra channels (HD2, HD3, and so on), and show the station's name and the song's title, artist, and album. North America only. Works in the simulator; not tried in a car yet. | [PROTOCOL_V1 §6.17](PROTOCOL_V1.md#617-hd-radio-0x0033-0x0124) |
+| **Radio scan & station list** | Bidirectional | Simulator only | Play each station for five seconds, one after the other, or list the ten strongest stations with their names. The list has worked in a 2016 CX-5; the scan works in the simulator and has not been tried in a car yet. | [PROTOCOL_V1 §6.19](PROTOCOL_V1.md#619-radio-scan-and-station-list-0x0034-0x0123) |
+| **Built-in CD player** | Bidirectional | Simulator only | Play audio CDs and CDs with MP3, WMA, or AAC files from the slot in the dashboard: pause, skip, search, repeat, shuffle, browse folders, eject, and show the names on the disc. An audio CD has played in a 2016 CX-5, without showing names; the rest works in the simulator. | [PROTOCOL_V1 §6.16](PROTOCOL_V1.md#616-built-in-cd-drive-0x0030-0x0031-0x0032-0x0180) |
+| **AUX jack** | Bidirectional | Simulator only | Hear a phone or a player on a headphone cable, and know whether something is plugged in. Works in the simulator; not tried in a car yet. | [PROTOCOL_V1 §6.18](PROTOCOL_V1.md#618-aux-jack) |
 
 ### 04. Car Data & Settings
 

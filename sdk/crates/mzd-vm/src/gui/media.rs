@@ -14,6 +14,7 @@ use mzd_protocol::{
     CarKey, HAL_SOCK_FILE, HalClient, HalCommand, InputPhase, MzdFlags, MzdInputEvent, MzdStateShm,
     RotaryId, SimInject, VehicleGear, endpoint_path,
 };
+use mzd_protocol::{DiscKind, SimDisc};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -457,7 +458,10 @@ impl canvas::Program<Message> for ScreenTouchOverlay {
     }
 }
 
-pub(super) fn map_keyboard_shortcut(event: &keyboard::Event) -> Option<Message> {
+pub(super) fn map_keyboard_shortcut(
+    event: &keyboard::Event,
+    camera_preview: bool,
+) -> Option<Message> {
     let keyboard::Event::KeyPressed {
         physical_key: key::Physical::Code(code),
         modifiers,
@@ -479,11 +483,21 @@ pub(super) fn map_keyboard_shortcut(event: &keyboard::Event) -> Option<Message> 
         key::Code::KeyD if !repeat => Some(Message::ParkingGear(VehicleGear::Drive)),
         key::Code::KeyK if !repeat => Some(Message::ParkingSpeed),
         key::Code::KeyV if !repeat => Some(Message::CameraView),
-        key::Code::KeyC if !repeat => Some(Message::CycleCameraProfile),
+        key::Code::KeyC if camera_preview && !repeat => Some(Message::CycleCameraProfile),
         key::Code::KeyN => Some(Message::ToggleNight),
         key::Code::KeyA => Some(Message::ToggleAcc),
         key::Code::KeyH => Some(Message::ButtonTap(CarKey::Home, "Home pressed")),
         key::Code::KeyM => Some(Message::MuteTap),
+        key::Code::KeyC if !camera_preview && !repeat && modifiers.shift() => Some(Message::Disc(
+            SimDisc::Insert(DiscKind::Data),
+            "Inserted a CD with files",
+        )),
+        key::Code::KeyC if !camera_preview && !repeat => Some(Message::Disc(
+            SimDisc::Insert(DiscKind::Audio),
+            "Inserted an audio CD",
+        )),
+        key::Code::KeyE => Some(Message::Disc(SimDisc::Eject, "Ejected the CD")),
+        key::Code::KeyX => Some(Message::ToggleAux),
         key::Code::Escape | key::Code::Backspace => {
             Some(Message::ButtonTap(CarKey::Back, "Back pressed"))
         }
@@ -502,5 +516,18 @@ pub(super) fn map_keyboard_shortcut(event: &keyboard::Event) -> Option<Message> 
         key::Code::Minus => Some(Message::VolumeRotary(-1)),
         key::Code::Equal => Some(Message::VolumeRotary(1)),
         _ => None,
+    }
+}
+
+impl super::MzdVmGui {
+    pub(super) fn toggle_aux(&mut self) {
+        let connected = !self.snap.is_aux_connected();
+        self.send_inject(mzd_protocol::SimInject::Aux { connected });
+        let label = if connected {
+            "Plugged something into AUX"
+        } else {
+            "Pulled the AUX plug"
+        };
+        self.set_toast(label, super::ToastTone::Info);
     }
 }

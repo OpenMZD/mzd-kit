@@ -363,24 +363,19 @@ impl MzdCoreEngine {
             E::BatteryMv(mv) => self.handle_bus_battery_mv(*mv, t, o, nl),
             E::DoorUnlockWake => self.handle_bus_door_unlock_wake(t, o),
             E::HudEquipment {
-                equipped,
-                active,
-                hud_type,
-                version_status,
-                dist_unit_cfg,
-            } => self.handle_bus_hud_equip(
-                HudEquipmentUpdate::new(
-                    *equipped,
-                    *active,
-                    *hud_type,
-                    *version_status,
-                    *dist_unit_cfg,
-                ),
-                t,
-                o,
-            ),
+                equipped: e,
+                active: a,
+                hud_type: ty,
+                version_status: v,
+                dist_unit_cfg: u,
+            } => self.handle_bus_hud_equip(HudEquipmentUpdate::new(*e, *a, *ty, *v, *u), t, o),
             E::AmpStatus2(st) => self.handle_bus_amp_status2(*st, t, o),
             E::AmpStatus1(snap) => self.handle_amp_status1(*snap, t, o),
+            E::Disc(_)
+            | E::HdRadio(_)
+            | E::TunerChannel { .. }
+            | E::ListedStation(_)
+            | E::TunerRaw(_) => self.handle_media_report(ev, t, o),
             E::TauStatus(snap) => self.handle_bus_tau_status(*snap, t, o),
             E::FmChannel(report) => self.on_fm_channel(*report, t, o),
             E::RadioStereo(stereo) => self.on_radio_stereo(*stereo, o),

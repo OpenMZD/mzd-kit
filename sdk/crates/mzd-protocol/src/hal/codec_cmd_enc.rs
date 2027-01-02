@@ -153,6 +153,34 @@ fn encode_audio_cmd(f: u16, id: u32, cmd: &HalCommand) -> Result<Vec<u8>, Protoc
             id,
             &[*param as u8, *value as u8, 0, 0],
         ),
+        HalCommand::Disc(cmd) => finish_frame(
+            HalOpcode::CmdDisc,
+            f,
+            0,
+            id,
+            &disc::encode_disc_command(*cmd),
+        ),
+        HalCommand::HdRadio(cmd) => finish_frame(
+            HalOpcode::CmdHdRadio,
+            f,
+            0,
+            id,
+            &hd_radio::encode_hd_radio_command(*cmd),
+        ),
+        HalCommand::RadioSearch(cmd) => finish_frame(
+            HalOpcode::CmdRadioSearch,
+            f,
+            0,
+            id,
+            &radio_search::encode_radio_search_command(*cmd),
+        ),
+        HalCommand::SetMediaSource { source } => finish_frame(
+            HalOpcode::CmdSetMediaSource,
+            f,
+            0,
+            id,
+            &[*source as u8, 0, 0, 0],
+        ),
         _ => unreachable!("non-audio command passed to encode_audio_cmd"),
     }
 }
@@ -169,7 +197,11 @@ pub(super) fn encode_command(
         | HalCommand::SetMute { .. }
         | HalCommand::SetAudioFocus { .. }
         | HalCommand::SetVolumeHudHold { .. }
-        | HalCommand::SetEq { .. } => encode_audio_cmd(f, id, cmd),
+        | HalCommand::SetEq { .. }
+        | HalCommand::Disc(_)
+        | HalCommand::HdRadio(_)
+        | HalCommand::RadioSearch(_)
+        | HalCommand::SetMediaSource { .. } => encode_audio_cmd(f, id, cmd),
         HalCommand::SetBrightness { percent } => {
             cmd_byte(HalOpcode::CmdSetBrightness, f, id, *percent)
         }
