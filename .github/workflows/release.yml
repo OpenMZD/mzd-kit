@@ -844,7 +844,7 @@ jobs:
           Reproducible, zero-brick, GPL-3.0-or-later **mzd-kit ${RELEASE_TAG}** base release for **Gen-1 Mazda Connect** (i.MX6Q, Vivante GC2000, Linux ${LINUX_VERSION}).
 
           ### Verified Release Assets
-          - \`${FB_NAME}\` (${FB_BYTES} bytes: canonical \`fastboot-emmc-boot1\` Two-Stage + Live-USB bundle: Linux ${LINUX_VERSION} LZ4 \`zImage\`, hard-RO guarded \`imx6q-mazda-cmu-fastboot.dtb\`, deterministic Zstd-19 CarPlay-free initramfs with \`mzdd\`, \`mzd-cam\`, \`mzd-vpu\`, \`mzd-persist\`, \`mzd-boot\`, \`mzdctl\`, plus Two-Stage \`mzd-stage1.bin\` \`v2.0.0\` \`MZB1 v2\`, \`stage2-overlay\`, and \`slot-initramfs\`)
+          - \`${FB_NAME}\` (${FB_BYTES} bytes: canonical \`fastboot-emmc-boot1\` Two-Stage + Live-USB bundle: Linux ${LINUX_VERSION} LZ4 \`zImage\`, hard-RO guarded \`imx6q-mazda-cmu-fastboot.dtb\`, deterministic Zstd-19 CarPlay-free initramfs with \`mzdd\`, \`mzd-cam\`, \`mzd-vpu\`, \`mzd-boot\`, \`mzdctl\`, plus Two-Stage \`mzd-stage1.bin\` \`v2.0.0\` \`MZB1 v2\`, \`stage2-overlay\`, and \`slot-initramfs\`)
           - \`${SD_NAME}\` (${SD_BYTES} bytes: strict \`sd-only\` bundle with internal eMMC \`&usdhc3\` permanently disabled)
           - \`SHA256SUMS\`
 

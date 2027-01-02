@@ -601,14 +601,14 @@ Created exclusively by `mzd-vm` (`<run_dir>/display.shm`, `0660`, `3,076,096 B`)
 ## 9. Guest Storage (`/var/lib/mzd/guest/<id>/`) & Migration Map
 
 - **Crash-Safe Storage:** Write plain files under `$MZD_GUEST_DIR` (`write .tmp -> fsync -> rename`, within `hello.quota_bytes`, zero symlinks escaping the dir). Persistence depends on boot mode:
-  - **Live-USB:** `mzd-persist` transparently syncs `$MZD_GUEST_DIR` to `<USB>/greenlight-data/` (alongside `mzd-vault.bin`) within Mazda's `410 ms` switched-ACC USB power cut.
-  - **Two-Stage `p4`:** `p4:/mzd-boot/persist/mzd` on the sole writable user-area ext4 partition (`mmcblk0p4`) is bind-mounted directly at `/var/lib/mzd` (covering `system/`, `guest/`, and `diag-queue/`); `mzdd` flushes it via `syncfs(2)` and quiesces it read-only within `250 ms` of `EvtShutdownRequested` before the VIP PMIC cut (`mmcblk0boot1` holds exclusively `MZB1 v2` boot-control and `MZF1` factory anchors).
+  - **Live-USB Try-Once:** Intentionally volatile/zero-write (`tmpfs` backing; `CmdSyncGuestStorage` reports `persisted = false` and never writes to the USB drive or internal eMMC).
+  - **Two-Stage `p4`:** `p4:/mzd-boot/persist/mzd` on the sole writable user-area ext4 partition (`mmcblk0p4`) is bind-mounted directly at `/var/lib/mzd` by `mzd-init` (covering `system/`, `guest/`, and `diag-queue/`); `mzdd` flushes it via `syncfs(2)` and quiesces it read-only within `250 ms` of `EvtShutdownRequested` before the VIP PMIC cut (`mmcblk0boot1` holds exclusively `MZB1 v2` boot-control and `MZF1` factory anchors).
 - **Migration Map (`greenlight` → `mzd-kit` v1):**
   - Embedded HAL + `/run/greenlight/vehicle-hal.sock` → `/run/mzd/state.shm` + `/run/mzd/input.sock` + `/run/mzd/hal.sock` (`mzdd` binds)
   - `/run/greenlight/{camera,video,vpu-stream}.sock` → `/run/mzd/{camera,camera.shm,video,vpu-stream}.sock` (L1 `mzd-cam`/`mzd-vpu` bind all; Guests `connect()`)
   - `/run/greenlight/carplay-continuity.sock` + UDP `:49876` → `/run/cprxd/{control,hid}.sock` (`cprxd` binds both; quarantined external sidecar)
   - Guest readiness file → `CmdGuestReady(caps)` (`mzdd` writes `/run/mzd/healthy`)
-  - `<USB>/greenlight-data` → `/var/lib/mzd/guest/<id>/` (Live-USB `mzd-persist` sync or Two-Stage `p4:/mzd-boot/persist/mzd` direct ext4 bind-mount)
+  - `<USB>/greenlight-data` → `/var/lib/mzd/guest/<id>/` (Two-Stage `p4:/mzd-boot/persist/mzd` direct ext4 bind-mount; volatile `tmpfs` in Live-USB Try-Once mode)
 
 ---
 

@@ -387,14 +387,6 @@ fn start_post_frame1(sup: &SupervisorHandle, p: BootPlan) {
             &["boot-shader-sync"],
             None,
         );
-    } else {
-        p.oneshot(
-            sup,
-            "mzd-persist-restore",
-            "/usr/bin/mzd-persist",
-            &["restore", "--wifi-psk-out", "/run/mzd-init/wifi-psk"],
-            Some("/tmp/mzd-persist.log"),
-        );
     }
     if !p.early_radio {
         p.daemon(

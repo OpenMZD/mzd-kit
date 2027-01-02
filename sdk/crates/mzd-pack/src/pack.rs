@@ -47,7 +47,6 @@ fn layer1_override_cpio_path(name: &str) -> Result<String, PackError> {
         "mzd-carrier" => "bin/mzd-carrier",
         "mzd-cam" => "usr/bin/mzd-cam",
         "mzd-vpu" => "usr/bin/mzd-vpu",
-        "mzd-persist" => "usr/bin/mzd-persist",
         "mzdctl" => "usr/bin/mzdctl",
         "mzd-check" => "usr/bin/mzd-check",
         "mzd-net" => "usr/sbin/mzd-net",
