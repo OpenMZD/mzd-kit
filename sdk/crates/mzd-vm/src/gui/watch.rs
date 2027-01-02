@@ -3,25 +3,19 @@
 #![forbid(unsafe_code)]
 
 use super::Message;
+use crate::diag::check_healthy_file;
 use crate::{GuestController, GuestProcessState};
 use iced::Subscription;
 use iced::futures::Stream;
 use mzd_protocol::{
     DISPLAY_SHM_FILE, DisplayShmHost, STATE_SHM_FILE, StateShmReader, endpoint_path,
 };
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const SHM_POLL_INTERVAL: Duration = Duration::from_millis(4);
-
-pub(super) fn check_healthy_file(run_dir: &Path) -> bool {
-    fs::symlink_metadata(run_dir.join("healthy"))
-        .map(|m| !m.file_type().is_symlink() && m.is_file())
-        .unwrap_or(false)
-}
 
 struct ShmWatchConfig {
     run_dir: PathBuf,
@@ -64,10 +58,8 @@ fn shm_watch_stream(cfg: &ShmWatchConfig) -> impl Stream<Item = Message> + use<>
     iced::stream::channel(
         2,
         move |mut tx: iced::futures::channel::mpsc::Sender<Message>| async move {
-            let stop = Arc::new(AtomicBool::new(false));
-            let stop_bg = Arc::clone(&stop);
             let (done_tx, done_rx) = iced::futures::channel::oneshot::channel::<()>();
-            let join = std::thread::Builder::new()
+            let _ = std::thread::Builder::new()
                 .name("mzd-vm-gui-shm-watch".to_string())
                 .spawn(move || {
                     let state_path = endpoint_path(&run_dir, STATE_SHM_FILE);
@@ -83,7 +75,7 @@ fn shm_watch_stream(cfg: &ShmWatchConfig) -> impl Stream<Item = Message> + use<>
                         .unwrap_or(GuestProcessState::Standalone);
                     let mut poll_count: u8 = 0;
 
-                    while !stop_bg.load(Ordering::Acquire) {
+                    loop {
                         std::thread::sleep(SHM_POLL_INTERVAL);
                         if tx.is_closed() {
                             break;
@@ -129,7 +121,12 @@ fn shm_watch_stream(cfg: &ShmWatchConfig) -> impl Stream<Item = Message> + use<>
 
                         if changed || timer_due {
                             if timer_due {
-                                next_wake_ms.store(0, Ordering::Release);
+                                let _ = next_wake_ms.compare_exchange(
+                                    wake_at,
+                                    0,
+                                    Ordering::AcqRel,
+                                    Ordering::Relaxed,
+                                );
                             }
                             last_state_seq = s_seq;
                             last_disp_seq = d_seq;
@@ -141,10 +138,6 @@ fn shm_watch_stream(cfg: &ShmWatchConfig) -> impl Stream<Item = Message> + use<>
                     let _ = done_tx.send(());
                 });
             let _ = done_rx.await;
-            stop.store(true, Ordering::Release);
-            if let Ok(handle) = join {
-                let _ = handle.join();
-            }
         },
     )
 }

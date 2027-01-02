@@ -2,7 +2,6 @@
 //! `mzd-vm` CLI — 1-command virtual Mazda Connect Gen-1 CMU runner & event injector.
 #![forbid(unsafe_code)]
 
-use mzd_vm::docker::DockerRunSpec;
 use mzd_vm::inject::{SCRIPT_COMMANDS, parse_command, parse_script, run_actions, send_action};
 use mzd_vm::render::capture_screenshot;
 use mzd_vm::{VmAmpProfile, VmConfig, VmMode, read_state_summary, run_vm};
@@ -28,12 +27,7 @@ fn usage() {
          \x20 --exit-after-script         Stop Guest & exit cleanly once --script completes (captures --screenshot-on-end before teardown)\n\
          \x20 --interactive               Read live inject commands from stdin\n\
          \x20 --gui                       Open native 800x480 graphical CMU simulator (Cocoa / Wayland / Win32)\n\
-         \x20 --screenshot-on-end <PNG>   Save 800x480 PNG before exit (pre-teardown with --exit-after-script; use in-script `screenshot` for mid-run frames)\n\
-         \x20 --docker                    Run guest in Cortex-A9 Docker cgroup container (--memory=1024m --cpus=2)\n\
-         \x20 --image <IMAGE>             Docker image (required with --docker)\n\
-         \x20 --platform <PLAT>           Optional Docker platform (e.g. linux/arm/v7)\n\
-         \x20 --work-dir <DIR>            Optional host dir mounted read-only at /work in Docker\n\
-         \x20 --dry-run                   Print Docker invocation without executing\n\n\
+         \x20 --screenshot-on-end <PNG>   Save 800x480 PNG before exit (pre-teardown with --exit-after-script; use in-script `screenshot` for mid-run frames)\n\n\
          INJECT / SCRIPT COMMANDS:"
     );
     for doc in SCRIPT_COMMANDS {
@@ -41,13 +35,12 @@ fn usage() {
     }
 }
 
-fn default_run_dir() -> PathBuf {
-    if let Ok(v) = env::var("MZD_RUN_DIR")
-        && !v.is_empty()
-    {
-        return PathBuf::from(v);
-    }
-    env::temp_dir().join(format!("mzd-vm-{}", std::process::id()))
+fn env_run_dir_or(fallback: impl FnOnce() -> PathBuf) -> PathBuf {
+    env::var("MZD_RUN_DIR")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(fallback)
 }
 
 struct RunArgs {
@@ -58,11 +51,6 @@ struct RunArgs {
     script_path: Option<PathBuf>,
     mode: VmMode,
     screenshot_on_end: Option<PathBuf>,
-    use_docker: bool,
-    image: Option<String>,
-    platform: Option<String>,
-    work_dir: Option<PathBuf>,
-    dry_run: bool,
     guest_cmd: Vec<String>,
     show_help: bool,
 }
@@ -84,11 +72,6 @@ fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
         script_path: None,
         mode: VmMode::default(),
         screenshot_on_end: None,
-        use_docker: false,
-        image: None,
-        platform: None,
-        work_dir: None,
-        dry_run: false,
         guest_cmd: Vec::new(),
         show_help: false,
     };
@@ -139,22 +122,6 @@ fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
                     args.get(i).ok_or("--screenshot-on-end requires PNG path")?,
                 ));
             }
-            "--docker" => parsed.use_docker = true,
-            "--image" => {
-                i += 1;
-                parsed.image = Some(args.get(i).ok_or("--image requires name")?.clone());
-            }
-            "--platform" => {
-                i += 1;
-                parsed.platform = Some(args.get(i).ok_or("--platform requires value")?.clone());
-            }
-            "--work-dir" => {
-                i += 1;
-                parsed.work_dir = Some(PathBuf::from(
-                    args.get(i).ok_or("--work-dir requires path")?,
-                ));
-            }
-            "--dry-run" => parsed.dry_run = true,
             "-h" | "--help" => {
                 parsed.show_help = true;
                 return Ok(parsed);
@@ -167,7 +134,7 @@ fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
     if exit_after_script && parsed.script_path.is_none() {
         return Err("--exit-after-script requires --script <FILE>".to_string());
     }
-    if parsed.guest_cmd.is_empty() && parsed.script_path.is_none() && !parsed.use_docker && !gui {
+    if parsed.guest_cmd.is_empty() && parsed.script_path.is_none() && !gui {
         interactive = true;
     }
     parsed.mode = if gui {
@@ -188,7 +155,9 @@ fn cmd_run(args: &[String]) -> Result<i32, String> {
         return Ok(0);
     }
 
-    let run_dir = parsed.run_dir.unwrap_or_else(default_run_dir);
+    let run_dir = parsed.run_dir.unwrap_or_else(|| {
+        env_run_dir_or(|| env::temp_dir().join(format!("mzd-vm-{}", std::process::id())))
+    });
     let data_dir = parsed
         .data_dir
         .unwrap_or_else(|| run_dir.join("guest-data"));
@@ -200,22 +169,6 @@ fn cmd_run(args: &[String]) -> Result<i32, String> {
         None => None,
     };
 
-    let docker = if parsed.use_docker {
-        let img = parsed.image.ok_or("--docker requires --image <IMAGE>")?;
-        let mut spec = DockerRunSpec::new(
-            img,
-            run_dir.clone(),
-            data_dir.clone(),
-            parsed.guest_id.clone(),
-        );
-        spec.platform = parsed.platform;
-        spec.work_dir = parsed.work_dir;
-        spec.guest_cmd = parsed.guest_cmd.clone();
-        Some(spec)
-    } else {
-        None
-    };
-
     let cfg = VmConfig {
         run_dir,
         data_dir,
@@ -224,19 +177,13 @@ fn cmd_run(args: &[String]) -> Result<i32, String> {
         mode: parsed.mode,
         screenshot_on_end: parsed.screenshot_on_end,
         guest_cmd: parsed.guest_cmd,
-        docker,
-        dry_run: parsed.dry_run,
         amp_profile: parsed.amp_profile,
     };
     run_vm(&cfg)
 }
 
 fn cmd_inject(args: &[String]) -> Result<i32, String> {
-    let mut run_dir = env::var("MZD_RUN_DIR")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/run/mzd"));
+    let mut run_dir = env_run_dir_or(|| PathBuf::from("/run/mzd"));
     let mut script_path: Option<PathBuf> = None;
     let mut cmd_tokens: Vec<String> = Vec::new();
 
@@ -290,11 +237,7 @@ fn cmd_inject(args: &[String]) -> Result<i32, String> {
 }
 
 fn cmd_screenshot(args: &[String]) -> Result<i32, String> {
-    let mut run_dir = env::var("MZD_RUN_DIR")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/run/mzd"));
+    let mut run_dir = env_run_dir_or(|| PathBuf::from("/run/mzd"));
     let mut out_path: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
@@ -326,11 +269,7 @@ fn cmd_screenshot(args: &[String]) -> Result<i32, String> {
 }
 
 fn cmd_status(args: &[String]) -> Result<i32, String> {
-    let mut run_dir = env::var("MZD_RUN_DIR")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/run/mzd"));
+    let mut run_dir = env_run_dir_or(|| PathBuf::from("/run/mzd"));
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {

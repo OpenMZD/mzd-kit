@@ -10,12 +10,11 @@ use super::theme::{
 };
 use super::views::{adw_btn, pref_switch_row};
 use super::{Message, MzdVmGui};
-use crate::sim_server::CameraProfile;
 use iced::widget::{
     button, column, container, mouse_area, progress_bar, row, rule, slider, space, text,
 };
 use iced::{Alignment, Element, Length, Padding};
-use mzd_protocol::{AudioStream, CarKey, MzdFlags, VehicleGear};
+use mzd_protocol::{AudioStream, CarKey, MzdFlags};
 
 pub(super) fn view_commander_group<'a>(tok: NativeTokens) -> Element<'a, Message> {
     let heading = row![
@@ -183,11 +182,7 @@ pub(super) fn view_audio_group(gui: &MzdVmGui, tok: NativeTokens) -> Element<'_,
         .into()
 }
 
-fn view_camera_signal_row<'a>(
-    camera_sig_state: u8,
-    profile: Option<CameraProfile>,
-    tok: NativeTokens,
-) -> Element<'a, Message> {
+fn view_camera_signal_row<'a>(camera_sig_state: u8, tok: NativeTokens) -> Element<'a, Message> {
     let cam_btn: Element<'a, Message> = match camera_sig_state {
         2 => button(
             text("Locked")
@@ -227,121 +222,19 @@ fn view_camera_signal_row<'a>(
         .into(),
     };
 
-    let camera_controls: Element<'a, Message> = if profile == Some(CameraProfile::Surround) {
-        let view_btn = button(
-            text("360° View (V)")
-                .size(12.0)
-                .font(FONT_MEDIUM)
-                .wrapping(text::Wrapping::None),
-        )
-        .padding(Padding::from([4.0, 10.0]))
-        .style(adw_button_style(tok))
-        .on_press(Message::CameraView);
-        row![view_btn, cam_btn]
-            .spacing(6)
-            .align_y(Alignment::Center)
-            .into()
-    } else {
-        cam_btn
-    };
-    let signal_row = row![
-        text(if profile.is_some() {
-            "Signal"
-        } else {
-            "Camera Signal"
-        })
-        .size(13.0)
-        .font(FONT_REGULAR)
-        .wrapping(text::Wrapping::None)
-        .color(tok.text),
-        space::horizontal(),
-        camera_controls,
-    ]
-    .align_y(Alignment::Center);
-
-    if let Some(current) = profile {
-        let option = |label: &'static str, value| {
-            let choice = button(
-                text(label)
-                    .size(12.0)
-                    .font(FONT_MEDIUM)
-                    .wrapping(text::Wrapping::None)
-                    .width(Length::Fill)
-                    .center(),
-            )
-            .width(Length::Fixed(94.0))
-            .padding(Padding::from([5.0, 0.0]))
-            .on_press(Message::SetCameraProfile(value));
-            if current == value {
-                choice.style(adw_suggested_button_style(tok))
-            } else {
-                choice.style(adw_button_style(tok))
-            }
-        };
-        let camera_row = row![
-            text("Camera").size(13.0).font(FONT_REGULAR).color(tok.text),
-            space::horizontal(),
-            option("Rear only", CameraProfile::Rear),
-            option("360°", CameraProfile::Surround),
-        ]
-        .spacing(4)
-        .align_y(Alignment::Center);
-        container(column![camera_row, signal_row.height(Length::Fixed(25.0))].spacing(5))
-            .padding(Padding::from([6.0, 12.0]))
-            .into()
-    } else {
-        container(signal_row)
-            .padding(Padding::from([7.0, 12.0]))
-            .into()
-    }
-}
-
-fn view_parking_gear_row<'a>(
-    current_gear: u8,
-    speed_kph: f32,
-    tok: NativeTokens,
-) -> Element<'a, Message> {
-    let gear = |label: &'static str, value: VehicleGear| {
-        let choice = button(
-            text(label)
-                .size(12.5)
-                .font(FONT_SEMIBOLD)
-                .width(Length::Fill)
-                .center(),
-        )
-        .width(Length::Fixed(44.0))
-        .padding([5.0, 0.0])
-        .on_press(Message::ParkingGear(value));
-        if current_gear == value as u8 {
-            choice.style(adw_suggested_button_style(tok))
-        } else {
-            choice.style(adw_button_style(tok))
-        }
-    };
-    let speed = button(
-        text(format!("{speed_kph:.0} km/h"))
-            .size(12.0)
-            .font(FONT_MEDIUM)
-            .width(Length::Fill)
-            .center(),
-    )
-    .width(Length::Fixed(75.0))
-    .padding([5.0, 0.0])
-    .style(adw_button_style(tok))
-    .on_press(Message::ParkingSpeed);
     container(
         row![
-            text("Gear").size(13.0).font(FONT_REGULAR).color(tok.text),
+            text("Camera Signal")
+                .size(13.0)
+                .font(FONT_REGULAR)
+                .wrapping(text::Wrapping::None)
+                .color(tok.text),
             space::horizontal(),
-            gear("P", VehicleGear::Park),
-            gear("R", VehicleGear::Reverse),
-            gear("D", VehicleGear::Drive),
-            speed,
+            cam_btn,
         ]
-        .spacing(4)
         .align_y(Alignment::Center),
     )
-    .padding([6.0, 12.0])
+    .padding(Padding::from([7.0, 12.0]))
     .into()
 }
 
@@ -417,21 +310,14 @@ pub(super) fn view_vehicle_group(gui: &MzdVmGui, tok: NativeTokens) -> Element<'
     .padding(Padding::from([0.0, 4.0]))
     .align_y(Alignment::Center);
 
-    let profile = gui.camera_profile();
-    let rev_row = if profile.is_some() {
-        view_parking_gear_row(snap.gear, snap.speed_kph(), tok)
-    } else {
+    let card = container(column![
         pref_switch_row(
             "Reverse (Gear R)",
             rev_on,
             tok.danger_btn_bg,
             tok,
             Message::SetReverse,
-        )
-    };
-
-    let card = container(column![
-        rev_row,
+        ),
         rule::horizontal(1).style(hairline_rule_style(tok.divider)),
         pref_switch_row(
             "Night Mode",
@@ -449,7 +335,7 @@ pub(super) fn view_vehicle_group(gui: &MzdVmGui, tok: NativeTokens) -> Element<'
             Message::SetAcc,
         ),
         rule::horizontal(1).style(hairline_rule_style(tok.divider)),
-        view_camera_signal_row(snap.camera_sig_state, profile, tok),
+        view_camera_signal_row(snap.camera_sig_state, tok),
         rule::horizontal(1).style(hairline_rule_style(tok.divider)),
         view_steering_row(snap.steering_deg_x10, tok),
     ])

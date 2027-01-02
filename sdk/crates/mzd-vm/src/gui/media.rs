@@ -12,7 +12,7 @@ use iced::widget::canvas;
 use iced::{Point, Rectangle, Renderer, Size, Theme};
 use mzd_protocol::{
     CarKey, HAL_SOCK_FILE, HalClient, HalCommand, InputPhase, MzdFlags, MzdInputEvent, MzdStateShm,
-    RotaryId, SimInject, VehicleGear, endpoint_path,
+    RotaryId, SimInject, endpoint_path,
 };
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -68,9 +68,15 @@ impl FastInjector {
         self.drain();
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1).max(1);
-        if let Some(cli) = self.ensure_connected()
-            && cli.send_cmd(id, false, HalCommand::SimInject(inj)).is_err()
-        {
+        let Some(cli) = self.ensure_connected() else {
+            eprintln!(
+                "mzd-vm: gui injector disconnected from {}",
+                self.hal_path.display()
+            );
+            return;
+        };
+        if let Err(e) = cli.send_cmd(id, false, HalCommand::SimInject(inj)) {
+            eprintln!("mzd-vm: gui inject failed: {e}");
             self.client = None;
         }
     }
@@ -475,11 +481,6 @@ pub(super) fn map_keyboard_shortcut(event: &keyboard::Event) -> Option<Message> 
         key::Code::KeyS => Some(Message::SaveScreenshot),
         key::Code::KeyL => Some(Message::SaveLogs),
         key::Code::KeyR if !repeat => Some(Message::ToggleReverse),
-        key::Code::KeyP if !repeat => Some(Message::ParkingGear(VehicleGear::Park)),
-        key::Code::KeyD if !repeat => Some(Message::ParkingGear(VehicleGear::Drive)),
-        key::Code::KeyK if !repeat => Some(Message::ParkingSpeed),
-        key::Code::KeyV if !repeat => Some(Message::CameraView),
-        key::Code::KeyC if !repeat => Some(Message::CycleCameraProfile),
         key::Code::KeyN => Some(Message::ToggleNight),
         key::Code::KeyA => Some(Message::ToggleAcc),
         key::Code::KeyH => Some(Message::ButtonTap(CarKey::Home, "Home pressed")),

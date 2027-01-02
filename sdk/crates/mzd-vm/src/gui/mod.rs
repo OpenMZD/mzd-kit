@@ -24,9 +24,9 @@ use self::pipeline::{
     NotificationLog, ThemeState,
 };
 use self::theme::{MIN_WIN_H, MIN_WIN_W, WIN_H, WIN_W};
-use self::watch::{check_healthy_file, shm_watch_subscription};
+use self::watch::shm_watch_subscription;
+use crate::diag::check_healthy_file;
 use crate::render::read_state_or_default;
-use crate::sim_server::{CameraProfile, CameraSelector};
 use crate::{DiagnosticLogContext, GuestController};
 use iced::keyboard;
 use iced::mouse::ScrollDelta;
@@ -35,7 +35,7 @@ use iced::widget::image;
 use iced::{Element, Size, Subscription, Task, Theme, window};
 use mzd_protocol::{
     CarKey, DISPLAY_SHM_FILE, DisplayShmHost, IgnitionState, MzdFlags, MzdInputEvent, MzdStateShm,
-    RotaryId, STATE_SHM_FILE, SimInject, StateShmReader, VehicleGear, endpoint_path,
+    RotaryId, STATE_SHM_FILE, SimInject, StateShmReader, endpoint_path,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -51,7 +51,6 @@ pub(crate) const DISPLAY_FILTER: image::FilterMethod = image::FilterMethod::Line
 /// Options controlling the native `mzd-vm` GUI session.
 pub struct GuiOptions<'a> {
     pub run_dir: &'a Path,
-    pub display_host: &'a DisplayShmHost,
     pub guest_id: &'a str,
     pub guest_controller: Option<Arc<Mutex<GuestController>>>,
 }
@@ -75,11 +74,6 @@ enum Message {
     SetAcc(bool),
     ToggleAcc,
     CycleCamera,
-    CameraView,
-    ParkingGear(VehicleGear),
-    ParkingSpeed,
-    SetCameraProfile(CameraProfile),
-    CycleCameraProfile,
     SetSteering(i32),
     ResetSteering,
     RestartGuest,
@@ -101,7 +95,6 @@ struct MzdVmGui {
     guest_id: String,
     boot_at: Instant,
     guest: GuestSessionState,
-    camera_selector: Option<CameraSelector>,
     injector: Arc<Mutex<FastInjector>>,
     state_reader: Option<StateShmReader>,
     display_reader: Option<DisplayShmHost>,
@@ -121,7 +114,6 @@ impl MzdVmGui {
         run_dir: PathBuf,
         guest_id: String,
         guest_controller: Option<Arc<Mutex<GuestController>>>,
-        camera_selector: Option<CameraSelector>,
     ) -> (Self, Task<Message>) {
         let boot_at = Instant::now();
         let state_reader = StateShmReader::open(&endpoint_path(&run_dir, STATE_SHM_FILE)).ok();
@@ -143,7 +135,6 @@ impl MzdVmGui {
             guest_id,
             boot_at,
             guest,
-            camera_selector,
             state_reader,
             display_reader,
             frames,
@@ -395,11 +386,6 @@ impl MzdVmGui {
             Message::SetAcc(on) => self.apply_acc(on),
             Message::ToggleAcc => self.apply_acc(!self.snap.is_acc_on()),
             Message::CycleCamera => self.cycle_camera_signal(),
-            Message::CameraView => self.request_camera_view(),
-            Message::ParkingGear(gear) => self.parking_gear(gear, 0),
-            Message::ParkingSpeed => self.cycle_parking_speed(),
-            Message::SetCameraProfile(profile) => self.set_camera_profile(profile),
-            Message::CycleCameraProfile => self.cycle_camera_profile(),
             Message::SetSteering(deg) => self.set_steering_deg(deg),
             Message::ResetSteering => {
                 self.set_steering_deg(0);
@@ -452,27 +438,12 @@ impl MzdVmGui {
 
 /// Launch the native HiDPI `iced 0.14` GUI event loop on the current (main) thread.
 pub fn run_gui(opts: GuiOptions<'_>) -> Result<(), String> {
-    run_gui_with_camera_selector(opts, None)
-}
-
-pub(crate) fn run_gui_with_camera_selector(
-    opts: GuiOptions<'_>,
-    selector: Option<CameraSelector>,
-) -> Result<(), String> {
     let run_dir = opts.run_dir.to_path_buf();
     let guest_id = opts.guest_id.to_string();
     let guest_controller = opts.guest_controller;
-    let _display_host_ref = opts.display_host;
 
     iced::application(
-        move || {
-            MzdVmGui::boot(
-                run_dir.clone(),
-                guest_id.clone(),
-                guest_controller.clone(),
-                selector.clone(),
-            )
-        },
+        move || MzdVmGui::boot(run_dir.clone(), guest_id.clone(), guest_controller.clone()),
         MzdVmGui::update,
         MzdVmGui::view,
     )

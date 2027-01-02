@@ -3,9 +3,10 @@
 
 use crate::guest::GuestProcessState;
 use crate::render::FrameSource;
+use mzd_protocol::catalog::{ALL_STATE_SHM_FLAGS, state_shm_flag_meta};
 use mzd_protocol::{
-    AckStatus, HAL_SOCK_FILE, HalClient, HalCommand, HalEvent, HalFrame, MzdFlags, MzdStateShm,
-    StateShmReader, endpoint_path,
+    AckStatus, HAL_SOCK_FILE, HEALTHY_FILE, HalClient, HalCommand, HalEvent, HalFrame, MzdFlags,
+    MzdStateShm, StateShmReader, endpoint_path,
 };
 use std::fmt::Write as FmtWrite;
 use std::fs;
@@ -13,16 +14,19 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+pub(crate) fn check_healthy_file(run_dir: &Path) -> bool {
+    fs::symlink_metadata(endpoint_path(run_dir, HEALTHY_FILE))
+        .map(|m| !m.file_type().is_symlink() && m.is_file())
+        .unwrap_or(false)
+}
+
 /// Read `run_dir/state.shm` and format a concise single-line summary.
 pub fn read_state_summary(run_dir: &Path) -> Result<String, String> {
     let shm_path = run_dir.join("state.shm");
     let reader =
         StateShmReader::open(&shm_path).map_err(|e| format!("open {}: {e}", shm_path.display()))?;
     let snap = reader.read();
-    let healthy = fs::symlink_metadata(run_dir.join("healthy"))
-        .map(|m| !m.file_type().is_symlink() && m.is_file())
-        .unwrap_or(false);
-    Ok(format_state_summary(&snap, healthy))
+    Ok(format_state_summary(&snap, check_healthy_file(run_dir)))
 }
 
 pub fn format_state_summary(s: &MzdStateShm, healthy: bool) -> String {
@@ -82,14 +86,14 @@ pub fn fetch_flight_recorder(
         .map_err(|e| format!("send DumpFlightRecorder: {e:?}"))?;
 
     let deadline = Instant::now() + timeout;
-    let mut text = String::new();
+    let mut chunks: Vec<(u16, String)> = Vec::new();
     let mut total_entries = 0u32;
     let mut dropped_entries = 0u32;
-    let mut got_chunk = false;
 
     while Instant::now() < deadline {
         match cli.try_recv() {
             Ok(Some(HalFrame::Event(HalEvent::FlightRecorder {
+                chunk_index,
                 total_entries: te,
                 dropped_entries: de,
                 text: chunk,
@@ -97,11 +101,12 @@ pub fn fetch_flight_recorder(
             }))) => {
                 total_entries = te;
                 dropped_entries = de;
-                text.push_str(&chunk);
-                got_chunk = true;
+                chunks.push((chunk_index, chunk));
             }
             Ok(Some(HalFrame::Ack { id, ack })) if id == cmd_id => {
-                if got_chunk || ack.status == AckStatus::Ok {
+                if !chunks.is_empty() || ack.status == AckStatus::Ok {
+                    chunks.sort_by_key(|(idx, _)| *idx);
+                    let text: String = chunks.into_iter().map(|(_, s)| s).collect();
                     return Ok((total_entries, dropped_entries, text));
                 }
                 return Err(format!(
@@ -114,7 +119,9 @@ pub fn fetch_flight_recorder(
             Err(e) => return Err(format!("hal.sock recv failed: {e:?}")),
         }
     }
-    if got_chunk {
+    if !chunks.is_empty() {
+        chunks.sort_by_key(|(idx, _)| *idx);
+        let text: String = chunks.into_iter().map(|(_, s)| s).collect();
         Ok((total_entries, dropped_entries, text))
     } else {
         Err("timed out waiting for HAL flight recorder".to_string())
@@ -141,36 +148,12 @@ fn utc_timestamp_parts(unix_secs: u64) -> (i64, u32, u32, u32, u32, u32) {
 }
 
 fn decode_state_flags(flags: u32) -> String {
-    const NAMES: &[(u32, &str)] = &[
-        (MzdFlags::REVERSE_GPIO, "REVERSE_GPIO"),
-        (MzdFlags::REVERSE_VIP, "REVERSE_VIP"),
-        (MzdFlags::REVERSE_ACTIVE, "REVERSE_ACTIVE"),
-        (MzdFlags::ACC_ON, "ACC_ON"),
-        (MzdFlags::STEALTH_DARK, "STEALTH_DARK"),
-        (MzdFlags::NIGHT_MODE, "NIGHT_MODE"),
-        (MzdFlags::SCREEN_OFF, "SCREEN_OFF"),
-        (MzdFlags::MUTED, "MUTED"),
-        (MzdFlags::BOSE_AMP, "BOSE_AMP"),
-        (MzdFlags::DRM_FAILOVER, "DRM_FAILOVER"),
-        (MzdFlags::PREWAKE_ACTIVE, "PREWAKE_ACTIVE"),
-        (MzdFlags::QUIESCING, "QUIESCING"),
-        (MzdFlags::HAL_READY, "HAL_READY"),
-        (MzdFlags::PARKING_BRAKE, "PARKING_BRAKE"),
-        (MzdFlags::DUCKED, "DUCKED"),
-        (MzdFlags::CAMERA_LOCKED, "CAMERA_LOCKED"),
-        (MzdFlags::GUEST_READY, "GUEST_READY"),
-        (MzdFlags::BT_PAIRING_ACTIVE, "BT_PAIRING_ACTIVE"),
-        (MzdFlags::CRASH_RECOVERY, "CRASH_RECOVERY"),
-        (MzdFlags::POWER_HOLD_ACTIVE, "POWER_HOLD_ACTIVE"),
-        (MzdFlags::BATTERY_FRESH, "BATTERY_FRESH"),
-        (MzdFlags::LIVE_USB, "LIVE_USB"),
-        (MzdFlags::HAS_DISPLAY_POWER_MODE, "HAS_DISPLAY_POWER_MODE"),
-        (MzdFlags::HAS_AUDIO_OUTPUT_READY, "HAS_AUDIO_OUTPUT_READY"),
-        (MzdFlags::AUDIO_OUTPUT_READY, "AUDIO_OUTPUT_READY"),
-    ];
-    let active: Vec<&str> = NAMES
+    let active: Vec<&str> = ALL_STATE_SHM_FLAGS
         .iter()
-        .filter_map(|&(mask, name)| ((flags & mask) != 0).then_some(name))
+        .filter_map(|&flag| {
+            let meta = state_shm_flag_meta(flag);
+            ((flags & (1u32 << meta.bit)) != 0).then_some(meta.name)
+        })
         .collect();
     if active.is_empty() {
         "NONE".to_string()
