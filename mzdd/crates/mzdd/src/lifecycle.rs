@@ -73,16 +73,23 @@ impl ReactorCtx {
             .iter()
             .any(|e| matches!(e, mzd_protocol::HalEvent::ShutdownRequested { .. }));
         let mut powerdown_pending = agg.bus_tx.iter().any(is_power_release);
-        let power_hold_resumed = agg
-            .bus_tx
-            .iter()
-            .any(|c| matches!(c, HwBusCommand::PowerHold(true)));
+        let power_hold_resumed = agg.bus_tx.iter().any(|c| {
+            matches!(
+                c,
+                HwBusCommand::PowerHold(true) | HwBusCommand::ClearPowerdownReady
+            )
+        });
         let acc_active =
             !self.server.engine.power.is_quiescing() && self.server.engine.power.acc_on();
         if !powerdown_pending {
+            if !self.server.engine.power.is_quiescing() {
+                self.power_teardown.reset_shutdown_tail_staged();
+            }
             self.power_teardown.recover_on_acc_on(
                 acc_active,
-                power_hold_resumed || agg.persistence.any(),
+                power_hold_resumed
+                    || agg.persistence.any()
+                    || !self.server.engine.power.is_quiescing(),
                 &mut self.server.engine.flight,
                 now_ms,
             );
@@ -169,15 +176,27 @@ impl ReactorCtx {
 
     fn retract_pending_powerdown(&mut self, agg: &mut EngineStepOutput, log_msg: &str) {
         self.power_teardown.reset_shutdown_tail_staged();
+        let retracted_powerdown_ready = agg.bus_tx.contains(&HwBusCommand::PowerdownReady);
         let held = self.server.engine.power.is_power_hold_active()
             || agg.bus_tx.contains(&HwBusCommand::PowerHold(false));
-        self.server.engine.power.retract_unqueued_powerdown(held);
-        agg.bus_tx.retain(|c| !is_power_release(c));
         let now = self.server.monotonic_ms();
+        if retracted_powerdown_ready {
+            self.server.engine.power.retract_unqueued_powerdown(held);
+        } else {
+            self.server
+                .engine
+                .power
+                .retract_unqueued_power_hold_release(held, now);
+        }
+        agg.bus_tx.retain(|c| !is_power_release(c));
         if self.server.engine.dual_rev.is_effective_reverse() && !self.hw_inbox.reverse_pending() {
             for act in self.server.engine.power.on_reverse_changed(true, now) {
-                if let PowerAction::SetPowerHold(h) = act {
-                    agg.bus_tx.push(HwBusCommand::PowerHold(h));
+                match act {
+                    PowerAction::SetPowerHold(h) => agg.bus_tx.push(HwBusCommand::PowerHold(h)),
+                    PowerAction::ClearPowerdownReady => {
+                        agg.bus_tx.push(HwBusCommand::ClearPowerdownReady);
+                    }
+                    _ => {}
                 }
             }
         }

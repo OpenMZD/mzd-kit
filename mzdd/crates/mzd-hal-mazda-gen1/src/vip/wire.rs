@@ -3,8 +3,9 @@
 //! calibrated ATOD battery decoder, door-unlock matcher, and ACK/retry `VipSpiFramer`.
 
 use super::constants::{
-    FRAME_ACK, FRAME_IDLE, FRAME_NACK, MSG_ATOD_RESPONSE_1, MSG_HB_RESP, MSG_MAP_NORMAL_MODE,
-    MSG_MAP_POWERDOWN_READY, MSG_POWER_HOLD, MSG_SPI_COMM_READY, MSG_SYS_HELLO, VIP_FRAME_LEN,
+    FRAME_ACK, FRAME_IDLE, FRAME_NACK, MSG_ATOD_REQUEST_1, MSG_ATOD_RESPONSE_1, MSG_HB_RESP,
+    MSG_MAP_NORMAL_MODE, MSG_MAP_POWERDOWN_READY, MSG_POWER_HOLD, MSG_SPI_COMM_READY,
+    MSG_SYS_HELLO, VIP_FRAME_LEN,
 };
 use mzd_protocol::MAX_PLAUSIBLE_BATTERY_MV;
 use std::collections::VecDeque;
@@ -233,7 +234,9 @@ enum TxCtrlKind {
 /// - Exactly one 20-byte full-duplex transfer per `GPIO42` falling-edge IRQ
 /// - Sends `FRAME_ACK` / `FRAME_NACK` on the NEXT IRQ after RX `Data` / `InvalidChecksum`
 /// - Retries unacknowledged TX data once before advancing `in_flight`
-/// - Tracks `vip_link_ready` once VIP returns `Ack` or `Data`.
+/// - Tracks `vip_link_ready` once VIP returns `Ack` or `Data`
+/// - Suppresses `0x0030` VIP heartbeats and `0x0080` ATOD polls immediately once `0x0043='0'`
+///   (`MSG_POWER_HOLD` off) is enqueued, resuming immediately if `0x0043='1'` is re-asserted.
 #[derive(Debug, Default)]
 pub struct VipSpiFramer {
     tx_ctrl_kind: TxCtrlKind,
@@ -242,6 +245,7 @@ pub struct VipSpiFramer {
     send_count: u8,
     tx_queue: VecDeque<VipMessage>,
     vip_link_ready: bool,
+    heartbeats_suppressed: bool,
 }
 
 impl VipSpiFramer {
@@ -253,6 +257,21 @@ impl VipSpiFramer {
     }
 
     pub fn enqueue(&mut self, msg: VipMessage) {
+        if msg.msg_id == MSG_POWER_HOLD {
+            match msg.payload_slice() {
+                b"0" => {
+                    self.heartbeats_suppressed = true;
+                    self.tx_queue
+                        .retain(|m| !matches!(m.msg_id, MSG_HB_RESP | MSG_ATOD_REQUEST_1));
+                }
+                b"1" => self.heartbeats_suppressed = false,
+                _ => {}
+            }
+        } else if self.heartbeats_suppressed
+            && matches!(msg.msg_id, MSG_HB_RESP | MSG_ATOD_REQUEST_1)
+        {
+            return;
+        }
         if self.tx_queue.len() < 64 {
             self.tx_queue.push_back(msg);
         }
@@ -270,6 +289,12 @@ impl VipSpiFramer {
 
     pub const fn is_link_ready(&self) -> bool {
         self.vip_link_ready
+    }
+
+    /// True once `0x0043 = '0'` (`MSG_POWER_HOLD` release) has been enqueued for sleep and
+    /// `0x0030` VIP heartbeats / `0x0080` ATOD polls must cease until `0x0043 = '1'` resumes.
+    pub const fn heartbeats_suppressed(&self) -> bool {
+        self.heartbeats_suppressed
     }
 
     /// Build the 20-byte TX buffer for the next VIP `GPIO42` IRQ transfer.

@@ -324,7 +324,8 @@ fn assert_golden_bose_boot_and_atod(link: &mut VipLinkState, eng: &mut MzdCoreEn
     assert!(!ui2.user_initiated);
     assert_eq!(ui2.event_origin, VolumeEventOrigin::HardwareSync);
     assert_eq!(ui2.level, 9);
-    assert!(ui2.music_muted);
+    // `0x019b` `sw_mute=1` (boot/crank flag) must NEVER flip UI mute (#52); `0x01aa` drives mute!
+    assert!(!ui2.music_muted);
 
     let atod_req = VipMessage::new(MSG_ATOD_REQUEST_1, &[ATOD_BATTERY_CHANNEL]);
     assert_eq!(
@@ -1294,7 +1295,6 @@ fn vip_reset_can_power_hold_and_gpio_wire_decode_fails_closed() {
     // Short/truncated payloads fail closed without fabricating events.
     for msg in [
         roundtrip_wire(MSG_VIP_SELF_RESET, &[]),
-        roundtrip_wire(MSG_VIP_SELF_RESET, &[0x01]),
         roundtrip_wire(MSG_SYS_POWER_STATE, &[]),
         roundtrip_wire(MSG_SYS_POWER_STATE, &[0x02]),
         roundtrip_wire(MSG_POWER_MODE, &[]),
@@ -1318,7 +1318,14 @@ fn vip_reset_can_power_hold_and_gpio_wire_decode_fails_closed() {
         vec![HwBusEvent::ReverseRaw(false)]
     );
 
-    // Valid wire payloads decode cleanly into read-only bus telemetry events.
+    // Valid wire payloads decode cleanly into read-only bus telemetry events (including 1-byte
+    // 0x0037 alongside 2-byte u16 LE, #59).
+    assert_eq!(
+        link.handle_rx(roundtrip_wire(MSG_VIP_SELF_RESET, &[0x05]), 295),
+        vec![HwBusEvent::VipPowerDiag(
+            VipPowerDiagEvent::SelfResetReason(0x0005)
+        )]
+    );
     assert_eq!(
         link.handle_rx(roundtrip_wire(MSG_VIP_SELF_RESET, &[0x34, 0x12]), 300),
         vec![HwBusEvent::VipPowerDiag(
@@ -1427,4 +1434,82 @@ fn vip_reset_can_power_hold_and_gpio_engine_replay_dedups_without_mutating_power
     assert!(flight.contains("VIP_POWER_HOLD_ACK raw=0x01"));
     assert!(flight.contains("can_inhibit=1 raw=0100010001000101"));
     assert!(flight.contains("can_inhibit=0 raw=0100010001000100"));
+}
+
+#[test]
+fn vip_spi_framer_suppresses_heartbeats_after_power_hold_release_and_encodes_v061_cmds() {
+    use mzdd_core::bus::MaintenanceReleaseKind;
+
+    // 1. Wire encoders for ClearPowerdownReady (`0x0051 = '0'`) and momentary `0x0131` releases (#59/#25).
+    let clr = encode_hw_command(HwBusCommand::ClearPowerdownReady);
+    assert_eq!(
+        (clr.msg_id, clr.payload_slice()),
+        (MSG_MAP_POWERDOWN_READY, &b"0"[..])
+    );
+    let oil_rel = encode_hw_command(HwBusCommand::MaintenanceRelease(
+        MaintenanceReleaseKind::OilMonitor,
+    ));
+    assert_eq!(
+        (oil_rel.msg_id, oil_rel.payload_slice()),
+        (MSG_CMU_CONTROL, &[0xdd, 0x4a, 0x00][..])
+    );
+    let fuel_rel = encode_hw_command(HwBusCommand::MaintenanceRelease(
+        MaintenanceReleaseKind::AvgFuel,
+    ));
+    assert_eq!(
+        (fuel_rel.msg_id, fuel_rel.payload_slice()),
+        (MSG_CMU_CONTROL, &[0xdd, 0x4f, 0x00][..])
+    );
+
+    // 2. VipSpiFramer ceases `0x0030` heartbeats and `0x0080` ATOD polls immediately upon
+    //    `0x0043 = '0'` (`PowerHold(false)`) and resumes cleanly upon `0x0043 = '1'` (#59).
+    let drain_one = |framer: &mut VipSpiFramer| -> VipFrame {
+        let (tx, sent_data) = framer.next_tx_frame();
+        let _ = framer.on_rx_frame(&FRAME_IDLE, sent_data);
+        if sent_data {
+            let (tx2, sent2) = framer.next_tx_frame();
+            assert!(!sent2);
+            assert_eq!(tx2, FRAME_IDLE);
+            let _ = framer.on_rx_frame(&FRAME_ACK, false);
+        }
+        VipFrame::decode(&tx)
+    };
+
+    let mut framer = VipSpiFramer::new();
+    assert!(!framer.heartbeats_suppressed());
+    framer.enqueue(VipMessage::empty(MSG_HB_RESP));
+    assert_eq!(framer.tx_queue_len(), 1);
+    assert_eq!(
+        drain_one(&mut framer),
+        VipFrame::Data(VipMessage::empty(MSG_HB_RESP))
+    );
+
+    // Pre-queued heartbeat gets purged AND subsequent 0x0030 / 0x0080 are dropped on 0x0043='0'.
+    framer.enqueue(VipMessage::empty(MSG_HB_RESP));
+    framer.enqueue(encode_hw_command(HwBusCommand::PowerHold(false)));
+    assert!(framer.heartbeats_suppressed());
+    framer.enqueue(VipMessage::empty(MSG_HB_RESP));
+    framer.enqueue(VipMessage::new(MSG_ATOD_REQUEST_1, &[ATOD_BATTERY_CHANNEL]));
+    assert_eq!(
+        drain_one(&mut framer),
+        VipFrame::Data(VipMessage::new(MSG_POWER_HOLD, b"0"))
+    );
+    assert_eq!(
+        framer.tx_queue_len(),
+        0,
+        "0x0030 and 0x0080 must stay dropped after 0x0043='0'"
+    );
+
+    // ACC-ON / Reverse re-asserting `0x0043 = '1'` resumes heartbeats cleanly.
+    framer.enqueue(encode_hw_command(HwBusCommand::PowerHold(true)));
+    assert!(!framer.heartbeats_suppressed());
+    framer.enqueue(VipMessage::empty(MSG_HB_RESP));
+    assert_eq!(
+        drain_one(&mut framer),
+        VipFrame::Data(VipMessage::new(MSG_POWER_HOLD, b"1"))
+    );
+    assert_eq!(
+        drain_one(&mut framer),
+        VipFrame::Data(VipMessage::empty(MSG_HB_RESP))
+    );
 }
